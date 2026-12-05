@@ -1006,16 +1006,17 @@ function requestStateOf(object, operation) {
 	return state;
 }
 function currentBaseURL() {
-	try {
-		if (typeof location !== 'undefined' && location && location.href) return String(location.href);
-	} catch (e) {}
-	return null;
+	var url = internal.creationURL();
+	return url === null ? null : url.href;
 }
+// The URL record of a request's URL. The URL parser gives a blob: URL the
+// blob URL entry it names then, so a request keeps the Blob when the URL is
+// revoked before the fetch.
 function parseRequestURL(value) {
 	var record = parseURL(usvString(value), currentBaseURL());
 	if (record === null) throw new TypeError('Invalid request URL');
 	if (record.username !== '' || record.password !== '') throw new TypeError('Request URL must not include credentials');
-	return record.href;
+	return record;
 }
 function validEnum(value, values) {
 	return values.indexOf(value) >= 0;
@@ -1076,7 +1077,17 @@ function initializeRequest(object, input, init, trustedURL) {
 	var windowValue = init.window;
 	if (windowValue !== undefined && windowValue !== null) throw new TypeError('RequestInit window must be null');
 
-	var url = inputState ? inputState.url : (trustedURL !== null ? trustedURL : parseRequestURL(input));
+	var url, blobURLEntry = null;
+	if (inputState) {
+		url = inputState.url;
+		blobURLEntry = inputState.blobURLEntry;
+	} else if (trustedURL !== null) {
+		url = trustedURL;
+	} else {
+		var parsedURL = parseRequestURL(input);
+		url = parsedURL.href;
+		if (parsedURL.scheme === 'blob') blobURLEntry = internal.resolveBlobURL(parsedURL);
+	}
 
 	var initMethod = init.method;
 	var method = initMethod !== undefined ? normalizeMethod(initMethod) : (inputState ? inputState.method : 'GET');
@@ -1163,6 +1174,7 @@ function initializeRequest(object, input, init, trustedURL) {
 		object: object,
 		method: method,
 		url: url,
+		blobURLEntry: blobURLEntry,
 		headers: headers,
 		destination: '',
 		referrer: referrer,
@@ -1217,6 +1229,7 @@ defineMethod(Request.prototype, 'clone', 0, function clone() {
 		object: cloneObject,
 		method: state.method,
 		url: state.url,
+		blobURLEntry: state.blobURLEntry,
 		headers: cloneHeaders(state.headers),
 		destination: state.destination,
 		referrer: state.referrer,
@@ -1515,6 +1528,93 @@ internal.fetchDataURL = function(url) {
 	headersState.list.push(['content-type', data.mimeType]);
 	headersState.guard = 'immutable';
 	bodyStates.set(object, bytesBody(data.body));
+	return object;
+};
+// https://fetch.spec.whatwg.org/#simple-range-header-value: "parse a single
+// range header value", value a byte string: [start, end], either of which may
+// be null, or null for failure.
+function parseSingleRangeHeaderValue(value, allowWhitespace) {
+	var position = { at: 0 };
+	function skipWhitespace() {
+		if (allowWhitespace) collectCodePoints(value, position, function(c) { return c === 0x09 || c === 0x20; });
+	}
+	function digits() {
+		var collected = collectCodePoints(value, position, function(c) { return c >= 0x30 && c <= 0x39; });
+		return collected === '' ? null : Number(collected);
+	}
+	if (value.slice(0, 5) !== 'bytes') return null;
+	position.at = 5;
+	skipWhitespace();
+	if (value.charCodeAt(position.at) !== 0x3D) return null;
+	position.at++;
+	skipWhitespace();
+	var rangeStart = digits();
+	skipWhitespace();
+	if (value.charCodeAt(position.at) !== 0x2D) return null;
+	position.at++;
+	skipWhitespace();
+	var rangeEnd = digits();
+	if (position.at < value.length) return null;
+	if (rangeStart === null && rangeEnd === null) return null;
+	if (rangeStart !== null && rangeEnd !== null && rangeStart > rangeEnd) return null;
+	return [rangeStart, rangeEnd];
+}
+
+// The "blob" branch of https://fetch.spec.whatwg.org/#concept-scheme-fetch:
+// the response to request, a Request whose URL is a blob: URL, or null for a
+// network error. Its URL is the one the request parsed: the Blob is the one
+// that URL named then, even if it has been revoked since.
+internal.fetchBlobURL = function(request) {
+	var state = requestStates.get(request);
+	var entry = state.blobURLEntry;
+	if (state.method !== 'GET' || entry === null) return null;
+	var blob = entry.object;
+	if (!internal.isBlob(blob)) return null;
+	var bytes = internal.blobBytes(blob);
+	var type = internal.blobType(blob);
+	var fullLength = bytes.length;
+	var status = 200, statusText = 'OK';
+	var headerList;
+	var rangeHeader = headerListGet(headerStates.get(state.headers), 'range');
+	if (rangeHeader === null) {
+		headerList = [['content-length', String(fullLength)], ['content-type', type]];
+	} else {
+		var range = parseSingleRangeHeaderValue(rangeHeader, true);
+		if (range === null) return null;
+		var rangeStart = range[0], rangeEnd = range[1];
+		if (rangeStart === null) {
+			// A suffix range: the last rangeEnd bytes. For a suffix longer
+			// than the Blob, the steps would give a negative start; HTTP
+			// selects the whole representation then (RFC 9110, 14.1.3), and
+			// a suffix of no bytes, like a Blob of none, selects nothing,
+			// which is a network error here as a start past the end is.
+			if (rangeEnd === 0 || fullLength === 0) return null;
+			rangeStart = rangeEnd >= fullLength ? 0 : fullLength - rangeEnd;
+			rangeEnd = fullLength - 1;
+		} else {
+			if (rangeStart >= fullLength) return null;
+			if (rangeEnd === null || rangeEnd >= fullLength) rangeEnd = fullLength - 1;
+		}
+		// The Blob's bytes never change, so the body may view them.
+		bytes = bytes.subarray(rangeStart, rangeEnd + 1);
+		status = 206;
+		statusText = 'Partial Content';
+		headerList = [
+			['content-length', String(bytes.length)],
+			['content-type', type],
+			['content-range', 'bytes ' + rangeStart + '-' + rangeEnd + '/' + fullLength]
+		];
+	}
+	var object = Object.create(Response.prototype);
+	var responseState = newResponseState(object, 'basic');
+	var hash = state.url.indexOf('#');
+	responseState.url = hash >= 0 ? state.url.slice(0, hash) : state.url;
+	responseState.status = status;
+	responseState.statusText = statusText;
+	var headersState = headerStates.get(responseState.headers);
+	for (var i = 0; i < headerList.length; i++) headersState.list.push(headerList[i]);
+	headersState.guard = 'immutable';
+	bodyStates.set(object, bytesBody(bytes));
 	return object;
 };
 internal.createFetchResponse = function(stream, status, statusText, headerList, url, redirected) {

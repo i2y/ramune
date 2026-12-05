@@ -505,8 +505,14 @@ func fetchJSSource() string {
 		if (signal.aborted) return Promise.reject(signal.reason);
 
 		var internal = globalThis.__ramuneWebInternal;
-		// A data: URL never goes to the network: its response is its
-		// contents (https://fetch.spec.whatwg.org/#concept-scheme-fetch).
+		// Neither a data: nor a blob: URL goes to the network: the response
+		// is the URL's contents, or the Blob the URL named when the request
+		// parsed it (https://fetch.spec.whatwg.org/#concept-scheme-fetch).
+		if (request.url.slice(0, 5) === 'blob:') {
+			var blobResponse = internal.fetchBlobURL(request);
+			if (blobResponse === null) return Promise.reject(new TypeError('Failed to fetch: the blob: URL names no Blob, or the request is not a GET of a satisfiable range'));
+			return Promise.resolve(blobResponse);
+		}
 		if (request.url.slice(0, 5) === 'data:') {
 			var dataResponse = internal.fetchDataURL(request.url);
 			if (dataResponse === null) return Promise.reject(new TypeError('Failed to fetch: the data: URL is not valid'));

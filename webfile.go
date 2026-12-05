@@ -1,9 +1,30 @@
 package ramune
 
+import (
+	"crypto/rand"
+	"fmt"
+)
+
 // installWebFile installs the byte-exact Blob, File, and FormData Web API
-// implementations. The JavaScript source is shared by both engine backends.
+// implementations, and the blob URLs of URL.createObjectURL(). The JavaScript
+// source is shared by both engine backends.
 func (r *Runtime) installWebFile() error {
+	if err := r.registerFuncLocked("__go_blob_url_uuid", func([]any) (any, error) {
+		return randomUUID(), nil
+	}); err != nil {
+		return err
+	}
 	return r.execLocked(webFileJSSource())
+}
+
+// randomUUID returns a version 4 UUID in its string form, as RFC 9562 gives
+// it: https://www.rfc-editor.org/rfc/rfc9562#section-5.4.
+func randomUUID() string {
+	var b [16]byte
+	rand.Read(b[:]) // crypto/rand.Read never returns an error
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 func webFileJSSource() string {
@@ -588,6 +609,56 @@ internal.createFormData = function(entries) {
 	formDataStates.set(out, { entries: entries });
 	return out;
 };
+// --- Blob URLs (File API, "A URL for Blob and MediaSource reference") ---
+// https://w3c.github.io/FileAPI/#url
+
+// The blob URL store: the blob URL entries by URL. An entry holds the Blob a
+// URL names; the environment that made it is the Runtime's only one. An entry
+// stays until its URL is revoked or the Runtime closes.
+var blobURLStore = new Map();
+var generateUUID = globalThis.__go_blob_url_uuid;
+
+// https://w3c.github.io/FileAPI/#unicodeBlobURL: "blob:", the serialization
+// of the environment's origin, "/" and a UUID. For an opaque origin, which
+// serializes as "null", the value is the implementation's to choose; Ramune
+// keeps "null", as browsers do.
+function generateBlobURL() {
+	return 'blob:' + internal.environmentOrigin() + '/' + generateUUID();
+}
+
+// https://w3c.github.io/FileAPI/#blob-url-resolve: the entry of the URL
+// record url, whose scheme is "blob", or null. The store's keys have no
+// fragment, and a fragment does not change what a URL names.
+function resolveBlobURL(url) {
+	var key = url.fragment === null ? url.href : url.href.slice(0, url.href.length - url.fragment.length - 1);
+	var entry = blobURLStore.get(key);
+	return entry === undefined ? null : entry;
+}
+
+function createObjectURL(obj) {
+	if (arguments.length === 0) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': 1 argument required, but only 0 present.");
+	// (Blob or MediaSource) obj: a Runtime has no MediaSource.
+	if (!blobStates.has(obj)) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': parameter 1 is not of type 'Blob'.");
+	var url = generateBlobURL();
+	blobURLStore.set(url, { object: obj });
+	return url;
+}
+
+function revokeObjectURL(url) {
+	if (arguments.length === 0) throw new TypeError("Failed to execute 'revokeObjectURL' on 'URL': 1 argument required, but only 0 present.");
+	var urlRecord = internal.parseURL(webIDLString(url), null);
+	if (urlRecord === null || urlRecord.scheme !== 'blob') return;
+	if (resolveBlobURL(urlRecord) === null) return;
+	// "Remove an entry from the Blob URL Store for url" removes the entry of
+	// the URL as it is, its fragment included: a URL with a fragment revokes
+	// nothing.
+	blobURLStore.delete(urlRecord.href);
+}
+
+defineMethod(URL, 'createObjectURL', 1, createObjectURL);
+defineMethod(URL, 'revokeObjectURL', 1, revokeObjectURL);
+internal.resolveBlobURL = resolveBlobURL;
+
 internal.utf8Decode = utf8Decode;
 internal.copyBytes = copyBytes;
 internal.concatBytes = concatBytes;

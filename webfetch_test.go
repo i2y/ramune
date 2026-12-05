@@ -795,3 +795,76 @@ func TestFetchDataURL(t *testing.T) {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }
+
+func TestFetchBlobURL(t *testing.T) {
+	r := newWebFetchRuntime(t)
+	defer r.Close()
+	runWebFetchScript(t, r, `
+		var blob = new Blob(['hello'], { type: 'text/plain' });
+		var url = URL.createObjectURL(blob);
+		check(/^blob:null\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(url), 'URL format: ' + url);
+		checkEq(new URL(url).origin, 'null', 'the origin of a blob URL of an environment without one');
+		check(URL.createObjectURL(blob) !== url, 'each call makes a new URL');
+		check(URL.createObjectURL(new File(['x'], 'f.txt')).indexOf('blob:') === 0, 'a File has a blob URL too');
+		checkThrows(TypeError, function() { URL.createObjectURL({}); }, 'createObjectURL of a non-Blob');
+		checkThrows(TypeError, function() { URL.createObjectURL(); }, 'createObjectURL with no argument');
+		checkThrows(TypeError, function() { URL.revokeObjectURL(); }, 'revokeObjectURL with no argument');
+		URL.revokeObjectURL('not a URL');
+		URL.revokeObjectURL('https://example.com/');
+
+		var res = await fetch(url);
+		checkEq([res.status, res.statusText, res.type, res.url].join(' '), '200 OK basic ' + url, 'response');
+		checkEq(res.headers.get('content-type') + ' ' + res.headers.get('content-length'), 'text/plain 5', 'headers');
+		var buffer = await res.arrayBuffer();
+		new Uint8Array(buffer)[0] = 0x4A;
+		checkEq(await blob.text(), 'hello', 'the body is a copy of the Blob');
+		res = await fetch(url + '#fragment');
+		checkEq(res.url + ' ' + await res.text(), url + ' hello', 'a fragment does not change what the URL names');
+		var reader = (await fetch(url)).body.getReader();
+		var chunk = await reader.read();
+		chunk.value[0] = 0x4A;
+		checkEq(await (await fetch(url)).text(), 'hello', 'a body chunk is a copy');
+		var empty = await fetch(URL.createObjectURL(new Blob([])));
+		checkEq(JSON.stringify([empty.headers.get('content-type'), empty.headers.get('content-length'), await empty.text()]), '["","0",""]', 'an empty Blob without a type');
+
+		await checkRejects(TypeError, fetch(url, { method: 'POST', body: 'x' }), 'POST');
+		await checkRejects(TypeError, fetch(url, { method: 'HEAD' }), 'HEAD');
+		await checkRejects(TypeError, fetch(url + '?query'), 'a query names no Blob');
+		await checkRejects(TypeError, fetch(url + '/path'), 'a path names no Blob');
+
+		async function range(value) {
+			try {
+				var r = await fetch(url, { headers: { Range: value } });
+				return [r.status, r.statusText, r.headers.get('content-range'), r.headers.get('content-length'), await r.text()].join('|');
+			} catch (e) { return e.name; }
+		}
+		checkEq(await range('bytes=1-3'), '206|Partial Content|bytes 1-3/5|3|ell', 'bytes=1-3');
+		checkEq(await range('bytes = 3 -'), '206|Partial Content|bytes 3-4/5|2|lo', 'whitespace and no end');
+		checkEq(await range('bytes=2-100'), '206|Partial Content|bytes 2-4/5|3|llo', 'an end past the Blob');
+		checkEq(await range('bytes=-2'), '206|Partial Content|bytes 3-4/5|2|lo', 'a suffix');
+		checkEq(await range('bytes=-10'), '206|Partial Content|bytes 0-4/5|5|hello', 'a suffix longer than the Blob');
+		['bytes=-0', 'bytes=5-', 'bytes=2-1', 'bytes=0-1,3-4', 'bytes=-', 'Bytes=0-1', 'bytes=x-1', ''].forEach(function(value) {
+			range(value).then(function(result) { checkEq(result, 'TypeError', 'Range: ' + JSON.stringify(value)); });
+		});
+		await new Promise(function(resolve) { setTimeout(resolve, 0); });
+
+		var other = URL.createObjectURL(new Blob(['kept']));
+		var request = new Request(other);
+		URL.revokeObjectURL(other + '#fragment');
+		checkEq(await (await fetch(other)).text(), 'kept', 'only the URL itself revokes it');
+		URL.revokeObjectURL(other);
+		await checkRejects(TypeError, fetch(other), 'a revoked URL');
+		checkEq(await (await fetch(request)).text(), 'kept', 'a Request keeps the Blob its URL named');
+		checkEq(await (await fetch(new Request(request).clone())).text(), 'kept', 'and so do its copies');
+
+		globalThis.location = { href: 'https://example.com/app/index.html' };
+		try {
+			var located = URL.createObjectURL(blob);
+			checkEq(located.slice(0, 25), 'blob:https://example.com/', 'the origin of the location in the URL');
+			checkEq(new URL(located).origin, 'https://example.com', 'and as the URL origin');
+			checkEq(await (await fetch(located)).text(), 'hello', 'fetch of it');
+		} finally {
+			delete globalThis.location;
+		}
+	`)
+}
