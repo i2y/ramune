@@ -41,6 +41,10 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 	if err != nil {
 		t.Fatalf("cannot read test %s: %v", testPath, err)
 	}
+	if !wptAppliesToRuntime(string(testSrc)) {
+		t.Skipf("only for a ShadowRealm global: %s", metaGlobalRe.FindStringSubmatch(string(testSrc))[0])
+		return nil
+	}
 
 	// Parse META headers for script dependencies.
 	metaScripts := parseMetaScripts(string(testSrc), filepath.Dir(testPath))
@@ -117,6 +121,10 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 	page := strings.TrimSuffix(filepath.Base(testPath), ".js") + ".html"
 	shim := fmt.Sprintf(`
 		globalThis.self = globalThis;
+		// A web global has no CommonJS module object; UMD bundles such as
+		// compression's pako would export into NodeCompat's instead.
+		delete globalThis.module;
+		delete globalThis.exports;
 		globalThis.GLOBAL = {
 			isWindow: function() { return false; },
 			isWorker: function() { return false; },
@@ -160,6 +168,8 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 		add_completion_callback(function(tests, status) {
 			__wpt_done();
 		});
+		globalThis.__wpt_tests = new Set();
+		add_test_state_callback(function(test) { __wpt_tests.add(test); });
 	`
 
 	// Build final script: shim -> testharness.js -> hooks -> META scripts -> test
@@ -191,6 +201,22 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 	mu.Unlock()
 	if !done {
 		_ = r.Exec("if (typeof done === 'function') { try { done(); } catch(e) {} }")
+		_ = r.RunEventLoop()
+		mu.Lock()
+		done = completionDone
+		mu.Unlock()
+	}
+	// The event loop is idle and tests are still pending: nothing can
+	// settle them any more. As under the WPT runner's timeout, a started
+	// test times out and one still waiting its turn (promise_test runs
+	// one at a time) is reported as not run.
+	if !done {
+		_ = r.Exec(`if (typeof __wpt_tests === 'object') __wpt_tests.forEach(function(t) {
+			try {
+				if (t.phase === t.phases.INITIAL) { t.phase = t.phases.HAS_RESULT; t.done(); }
+				else if (t.phase < t.phases.HAS_RESULT) t.timeout();
+			} catch (e) {}
+		});`)
 		_ = r.RunEventLoop()
 	}
 
@@ -227,39 +253,36 @@ type wptCategory struct {
 func discoverWPTTests(dir string) []string {
 	var files []string
 	_ = filepath.Walk(filepath.Join(wptDir, dir), func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+		if err != nil || info.IsDir() || !strings.HasSuffix(path, ".any.js") {
 			return nil
 		}
-		if !strings.HasSuffix(path, ".any.js") {
-			return nil
-		}
-		// Skip HTTPS-only tests and IDL harness tests.
-		if strings.Contains(path, ".https.any.js") {
-			return nil
-		}
-		if strings.Contains(filepath.Base(path), "idlharness") {
-			return nil
-		}
-		return nil
-	})
-	// Need to actually append
-	_ = filepath.Walk(filepath.Join(wptDir, dir), func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			return nil
-		}
-		if !strings.HasSuffix(path, ".any.js") {
-			return nil
-		}
-		if strings.Contains(path, ".https.any.js") {
-			return nil
-		}
-		if strings.Contains(filepath.Base(path), "idlharness") {
+		if strings.Contains(path, ".https.any.js") || strings.Contains(filepath.Base(path), "idlharness") {
 			return nil
 		}
 		files = append(files, path)
 		return nil
 	})
 	return files
+}
+
+var metaGlobalRe = regexp.MustCompile(`(?m)^// META: global=(.+)$`)
+
+// wptAppliesToRuntime reports whether a test's META global list names a
+// global a runtime like this one stands in for. Window-only tests still run:
+// most need nothing but Web APIs (IdnaTestV2 is window-only to save time).
+// Tests only for a ShadowRealm global check what a realm without Web APIs
+// lacks, so they do not apply.
+func wptAppliesToRuntime(src string) bool {
+	m := metaGlobalRe.FindStringSubmatch(src)
+	if m == nil {
+		return true
+	}
+	for _, g := range strings.Split(m[1], ",") {
+		if !strings.HasPrefix(strings.TrimSpace(g), "shadowrealm") {
+			return true
+		}
+	}
+	return false
 }
 
 func TestWPT(t *testing.T) {
@@ -300,7 +323,7 @@ func TestWPT(t *testing.T) {
 			var catPass, catFail int
 			for _, f := range cat.Files {
 				testName := strings.TrimPrefix(f, wptDir+"/")
-				t.Run(filepath.Base(f), func(t *testing.T) {
+				t.Run(strings.TrimPrefix(testName, cat.Name+"/"), func(t *testing.T) {
 					results := runWPTFile(t, f)
 					if len(results) == 0 {
 						t.Logf("  [SKIP] %s (no assertions)", testName)
@@ -318,8 +341,9 @@ func TestWPT(t *testing.T) {
 						case 2: // TIMEOUT
 							fileFail++
 							t.Logf("  TIMEOUT: %s", r.Name)
-						case 3: // NOTRUN
-							totalSkip++
+						case 3: // NOTRUN: counted against the file, as on wpt.fyi
+							fileFail++
+							t.Logf("  NOTRUN: %s", r.Name)
 						}
 					}
 					catPass += filePass
