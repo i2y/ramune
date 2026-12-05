@@ -659,3 +659,66 @@ func TestUnhandledRejectionHandlerAttribute(t *testing.T) {
 		setTimeout(function() { checkEq(reasons.join(','), '1,2', 'onunhandledrejection'); }, 20);
 	`)
 }
+
+// An event a task of the platform's fires runs the microtasks each listener
+// queues before the next listener, as a browser does when a listener is the
+// only script running. dispatchEvent() runs inside script, so its listeners
+// run first.
+func TestMicrotasksRunBetweenListenersOfPlatformEvents(t *testing.T) {
+	r := newWebEventsRuntime(t, ramune.WithWinterTC())
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		function listen(target, type, log) {
+			target.addEventListener(type, function() {
+				log.push('listener 1');
+				Promise.resolve().then(function() { log.push('microtask'); });
+			});
+			target.addEventListener(type, function() { log.push('listener 2'); });
+		}
+		var port = [], timeout = [], rejection = [], sync = [];
+
+		var channel = new MessageChannel();
+		listen(channel.port2, 'message', port);
+		channel.port2.start();
+		channel.port1.postMessage('x');
+
+		listen(AbortSignal.timeout(1), 'abort', timeout);
+
+		listen(globalThis, 'unhandledrejection', rejection);
+		globalThis.addEventListener('unhandledrejection', function(e) { e.preventDefault(); });
+		Promise.reject(new Error('unhandled'));
+
+		var target = new EventTarget();
+		listen(target, 'x', sync);
+		target.dispatchEvent(new Event('x'));
+		sync.push('after dispatchEvent');
+
+		setTimeout(function() {
+			checkEq(port.join(', '), 'listener 1, microtask, listener 2', 'MessagePort message');
+			checkEq(timeout.join(', '), 'listener 1, microtask, listener 2', 'AbortSignal.timeout() abort');
+			checkEq(rejection.join(', '), 'listener 1, microtask, listener 2', 'unhandledrejection');
+			checkEq(sync.join(', '), 'listener 1, listener 2, after dispatchEvent, microtask', 'dispatchEvent()');
+		}, 30);
+	`)
+}
+
+// AbortSignal.timeout() takes an [EnforceRange] unsigned long long, not the
+// long of setTimeout: a delay past 2^31 ms waits rather than wrapping to 0.
+func TestAbortSignalTimeoutRange(t *testing.T) {
+	r := newWebEventsRuntime(t, ramune.WithWinterTC())
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var far = AbortSignal.timeout(Math.pow(2, 32));
+		var near = AbortSignal.timeout(-0.5);
+		var threw = null;
+		try { AbortSignal.timeout(Math.pow(2, 53)); } catch (e) { threw = e; }
+		check(threw instanceof TypeError, 'a delay past 2^53 - 1 throws a TypeError');
+		threw = null;
+		try { AbortSignal.timeout(Infinity); } catch (e) { threw = e; }
+		check(threw instanceof TypeError, 'an infinite delay throws a TypeError');
+		setTimeout(function() {
+			checkEq(far.aborted, false, 'a delay of 2^32 ms has not passed');
+			checkEq(near.aborted, true, 'a delay of -0.5 is 0');
+		}, 20);
+	`)
+}

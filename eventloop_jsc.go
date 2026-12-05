@@ -22,7 +22,7 @@ func (r *Runtime) nextDelayLocked() time.Duration {
 	if ms < 0 {
 		return -1
 	}
-	return time.Duration(ms) * time.Millisecond
+	return timerDelay(ms)
 }
 
 // runTaskLocked runs the next task of the event loop's turn and reports

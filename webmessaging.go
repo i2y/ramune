@@ -34,14 +34,6 @@ function dataCloneError(message) {
 	return web.dataCloneError(message || 'The object could not be cloned.');
 }
 
-function enqueueTask(fn) {
-	if (globalThis.__eventLoop && typeof globalThis.__eventLoop.queueTask === 'function') {
-		globalThis.__eventLoop.queueTask(fn);
-	} else {
-		setImmediate(fn);
-	}
-}
-
 // --- MessageEvent ---
 
 var messageEventStates = new WeakMap();
@@ -131,7 +123,7 @@ function createPort(endpoint) {
 // A pump that runs while the port is disabled is consumed without effect;
 // start() posts fresh pumps for every still-queued message. This keeps the
 // relative order of messages against tasks created after start() correct.
-function pumpPortMessage(endpoint) {
+function* pumpPortMessage(endpoint) {
 	if (!endpoint.enabled) return;
 	var record = endpoint.queue.shift();
 	if (!record) return;
@@ -141,7 +133,7 @@ function pumpPortMessage(endpoint) {
 		data: record.data,
 		ports: record.ports
 	});
-	web.dispatchEvent(owner, event, true);
+	yield* web.dispatchSteps(owner, event, true);
 }
 
 function transferArrayBuffer(buffer) {
@@ -573,7 +565,7 @@ class MessagePort extends EventTarget {
 			data: serialized.value,
 			ports: Object.freeze(serialized.transferredPorts.slice())
 		});
-		enqueueTask(function() { pumpPortMessage(target); });
+		web.queueSteps(function() { return pumpPortMessage(target); });
 	}
 	start() {
 		var state = portStateOf(this);
@@ -581,7 +573,7 @@ class MessagePort extends EventTarget {
 			var endpoint = state.endpoint;
 			endpoint.enabled = true;
 			for (var i = 0; i < endpoint.queue.length; i++) {
-				enqueueTask(function() { pumpPortMessage(endpoint); });
+				web.queueSteps(function() { return pumpPortMessage(endpoint); });
 			}
 		}
 	}

@@ -30,7 +30,6 @@ var callFunction = Function.prototype.call.bind(Function.prototype.call);
 var reflectApply = Reflect.apply;
 var typedArraySubarray = Object.getPrototypeOf(Uint8Array.prototype).subarray;
 var fromCharCode = String.fromCharCode;
-var queueTask = globalThis.__eventLoop.queueTask;
 var webEncodingLabel = globalThis.__go_webenc_label;
 var parseMIMEType = internal.parseMIMEType;
 var mimeParameter = internal.mimeParameter;
@@ -46,12 +45,17 @@ function fileReaderStateOf(object, operation) {
 
 // A progress event neither bubbles nor can be canceled. It carries the read's
 // progress, as browsers fire it.
-function fireProgressEvent(reader, type, read) {
+function progressEvent(type, read) {
 	var init = Object.create(null);
 	init.lengthComputable = true;
 	init.loaded = read.loaded;
 	init.total = read.total;
-	webEvents.dispatchEvent(reader, new ProgressEventConstructor(type, init), true);
+	return new ProgressEventConstructor(type, init);
+}
+// Firing a progress event from a task of the read: steps that pause after
+// each listener (see webevents' dispatchSteps).
+function fireProgressEventSteps(reader, type, read) {
+	return webEvents.dispatchSteps(reader, progressEvent(type, read), true);
 }
 
 // The bytes as a string of the code points of the same values.
@@ -127,7 +131,9 @@ function packageData(bytes, type, mimeType, encodingName) {
 // stream gives them in one chunk, and the steps queue a task for each step a
 // script can see: loadstart once the first read is done, progress once the
 // chunk is in, then the end of the read. abort() takes a read's tasks off the
-// queue: they find the reader on another read, or on none.
+// queue: they find the reader on another read, or on none. The tasks fire
+// their events as steps, so that the microtasks a listener queues run before
+// the next listener, or the next event of the task, as in a browser.
 function readOperation(reader, state, blob, type, encodingName, operation) {
 	if (state.readyState === LOADING) {
 		throw webEvents.invalidStateError("Failed to execute '" + operation + "' on 'FileReader': The object is already busy reading Blobs.");
@@ -139,17 +145,17 @@ function readOperation(reader, state, blob, type, encodingName, operation) {
 	var mimeType = internal.blobType(blob);
 	var read = { loaded: 0, total: bytes.length };
 	state.read = read;
-	queueTask(function() {
-		if (state.read === read) fireProgressEvent(reader, 'loadstart', read);
+	webEvents.queueSteps(function* () {
+		if (state.read === read) yield* fireProgressEventSteps(reader, 'loadstart', read);
 	});
 	if (bytes.length > 0) {
-		queueTask(function() {
+		webEvents.queueSteps(function* () {
 			if (state.read !== read) return;
 			read.loaded = bytes.length;
-			fireProgressEvent(reader, 'progress', read);
+			yield* fireProgressEventSteps(reader, 'progress', read);
 		});
 	}
-	queueTask(function() {
+	webEvents.queueSteps(function* () {
 		if (state.read !== read) return;
 		state.read = null;
 		state.readyState = DONE;
@@ -161,14 +167,14 @@ function readOperation(reader, state, blob, type, encodingName, operation) {
 		}
 		if (failure !== null) {
 			state.error = failure.error;
-			fireProgressEvent(reader, 'error', read);
+			yield* fireProgressEventSteps(reader, 'error', read);
 		} else {
 			state.result = result;
-			fireProgressEvent(reader, 'load', read);
+			yield* fireProgressEventSteps(reader, 'load', read);
 		}
 		// A handler of load or error that started another read gets that
 		// read's loadend instead.
-		if (state.readyState !== LOADING) fireProgressEvent(reader, 'loadend', read);
+		if (state.readyState !== LOADING) yield* fireProgressEventSteps(reader, 'loadend', read);
 	});
 }
 
@@ -205,8 +211,8 @@ class FileReader extends EventTargetConstructor {
 		state.readyState = DONE;
 		state.result = null;
 		state.read = null;
-		fireProgressEvent(this, 'abort', read);
-		if (state.readyState !== LOADING) fireProgressEvent(this, 'loadend', read);
+		webEvents.dispatchEvent(this, progressEvent('abort', read), true);
+		if (state.readyState !== LOADING) webEvents.dispatchEvent(this, progressEvent('loadend', read), true);
 	}
 	get readyState() { return fileReaderStateOf(this, 'readyState').readyState; }
 	get result() { return fileReaderStateOf(this, 'result').result; }

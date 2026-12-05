@@ -49,6 +49,19 @@ func (r *Runtime) Tick() (bool, error) {
 	return pending, err
 }
 
+// maxTimerWait bounds a wait for the next timer: a timer may be set for
+// longer than a time.Duration holds, and the loop only needs to wake before
+// it is due.
+const maxTimerWait = time.Hour
+
+// timerDelay is the wait for a timer due in ms milliseconds.
+func timerDelay(ms float64) time.Duration {
+	if ms >= float64(maxTimerWait/time.Millisecond) {
+		return maxTimerWait
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
 // runTasksLocked runs a turn of the event loop: the tasks queued before it
 // began, then the timers due. Each task runs in a call into the engine of its
 // own, and the engine runs the microtasks a task queued before that call
@@ -577,6 +590,11 @@ func eventLoopJSSource() string {
 	var __turnTasks = null;
 	var __turnTimers = null;
 	var __turnIndex = 0;
+	// The tasks running whose steps pause after each callback they invoke,
+	// innermost last: see startSteps.
+	var __stepsStack = [];
+	var callFunction = Function.prototype.call.bind(Function.prototype.call);
+	var generatorNext = Object.getPrototypeOf(function* () {}).prototype.next;
 
 	function report(exception) {
 		if (globalThis.__webEvents && globalThis.__webEvents.reportException) {
@@ -628,11 +646,61 @@ func eventLoopJSSource() string {
 
 	// schedule runs fn after delay milliseconds, as other standards' "run
 	// steps after a timeout" does: without the nesting of timers, and out of
-	// reach of clearTimeout.
-	function schedule(fn, delay, keepAlive) {
+	// reach of clearTimeout. With steps, fn is a steps function: see
+	// startSteps.
+	function schedule(fn, delay, keepAlive, steps) {
 		var id = __nextId++;
-		__timers[id] = { id: id, fn: fn, fireAt: Date.now() + delay, delay: delay, interval: false, keepAlive: keepAlive !== false, internal: true, nesting: 0 };
+		__timers[id] = { id: id, fn: fn, fireAt: Date.now() + delay, delay: delay, interval: false, keepAlive: keepAlive !== false, internal: true, nesting: 0, steps: !!steps };
 		return id;
+	}
+
+	// toDelay converts the milliseconds of a timeout another standard gives:
+	// an integer, which may be past what setTimeout takes.
+	function toDelay(value) {
+		var n = Math.floor(+value);
+		return n > 0 ? n : 0;
+	}
+
+	// A task of the platform's steps calls back into script, each callback the
+	// only script running, and HTML's "clean up after running a callback"
+	// performs a microtask checkpoint after each. Such a task is a steps
+	// function: it returns an iterator, a generator's, that pauses after each
+	// callback. runTask runs one step per call and the engine runs the
+	// microtasks queued before the call returns; the task's steps run to their
+	// end before any other task. A task can run inside another's callback when
+	// the loop is run from there, so the running tasks form a stack.
+	function startSteps(stepsFunction) {
+		var record = { iterator: null, running: false };
+		try {
+			record.iterator = stepsFunction();
+		} catch (e) {
+			report(e);
+			return;
+		}
+		__stepsStack.push(record);
+		resumeSteps(record);
+	}
+	function resumeSteps(record) {
+		var done = true;
+		record.running = true;
+		try {
+			done = callFunction(generatorNext, record.iterator).done;
+		} catch (e) {
+			report(e);
+		} finally {
+			record.running = false;
+			if (done) {
+				var i = __stepsStack.lastIndexOf(record);
+				if (i >= 0) __stepsStack.splice(i, 1);
+			}
+		}
+	}
+	// pausedSteps is the innermost task whose steps are paused, if it is not
+	// running a callback of its own, which a task run from that callback
+	// must not resume.
+	function pausedSteps() {
+		var top = __stepsStack.length > 0 ? __stepsStack[__stepsStack.length - 1] : null;
+		return top !== null && !top.running ? top : null;
 	}
 
 	function clearTimer(id) {
@@ -649,6 +717,11 @@ func eventLoopJSSource() string {
 	// microtasks the task queued before it returns: HTML's event loop
 	// performs a microtask checkpoint after every task.
 	function runTask() {
+		var paused = pausedSteps();
+		if (paused !== null) {
+			resumeSteps(paused);
+			return true;
+		}
 		if (__turnTasks === null) {
 			__turnTasks = __immediates;
 			__immediates = [];
@@ -659,7 +732,11 @@ func eventLoopJSSource() string {
 			if (__turnIndex < __turnTasks.length) {
 				var task = __turnTasks[__turnIndex];
 				__turnTasks[__turnIndex++] = null;
-				try { task(); } catch (e) { report(e); }
+				if (typeof task === 'function') {
+					try { task(); } catch (e) { report(e); }
+				} else {
+					startSteps(task.steps);
+				}
 				return true;
 			}
 			__turnTimers = dueTimers();
@@ -692,6 +769,11 @@ func eventLoopJSSource() string {
 	}
 
 	function runTimer(t) {
+		if (t.steps) {
+			delete __timers[t.id];
+			startSteps(t.fn);
+			return;
+		}
 		if (!t.interval) delete __timers[t.id];
 		__timerNestingLevel = t.nesting;
 		try {
@@ -706,9 +788,10 @@ func eventLoopJSSource() string {
 		}
 	}
 
-	// turnPending reports whether the turn running has queued tasks left.
+	// turnPending reports whether the turn running has queued tasks left, or
+	// a task with steps left to run.
 	function turnPending() {
-		return __turnTasks !== null && __turnTimers === null && __turnIndex < __turnTasks.length;
+		return pausedSteps() !== null || __turnTasks !== null && __turnTimers === null && __turnIndex < __turnTasks.length;
 	}
 
 	globalThis.__eventLoop = {
@@ -745,10 +828,21 @@ func eventLoopJSSource() string {
 		queueTask: function(fn) {
 			__immediates.push(fn);
 		},
+		// queueSteps queues a task of the platform's whose steps call back into
+		// script: stepsFunction returns an iterator that pauses after each
+		// callback (see startSteps).
+		queueSteps: function(stepsFunction) {
+			__immediates.push({ steps: stepsFunction });
+		},
 		// schedule is internal. keepAlive=false implements the unref'ed timer
 		// needed by AbortSignal.timeout without making timer objects public.
 		schedule: function(fn, delay, keepAlive) {
-			return schedule(fn, toTimeout(delay), keepAlive);
+			return schedule(fn, toDelay(delay), keepAlive, false);
+		},
+		// scheduleSteps is schedule for a steps function, as queueSteps is
+		// queueTask for one.
+		scheduleSteps: function(stepsFunction, delay, keepAlive) {
+			return schedule(stepsFunction, toDelay(delay), keepAlive, true);
 		}
 	};
 

@@ -199,7 +199,7 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 			if delayResult != 0 {
 				ms := r.jsValueToNumber(r.ctx, delayResult, nil)
 				if ms > 0 {
-					d := time.Duration(ms) * time.Millisecond
+					d := timerDelay(ms)
 					if d > 100*time.Millisecond {
 						d = 100 * time.Millisecond
 					}

@@ -591,50 +591,107 @@ function invokeEventListener(target, entry, event, eventState) {
 	}
 }
 
-function dispatchEventImpl(target, event, trusted) {
-	var targetState = eventTargetStateOf(target);
+// The DOM Standard's dispatch, for a target that is its own event path.
+// startDispatch and finishDispatch are its steps before and after the
+// listeners are invoked. The DOM Standard invokes the target twice,
+// capturing listeners first, and stopPropagation() in the first pass skips
+// the second.
+function startDispatch(target, event, trusted) {
 	var eventState = eventStates.get(event);
 	if (!eventState) throw new TypeError("Failed to execute 'dispatchEvent': parameter is not an Event");
 	if (!eventState.initialized || eventState.dispatching) {
 		throw new DOMException('The event is already being dispatched or is not initialized', 'InvalidStateError');
 	}
-
 	eventState.dispatching = true;
 	eventState.trusted = !!trusted;
 	eventState.target = target;
-	eventState.currentTarget = null;
-	eventState.eventPhase = Event.NONE;
 	eventState.path = [target];
+	eventState.eventPhase = Event.AT_TARGET;
+	eventState.currentTarget = target;
+	return eventState;
+}
 
+function finishDispatch(eventState) {
+	eventState.dispatching = false;
+	eventState.eventPhase = Event.NONE;
+	eventState.currentTarget = null;
+	eventState.path = null;
+	eventState.inPassiveListener = false;
+}
+
+// invokeEntry is "inner invoke" for one listener of the pass: it reports
+// whether it invoked the listener.
+function invokeEntry(target, list, entry, event, eventState, capturing) {
+	if (entry.removed || entry.capture !== capturing) return false;
+	if (entry.once) removeListenerEntry(list, entry);
+	eventState.inPassiveListener = entry.passive;
+	invokeEventListener(target, entry, event, eventState);
+	return true;
+}
+
+function dispatchEventImpl(target, event, trusted) {
+	var targetState = eventTargetStateOf(target);
+	var eventState = startDispatch(target, event, trusted);
 	var list = listenersFor(targetState, eventState.type, false);
 	var snapshot = list ? list.slice() : [];
 	try {
-		eventState.eventPhase = Event.AT_TARGET;
-		eventState.currentTarget = target;
-		// The target is the whole event path here. The DOM Standard invokes it
-		// twice, capturing listeners first, and stopPropagation() in the first
-		// pass skips the second.
-		innerInvoke(target, list, snapshot, event, eventState, true);
-		if (!eventState.stopPropagation) innerInvoke(target, list, snapshot, event, eventState, false);
+		for (var pass = 0; pass < 2; pass++) {
+			var capturing = pass === 0;
+			if (!capturing && eventState.stopPropagation) break;
+			for (var i = 0; i < snapshot.length; i++) {
+				if (invokeEntry(target, list, snapshot[i], event, eventState, capturing) && eventState.stopImmediatePropagation) break;
+			}
+		}
 	} finally {
-		eventState.dispatching = false;
-		eventState.eventPhase = Event.NONE;
-		eventState.currentTarget = null;
-		eventState.path = null;
-		eventState.inPassiveListener = false;
+		finishDispatch(eventState);
 	}
 	return !eventState.canceled;
 }
 
-function innerInvoke(target, list, snapshot, event, eventState, capturing) {
-	for (var i = 0; i < snapshot.length; i++) {
-		var entry = snapshot[i];
-		if (entry.removed || entry.capture !== capturing) continue;
-		if (entry.once) removeListenerEntry(list, entry);
-		eventState.inPassiveListener = entry.passive;
-		invokeEventListener(target, entry, event, eventState);
-		if (eventState.stopImmediatePropagation) return;
+// dispatchSteps is dispatchEventImpl as steps that pause after each listener
+// they invoke. A task of the platform's that fires an event runs them through
+// the event loop (__eventLoop's queueSteps), which returns to the engine at
+// each pause, so a microtask checkpoint follows each listener as HTML's
+// "clean up after running a callback" performs when the listener was the
+// only script running. dispatchEvent() and the events the platform fires
+// while script runs use dispatchEventImpl, which does not pause.
+function* dispatchSteps(target, event, trusted) {
+	var targetState = eventTargetStateOf(target);
+	var eventState = startDispatch(target, event, trusted);
+	var list = listenersFor(targetState, eventState.type, false);
+	var snapshot = list ? list.slice() : [];
+	try {
+		for (var pass = 0; pass < 2; pass++) {
+			var capturing = pass === 0;
+			if (!capturing && eventState.stopPropagation) break;
+			for (var i = 0; i < snapshot.length; i++) {
+				if (!invokeEntry(target, list, snapshot[i], event, eventState, capturing)) continue;
+				if (eventState.stopImmediatePropagation) break;
+				yield;
+			}
+		}
+	} finally {
+		finishDispatch(eventState);
 	}
+	return !eventState.canceled;
+}
+
+var callFunction = Function.prototype.call.bind(Function.prototype.call);
+var generatorNext = Object.getPrototypeOf(dispatchSteps).prototype.next;
+
+// runSteps runs steps through to their end and returns their result.
+function runSteps(steps) {
+	var step;
+	do {
+		step = callFunction(generatorNext, steps);
+	} while (!step.done);
+	return step.value;
+}
+
+// queueSteps queues a task of the platform's whose steps fire events: see
+// dispatchSteps.
+function queueSteps(stepsFunction) {
+	globalThis.__eventLoop.queueSteps(stepsFunction);
 }
 
 class EventTarget {
@@ -790,6 +847,10 @@ function abortSignalStateOf(object) {
 // "signal abort": every dependent gets the reason before any abort steps
 // run, then the signal's own steps run, then each dependent's.
 function abortSignalImpl(state, reason) {
+	runSteps(signalAbortSteps(state, reason));
+}
+
+function* signalAbortSteps(state, reason) {
 	if (state.aborted) return;
 	state.aborted = true;
 	state.reason = reason;
@@ -806,15 +867,15 @@ function abortSignalImpl(state, reason) {
 		});
 		state.dependents = null;
 	}
-	runAbortSteps(state);
-	for (var i = 0; i < dependents.length; i++) runAbortSteps(dependents[i]);
+	yield* runAbortSteps(state);
+	for (var i = 0; i < dependents.length; i++) yield* runAbortSteps(dependents[i]);
 }
 
-function runAbortSteps(state) {
+function* runAbortSteps(state) {
 	var algorithms = Array.from(state.algorithms);
 	state.algorithms.clear();
 	for (var i = 0; i < algorithms.length; i++) algorithms[i]();
-	dispatchEventImpl(state.object, new Event('abort'), true);
+	yield* dispatchSteps(state.object, new Event('abort'), true);
 	updateAbortSignalRetention(state.object);
 }
 
@@ -848,18 +909,18 @@ class AbortSignal extends EventTarget {
 	}
 	static timeout(milliseconds) {
 		if (arguments.length === 0) throw new TypeError("Failed to execute 'timeout': 1 argument required");
+		// [EnforceRange] unsigned long long
 		milliseconds = +milliseconds;
-		if (milliseconds < 0 || !isFinite(milliseconds)) throw new TypeError('Invalid timeout');
+		if (!isFinite(milliseconds)) throw new TypeError('Invalid timeout');
+		milliseconds = Math.trunc(milliseconds);
+		if (milliseconds < 0 || milliseconds > Number.MAX_SAFE_INTEGER) throw new TypeError('Invalid timeout');
 		var signal = createAbortSignal();
 		var state = abortSignalStates.get(signal);
-		var fire = function() {
-			abortSignalImpl(state, new DOMException('The operation timed out.', 'TimeoutError'));
-		};
-		if (globalThis.__eventLoop && typeof globalThis.__eventLoop.schedule === 'function') {
-			globalThis.__eventLoop.schedule(fire, milliseconds, false);
-		} else {
-			setTimeout(fire, milliseconds);
-		}
+		// The timeout does not keep the event loop alive, as in Node.js, Deno
+		// and Bun: a script that waits for nothing else ends before it.
+		globalThis.__eventLoop.scheduleSteps(function() {
+			return signalAbortSteps(state, new DOMException('The operation timed out.', 'TimeoutError'));
+		}, milliseconds, false);
 		return signal;
 	}
 	static any(signals) {
@@ -1125,18 +1186,16 @@ function reportException(exception) {
 // cancels is reported to the console. Neither engine tells when a handler is
 // added later, so rejectionhandled is never fired.
 function notifyUnhandledRejection(promise, reason) {
-	function fire() {
+	queueSteps(function* () {
 		var event = new PromiseRejectionEvent('unhandledrejection', {
 			promise: promise,
 			reason: reason,
 			cancelable: true
 		});
-		if (dispatchEventImpl(globalThis, event, true) && typeof console !== 'undefined' && console.error) {
+		if ((yield* dispatchSteps(globalThis, event, true)) && typeof console !== 'undefined' && console.error) {
 			console.error('Uncaught (in promise)', reason);
 		}
-	}
-	if (globalThis.__eventLoop && typeof __eventLoop.queueTask === 'function') __eventLoop.queueTask(fire);
-	else fire();
+	});
 }
 
 defineGlobal('reportError', function reportError(exception) {
@@ -1163,6 +1222,8 @@ Object.defineProperty(globalThis, '__webEvents', {
 		reportException: reportException,
 		unhandledRejection: notifyUnhandledRejection,
 		dispatchEvent: dispatchEventImpl,
+		dispatchSteps: dispatchSteps,
+		queueSteps: queueSteps,
 		defineEventHandlerAttribute: defineEventHandlerAttribute,
 		eventTargetStates: eventTargetStates,
 		newEventTargetState: newEventTargetState,

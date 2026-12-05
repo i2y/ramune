@@ -371,7 +371,7 @@ func TestNestedTimersAreClamped(t *testing.T) {
 
 // Timers due together run the earliest due first, not in the order they were
 // set, and a timer an earlier one clears does not run.
-func TestDueTimersRunInDueOrder(t *testing.T) {
+func TestTimersDueTogetherRunEarliestFirst(t *testing.T) {
 	r := newOrSkip(t)
 	defer r.Close()
 
