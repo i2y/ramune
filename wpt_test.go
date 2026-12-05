@@ -55,7 +55,8 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 		metaSrc.WriteByte('\n')
 	}
 
-	r, err := ramune.New(ramune.NodeCompat())
+	// The configuration the CLI and the Workers runtime use.
+	r, err := ramune.New(ramune.NodeCompat(), ramune.WithFetch())
 	if err != nil {
 		t.Skipf("JSC not available: %v", err)
 	}
@@ -95,20 +96,58 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 		mu.Unlock()
 		return nil, nil
 	})
+	// __wpt_read serves the files of the WPT checkout, standing in for the
+	// WPT server that a test fetches its resources from.
+	r.RegisterFunc("__wpt_read", func(args []any) (any, error) {
+		rel, _ := args[0].(string)
+		p := filepath.Join(wptDir, filepath.FromSlash(rel))
+		if rel == "" || !strings.HasPrefix(p, filepath.Clean(wptDir)+string(filepath.Separator)) {
+			return nil, fmt.Errorf("outside the WPT checkout: %q", rel)
+		}
+		return os.ReadFile(p)
+	})
 
-	// Shim globals for testharness.js shell mode.
-	shim := `
+	// Shim globals for testharness.js shell mode. The test sees the URL a
+	// browser would load it from, and fetch serves that origin from the
+	// checkout; every other URL fails, so the tests stay offline.
+	relDir := filepath.ToSlash(strings.TrimPrefix(filepath.Dir(testPath), wptDir+"/"))
+	page := strings.TrimSuffix(filepath.Base(testPath), ".js") + ".html"
+	shim := fmt.Sprintf(`
 		globalThis.self = globalThis;
 		globalThis.GLOBAL = {
 			isWindow: function() { return false; },
 			isWorker: function() { return false; },
 			isShadowRealm: function() { return false; }
 		};
-		globalThis.location = new URL("http://localhost:0/test");
-		if (typeof globalThis.fetch === 'undefined') {
-			globalThis.fetch = function() { return Promise.reject(new Error("fetch not available in WPT shell")); };
-		}
-	`
+		(function() {
+			var origin = 'http://localhost:0', dir = %q;
+			globalThis.location = new URL(origin + '/' + dir + '/' + %q);
+			function resolve(s) {
+				if (s.indexOf(origin + '/') === 0) s = s.slice(origin.length);
+				else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return null;
+				var q = s.search(/[?#]/);
+				if (q >= 0) s = s.slice(0, q);
+				var parts = s.charAt(0) === '/' ? [] : dir.split('/');
+				s.split('/').forEach(function(p) {
+					if (p === '..') parts.pop();
+					else if (p !== '.' && p !== '') parts.push(p);
+				});
+				return parts.join('/');
+			}
+			var types = { json: 'application/json', js: 'text/javascript', idl: 'text/plain', txt: 'text/plain', html: 'text/html' };
+			globalThis.fetch = function(input) {
+				var s = typeof input === 'string' ? input : (input && typeof input.url === 'string' ? input.url : String(input));
+				var path = resolve(s);
+				if (path === null) return Promise.reject(new TypeError('WPT shell: no network access to ' + s));
+				return new Promise(function(resolve) {
+					var bytes;
+					try { bytes = __wpt_read(path); } catch (e) { resolve(new Response('', { status: 404 })); return; }
+					var type = types[path.slice(path.lastIndexOf('.') + 1)] || 'application/octet-stream';
+					resolve(new Response(bytes, { status: 200, headers: { 'content-type': type } }));
+				});
+			};
+		})();
+	`, relDir, page)
 
 	// Result collection hooks (must be registered after testharness.js loads).
 	hooks := `
@@ -132,8 +171,12 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 	script.Write(testSrc)
 
 	if err := r.Exec(script.String()); err != nil {
-		// Some tests may throw on load — record as test error but don't fatal.
+		// A file that throws while loading is a failure of the file: its
+		// remaining tests never registered.
 		t.Logf("WPT exec error: %v", err)
+		mu.Lock()
+		results = append(results, wptResult{Status: 1, Name: "(load error)", Message: err.Error()})
+		mu.Unlock()
 	}
 
 	// Run event loop for async/promise tests.
@@ -236,6 +279,12 @@ func TestWPT(t *testing.T) {
 		{"html/webappapis/timers", discoverWPTTests("html/webappapis/timers")},
 		{"html/webappapis/microtask-queuing", discoverWPTTests("html/webappapis/microtask-queuing")},
 		{"html/webappapis/structured-clone", discoverWPTTests("html/webappapis/structured-clone")},
+		{"fetch/api/headers", discoverWPTTests("fetch/api/headers")},
+		{"fetch/api/request", discoverWPTTests("fetch/api/request")},
+		{"fetch/api/response", discoverWPTTests("fetch/api/response")},
+		{"fetch/api/body", discoverWPTTests("fetch/api/body")},
+		{"console", discoverWPTTests("console")},
+		{"webidl", discoverWPTTests("webidl")},
 	}
 
 	var totalPass, totalFail, totalSkip int
@@ -255,20 +304,24 @@ func TestWPT(t *testing.T) {
 						totalSkip++
 						return
 					}
+					var filePass, fileFail int
 					for _, r := range results {
 						switch r.Status {
 						case 0: // PASS
-							catPass++
+							filePass++
 						case 1: // FAIL
-							catFail++
+							fileFail++
 							t.Logf("  FAIL: %s - %s", r.Name, r.Message)
 						case 2: // TIMEOUT
-							catFail++
+							fileFail++
 							t.Logf("  TIMEOUT: %s", r.Name)
 						case 3: // NOTRUN
 							totalSkip++
 						}
 					}
+					catPass += filePass
+					catFail += fileFail
+					t.Logf("  file %s: %d pass, %d fail", testName, filePass, fileFail)
 				})
 			}
 			totalPass += catPass
