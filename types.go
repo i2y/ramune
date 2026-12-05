@@ -121,6 +121,8 @@ type config struct {
 	tickManagers   []TickManager // custom event loop managers
 	stdout         io.Writer     // console.log output (default: os.Stdout)
 	stderr         io.Writer     // console.error output (default: os.Stderr)
+	location       *string       // the environment's URL (WithLocation)
+	locationHref   string        // its serialization, once resolveLocation checked it
 }
 
 // webPlatform reports whether the runtime gets the web platform layer (DOM

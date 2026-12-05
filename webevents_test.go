@@ -761,20 +761,6 @@ func TestBroadcastChannel(t *testing.T) {
 			// deserializes a message of its own: c's change does not reach d.
 			checkEq(log.join(', '), 'c:from a, d:from a, a:from c, d:from c', 'delivery');
 			channels.forEach(function(channel) { channel.close(); });
-
-			// An embedder's location gives the environment an origin.
-			var x = new BroadcastChannel('origin'), y = new BroadcastChannel('origin');
-			y.onmessage = function(e) {
-				checkEq(e.origin, 'https://example.com', 'the origin of the location');
-				globalThis.__broadcastOriginChecked = true;
-				x.close(); y.close();
-			};
-			globalThis.location = { href: 'https://example.com/app/' };
-			x.postMessage('hi');
-			delete globalThis.location;
 		}, 10);
 	`)
-	if got := mustEvalString(t, r, "String(globalThis.__broadcastOriginChecked)"); got != "true" {
-		t.Fatal("the message posted with a location was not delivered")
-	}
 }

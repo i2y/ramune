@@ -295,6 +295,9 @@ func newRuntime(opts []Option) (*Runtime, error) {
 	for _, o := range opts {
 		o(&cfg)
 	}
+	if err := cfg.resolveLocation(); err != nil {
+		return nil, err
+	}
 
 	handle, err := getSharedHandle(cfg)
 	if err != nil {
@@ -429,6 +432,11 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 		if err := r.installWebURL(); err != nil {
 			releaseCtx()
 			initErr <- fmt.Errorf("ramune: failed to install WHATWG URL: %w", err)
+			return
+		}
+		if err := r.installLocation(cfg.locationHref); err != nil {
+			releaseCtx()
+			initErr <- fmt.Errorf("ramune: failed to install location: %w", err)
 			return
 		}
 		if err := r.installURLPattern(); err != nil {

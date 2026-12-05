@@ -17,6 +17,10 @@ import (
 // wptDir is the root of the WPT checkout.
 const wptDir = "test/wpt"
 
+// wptOrigin stands in for the WPT server: the shell serves its URLs from
+// wptDir.
+const wptOrigin = "http://localhost:0"
+
 // wptSkipByEngine lists test files that hang or panic on a specific backend
 // and must be skipped to let the rest of the suite complete. Entries are
 // tracked as bugs to fix rather than permanent skips.
@@ -60,9 +64,15 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 		metaSrcs = append(metaSrcs, string(data))
 	}
 
+	// The test sees the URL a browser would load it from, on the origin the
+	// shell's fetch serves from the checkout.
+	relDir := filepath.ToSlash(strings.TrimPrefix(filepath.Dir(testPath), wptDir+"/"))
+	page := strings.TrimSuffix(filepath.Base(testPath), ".js") + ".html"
+
 	// The configuration the CLI and the Workers runtime use. Console output
 	// is discarded: console-log-large-array alone prints over 100 MB.
 	r, err := ramune.New(ramune.NodeCompat(), ramune.WithFetch(),
+		ramune.WithLocation(wptOrigin+"/"+relDir+"/"+page),
 		ramune.WithStdout(io.Discard), ramune.WithStderr(io.Discard))
 	if err != nil {
 		t.Skipf("JSC not available: %v", err)
@@ -114,11 +124,9 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 		return os.ReadFile(p)
 	})
 
-	// Shim globals for testharness.js shell mode. The test sees the URL a
-	// browser would load it from, and fetch serves that origin from the
-	// checkout; every other URL fails, so the tests stay offline.
-	relDir := filepath.ToSlash(strings.TrimPrefix(filepath.Dir(testPath), wptDir+"/"))
-	page := strings.TrimSuffix(filepath.Base(testPath), ".js") + ".html"
+	// Shim globals for testharness.js shell mode. fetch serves the origin of
+	// the test's location from the checkout; every other URL fails, so the
+	// tests stay offline.
 	shim := fmt.Sprintf(`
 		globalThis.self = globalThis;
 		// A web global has no CommonJS module object; UMD bundles such as
@@ -131,15 +139,7 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 			isShadowRealm: function() { return false; }
 		};
 		(function() {
-			var origin = 'http://localhost:0', dir = %q;
-			// A worker's location is a WorkerLocation: the string
-			// attributes of URL, without searchParams.
-			var url = new URL(origin + '/' + dir + '/' + %q), loc = {};
-			['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach(function(k) {
-				Object.defineProperty(loc, k, { get: function() { return url[k]; }, enumerable: true });
-			});
-			loc.toString = function() { return url.href; };
-			globalThis.location = loc;
+			var origin = %q, dir = %q;
 			function resolve(s) {
 				if (s.indexOf(origin + '/') === 0) s = s.slice(origin.length);
 				else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return null;
@@ -205,7 +205,7 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 				});
 			};
 		})();
-	`, relDir, page)
+	`, wptOrigin, relDir)
 
 	// Result collection hooks (must be registered after testharness.js loads).
 	hooks := `

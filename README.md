@@ -158,6 +158,7 @@ ramune run                              # reads package.json
 ramune run -w server.ts                 # watch mode
 ramune run --workers 4 server.ts        # multi-worker HTTP server
 ramune run --env-file .env.prod app.ts  # load env file
+ramune run --location https://example.com/app/ app.ts  # a location and an origin
 ramune run dev                          # run package.json script
 ```
 
@@ -1168,6 +1169,7 @@ Ramune implements the [WinterTC Minimum Common Web API](https://min-common-api.p
 | `BroadcastChannel` | Supported (between the channels of one runtime) |
 | `DOMException` | Supported (all legacy error codes) |
 | `URL` / `URLSearchParams` / `URLPattern` | Supported |
+| `location` / `WorkerLocation` | Supported with `WithLocation(url)` or `--location <url>`, which give the runtime a URL and an origin (see below) |
 | `WebSocket` | Supported (server-side via Ramune.serve) |
 | `Performance` / `performance.now` | Supported (mark, measure, getEntries, PerformanceObserver, timeOrigin) |
 | `SharedArrayBuffer` / `Atomics` | Supported (Go []byte backed, wait/notify/waitAsync) |
@@ -1179,6 +1181,20 @@ Ramune implements the [WinterTC Minimum Common Web API](https://min-common-api.p
 | `CountQueuingStrategy` / `ByteLengthQueuingStrategy` | Supported |
 | `WebAssembly` | Supported (JSC backend; compile, instantiate, validate, streaming) |
 | `console` | Supported (log, error, warn, info, debug, time, table, trace) |
+
+### Location and origin
+
+A runtime has no URL of its own: its origin is opaque (it serializes as `"null"`), and `fetch()` and `Request` throw a `TypeError` for a relative URL. `ramune.WithLocation(url)` in Go, or `--location <url>` for `ramune run` and `ramune repl`, gives it one, as Deno's `--location` does. The URL must be an absolute `http` or `https` URL.
+
+```go
+rt, _ := ramune.New(ramune.NodeCompat(), ramune.WithLocation("https://example.com/app/"))
+rt.Eval(`location.origin`)              // "https://example.com"
+rt.Eval(`new Request("api/items").url`) // "https://example.com/app/api/items"
+```
+
+- `globalThis.location` is a read-only `WorkerLocation`, as in a web worker.
+- `fetch()`, `Request` and `Response.redirect()` resolve relative URLs against it.
+- Its origin is the origin of `URL.createObjectURL()`'s `blob:` URLs and of `BroadcastChannel` messages.
 
 ### WPT Conformance
 

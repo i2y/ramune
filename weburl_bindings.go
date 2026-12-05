@@ -418,27 +418,7 @@ webInternal.parseURL = function(input, base) {
 	var encoded = base === null || base === undefined ? goParse(input, '', false) : goParse(input, base, true);
 	return encoded ? decodeRecord(encoded) : null;
 };
-// The URL record of the creation URL of the environment scripts run in, or
-// null. A Runtime is no document or worker, so it has one only when the
-// embedder gives the global a location, as the WPT shell does: fetch()
-// resolves relative URLs against it, and the environment's origin is its
-// origin. https://html.spec.whatwg.org/#concept-environment-creation-url
-webInternal.creationURL = function() {
-	var href;
-	try {
-		if (typeof location === 'undefined' || !location || !location.href) return null;
-		href = String(location.href);
-	} catch (e) {
-		return null;
-	}
-	return webInternal.parseURL(href, null);
-};
-// The serialization of the environment's origin: that of its creation URL,
-// or "null", which serializes an opaque origin, without one.
-webInternal.environmentOrigin = function() {
-	var url = webInternal.creationURL();
-	return url === null ? 'null' : url.origin;
-};
+// installLocation (location.go) adds creationURL and environmentOrigin.
 hideMethod(URL, 'canParse', function(url, base) {
 	try { new URL(url, base); return true; } catch (e) { return false; }
 }, 1);

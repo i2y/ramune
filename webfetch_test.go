@@ -856,15 +856,5 @@ func TestFetchBlobURL(t *testing.T) {
 		await checkRejects(TypeError, fetch(other), 'a revoked URL');
 		checkEq(await (await fetch(request)).text(), 'kept', 'a Request keeps the Blob its URL named');
 		checkEq(await (await fetch(new Request(request).clone())).text(), 'kept', 'and so do its copies');
-
-		globalThis.location = { href: 'https://example.com/app/index.html' };
-		try {
-			var located = URL.createObjectURL(blob);
-			checkEq(located.slice(0, 25), 'blob:https://example.com/', 'the origin of the location in the URL');
-			checkEq(new URL(located).origin, 'https://example.com', 'and as the URL origin');
-			checkEq(await (await fetch(located)).text(), 'hello', 'fetch of it');
-		} finally {
-			delete globalThis.location;
-		}
 	`)
 }

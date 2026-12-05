@@ -192,6 +192,9 @@ func newRuntime(opts []Option) (*Runtime, error) {
 	for _, o := range opts {
 		o(&cfg)
 	}
+	if err := cfg.resolveLocation(); err != nil {
+		return nil, err
+	}
 
 	r := &Runtime{
 		callCh: make(chan func(), 64),
@@ -270,6 +273,10 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 		}
 		if err := r.installWebURL(); err != nil {
 			initErr <- fmt.Errorf("ramune: failed to install WHATWG URL: %w", err)
+			return
+		}
+		if err := r.installLocation(cfg.locationHref); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to install location: %w", err)
 			return
 		}
 		if err := r.installURLPattern(); err != nil {

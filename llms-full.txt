@@ -237,6 +237,7 @@ rt, err := ramune.New(opts ...Option)
 // Options
 ramune.NodeCompat()              // Node.js polyfills
 ramune.WithFetch()               // globalThis.fetch
+ramune.WithLocation(url)         // globalThis.location, base of relative fetch() URLs, origin
 ramune.Dependencies("lodash@4")  // npm packages (subpath imports supported: "react-dom/server")
 ramune.PreloadJS(code)           // JS to run before dependency bundles (polyfills)
 ramune.WithGC(ramune.GCConfig{}) // GC tuning
@@ -536,6 +537,7 @@ Also: TextEncoder/TextDecoder, AbortController/AbortSignal, Symbol.dispose/async
 | `BroadcastChannel` | Supported (between the channels of one runtime) |
 | `DOMException` | Supported (all legacy error codes) |
 | `URL` / `URLSearchParams` / `URLPattern` | Supported |
+| `location` / `WorkerLocation` | Supported with `WithLocation(url)` or `--location <url>`, which give the runtime a URL and an origin |
 | `WebSocket` | Supported (server-side via Ramune.serve) |
 | `Performance` / `performance.now` | Supported (mark, measure, getEntries, PerformanceObserver, timeOrigin) |
 | `SharedArrayBuffer` / `Atomics` | Supported (Go []byte backed, wait/notify/waitAsync) |

@@ -226,6 +226,8 @@ Run options:
   -w, --watch       Watch for file changes and restart
   --check           Type-check before running
   --workers N       Run N parallel workers for Ramune.serve()
+  --location <url>  The http(s) URL of globalThis.location: the base of
+                    relative fetch() URLs and the origin (run, repl)
 
 Build with -tags ekuma to use the pure-Go backend.
 Supported file types: .js, .mjs, .ts, .tsx
@@ -242,6 +244,9 @@ Examples:
   ramune test                    # run all test files
   ramune repl`)
 }
+
+// locationUsage describes --location, which sets ramune.WithLocation.
+const locationUsage = "the http(s) URL of globalThis.location: relative fetch() URLs resolve against it, and its origin is the origin of blob: URLs"
 
 type packageList []string
 
@@ -306,6 +311,8 @@ func runCmd(args []string) {
 	fs.StringVar(&allowRun, "allow-run", "", "allow subprocess execution (comma-separated cmds)")
 	var envFile string
 	fs.StringVar(&envFile, "env-file", "", "load environment variables from file (default: .env)")
+	var location string
+	fs.StringVar(&location, "location", "", locationUsage)
 	fs.Parse(args)
 
 	// Load .env file(s).
@@ -417,6 +424,9 @@ func runCmd(args []string) {
 	if perms != nil {
 		rtOpts = append(rtOpts, ramune.WithPermissions(perms))
 	}
+	if location != "" {
+		rtOpts = append(rtOpts, ramune.WithLocation(location))
+	}
 	rt, err := createRuntimeWithOpts(packages, rtOpts...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -491,6 +501,9 @@ func runCmd(args []string) {
 		poolOpts = append(poolOpts, ramune.NodeCompat(), ramune.WithFetch())
 		if perms != nil {
 			poolOpts = append(poolOpts, ramune.WithPermissions(perms))
+		}
+		if location != "" {
+			poolOpts = append(poolOpts, ramune.WithLocation(location))
 		}
 		pool, err := ramune.NewPool(workers, poolOpts...)
 		if err != nil {
@@ -669,6 +682,8 @@ func replCmd(args []string) {
 	fset := flag.NewFlagSet("repl", flag.ExitOnError)
 	var packages packageList
 	fset.Var(&packages, "p", "npm package to include (repeatable)")
+	var location string
+	fset.StringVar(&location, "location", "", locationUsage)
 	fset.Parse(args)
 
 	// Auto-load dependencies from package.json if no -p flags given.
@@ -684,7 +699,11 @@ func replCmd(args []string) {
 		}
 	}
 
-	rt, err := createRuntime(packages)
+	var rtOpts []ramune.Option
+	if location != "" {
+		rtOpts = append(rtOpts, ramune.WithLocation(location))
+	}
+	rt, err := createRuntimeWithOpts(packages, rtOpts...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
