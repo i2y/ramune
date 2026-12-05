@@ -260,8 +260,11 @@ func getSharedHandle(cfg config) (uintptr, error) {
 		sharedHandleDone = true
 		return 0, err
 	}
+	// Before anything can initialize JSC (see jscgc_jsc.go).
+	setJSCOptionsEnvLocked()
 	handle, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 	if err != nil {
+		unsetJSCOptionsEnvLocked()
 		sharedHandleErr = fmt.Errorf("ramune: failed to load %s: %w", path, err)
 		sharedHandleDone = true
 		return 0, sharedHandleErr
@@ -353,6 +356,7 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 	//   crashes on JSContextGroupRelease + recreation.
 	if runtime.GOOS == "darwin" {
 		r.group = r.jsContextGroupCreate()
+		restoreJSCOptionsEnv()
 		if r.group == 0 {
 			initErr <- fmt.Errorf("ramune: JSContextGroupCreate returned NULL")
 			return
@@ -365,6 +369,7 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 		}
 	} else {
 		r.ctx = r.jsGlobalContextCreate(0)
+		restoreJSCOptionsEnv()
 		if r.ctx == 0 {
 			initErr <- fmt.Errorf("ramune: JSGlobalContextCreate returned NULL")
 			return

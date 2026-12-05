@@ -19,14 +19,7 @@ const wptDir = "test/wpt"
 // wptSkipByEngine lists test files that hang or panic on a specific backend
 // and must be skipped to let the rest of the suite complete. Entries are
 // tracked as bugs to fix rather than permanent skips.
-var wptSkipByEngine = map[string]map[string]string{
-	"jsc": {
-		// The JSC heap collector thread crashes (SIGTRAP) part way
-		// through this file's ~8,600 deriveBits/deriveKey subtests; each
-		// quarter of them passes on its own.
-		"pbkdf2.https.any.js": "JSC GC thread crash under sustained load",
-	},
-}
+var wptSkipByEngine = map[string]map[string]string{}
 
 // wptResult collects results from a single WPT test assertion.
 type wptResult struct {
