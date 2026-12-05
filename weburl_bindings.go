@@ -294,21 +294,36 @@ hideMethod(URLSearchParams.prototype, 'toString', function() {
 	for (var i = 0; i < list.length; i++) out.push(formEncode(list[i][0]) + '=' + formEncode(list[i][1]));
 	return out.join('&');
 }, 0);
-function makeSPIterator(list, kind) {
-	var index = 0, it = {};
-	it.next = function() {
-		if (list[PENDING] !== undefined) parsePending(list);
-		if (index >= list.length) return { done: true, value: undefined };
-		var pair = list[index++];
-		var value = kind === 'keys' ? pair[0] : kind === 'values' ? pair[1] : [pair[0], pair[1]];
-		return { done: false, value: value };
-	};
-	if (typeof Symbol === 'function' && Symbol.iterator) it[Symbol.iterator] = function() { return this; };
+// WebIDL's default iterator objects of a pair iterator: they inherit from
+// the URLSearchParams Iterator prototype object, whose next() reads the
+// target's list as it is at each step.
+var spIteratorStates = new WeakMap();
+var spIteratorPrototype = Object.create(Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())));
+Object.defineProperty(spIteratorPrototype, 'next', {
+	value: {
+		next: function() {
+			var state = spIteratorStates.get(Object(this));
+			if (state === undefined) throw typeError('Illegal invocation');
+			var list = spBrand(state.target)[LIST];
+			if (state.index >= list.length) return { value: undefined, done: true };
+			var pair = list[state.index++];
+			var value = state.kind === 'keys' ? pair[0] : state.kind === 'values' ? pair[1] : [pair[0], pair[1]];
+			return { value: value, done: false };
+		}
+	}.next,
+	writable: true, enumerable: true, configurable: true
+});
+Object.defineProperty(spIteratorPrototype, Symbol.toStringTag, {
+	value: 'URLSearchParams Iterator', writable: false, enumerable: false, configurable: true
+});
+function makeSPIterator(target, kind) {
+	var it = Object.create(spIteratorPrototype);
+	spIteratorStates.set(it, { target: target, kind: kind, index: 0 });
 	return it;
 }
-hideMethod(URLSearchParams.prototype, 'entries', function() { return makeSPIterator(spBrand(this)[LIST], 'entries'); }, 0);
-hideMethod(URLSearchParams.prototype, 'keys', function() { return makeSPIterator(spBrand(this)[LIST], 'keys'); }, 0);
-hideMethod(URLSearchParams.prototype, 'values', function() { return makeSPIterator(spBrand(this)[LIST], 'values'); }, 0);
+hideMethod(URLSearchParams.prototype, 'entries', function() { return makeSPIterator(spBrand(this), 'entries'); }, 0);
+hideMethod(URLSearchParams.prototype, 'keys', function() { return makeSPIterator(spBrand(this), 'keys'); }, 0);
+hideMethod(URLSearchParams.prototype, 'values', function() { return makeSPIterator(spBrand(this), 'values'); }, 0);
 if (typeof Symbol === 'function' && Symbol.iterator) {
 	Object.defineProperty(URLSearchParams.prototype, Symbol.iterator, {
 		value: URLSearchParams.prototype.entries, writable: true, configurable: true
