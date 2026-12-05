@@ -2,6 +2,7 @@ package ramune_test
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -55,8 +56,10 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 		metaSrc.WriteByte('\n')
 	}
 
-	// The configuration the CLI and the Workers runtime use.
-	r, err := ramune.New(ramune.NodeCompat(), ramune.WithFetch())
+	// The configuration the CLI and the Workers runtime use. Console output
+	// is discarded: console-log-large-array alone prints over 100 MB.
+	r, err := ramune.New(ramune.NodeCompat(), ramune.WithFetch(),
+		ramune.WithStdout(io.Discard), ramune.WithStderr(io.Discard))
 	if err != nil {
 		t.Skipf("JSC not available: %v", err)
 	}
