@@ -262,7 +262,7 @@ type pendingUpgrade struct {
 
 type httpResponse struct {
 	Status   int
-	Headers  map[string]string
+	Headers  [][2]string // [name, value] pairs; a name may repeat (Set-Cookie)
 	Body     string
 	StreamID int    // non-zero: body is a js2go managed stream
 	FilePath string // non-empty: serve static file
@@ -271,7 +271,7 @@ type httpResponse struct {
 type pendingHTTPReq struct {
 	ID          int
 	Method      string
-	URL         string
+	URL         string // the request's URL, from incomingRequestHref
 	HeadersJSON string // marshaled off the engine goroutine
 	Body        string
 }
@@ -297,12 +297,13 @@ func (s *bunServerState) start(port int) (int, error) {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 
-		// Pre-marshal headers to JSON off the engine goroutine.
-		headers := make(map[string]string, len(r.Header))
-		for k := range r.Header {
-			headers[strings.ToLower(k)] = r.Header.Get(k)
+		// Parse the URL and marshal the headers off the engine goroutine.
+		href, ok := incomingRequestHref(r.URL.String())
+		if !ok {
+			http.Error(w, "invalid request URL", http.StatusBadRequest)
+			return
 		}
-		hdJSON, _ := json.Marshal(headers)
+		hdJSON := incomingHeadersJSON(r)
 
 		s.mu.Lock()
 		s.nextID++
@@ -326,7 +327,7 @@ func (s *bunServerState) start(port int) (int, error) {
 			s.requests <- pendingHTTPReq{
 				ID:          id,
 				Method:      r.Method,
-				URL:         r.URL.String(),
+				URL:         href,
 				HeadersJSON: string(hdJSON),
 				Body:        string(body),
 			}
@@ -366,7 +367,7 @@ func (s *bunServerState) start(port int) (int, error) {
 		s.requests <- pendingHTTPReq{
 			ID:          id,
 			Method:      r.Method,
-			URL:         r.URL.String(),
+			URL:         href,
 			HeadersJSON: string(hdJSON),
 			Body:        string(body),
 		}
@@ -429,9 +430,7 @@ func (s *bunServerState) respond(id int, resp httpResponse) {
 }
 
 func (s *bunServerState) writeResponse(w http.ResponseWriter, r *http.Request, resp httpResponse) {
-	for k, v := range resp.Headers {
-		w.Header().Set(k, v)
-	}
+	setHeaderPairs(w.Header(), resp.Headers)
 
 	// Streaming response via js2go stream.
 	if resp.StreamID != 0 && s.rt.streamMgr != nil {
@@ -574,7 +573,53 @@ func encodeBodyForJS(body string) (encoded string, isB64 bool) {
 	return body, false
 }
 
-// parseHTTPResponse parses the response string from JS handler.
+// incomingRequestHref returns the URL of a request a server received for the
+// request target, as the Request constructor makes it from "http://localhost"
+// + target: parsed and serialized by the URL parser. ok is false when that
+// fails or the URL has credentials, which the constructor rejects. The
+// handlers pass the URL to createRequest, which does not parse it again.
+func incomingRequestHref(target string) (href string, ok bool) {
+	u, err := parseWhatwgURL("http://localhost"+target, nil)
+	if err != nil || u.username != "" || u.password != "" {
+		return "", false
+	}
+	return u.serialize(), true
+}
+
+// incomingHeadersJSON returns the headers of a received request as a JSON
+// object for the Headers constructor: lowercase names, the values of a name
+// joined with ", " (the value Headers.get gives for them), and Host, which
+// net/http moves out of r.Header.
+func incomingHeadersJSON(r *http.Request) []byte {
+	headers := make(map[string]string, len(r.Header)+1)
+	for name, values := range r.Header {
+		headers[strings.ToLower(name)] = strings.Join(values, ", ")
+	}
+	if _, ok := headers["host"]; !ok && r.Host != "" {
+		headers["host"] = r.Host
+	}
+	b, _ := json.Marshal(headers)
+	return b
+}
+
+// setHeaderPairs sets the headers of a response from [name, value] pairs: the
+// first value of a name replaces a header set before, later values of the
+// same name (Set-Cookie) are added.
+func setHeaderPairs(h http.Header, pairs [][2]string) {
+	set := make(map[string]bool, len(pairs))
+	for _, p := range pairs {
+		name := http.CanonicalHeaderKey(p[0])
+		if set[name] {
+			h.Add(name, p[1])
+		} else {
+			h.Set(name, p[1])
+			set[name] = true
+		}
+	}
+}
+
+// parseHTTPResponse parses the response string from JS handler. headersJSON
+// is a JSON list of [name, value] pairs.
 // Formats:
 //   - "__stream__:ID\nstatus\nheadersJSON" — streaming response
 //   - "__file__:/path\nstatus\nheadersJSON" — static file response
@@ -751,39 +796,45 @@ func bunCompatJSSource() string {
 	return strings.TrimSpace(`
 (function() {
 	// Pre-compiled request handler — avoids re-parsing JS on every request.
+	function __bytesToBase64(bytes) {
+		var binary = '';
+		for (var i = 0; i < bytes.length; i += 8192) {
+			binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+		}
+		return (typeof btoa === 'function') ? btoa(binary) : Buffer.from(binary, 'binary').toString('base64');
+	}
 	globalThis.__bunExtract = function(r) {
 		var s = r.status || 200;
-		var hd = {};
-		if (r.headers) {
-			if (typeof r.headers.forEach === 'function') {
-				r.headers.forEach(function(v, k) { hd[k] = v; });
-			} else if (typeof r.headers === 'object') {
-				hd = r.headers;
+		var wi = globalThis.__ramuneWebInternal;
+		// Headers go as [name, value] pairs, so that each Set-Cookie value
+		// stays a header of its own.
+		var pairs = wi ? wi.headerPairs(r) : null;
+		if (pairs === null) {
+			// Not a Response of this runtime: { status, headers, body }.
+			pairs = [];
+			var h = r.headers;
+			if (h && typeof h.forEach === 'function') {
+				h.forEach(function(v, k) { pairs.push([String(k), String(v)]); });
+			} else if (h && typeof h === 'object') {
+				for (var k in h) pairs.push([k, String(h[k])]);
 			}
 		}
-		// Detect ReadableStream body for streaming response.
-		if (r._stream && r._body === null && typeof ReadableStream !== 'undefined' && r._stream instanceof ReadableStream) {
+		var hd = JSON.stringify(pairs);
+		var snapshot = wi ? wi.bodySnapshot(r) : null;
+		var kind = snapshot ? snapshot.kind : '';
+		if (kind === 'text') return s + '\n' + hd + '\n' + snapshot.text;
+		if (kind === 'none') return s + '\n' + hd + '\n';
+		if (kind === 'bytes') {
+			// The buffered-string wire format carries only text; bytes go as base64.
+			return '__bytes_b64__:' + __bytesToBase64(snapshot.bytes) + '\n' + s + '\n' + hd;
+		}
+		if (kind === 'stream') {
 			var streamId = __go_stream_create_js2go();
-			__streamPumpToGo(r._stream, streamId);
-			return '__stream__:' + streamId + '\n' + s + '\n' + JSON.stringify(hd);
+			__streamPumpToGo(snapshot.stream, streamId);
+			return '__stream__:' + streamId + '\n' + s + '\n' + hd;
 		}
-		// Detect Bun.file() object in response body.
-		if (r._fileObj && r._fileObj._path) {
-			return '__file__:' + r._fileObj._path + '\n' + s + '\n' + JSON.stringify(hd);
-		}
-		// Binary body: emit __bytes_b64__: prefix so the host can
-		// recover bytes byte-for-byte (the buffered-string wire format
-		// can only carry valid UTF-8 text).
-		if (r._bodyBytes != null) {
-			var bs = '';
-			for (var i = 0; i < r._bodyBytes.length; i++) bs += String.fromCharCode(r._bodyBytes[i]);
-			var b64 = (typeof btoa === 'function') ? btoa(bs) : Buffer.from(bs, 'binary').toString('base64');
-			return '__bytes_b64__:' + b64 + '\n' + s + '\n' + JSON.stringify(hd);
-		}
-		var b = '';
-		if (typeof r.body === 'string') b = r.body;
-		else if (r._body) b = r._body;
-		return s + '\n' + JSON.stringify(hd) + '\n' + b;
+		if (kind === 'file') return '__file__:' + snapshot.fileObj._path + '\n' + s + '\n' + hd;
+		return s + '\n' + hd + '\n' + (typeof r.body === 'string' ? r.body : '');
 	};
 
 	// Decode a base64 marker-prefixed body string (set by the Go side
@@ -797,12 +848,19 @@ func bunCompatJSSource() string {
 		return bytes;
 	}
 
+	// The Request for a received request. url is already parsed and
+	// serialized (incomingRequestHref), so createRequest does not parse it.
+	function __incomingRequest(url, init) {
+		var wi = globalThis.__ramuneWebInternal;
+		return wi && typeof wi.createRequest === 'function' ? wi.createRequest(url, init) : new Request(url, init);
+	}
+
 	// Fast path for HTTP-only requests (no WebSocket overhead).
 	globalThis.__bunHandleFast = function(method, url, body, headers, bodyIsB64) {
 		var h = globalThis.__bunFetchHandler;
 		if (!h) return '503\n\n';
 		var bodyArg = __decodeIncomingBody(body, bodyIsB64);
-		var r = h(new Request('http://localhost' + url, {
+		var r = h(__incomingRequest(url, {
 			method: method, body: bodyArg || undefined, headers: headers
 		}));
 		if (r && typeof r.then === 'function') {
@@ -817,7 +875,7 @@ func bunCompatJSSource() string {
 		var h = globalThis.__bunFetchHandler;
 		if (!h) return '503\n\n';
 		var bodyArg = __decodeIncomingBody(body, bodyIsB64);
-		var req = new Request('http://localhost' + url, {
+		var req = __incomingRequest(url, {
 			method: method, body: bodyArg || undefined, headers: headers
 		});
 		req._reqId = reqId;
@@ -1036,216 +1094,6 @@ func bunCompatJSSource() string {
 	// local, so divergence works.
 	globalThis.Bun = Object.create(globalThis.Ramune);
 
-	// Shared body-reading helper for Request/Response.
-	function __readStreamAsText(stream) {
-		var reader = stream.getReader();
-		var chunks = [];
-		function pump() {
-			return reader.read().then(function(r) {
-				if (r.done) return chunks.join('');
-				chunks.push(typeof r.value === 'string' ? r.value : new TextDecoder().decode(r.value));
-				return pump();
-			});
-		}
-		return pump();
-	}
-	// Only application/x-www-form-urlencoded bodies for now; any other
-	// Content-Type rejects with a TypeError, as the Fetch Standard does
-	// for a body it cannot parse.
-	function __bodyFormData(body) {
-		var ct = body.headers && body.headers.get ? body.headers.get('content-type') : null;
-		var essence = ct ? String(ct).split(';')[0].trim().toLowerCase() : '';
-		if (essence !== 'application/x-www-form-urlencoded') {
-			return Promise.reject(new TypeError('formData: unsupported Content-Type ' + (ct === null ? '(none)' : ct)));
-		}
-		return __bodyText(body).then(function(text) {
-			var fd = new FormData();
-			new URLSearchParams(text).forEach(function(value, name) { fd.append(name, value); });
-			return fd;
-		});
-	}
-	function __bodyText(obj) {
-		if (obj._bodyBytes != null) {
-			obj.bodyUsed = true;
-			return Promise.resolve(new TextDecoder().decode(obj._bodyBytes));
-		}
-		if (obj._body !== null) { obj.bodyUsed = true; return Promise.resolve(obj._body); }
-		if (obj.bodyUsed) return Promise.reject(new TypeError('Body already consumed'));
-		obj.bodyUsed = true;
-		return __readStreamAsText(obj._stream);
-	}
-	function __bodyJSON(obj) {
-		if (obj._bodyBytes != null) {
-			obj.bodyUsed = true;
-			try { return Promise.resolve(JSON.parse(new TextDecoder().decode(obj._bodyBytes))); }
-			catch(e) { return Promise.reject(e); }
-		}
-		if (obj._body !== null) { obj.bodyUsed = true; try { return Promise.resolve(JSON.parse(obj._body)); } catch(e) { return Promise.reject(e); } }
-		return __bodyText(obj).then(function(t) { return JSON.parse(t); });
-	}
-	function __bodyArrayBuffer(obj) {
-		if (obj._bodyBytes != null) {
-			obj.bodyUsed = true;
-			var b = obj._bodyBytes;
-			return Promise.resolve(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength));
-		}
-		if (obj._body !== null) { obj.bodyUsed = true; return Promise.resolve(new TextEncoder().encode(obj._body).buffer); }
-		return __bodyText(obj).then(function(t) { return new TextEncoder().encode(t).buffer; });
-	}
-	// __coerceBody normalizes a body input to either a string (_body)
-	// or a Uint8Array (_bodyBytes). Returns {body, bytes} where exactly
-	// one is non-null. Centralizes the spec's BodyInit handling for
-	// Request and Response constructors.
-	function __coerceBody(body) {
-		if (body == null) return { body: '', bytes: null };
-		if (typeof body === 'string') return { body: body, bytes: null };
-		if (body instanceof Uint8Array) return { body: null, bytes: body };
-		if (body instanceof ArrayBuffer) return { body: null, bytes: new Uint8Array(body) };
-		if (ArrayBuffer.isView(body)) {
-			return { body: null, bytes: new Uint8Array(body.buffer, body.byteOffset, body.byteLength) };
-		}
-		// Fallback: stringify (covers FormData / URLSearchParams via their
-		// own toString or Object); preserves prior behavior for non-binary
-		// inputs that did not match the typed-array branches.
-		return { body: String(body), bytes: null };
-	}
-
-	// Request/Response Web API polyfills for frameworks like Hono.
-	if (typeof Request === 'undefined') {
-		globalThis.Request = function(url, opts) {
-			opts = opts || {};
-			this.url = url;
-			this.method = (opts.method || 'GET').toUpperCase();
-			this.headers = new (globalThis.Headers || function(){})(opts.headers || {});
-			this.bodyUsed = false;
-			if (opts.body instanceof ReadableStream) {
-				this._stream = opts.body;
-				this._body = null;
-				this._bodyBytes = null;
-			} else {
-				var c = __coerceBody(opts.body);
-				this._body = c.body;
-				this._bodyBytes = c.bytes;
-				this._stream = null;
-			}
-		};
-		Object.defineProperty(Request.prototype, 'body', { get: function() {
-			if (this._stream) return this._stream;
-			var bytes = this._bodyBytes;
-			if (bytes == null && this._body) bytes = new TextEncoder().encode(this._body);
-			if (!bytes || bytes.length === 0) return null;
-			this._stream = new ReadableStream({
-				start: function(c) { c.enqueue(bytes); c.close(); }
-			});
-			return this._stream;
-		}});
-		Request.prototype.text = function() { return __bodyText(this); };
-		Request.prototype.formData = function() { return __bodyFormData(this); };
-		Request.prototype.json = function() { return __bodyJSON(this); };
-		Request.prototype.arrayBuffer = function() { return __bodyArrayBuffer(this); };
-		Request.prototype.clone = function() {
-			var cloned = new Request(this.url, {method: this.method, headers: this.headers});
-			if (this._bodyBytes != null) cloned._bodyBytes = this._bodyBytes.slice();
-			else cloned._body = this._body;
-			return cloned;
-		};
-	}
-
-	if (typeof Response === 'undefined') {
-		globalThis.Response = function(body, opts) {
-			opts = opts || {};
-			this.status = opts.status || 200;
-			this.statusText = opts.statusText || 'OK';
-			this.headers = new (globalThis.Headers || function(){})(opts.headers || {});
-			this.ok = this.status >= 200 && this.status < 300;
-			this.bodyUsed = false;
-			if (body instanceof ReadableStream) {
-				this._stream = body;
-				this._body = null;
-				this._bodyBytes = null;
-			} else if (body && typeof body === 'object' && body._path) {
-				// Bun.file() object — preserve for static file serving.
-				this._fileObj = body;
-				this._body = null;
-				this._bodyBytes = null;
-				this._stream = null;
-			} else {
-				var c = __coerceBody(body);
-				this._body = c.body;
-				this._bodyBytes = c.bytes;
-				this._stream = null;
-			}
-		};
-		Object.defineProperty(Response.prototype, 'body', { get: function() {
-			if (this._stream) return this._stream;
-			var bytes = this._bodyBytes;
-			if (bytes == null) bytes = new TextEncoder().encode(this._body || '');
-			this._stream = new ReadableStream({
-				start: function(c) { if (bytes.length) c.enqueue(bytes); c.close(); }
-			});
-			return this._stream;
-		}});
-		Response.prototype.text = function() { return __bodyText(this); };
-		Response.prototype.formData = function() { return __bodyFormData(this); };
-		Response.prototype.json = function() { return __bodyJSON(this); };
-		Response.prototype.arrayBuffer = function() { return __bodyArrayBuffer(this); };
-		Response.prototype.clone = function() {
-			var src = this._bodyBytes != null ? this._bodyBytes.slice() : this._body;
-			return new Response(src, {status: this.status, headers: this.headers});
-		};
-		Response.json = function(data, opts) {
-			opts = opts || {};
-			return new Response(JSON.stringify(data), {
-				status: opts.status || 200,
-				headers: Object.assign({'content-type': 'application/json'}, opts.headers || {})
-			});
-		};
-		Response.redirect = function(url, status) {
-			return new Response('', { status: status || 302, headers: { location: url } });
-		};
-	}
-
-	if (typeof Headers === 'undefined') {
-		globalThis.Headers = function(init) {
-			this._h = Object.create(null);
-			if (init == null) return;
-			// Plain-object fast path handles the common case ({ 'content-type': ... })
-			// without paying for three instanceof/typeof probes first.
-			var proto = Object.getPrototypeOf(init);
-			if (proto === Object.prototype || proto === null) {
-				var keys = Object.keys(init);
-				for (var i = 0; i < keys.length; i++) {
-					var k = keys[i], v = init[k];
-					if (typeof v === 'string') this._h[k.toLowerCase()] = v;
-					else if (Array.isArray(v) && v.length) this._h[k.toLowerCase()] = v.join(', ');
-				}
-				return;
-			}
-			if (init instanceof Headers) {
-				var self = this;
-				init.forEach(function(v, k) { self._h[k.toLowerCase()] = String(v); });
-				return;
-			}
-			if (typeof init[Symbol.iterator] === 'function') {
-				for (var pair of init) {
-					if (!pair || pair.length !== 2) throw new TypeError('Headers: invalid pair');
-					this._h[String(pair[0]).toLowerCase()] = String(pair[1]);
-				}
-				return;
-			}
-			if (typeof init.entries === 'function') {
-				for (var e of init.entries()) {
-					this._h[String(e[0]).toLowerCase()] = String(e[1]);
-				}
-			}
-		};
-		Headers.prototype.get = function(k) { return this._h[k.toLowerCase()] || null; };
-		Headers.prototype.set = function(k, v) { this._h[k.toLowerCase()] = String(v); };
-		Headers.prototype.has = function(k) { return k.toLowerCase() in this._h; };
-		Headers.prototype.delete = function(k) { delete this._h[k.toLowerCase()]; };
-		Headers.prototype.forEach = function(cb) { var h = this._h; for (var k in h) cb(h[k], k); };
-		Headers.prototype.entries = function() { var h = this._h; var keys = Object.keys(h); var i = 0; return { next: function() { if (i >= keys.length) return {done:true}; var k = keys[i++]; return {value:[k,h[k]],done:false}; } }; };
-	}
 })();
 `)
 }

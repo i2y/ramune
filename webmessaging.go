@@ -10,6 +10,15 @@ func webMessagingJSSource() string {
 'use strict';
 
 var web = globalThis.__webEvents;
+// The hidden object through which the platform polyfills (Blob and the rest,
+// installed later) give structured cloning their brand checks and clones.
+var webInternal = globalThis.__ramuneWebInternal;
+if (!webInternal) {
+	webInternal = {};
+	Object.defineProperty(globalThis, '__ramuneWebInternal', {
+		value: webInternal, writable: false, enumerable: false, configurable: true
+	});
+}
 var defineGlobal = web.defineGlobal;
 var defineAccessor = web.defineAccessor;
 var defineMethod = web.defineMethod;
@@ -177,15 +186,6 @@ function cloneArrayBufferContents(buffer) {
 	return copy;
 }
 
-function constructorInPrototypeChain(value, name) {
-	var proto = Object.getPrototypeOf(value);
-	while (proto) {
-		if (proto.constructor && proto.constructor.name === name) return proto.constructor;
-		proto = Object.getPrototypeOf(proto);
-	}
-	return null;
-}
-
 function copyErrorStack(input, output) {
 	if (typeof input.stack === 'string') {
 		try { output.stack = input.stack; } catch (_) {}
@@ -215,25 +215,6 @@ function cloneError(value, memory) {
 		});
 	}
 	copyErrorStack(value, output);
-	return output;
-}
-
-function cloneBlobOrFile(value, memory) {
-	var FileCtor = constructorInPrototypeChain(value, 'File');
-	var BlobCtor = constructorInPrototypeChain(value, 'Blob');
-	if (!BlobCtor && typeof globalThis.Blob === 'function' && value instanceof globalThis.Blob) BlobCtor = globalThis.Blob;
-	if (!FileCtor && typeof globalThis.File === 'function' && value instanceof globalThis.File) FileCtor = globalThis.File;
-	if (!BlobCtor) throw dataCloneError('Blob implementation is not serializable');
-	var text = '';
-	if (typeof value._text === 'function') text = value._text();
-	else if (value._parts && typeof value._parts.join === 'function') text = value._parts.join('');
-	var output;
-	if (FileCtor) {
-		output = new FileCtor([text], value.name, { type: value.type, lastModified: value.lastModified });
-	} else {
-		output = new BlobCtor([text], { type: value.type });
-	}
-	memory.set(value, output);
 	return output;
 }
 
@@ -395,9 +376,10 @@ function serializeValue(value, memory) {
 	}
 	if (value instanceof DOMException || isError(value)) return cloneError(value, memory);
 
-	var BlobCtor = typeof globalThis.Blob === 'function' ? globalThis.Blob : null;
-	if ((BlobCtor && value instanceof BlobCtor) || constructorInPrototypeChain(value, 'Blob')) {
-		return cloneBlobOrFile(value, memory);
+	if (typeof webInternal.isBlob === 'function' && webInternal.isBlob(value)) {
+		var blobCopy = webInternal.cloneBlob(value);
+		memory.set(value, blobCopy);
+		return blobCopy;
 	}
 
 	if (value instanceof Map) {

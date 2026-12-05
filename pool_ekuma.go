@@ -57,7 +57,7 @@ func (p *RuntimePool) handleRequest(r *Runtime, req poolHTTPReq) httpResponse {
 	if err != nil {
 		headers = ekuma.Null
 	}
-	result, err := r.call(fn, req.method, req.url, req.body, headers)
+	result, err := r.call(fn, req.method, req.url, req.body, headers, req.href)
 	if err != nil {
 		return httpResponse{Status: 500, Body: "handler error"}
 	}

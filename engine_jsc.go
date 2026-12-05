@@ -556,16 +556,23 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 		}
 	}
 
-	// Install WinterTC standalone (without NodeCompat).
-	if cfg.winterTC && !cfg.nodeCompat {
-		// Ensure prerequisites are available.
-		if r.streamMgr == nil {
-			if err := r.installWebStreams(); err != nil {
+	// Without NodeCompat, WinterTC and fetch install the Web Streams they
+	// build on, once; fetch also needs the stream bridge.
+	if !cfg.nodeCompat && (cfg.winterTC || cfg.withFetch) {
+		if err := r.installWebStreams(); err != nil {
+			releaseCtx()
+			initErr <- fmt.Errorf("ramune: failed to install Web Streams: %w", err)
+			return
+		}
+		if cfg.withFetch {
+			if err := r.installStreamBridge(); err != nil {
 				releaseCtx()
-				initErr <- fmt.Errorf("ramune: failed to install Web Streams: %w", err)
+				initErr <- fmt.Errorf("ramune: failed to install stream bridge: %w", err)
 				return
 			}
 		}
+	}
+	if cfg.winterTC && !cfg.nodeCompat {
 		if err := r.installWinterTC(); err != nil {
 			releaseCtx()
 			initErr <- fmt.Errorf("ramune: failed to install WinterTC: %w", err)
@@ -573,21 +580,21 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 		}
 	}
 
-	// Install fetch polyfill if requested (or if nodeCompat is enabled).
-	if cfg.withFetch || cfg.nodeCompat {
-		// Ensure web streams and stream bridge are available for streaming fetch.
-		if r.streamMgr == nil {
-			if err := r.installWebStreams(); err != nil {
-				releaseCtx()
-				initErr <- fmt.Errorf("ramune: failed to install Web Streams: %w", err)
-				return
-			}
-			if err := r.installStreamBridge(); err != nil {
-				releaseCtx()
-				initErr <- fmt.Errorf("ramune: failed to install stream bridge: %w", err)
-				return
-			}
+	// Blob, File, FormData, Headers, Request and Response, on the Web
+	// Streams above; then fetch() itself.
+	if cfg.webPlatform() {
+		if err := r.installWebFile(); err != nil {
+			releaseCtx()
+			initErr <- fmt.Errorf("ramune: failed to install File API: %w", err)
+			return
 		}
+		if err := r.installWebFetch(); err != nil {
+			releaseCtx()
+			initErr <- fmt.Errorf("ramune: failed to install Fetch API: %w", err)
+			return
+		}
+	}
+	if cfg.withFetch || cfg.nodeCompat {
 		if err := r.installFetch(); err != nil {
 			releaseCtx()
 			initErr <- fmt.Errorf("ramune: failed to install fetch: %w", err)

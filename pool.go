@@ -1,13 +1,11 @@
 package ramune
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"runtime/debug"
-	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -34,7 +32,8 @@ type RuntimePool struct {
 type poolHTTPReq struct {
 	id          int
 	method      string
-	url         string
+	url         string // the request target
+	href        string // the request's URL, from incomingRequestHref
 	headersJSON string
 	body        string
 	respCh      chan httpResponse
@@ -172,11 +171,13 @@ func (p *RuntimePool) ListenAndServe(addr string, jsHandler string) error {
 func (p *RuntimePool) httpHandler(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 
-	headers := make(map[string]string, len(r.Header))
-	for k := range r.Header {
-		headers[strings.ToLower(k)] = r.Header.Get(k)
+	target := r.URL.String()
+	href, ok := incomingRequestHref(target)
+	if !ok {
+		http.Error(w, "invalid request URL", http.StatusBadRequest)
+		return
 	}
-	hdJSON, _ := json.Marshal(headers)
+	hdJSON := incomingHeadersJSON(r)
 
 	id := int(p.httpNextID.Add(1))
 	respCh := make(chan httpResponse, 1)
@@ -188,7 +189,8 @@ func (p *RuntimePool) httpHandler(w http.ResponseWriter, r *http.Request) {
 	ch <- poolHTTPReq{
 		id:          id,
 		method:      r.Method,
-		url:         r.URL.String(),
+		url:         target,
+		href:        href,
 		headersJSON: string(hdJSON),
 		body:        string(body),
 		respCh:      respCh,
@@ -196,9 +198,7 @@ func (p *RuntimePool) httpHandler(w http.ResponseWriter, r *http.Request) {
 
 	resp := <-respCh
 
-	for k, v := range resp.Headers {
-		w.Header().Set(k, v)
-	}
+	setHeaderPairs(w.Header(), resp.Headers)
 	if resp.Status > 0 {
 		w.WriteHeader(resp.Status)
 	}
@@ -268,14 +268,16 @@ func (p *RuntimePool) Close() error {
 func poolHandlerJS() string {
 	return `
 (function() {
-	globalThis.__poolHandleFast = function(method, url, body, headers) {
-		var req = { method: method, url: url, body: body, headers: headers || {} };
+	// req.url is the request target; req.href is the request's URL, parsed
+	// and serialized, for __ramuneWebInternal.createRequest.
+	globalThis.__poolHandleFast = function(method, url, body, headers, href) {
+		var req = { method: method, url: url, href: href, body: body, headers: headers || {} };
 		var result = globalThis.__poolHandle(req);
 		if (result === null || result === undefined) {
-			return "200\n{}\n";
+			return "200\n[]\n";
 		}
 		if (typeof result === 'string') {
-			return "200\n{}\n" + result;
+			return "200\n[]\n" + result;
 		}
 		var status = result.status || 200;
 		var respHeaders = result.headers || {};
@@ -286,9 +288,11 @@ func poolHandlerJS() string {
 				respHeaders['content-type'] = 'application/json';
 			}
 		}
-		var hdStr;
-		try { hdStr = JSON.stringify(respHeaders); } catch(e) { hdStr = '{}'; }
-		return String(status) + '\n' + hdStr + '\n' + respBody;
+		// Headers go to Go as [name, value] pairs; a handler may give them so.
+		var pairs = [];
+		if (Array.isArray(respHeaders)) pairs = respHeaders;
+		else for (var name in respHeaders) pairs.push([name, String(respHeaders[name])]);
+		return String(status) + '\n' + JSON.stringify(pairs) + '\n' + respBody;
 	};
 })();
 `

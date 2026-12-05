@@ -515,16 +515,28 @@ func runCmd(args []string) {
 		handler := `
 		globalThis.__poolHandle = function(req) {
 			if (!globalThis.__bunFetchHandler) return { status: 500, body: "no handler" };
-			var request = new Request("http://localhost" + req.url, {
+			var init = {
 				method: req.method,
 				headers: req.headers,
 				body: req.method !== "GET" && req.method !== "HEAD" ? req.body : undefined
-			});
+			};
+			// req.href is the request's URL, already parsed and serialized.
+			var wi = globalThis.__ramuneWebInternal;
+			var request = wi && typeof wi.createRequest === "function" && typeof req.href === "string"
+				? wi.createRequest(req.href, init)
+				: new Request("http://localhost" + req.url, init);
 			var resp = globalThis.__bunFetchHandler(request);
 			if (!resp) return { status: 200, body: "" };
-			// Handle Response objects (have _body from our polyfill).
-			if (resp._body !== undefined) {
-				return { status: resp.status || 200, body: String(resp._body) };
+			// A Response of this runtime: its headers as [name, value] pairs
+			// and its buffered body (the pool carries text only).
+			var __webInternal = globalThis.__ramuneWebInternal;
+			var __pairs = __webInternal ? __webInternal.headerPairs(resp) : null;
+			if (__pairs !== null) {
+				var __snapshot = __webInternal.bodySnapshot(resp);
+				var __body = "";
+				if (__snapshot.kind === "text") __body = __snapshot.text;
+				else if (__snapshot.kind === "bytes") __body = new TextDecoder().decode(__snapshot.bytes);
+				return { status: resp.status, headers: __pairs, body: __body };
 			}
 			// Handle plain objects {status, body, headers}.
 			if (resp.body !== undefined && typeof resp.body !== "object") {

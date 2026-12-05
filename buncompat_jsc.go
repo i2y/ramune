@@ -152,7 +152,7 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 		asyncKey := asyncRespKey(req.ID)
 		setupCode := `globalThis.__bunPendingPromise.then(` +
 			`function(v){globalThis['` + asyncKey + `']=__bunExtract(v);},` +
-			`function(e){globalThis['` + asyncKey + `']='500\n{}\n'+String(e);});` +
+			`function(e){globalThis['` + asyncKey + `']='500\n[]\n'+String(e);});` +
 			`delete globalThis.__bunPendingPromise;`
 		setupJS := r.jsStringCreate(setupCode)
 		setupResult := r.jsEvaluateScript(r.ctx, setupJS, 0, 0, 0, nil)
@@ -217,7 +217,7 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 			cleanJS := r.jsStringCreate("delete globalThis['" + asyncKey + "']")
 			r.jsEvaluateScript(r.ctx, cleanJS, 0, 0, 0, nil)
 			r.jsStringRelease(cleanJS)
-			raw = "500\n{}\nasync handler timeout"
+			raw = "500\n[]\nasync handler timeout"
 		}
 	}
 

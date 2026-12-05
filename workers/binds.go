@@ -1,10 +1,10 @@
 package workers
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -131,7 +131,13 @@ func registerRequestBinds(rt *ramune.Runtime) error {
 			case 1:
 				headers[k] = v[0]
 			default:
-				headers[k] = strings.Join(v, ", ")
+				// Separate Cookie fields (HTTP/2 splits them) are joined with
+				// "; " (RFC 9113 section 8.2.3); other fields with ", ".
+				sep := ", "
+				if k == "Cookie" {
+					sep = "; "
+				}
+				headers[k] = strings.Join(v, sep)
 			}
 		}
 		// Go's net/http parses the Host header into r.Host instead of
@@ -199,50 +205,42 @@ func registerResponseBinds(rt *ramune.Runtime) error {
 	})
 }
 
-// decodeWorkerBody normalizes a body argument from JS into a Go
-// string of raw bytes. Two shapes cross the boundary:
-//
-//   - regular string (text body, including ASCII-only UTF-8)
-//   - "__bytes_b64__:<base64>" (binary body; the dispatch JS uses
-//     this prefix when Response was constructed with Uint8Array,
-//     ArrayBuffer, or ArrayBufferView so byte fidelity is preserved
-//     through the string-typed callback signature)
-//
-// Anything else — including a raw []byte some future JS callsite
-// might send — falls back to fmt.Sprint, matching how stringArg
-// behaves today. Empty / missing -> empty string.
+// decodeWorkerBody returns the bytes of a body argument from JS: a string is
+// sent as UTF-8, and bytes (an ArrayBuffer or a view, which arrive as a
+// []byte copy) as they are. Missing -> empty.
 func decodeWorkerBody(v any) string {
-	if v == nil {
-		return ""
-	}
-	if s, ok := v.(string); ok {
-		if strings.HasPrefix(s, "__bytes_b64__:") {
-			if b, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(s, "__bytes_b64__:")); err == nil {
-				return string(b)
-			}
-		}
-		return s
-	}
-	if b, ok := v.([]byte); ok {
+	switch b := v.(type) {
+	case string:
+		return b
+	case []byte:
 		return string(b)
 	}
 	return ""
 }
 
-// applyHeaders parses a JSON header map and sets it on the response.
-// Malformed input is silently ignored so a broken user-supplied object
-// cannot prevent the status write from happening.
+// applyHeaders sets the response headers from a JSON list of [name, value]
+// pairs. The first value of a name replaces any header the Go handler chain
+// set before; later values of that name (Set-Cookie) are added. Malformed
+// input is ignored so a broken user-supplied object cannot prevent the
+// status write from happening.
 func applyHeaders(state *requestState, headersJSON string) {
-	if headersJSON == "" || headersJSON == "{}" {
+	if headersJSON == "" || headersJSON == "[]" {
 		return
 	}
-	var headers map[string]string
-	if err := json.Unmarshal([]byte(headersJSON), &headers); err != nil {
+	var pairs [][2]string
+	if err := json.Unmarshal([]byte(headersJSON), &pairs); err != nil {
 		return
 	}
 	h := state.w.Header()
-	for k, v := range headers {
-		h.Set(k, v)
+	set := make(map[string]bool, len(pairs))
+	for _, p := range pairs {
+		name := http.CanonicalHeaderKey(p[0])
+		if set[name] {
+			h.Add(name, p[1])
+		} else {
+			h.Set(name, p[1])
+			set[name] = true
+		}
 	}
 }
 

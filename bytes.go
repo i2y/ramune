@@ -22,7 +22,11 @@ const bufferSourceViewJS = `(function() {
 		[getter(DataView.prototype, 'buffer'), getter(DataView.prototype, 'byteOffset'), getter(DataView.prototype, 'byteLength')]
 	];
 	var buffers = [getter(ArrayBuffer.prototype, 'byteLength')];
-	if (typeof SharedArrayBuffer === 'function') buffers.push(getter(SharedArrayBuffer.prototype, 'byteLength'));
+	// Only a native SharedArrayBuffer has the accessor; the one NodeCompat
+	// emulates on JavaScriptCore has none.
+	var shared = typeof SharedArrayBuffer === 'function' &&
+		Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength');
+	if (shared && shared.get) buffers.push(shared.get);
 	return function bufferSourceView(value) {
 		for (var i = 0; i < views.length; i++) {
 			var buffer, offset, length;

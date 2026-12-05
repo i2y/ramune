@@ -124,7 +124,7 @@ func (s *bunServerState) awaitResponse(r *Runtime) (string, bool) {
 		}
 		ext, err := r.call(s.handlers.extract, v)
 		if err != nil {
-			raw = "500\n{}\n" + errorString(r, err)
+			raw = "500\n[]\n" + errorString(r, err)
 		} else {
 			raw = r.toGoString(ext)
 		}
@@ -136,7 +136,7 @@ func (s *bunServerState) awaitResponse(r *Runtime) (string, bool) {
 		if len(args) > 0 {
 			e = args[0]
 		}
-		raw = "500\n{}\n" + r.toGoString(e)
+		raw = "500\n[]\n" + r.toGoString(e)
 		settled = true
 		return nil, nil
 	})
@@ -167,7 +167,7 @@ func (s *bunServerState) awaitResponse(r *Runtime) (string, bool) {
 		}
 	}
 	if !settled {
-		return "500\n{}\nasync handler timeout", true
+		return "500\n[]\nasync handler timeout", true
 	}
 	return raw, true
 }

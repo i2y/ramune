@@ -292,7 +292,7 @@ const fetchDispatchJS = `
 	globalThis.__wkDispatch = async function(__rid, __method, __url, __cacheKey, __waitMs) {
 		var __wk = globalThis[__cacheKey];
 		if (!__wk || typeof __wk.fetch !== "function") {
-			__writeWorkerResponse(__rid, 500, "{}", "workers: fetch handler missing");
+			__writeWorkerResponse(__rid, 500, "[]", "workers: fetch handler missing");
 			__detachResponse(__rid);
 			return;
 		}
@@ -313,57 +313,59 @@ const fetchDispatchJS = `
 		try {
 			var __response = await __wk.fetch(__request, __env, __ctx);
 			if (!__response || typeof __response !== "object") {
-				__writeWorkerResponse(__rid, 204, "{}", "");
+				__writeWorkerResponse(__rid, 204, "[]", "");
 			} else {
-				var __rh = {};
-				if (__response.headers && typeof __response.headers.forEach === "function") {
-					__response.headers.forEach(function(v, k) { __rh[k] = v; });
+				var __status = __response.status || 200;
+				var __wi = globalThis.__ramuneWebInternal;
+				// Headers go as [name, value] pairs, so that each Set-Cookie
+				// value stays a header of its own.
+				var __pairs = __wi ? __wi.headerPairs(__response) : null;
+				if (__pairs === null) {
+					// Not a Response of this runtime: read its headers with forEach.
+					__pairs = [];
+					if (__response.headers && typeof __response.headers.forEach === "function") {
+						__response.headers.forEach(function(v, k) { __pairs.push([String(k), String(v)]); });
+					}
 				}
-				var __respBody = __response.body;
-				if (__respBody && typeof __respBody.getReader === "function") {
-					__writeWorkerResponseStart(__rid, __response.status || 200, JSON.stringify(__rh));
-					var __reader = __respBody.getReader();
-					while (true) {
-						var __read = await __reader.read();
-						if (__read.done) break;
-						if (typeof __read.value === "string") {
-							if (__read.value) __writeWorkerResponseChunk(__rid, __read.value);
-						} else if (__read.value && __read.value.length) {
-							// Binary chunk: encode as base64 with marker so
-							// __writeWorkerResponseChunk can reconstruct the
-							// raw bytes (TextDecoder would lossy-convert).
-							var __cs = "";
-							for (var __ci = 0; __ci < __read.value.length; __ci++) {
-								__cs += String.fromCharCode(__read.value[__ci]);
-							}
-							var __cb64 = (typeof btoa === "function" ? btoa(__cs) : Buffer.from(__cs, "binary").toString("base64"));
-							__writeWorkerResponseChunk(__rid, "__bytes_b64__:" + __cb64);
-						}
-					}
+				var __hj = JSON.stringify(__pairs);
+				var __snapshot = __wi ? __wi.bodySnapshot(__response) : null;
+				var __kind = __snapshot ? __snapshot.kind : "";
+				if (__kind === "text") {
+					__writeWorkerResponse(__rid, __status, __hj, __snapshot.text);
+				} else if (__kind === "bytes") {
+					// A Uint8Array reaches Go as a []byte copy.
+					__writeWorkerResponse(__rid, __status, __hj, __snapshot.bytes);
+				} else if (__kind === "none" || __kind === "file") {
+					__writeWorkerResponse(__rid, __status, __hj, "");
 				} else {
-					var __rb = "";
-					// If Response was constructed with Uint8Array / ArrayBuffer /
-					// ArrayBufferView, _bodyBytes carries the raw bytes. Re-encode
-					// as base64 with a marker prefix so the Go callback can
-					// recover bytes byte-for-byte; without this binary GET
-					// responses (images, gzip, ...) lose data through JS string
-					// coercion.
-					if (__response._bodyBytes != null) {
-						var __bs = "";
-						for (var __bi = 0; __bi < __response._bodyBytes.length; __bi++) {
-							__bs += String.fromCharCode(__response._bodyBytes[__bi]);
+					var __respBody = __kind === "stream" ? __snapshot.stream : __response.body;
+					if (__respBody && typeof __respBody.getReader === "function") {
+						__writeWorkerResponseStart(__rid, __status, __hj);
+						var __reader = __respBody.getReader();
+						while (true) {
+							var __read = await __reader.read();
+							if (__read.done) break;
+							var __chunk = __read.value;
+							if (typeof __chunk === "string") {
+								if (__chunk) __writeWorkerResponseChunk(__rid, __chunk);
+							} else if (__chunk && (ArrayBuffer.isView(__chunk) || __chunk instanceof ArrayBuffer)) {
+								__writeWorkerResponseChunk(__rid, __chunk);
+							}
 						}
-						__rb = "__bytes_b64__:" + (typeof btoa === "function" ? btoa(__bs) : Buffer.from(__bs, "binary").toString("base64"));
-					} else if (typeof __response.text === "function") {
-						__rb = await __response.text();
-					} else if (__respBody != null) {
-						__rb = String(__respBody);
+					} else {
+						// A plain object standing in for a Response.
+						var __rb = "";
+						if (typeof __response.text === "function") {
+							__rb = await __response.text();
+						} else if (__respBody != null) {
+							__rb = String(__respBody);
+						}
+						__writeWorkerResponse(__rid, __status, __hj, __rb);
 					}
-					__writeWorkerResponse(__rid, __response.status || 200, JSON.stringify(__rh), __rb);
 				}
 			}
 		} catch (__e) {
-			__writeWorkerResponse(__rid, 500, "{}", "workers: " + (__e && __e.stack ? __e.stack : String(__e)));
+			__writeWorkerResponse(__rid, 500, "[]", "workers: " + (__e && __e.stack ? __e.stack : String(__e)));
 		} finally {
 			__detachResponse(__rid);
 		}

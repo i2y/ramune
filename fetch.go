@@ -1,11 +1,14 @@
 package ramune
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,9 +24,11 @@ func WithFetch() Option {
 type fetchManager struct {
 	mu       sync.Mutex
 	requests map[int]*fetchRequest
-	events   []fetchEvent
-	nextID   int
-	wakeFn   func()
+	// The cancel functions of response bodies still being read, by request.
+	bodies map[int]context.CancelFunc
+	events []fetchEvent
+	nextID int
+	wakeFn func()
 }
 
 type fetchRequest struct {
@@ -32,20 +37,34 @@ type fetchRequest struct {
 	streamID int
 }
 
+// fetchBody is the body of a fetch response: closing it, which the go2js
+// stream does when the body ends or is cancelled, ends the request's context.
+type fetchBody struct {
+	io.ReadCloser
+	done func()
+}
+
+func (b *fetchBody) Close() error {
+	err := b.ReadCloser.Close()
+	b.done()
+	return err
+}
+
 type fetchEvent struct {
-	ID         int               `json:"id"`
-	Status     int               `json:"status,omitempty"`
-	StatusText string            `json:"statusText,omitempty"`
-	Headers    map[string]string `json:"headers,omitempty"`
-	StreamID   int               `json:"streamId,omitempty"`
-	Err        string            `json:"err,omitempty"`
-	Redirected bool              `json:"redirected,omitempty"`
-	URL        string            `json:"url,omitempty"`
+	ID         int         `json:"id"`
+	Status     int         `json:"status,omitempty"`
+	StatusText string      `json:"statusText,omitempty"`
+	Headers    [][2]string `json:"headers,omitempty"`
+	StreamID   int         `json:"streamId,omitempty"`
+	Err        string      `json:"err,omitempty"`
+	Redirected bool        `json:"redirected,omitempty"`
+	URL        string      `json:"url,omitempty"`
 }
 
 func newFetchManager() *fetchManager {
 	return &fetchManager{
 		requests: make(map[int]*fetchRequest),
+		bodies:   make(map[int]context.CancelFunc),
 		nextID:   1,
 	}
 }
@@ -77,12 +96,17 @@ func (fm *fetchManager) hasActive() bool {
 	return n > 0
 }
 
+// cancelRequest aborts a fetch: the request, or the body of its response.
 func (fm *fetchManager) cancelRequest(id int) {
 	fm.mu.Lock()
 	req, ok := fm.requests[id]
+	bodyCancel := fm.bodies[id]
 	fm.mu.Unlock()
 	if ok && req.cancel != nil {
 		req.cancel()
+	}
+	if bodyCancel != nil {
+		bodyCancel()
 	}
 }
 
@@ -102,6 +126,10 @@ func (fm *fetchManager) closeAll() {
 			req.cancel()
 		}
 		delete(fm.requests, id)
+	}
+	for id, cancel := range fm.bodies {
+		cancel()
+		delete(fm.bodies, id)
 	}
 	fm.mu.Unlock()
 }
@@ -125,14 +153,37 @@ func (r *Runtime) installFetch() error {
 		optsRaw, _ := args[1].(string)
 
 		var opts struct {
-			Method   string            `json:"method"`
-			Headers  map[string]string `json:"headers"`
-			Body     string            `json:"body"`
-			Redirect string            `json:"redirect"`
-			Timeout  float64           `json:"timeout"`
+			Method   string      `json:"method"`
+			Headers  [][2]string `json:"headers"`
+			Redirect string      `json:"redirect"`
+			Timeout  float64     `json:"timeout"`
+			// The id of a js2go stream the script pumps the body into.
+			BodyStream int `json:"bodyStream"`
+			// The path of a Bun.file() body.
+			BodyFile string `json:"bodyFile"`
 		}
 		if optsRaw != "" {
-			json.Unmarshal([]byte(optsRaw), &opts)
+			if err := json.Unmarshal([]byte(optsRaw), &opts); err != nil {
+				return nil, fmt.Errorf("fetch: options: %w", err)
+			}
+		}
+		// A buffered body: text is sent as UTF-8, bytes (a Uint8Array,
+		// which arrives as a []byte copy) as they are.
+		var body io.Reader
+		if len(args) > 2 {
+			switch b := args[2].(type) {
+			case string:
+				body = strings.NewReader(b)
+			case []byte:
+				body = bytes.NewReader(b)
+			}
+		}
+		if opts.BodyStream != 0 {
+			stream, err := r.streamMgr.reader(opts.BodyStream)
+			if err != nil {
+				return nil, fmt.Errorf("fetch: %w", err)
+			}
+			body = stream
 		}
 		if opts.Method == "" {
 			opts.Method = "GET"
@@ -140,12 +191,16 @@ func (r *Runtime) installFetch() error {
 		if opts.Redirect == "" {
 			opts.Redirect = "follow"
 		}
-		timeout := 30 * time.Second
+		// A timeout the script gives covers the whole exchange, body
+		// included; without one, only the wait for the response headers is
+		// limited, to 30 seconds, so that long bodies (event streams) work.
+		var ctx context.Context
+		var cancel context.CancelFunc
 		if opts.Timeout > 0 {
-			timeout = time.Duration(opts.Timeout) * time.Millisecond
+			ctx, cancel = context.WithTimeout(context.Background(), time.Duration(opts.Timeout)*time.Millisecond)
+		} else {
+			ctx, cancel = context.WithCancel(context.Background())
 		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 
 		fm := r.fetchMgr
 		fm.mu.Lock()
@@ -156,11 +211,33 @@ func (r *Runtime) installFetch() error {
 		fm.mu.Unlock()
 
 		go func() {
-			defer cancel()
+			// cancel is this goroutine's until the response body takes it.
+			bodyOwnsCancel := false
+			defer func() {
+				if !bodyOwnsCancel {
+					cancel()
+				}
+			}()
+			if opts.Timeout <= 0 {
+				headerTimer := time.AfterFunc(30*time.Second, cancel)
+				defer headerTimer.Stop()
+			}
 
-			var bodyReader io.Reader
-			if opts.Body != "" {
-				bodyReader = strings.NewReader(opts.Body)
+			bodyReader := body
+			if opts.BodyFile != "" {
+				f, err := os.Open(opts.BodyFile)
+				if err != nil {
+					fm.mu.Lock()
+					fm.events = append(fm.events, fetchEvent{ID: reqID, Err: err.Error()})
+					delete(fm.requests, reqID)
+					fm.mu.Unlock()
+					if fm.wakeFn != nil {
+						fm.wakeFn()
+					}
+					return
+				}
+				defer f.Close()
+				bodyReader = f
 			}
 
 			req, err := http.NewRequestWithContext(ctx, opts.Method, url, bodyReader)
@@ -174,8 +251,8 @@ func (r *Runtime) installFetch() error {
 				}
 				return
 			}
-			for k, v := range opts.Headers {
-				req.Header.Set(k, v)
+			for _, h := range opts.Headers {
+				req.Header.Add(h[0], h[1])
 			}
 
 			client := &http.Client{}
@@ -217,22 +294,36 @@ func (r *Runtime) installFetch() error {
 
 			// createGoToJS spawns a reader goroutine that reads resp.Body
 			// and closes it when done (EOF or cancel).
-			actualStreamID := r.streamMgr.createGoToJS(resp.Body)
+			bodyOwnsCancel = true
+			fm.mu.Lock()
+			fm.bodies[reqID] = cancel
+			fm.mu.Unlock()
+			actualStreamID := r.streamMgr.createGoToJS(&fetchBody{ReadCloser: resp.Body, done: func() {
+				cancel()
+				fm.mu.Lock()
+				delete(fm.bodies, reqID)
+				fm.mu.Unlock()
+			}})
 
 			fm.mu.Lock()
 			fr.streamID = actualStreamID
 			fm.mu.Unlock()
 
-			respHeaders := make(map[string]string)
-			for k := range resp.Header {
-				respHeaders[strings.ToLower(k)] = resp.Header.Get(k)
+			// Every field line, so that each Set-Cookie value stays a header.
+			var respHeaders [][2]string
+			for k, values := range resp.Header {
+				name := strings.ToLower(k)
+				for _, v := range values {
+					respHeaders = append(respHeaders, [2]string{name, v})
+				}
 			}
 
 			fm.mu.Lock()
 			fm.events = append(fm.events, fetchEvent{
-				ID:         reqID,
-				Status:     resp.StatusCode,
-				StatusText: resp.Status,
+				ID:     reqID,
+				Status: resp.StatusCode,
+				// resp.Status is "200 OK"; statusText is the reason phrase.
+				StatusText: strings.TrimPrefix(resp.Status, strconv.Itoa(resp.StatusCode)+" "),
 				Headers:    respHeaders,
 				StreamID:   actualStreamID,
 				Redirected: redirected,
@@ -344,123 +435,75 @@ func fetchJSSource() string {
 (function() {
 	if (typeof globalThis.fetch !== 'undefined') return;
 
-	// Pending streaming fetch requests: reqId -> {resolve, reject}
+	// Pending streaming fetch requests: reqId -> {resolve, reject, signal, onAbort}
 	var __fetchPending = {};
+	function __fetchSettle(reqId) {
+		var pending = __fetchPending[reqId];
+		if (!pending) return null;
+		delete __fetchPending[reqId];
+		pending.signal.removeEventListener('abort', pending.onAbort);
+		return pending;
+	}
 
 	// Deliver headers from Go for streaming fetch.
 	globalThis.__fetchDeliverHeaders = function(events) {
 		for (var i = 0; i < events.length; i++) {
 			var ev = events[i];
-			var pending = __fetchPending[ev.id];
+			var pending = __fetchSettle(ev.id);
 			if (!pending) continue;
-			delete __fetchPending[ev.id];
-
 			if (ev.err) {
 				pending.reject(new TypeError(ev.err));
 				continue;
 			}
-
-			// Create Response with ReadableStream body backed by go2js stream.
+			// The body is a ReadableStream backed by the go2js stream.
 			var bodyStream = __streamCreateReadable(ev.streamId);
-			var resp;
-			if (typeof Response === 'function') {
-				resp = new Response(bodyStream, {
-					status: ev.status,
-					headers: ev.headers || {}
-				});
-			} else {
-				// Lightweight response when BunCompat is not loaded.
-				var _headers = ev.headers || {};
-				resp = {
-					ok: ev.status >= 200 && ev.status < 300,
-					status: ev.status,
-					statusText: ev.statusText || '',
-					headers: {
-						get: function(name) { return _headers[name.toLowerCase()] || null; },
-						has: function(name) { return name.toLowerCase() in _headers; },
-						forEach: function(cb) { for (var k in _headers) cb(_headers[k], k); }
-					},
-					body: bodyStream,
-					bodyUsed: false,
-					_stream: bodyStream,
-					_body: null,
-					text: function() {
-						if (this.bodyUsed) return Promise.reject(new TypeError('Body already consumed'));
-						this.bodyUsed = true;
-						var reader = bodyStream.getReader();
-						var chunks = [];
-						function pump() {
-							return reader.read().then(function(r) {
-								if (r.done) return chunks.join('');
-								var v = r.value;
-								if (typeof v === 'string') { chunks.push(v); }
-								else if (v instanceof Uint8Array) {
-									var s = '';
-									for (var j = 0; j < v.length; j++) s += String.fromCharCode(v[j]);
-									chunks.push(s);
-								} else { chunks.push(String(v)); }
-								return pump();
-							});
-						}
-						return pump();
-					},
-					json: function() {
-						return this.text().then(function(t) { return JSON.parse(t); });
-					},
-					arrayBuffer: function() {
-						return this.text().then(function(t) { return new TextEncoder().encode(t).buffer; });
-					}
-				};
+			var resp = globalThis.__ramuneWebInternal.createFetchResponse(bodyStream, ev.status, ev.statusText || '', ev.headers || [], ev.url || '', !!ev.redirected);
+			if (resp.body !== bodyStream) {
+				try { bodyStream.cancel(); } catch (e) {}
 			}
-			resp.url = ev.url || '';
-			resp.redirected = !!ev.redirected;
 			pending.resolve(resp);
 		}
 	};
 
-	globalThis.fetch = function(url, options) {
-		options = options || {};
-
-		// Check for AbortSignal.
-		var signal = options.signal;
-		if (signal && signal.aborted) {
-			return Promise.reject(new DOMException(signal.reason || 'The operation was aborted.', 'AbortError'));
+	// https://fetch.spec.whatwg.org/#fetch-method
+	globalThis.fetch = function fetch(input, init) {
+		var request;
+		try {
+			request = new Request(input, init);
+		} catch (e) {
+			return Promise.reject(e);
 		}
+		var signal = request.signal;
+		if (signal.aborted) return Promise.reject(signal.reason);
 
-		var h = options.headers || {};
-		if (h && typeof h.forEach === 'function') {
-			var plain = {}; h.forEach(function(v, k) { plain[k] = v; }); h = plain;
-		}
+		var internal = globalThis.__ramuneWebInternal;
+		var snapshot = internal.bodySnapshot(request);
+		var body = null, bodyStream = 0, bodyFile = '';
+		if (snapshot.kind === 'text') body = snapshot.text;
+		else if (snapshot.kind === 'bytes') body = snapshot.bytes;
+		else if (snapshot.kind === 'file') bodyFile = snapshot.fileObj._path;
+		else if (snapshot.kind === 'stream') bodyStream = __go_stream_create_js2go();
 
-		var bodyStr = '';
-		if (options.body != null) {
-			bodyStr = typeof options.body === 'string' ? options.body : String(options.body);
-		}
-
+		var timeout = (init !== undefined && init !== null && init.timeout) || 0;
 		var optsJSON = JSON.stringify({
-			method: options.method || 'GET',
-			headers: h,
-			body: bodyStr,
-			redirect: options.redirect || 'follow',
-			timeout: options.timeout || 0
+			method: request.method,
+			headers: internal.headerPairs(request),
+			redirect: request.redirect,
+			timeout: timeout,
+			bodyStream: bodyStream,
+			bodyFile: bodyFile
 		});
-
-		var reqId = __go_http_request_streaming(String(url), optsJSON);
+		var reqId = __go_http_request_streaming(request.url, optsJSON, body);
+		if (bodyStream) __streamPumpToGo(snapshot.stream, bodyStream);
 
 		return new Promise(function(resolve, reject) {
-			__fetchPending[reqId] = { resolve: resolve, reject: reject };
-
-			// Wire up abort signal.
-			if (signal) {
-				signal.addEventListener('abort', function() {
-					__go_fetch_abort(reqId);
-					var pending = __fetchPending[reqId];
-					if (pending) {
-						delete __fetchPending[reqId];
-						pending.reject(new DOMException(signal.reason || 'The operation was aborted.', 'AbortError'));
-					}
-				});
-			}
+			var onAbort = function() {
+				__go_fetch_abort(reqId);
+				var pending = __fetchSettle(reqId);
+				if (pending) pending.reject(signal.reason);
+			};
+			__fetchPending[reqId] = { resolve: resolve, reject: reject, signal: signal, onAbort: onAbort };
+			signal.addEventListener('abort', onAbort);
 		});
 	};
 })();

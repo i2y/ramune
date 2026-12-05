@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -183,6 +184,52 @@ func (sm *streamManager) writeToStream(id int, data []byte) error {
 	}
 }
 
+// reader returns an io.ReadCloser over a js2go stream, for a request body a
+// script streams to Go. Reading ends with io.EOF when the script closes the
+// stream and with an error when the stream is cancelled; Close cancels the
+// stream (the script's next write fails) and forgets it.
+func (sm *streamManager) reader(id int) (io.ReadCloser, error) {
+	s := sm.getStream(id)
+	if s == nil || s.direction != "js2go" {
+		return nil, fmt.Errorf("stream %d is not a js2go stream", id)
+	}
+	return &js2goReader{sm: sm, s: s}, nil
+}
+
+type js2goReader struct {
+	sm  *streamManager
+	s   *managedStream
+	buf []byte
+}
+
+func (r *js2goReader) Read(p []byte) (int, error) {
+	for len(r.buf) == 0 {
+		select {
+		case chunk := <-r.s.dataCh:
+			r.buf = chunk
+		case <-r.s.doneCh:
+			select {
+			case chunk := <-r.s.dataCh:
+				r.buf = chunk
+			default:
+				if r.s.ctx.Err() != nil {
+					return 0, errors.New("the body stream was cancelled")
+				}
+				return 0, io.EOF
+			}
+		}
+	}
+	n := copy(p, r.buf)
+	r.buf = r.buf[n:]
+	return n, nil
+}
+
+func (r *js2goReader) Close() error {
+	r.sm.cancelStream(r.s.id)
+	r.sm.removeStream(r.s.id)
+	return nil
+}
+
 // closeStream signals the end of a js2go stream.
 func (sm *streamManager) closeStream(id int) {
 	sm.mu.Lock()
@@ -351,8 +398,18 @@ func (r *Runtime) installStreamBridge() error {
 			return nil, fmt.Errorf("stream_write: id and data required")
 		}
 		id := int(args[0].(float64))
-		data, _ := args[1].(string)
-		return nil, r.streamMgr.writeToStream(id, []byte(data))
+		// A chunk is bytes (an ArrayBuffer or a view, which arrives as a
+		// []byte copy) or text, which is sent as UTF-8.
+		var data []byte
+		switch chunk := args[1].(type) {
+		case []byte:
+			data = chunk
+		case string:
+			data = []byte(chunk)
+		default:
+			return nil, fmt.Errorf("stream_write: chunk is %T, not bytes or a string", args[1])
+		}
+		return nil, r.streamMgr.writeToStream(id, data)
 	}); err != nil {
 		return err
 	}
@@ -514,19 +571,15 @@ func streamBridgeJSSource() string {
 					__go_stream_close(streamId);
 					return;
 				}
-				var data;
-				if (result.value instanceof Uint8Array) {
-					data = '';
-					for (var i = 0; i < result.value.length; i++) {
-						data += String.fromCharCode(result.value[i]);
-					}
-				} else {
-					data = String(result.value);
-				}
-				__go_stream_write(streamId, data);
+				var chunk = result.value;
+				// Bytes go to Go as they are; anything else as its string.
+				if (!ArrayBuffer.isView(chunk) && !(chunk instanceof ArrayBuffer)) chunk = String(chunk);
+				__go_stream_write(streamId, chunk);
 				return pump();
 			}).catch(function(err) {
-				__go_stream_close(streamId);
+				// The stream errored (or Go cancelled it): the consumer must
+				// not take what it got for the whole body.
+				__go_stream_cancel(streamId);
 			});
 		}
 		pump();

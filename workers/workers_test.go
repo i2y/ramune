@@ -345,3 +345,75 @@ func TestRegisterMissingExport(t *testing.T) {
 		t.Errorf("error does not mention export default: %v", err)
 	}
 }
+
+// Response headers keep every Set-Cookie value, and byte bodies (buffered or
+// streamed) and text bodies reach the client byte for byte.
+func TestRegisterHeadersAndBodiesExact(t *testing.T) {
+	rt := newTestRuntime(t)
+
+	const module = `
+export default {
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/cookies") {
+      const h = new Headers({ "content-type": "text/plain" });
+      h.append("set-cookie", "a=1; Path=/");
+      h.append("set-cookie", "b=2; Expires=Wed, 21 Oct 2037 07:28:00 GMT");
+      return new Response("ok", { headers: h });
+    }
+    if (path === "/bytes") return new Response(new Uint8Array([0xff, 0xfe, 0x00, 0x41]));
+    if (path === "/stream") {
+      return new Response(new ReadableStream({
+        start(c) {
+          c.enqueue(new Uint8Array([0xff, 0x80]));
+          c.enqueue(new Uint8Array([0x00, 0x41]));
+          c.close();
+        },
+      }));
+    }
+    if (path === "/clone") {
+      const r = new Response(new Uint8Array([0xc3, 0xa9, 0x80]));
+      const copy = r.clone();
+      await r.arrayBuffer();
+      return copy;
+    }
+    return new Response("héllo \u{1F600}");
+  },
+};
+`
+	handler, err := workers.Register(rt, "exact.ts", module)
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	get := func(path string) (*http.Response, []byte) {
+		t.Helper()
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp, body
+	}
+
+	resp, body := get("/cookies")
+	if got := resp.Header.Values("Set-Cookie"); len(got) != 2 || got[0] != "a=1; Path=/" || got[1] != "b=2; Expires=Wed, 21 Oct 2037 07:28:00 GMT" {
+		t.Errorf("Set-Cookie = %q", got)
+	}
+	if string(body) != "ok" {
+		t.Errorf("/cookies body = %q", body)
+	}
+	for path, want := range map[string][]byte{
+		"/bytes":  {0xff, 0xfe, 0x00, 0x41},
+		"/stream": {0xff, 0x80, 0x00, 0x41},
+		"/clone":  {0xc3, 0xa9, 0x80},
+		"/text":   []byte("héllo \U0001F600"),
+	} {
+		if _, body := get(path); !bytes.Equal(body, want) {
+			t.Errorf("%s body = % x; want % x", path, body, want)
+		}
+	}
+}

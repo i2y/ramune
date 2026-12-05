@@ -283,9 +283,9 @@ func TestBunJSONCParse(t *testing.T) {
 	}
 }
 
-// Regression test for Headers constructor accepting Headers-like shims
-// (e.g. Hono's HeaderRecord) by iterating entries() rather than storing by
-// reference. Prior behaviour dropped Content-Type from Hono responses.
+// Regression test for Headers constructor accepting iterable Headers-like shims
+// (e.g. Hono's HeaderRecord) rather than storing them by reference. Prior
+// behaviour dropped Content-Type from Hono responses.
 func TestHeadersConstructorShapes(t *testing.T) {
 	r := sharedNodeCompat(t)
 
@@ -298,32 +298,36 @@ func TestHeadersConstructorShapes(t *testing.T) {
 
 		// 2. Headers instance copy — must be independent
 		var h2 = new Headers(h1);
-		results.copy = [h2.get("content-type"), h2.get("x-foo"), h1 !== h2 && h2._h !== h1._h];
+		h2.set("x-foo", "changed");
+		results.copy = [h2.get("content-type"), h2.get("x-foo"), h1.get("x-foo") === "bar" && h1 !== h2];
 
 		// 3. Iterable of [name, value] pairs
 		var h3 = new Headers([["content-type", "text/html"], ["x-foo", "baz"]]);
 		results.pairs = [h3.get("content-type"), h3.get("x-foo")];
 
-		// 4. Headers-like shim exposing entries() (matches Hono's HeaderRecord).
+		// 4. Headers-like iterable shim exposing entries() (matches Hono's HeaderRecord).
 		class FakeHeaders {
 			constructor(dict) { this._h = dict; }
 			get(n) { return this._h[n.toLowerCase()] ?? null; }
 			forEach(cb) { for (var k in this._h) cb(this._h[k], k); }
 			*entries() { for (var k in this._h) yield [k, this._h[k]]; }
+			[Symbol.iterator]() { return this.entries(); }
 		}
 		var fake = new FakeHeaders({ "content-type": "text/html; charset=UTF-8" });
 		var resp = new Response("hi", { headers: fake });
-		results.shim = [resp.headers.get("content-type"), resp.headers._h !== fake];
+		results.shim = [resp.headers.get("content-type"), resp.headers !== fake];
 
-		// 5. Array-valued record (e.g. set-cookie)
+		// 5. A record value is converted to a ByteString, so an array gives its
+		// toString(), as in other runtimes (several Set-Cookie values need append).
 		var h5 = new Headers({ "set-cookie": ["a=1", "b=2"] });
 		results.array = h5.get("set-cookie");
 
-		// 6. null / undefined init
+		// 6. no init / undefined init are empty; null is not a valid init per the standard
 		var h6 = new Headers();
-		var h7 = new Headers(null);
 		var h8 = new Headers(undefined);
-		results.empty = [h6.get("x") === null, h7.get("x") === null, h8.get("x") === null];
+		var nullThrew = false;
+		try { new Headers(null); } catch (e) { nullThrew = e instanceof TypeError; }
+		results.empty = [h6.get("x") === null, nullThrew, h8.get("x") === null];
 
 		JSON.stringify(results);
 	`)
@@ -333,7 +337,7 @@ func TestHeadersConstructorShapes(t *testing.T) {
 	defer v.Close()
 
 	s, _ := v.GoString()
-	want := `{"plain":["application/json","bar"],"copy":["application/json","bar",true],"pairs":["text/html","baz"],"shim":["text/html; charset=UTF-8",true],"array":"a=1, b=2","empty":[true,true,true]}`
+	want := `{"plain":["application/json","bar"],"copy":["application/json","changed",true],"pairs":["text/html","baz"],"shim":["text/html; charset=UTF-8",true],"array":"a=1,b=2","empty":[true,true,true]}`
 	if s != want {
 		t.Fatalf("got  %s\nwant %s", s, want)
 	}

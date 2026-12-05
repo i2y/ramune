@@ -82,8 +82,9 @@ func (p *RuntimePool) handleRequest(r *Runtime, req poolHTTPReq) httpResponse {
 		return httpResponse{Status: 500, Body: "handler not installed"}
 	}
 
+	hrefJS, _ := roots.conv(req.href)
 	fnObj := r.jsValueToObject(r.ctx, fnPtr, nil)
-	args := []uintptr{methodJS, urlJS, bodyJS, headersJS}
+	args := []uintptr{methodJS, urlJS, bodyJS, headersJS, hrefJS}
 	result := r.jsObjectCallAsFunction(r.ctx, fnObj, 0, uint64(len(args)), args, nil)
 
 	if result == 0 {

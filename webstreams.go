@@ -11,7 +11,12 @@ package ramune
 // ReadableByteStreamControllerProcessPullIntoDescriptorsUsingQueue fills
 // every descriptor it can before committing any, pipeTo writes a chunk in a
 // microtask instead of from within enqueue(), and the polyfill's UMD wrapper
-// is replaced by one that defines the globals. Its license:
+// is replaced by one that defines the globals. ReadableStreamDefaultTee also
+// clones the chunks of the second branch when asked to (cloneForBranch2),
+// which the Fetch Standard's body clone needs, and the wrapper hands the
+// tee, "create a proxy", "get a reader" and "read all bytes" operations, and
+// a byte stream over bytes, to the Fetch and File API implementations
+// through the hidden __ramuneWebInternal object. Its license:
 //
 // The MIT License (MIT)
 //
@@ -69,6 +74,10 @@ var exports = {};
 
     const originalPromise = Promise;
     const originalPromiseThen = Promise.prototype.then;
+    // StructuredClone for tee's cloneForBranch2, captured before user code runs.
+    const structuredCloneIntrinsic = typeof structuredClone === 'function' ? structuredClone : (value) => {
+        throw new TypeError('structuredClone is not available');
+    };
     const originalPromiseReject = Promise.reject.bind(originalPromise);
     // https://webidl.spec.whatwg.org/#a-new-promise
     function newPromise(executor) {
@@ -3383,7 +3392,7 @@ var exports = {};
         if (IsReadableByteStreamController(stream._readableStreamController)) {
             return ReadableByteStreamTee(stream);
         }
-        return ReadableStreamDefaultTee(stream);
+        return ReadableStreamDefaultTee(stream, cloneForBranch2);
     }
     function ReadableStreamDefaultTee(stream, cloneForBranch2) {
         const reader = AcquireReadableStreamDefaultReader(stream);
@@ -3413,12 +3422,20 @@ var exports = {};
                     _queueMicrotask(() => {
                         readAgain = false;
                         const chunk1 = chunk;
-                        const chunk2 = chunk;
-                        // There is no way to access the cloning code right now in the reference implementation.
-                        // If we add one then we'll need an implementation for serializable objects.
-                        // if (!canceled2 && cloneForBranch2) {
-                        //   chunk2 = StructuredDeserialize(StructuredSerialize(chunk2));
-                        // }
+                        let chunk2 = chunk;
+                        if (!canceled2 && cloneForBranch2) {
+                            let cloned;
+                            try {
+                                cloned = structuredCloneIntrinsic(chunk2);
+                            }
+                            catch (cloneError) {
+                                ReadableStreamDefaultControllerError(branch1._readableStreamController, cloneError);
+                                ReadableStreamDefaultControllerError(branch2._readableStreamController, cloneError);
+                                resolveCancelPromise(ReadableStreamCancel(stream, cloneError));
+                                return;
+                            }
+                            chunk2 = cloned;
+                        }
                         if (!canceled1) {
                             ReadableStreamDefaultControllerEnqueue(branch1._readableStreamController, chunk1);
                         }
@@ -4786,6 +4803,114 @@ var exports = {};
     exports.WritableStream = WritableStream;
     exports.WritableStreamDefaultController = WritableStreamDefaultController;
     exports.WritableStreamDefaultWriter = WritableStreamDefaultWriter;
+
+    // Operations other specifications define on streams, for the Fetch
+    // implementation (webfetch.go).
+    // Typed array internals captured before user code runs, for ReadAllBytes.
+    const TypedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+    const typedArrayToStringTag = Object.getOwnPropertyDescriptor(TypedArrayPrototype, Symbol.toStringTag).get;
+    const typedArrayByteLength = Object.getOwnPropertyDescriptor(TypedArrayPrototype, 'byteLength').get;
+    const typedArrayBuffer = Object.getOwnPropertyDescriptor(TypedArrayPrototype, 'buffer').get;
+    const typedArrayByteOffset = Object.getOwnPropertyDescriptor(TypedArrayPrototype, 'byteOffset').get;
+    const typedArraySet = TypedArrayPrototype.set;
+    const Uint8ArrayConstructor = Uint8Array;
+    // https://streams.spec.whatwg.org/#readablestreamdefaultreader-read-all-bytes
+    // The read requests take the chunks, so no promise is resolved with a
+    // read result that a user's Object.prototype.then could intercept. A
+    // chunk already queued arrives inside ReadableStreamDefaultReaderRead,
+    // so the read loop iterates instead of recursing.
+    function ReadAllBytes(reader, successSteps, failureSteps) {
+        const chunks = [];
+        let total = 0;
+        let insideRead = false;
+        let readAgain = false;
+        const readRequest = {
+            _chunkSteps: chunk => {
+                if (reflectCall(typedArrayToStringTag, chunk, []) !== 'Uint8Array') {
+                    failureSteps(new TypeError('A body stream chunk is not a Uint8Array'));
+                    return;
+                }
+                // The bytes the chunk holds now; a detached chunk holds none.
+                const copy = reflectCall(typedArrayByteLength, chunk, []) === 0
+                    ? new Uint8ArrayConstructor(0) : new Uint8ArrayConstructor(chunk);
+                chunks[chunks.length] = copy;
+                total += copy.length;
+                if (insideRead) {
+                    readAgain = true;
+                }
+                else {
+                    readLoop();
+                }
+            },
+            _closeSteps: () => {
+                const bytes = new Uint8ArrayConstructor(total);
+                let offset = 0;
+                for (let i = 0; i < chunks.length; i++) {
+                    reflectCall(typedArraySet, bytes, [chunks[i], offset]);
+                    offset += chunks[i].length;
+                }
+                successSteps(bytes);
+            },
+            _errorSteps: e => failureSteps(e)
+        };
+        function readLoop() {
+            do {
+                readAgain = false;
+                insideRead = true;
+                ReadableStreamDefaultReaderRead(reader, readRequest);
+                insideRead = false;
+            } while (readAgain);
+        }
+        readLoop();
+    }
+    // A byte stream over bytes, which it never exposes: each chunk is a copy
+    // of at most 64 KiB. When the bytes run out, the stream closes, and a
+    // pending BYOB read is answered with zero bytes, as
+    // https://streams.spec.whatwg.org/#readablestream-close does.
+    function CreateBytesStream(bytes) {
+        let position = 0;
+        let stream;
+        const startAlgorithm = () => undefined;
+        const pullAlgorithm = () => {
+            const controller = stream._readableStreamController;
+            if (position >= bytes.length) {
+                ReadableByteStreamControllerClose(controller);
+                if (controller._pendingPullIntos.length > 0) {
+                    ReadableByteStreamControllerRespond(controller, 0);
+                }
+                return promiseResolvedWith(undefined);
+            }
+            const end = Math.min(position + 65536, bytes.length);
+            const source = new Uint8ArrayConstructor(reflectCall(typedArrayBuffer, bytes, []),
+                reflectCall(typedArrayByteOffset, bytes, []) + position, end - position);
+            const chunk = new Uint8ArrayConstructor(end - position);
+            reflectCall(typedArraySet, chunk, [source]);
+            position = end;
+            ReadableByteStreamControllerEnqueue(controller, chunk);
+            return promiseResolvedWith(undefined);
+        };
+        const cancelAlgorithm = () => promiseResolvedWith(undefined);
+        stream = CreateReadableByteStream(startAlgorithm, pullAlgorithm, cancelAlgorithm);
+        return stream;
+    }
+    exports.internal = {
+        isReadableStream: IsReadableStream,
+        // https://streams.spec.whatwg.org/#readablestream-get-a-reader
+        acquireReader: (stream) => AcquireReadableStreamDefaultReader(stream),
+        readAllBytes: ReadAllBytes,
+        createBytesStream: CreateBytesStream,
+        isLocked: (stream) => IsReadableStreamLocked(stream),
+        isDisturbed: (stream) => stream._disturbed === true,
+        // https://streams.spec.whatwg.org/#readablestream-tee
+        tee: (stream, cloneForBranch2) => ReadableStreamTee(stream, cloneForBranch2),
+        // https://streams.spec.whatwg.org/#readablestream-create-a-proxy
+        createProxy: (stream) => {
+            const identity = new TransformStream();
+            const promise = ReadableStreamPipeTo(stream, identity._writable, false, false, false, undefined);
+            setPromiseIsHandledToTrue(promise);
+            return identity._readable;
+        }
+    };
 })(exports);
 var names = [
 	'ByteLengthQueuingStrategy','CountQueuingStrategy','ReadableByteStreamController','ReadableStream',
@@ -4798,6 +4923,14 @@ for (var i = 0; i < names.length; i++) {
 		value: exports[name], writable: true, enumerable: false, configurable: true
 	});
 }
+var webInternal = globalThis.__ramuneWebInternal;
+if (!webInternal) {
+	webInternal = {};
+	Object.defineProperty(globalThis, '__ramuneWebInternal', {
+		value: webInternal, writable: false, enumerable: false, configurable: true
+	});
+}
+webInternal.streams = exports.internal;
 })();
 `
 }
