@@ -132,7 +132,14 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 		};
 		(function() {
 			var origin = 'http://localhost:0', dir = %q;
-			globalThis.location = new URL(origin + '/' + dir + '/' + %q);
+			// A worker's location is a WorkerLocation: the string
+			// attributes of URL, without searchParams.
+			var url = new URL(origin + '/' + dir + '/' + %q), loc = {};
+			['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash'].forEach(function(k) {
+				Object.defineProperty(loc, k, { get: function() { return url[k]; }, enumerable: true });
+			});
+			loc.toString = function() { return url.href; };
+			globalThis.location = loc;
 			function resolve(s) {
 				if (s.indexOf(origin + '/') === 0) s = s.slice(origin.length);
 				else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return null;

@@ -1049,6 +1049,21 @@ func bunCompatJSSource() string {
 		}
 		return pump();
 	}
+	// Only application/x-www-form-urlencoded bodies for now; any other
+	// Content-Type rejects with a TypeError, as the Fetch Standard does
+	// for a body it cannot parse.
+	function __bodyFormData(body) {
+		var ct = body.headers && body.headers.get ? body.headers.get('content-type') : null;
+		var essence = ct ? String(ct).split(';')[0].trim().toLowerCase() : '';
+		if (essence !== 'application/x-www-form-urlencoded') {
+			return Promise.reject(new TypeError('formData: unsupported Content-Type ' + (ct === null ? '(none)' : ct)));
+		}
+		return __bodyText(body).then(function(text) {
+			var fd = new FormData();
+			new URLSearchParams(text).forEach(function(value, name) { fd.append(name, value); });
+			return fd;
+		});
+	}
 	function __bodyText(obj) {
 		if (obj._bodyBytes != null) {
 			obj.bodyUsed = true;
@@ -1125,6 +1140,7 @@ func bunCompatJSSource() string {
 			return this._stream;
 		}});
 		Request.prototype.text = function() { return __bodyText(this); };
+		Request.prototype.formData = function() { return __bodyFormData(this); };
 		Request.prototype.json = function() { return __bodyJSON(this); };
 		Request.prototype.arrayBuffer = function() { return __bodyArrayBuffer(this); };
 		Request.prototype.clone = function() {
@@ -1170,6 +1186,7 @@ func bunCompatJSSource() string {
 			return this._stream;
 		}});
 		Response.prototype.text = function() { return __bodyText(this); };
+		Response.prototype.formData = function() { return __bodyFormData(this); };
 		Response.prototype.json = function() { return __bodyJSON(this); };
 		Response.prototype.arrayBuffer = function() { return __bodyArrayBuffer(this); };
 		Response.prototype.clone = function() {

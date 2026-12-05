@@ -1335,94 +1335,6 @@ func nodeCompatJSSource() string {
 		}
 	};
 
-	// --- URLSearchParams ---
-	if (typeof globalThis.URLSearchParams === 'undefined') {
-		globalThis.URLSearchParams = function(init) {
-			this._p = {};
-			if (typeof init === 'string') {
-				init = init.replace(/^\?/, '');
-				init.split('&').forEach(function(pair) {
-					var kv = pair.split('=');
-					this._p[decodeURIComponent(kv[0])] = decodeURIComponent(kv[1] || '');
-				}.bind(this));
-			} else if (init && typeof init === 'object') {
-				for (var k in init) this._p[k] = String(init[k]);
-			}
-		};
-		URLSearchParams.prototype.get = function(k) { return this._p[k] !== undefined ? this._p[k] : null; };
-		URLSearchParams.prototype.has = function(k) { return k in this._p; };
-		URLSearchParams.prototype.set = function(k, v) { this._p[k] = String(v); };
-		URLSearchParams.prototype.delete = function(k) { delete this._p[k]; };
-		URLSearchParams.prototype.toString = function() {
-			var parts = [];
-			for (var k in this._p) parts.push(encodeURIComponent(k) + '=' + encodeURIComponent(this._p[k]));
-			return parts.length ? parts.join('&') : '';
-		};
-		URLSearchParams.prototype.forEach = function(cb) { for (var k in this._p) cb(this._p[k], k); };
-	}
-
-	// --- URL (Web standard) ---
-	if (typeof globalThis.URL === 'undefined') {
-		globalThis.URL = function(input, base) {
-			var s = String(input);
-			if (base) {
-				// Resolve relative URL against base.
-				var b = String(base);
-				if (s.indexOf('://') === -1) {
-					if (s.charAt(0) === '/') {
-						var m = b.match(/^(https?:\/\/[^\/]+)/);
-						s = (m ? m[1] : '') + s;
-					} else {
-						s = b.replace(/[^\/]*$/, '') + s;
-					}
-				}
-			}
-			var parsed = JSON.parse(__go_url_parse(s));
-			this.protocol = parsed.protocol || '';
-			this.hostname = parsed.hostname || '';
-			this.host = parsed.host || '';
-			this.port = parsed.port || '';
-			this.pathname = parsed.pathname || '/';
-			this.search = parsed.search || '';
-			this.hash = parsed.hash || '';
-			this.href = s;
-			this.origin = this.protocol + '//' + this.host;
-			this.username = '';
-			this.password = '';
-			if (parsed.auth) {
-				var ap = parsed.auth.split(':');
-				this.username = ap[0] || '';
-				this.password = ap[1] || '';
-			}
-			// searchParams
-			var sp = {};
-			if (parsed.query) {
-				parsed.query.split('&').forEach(function(pair) {
-					var kv = pair.split('=');
-					sp[decodeURIComponent(kv[0])] = decodeURIComponent(kv[1] || '');
-				});
-			}
-			this.searchParams = new URLSearchParams(parsed.query || '');
-		};
-		URL.prototype._buildHref = function() {
-			var h = this.protocol + '//';
-			if (this.username) { h += this.username; if (this.password) h += ':' + this.password; h += '@'; }
-			h += this.host;
-			h += this.pathname;
-			if (this.search) h += this.search;
-			if (this.hash) h += this.hash;
-			this.href = h;
-		};
-		URL.prototype.toString = function() { return this.href; };
-		URL.prototype.toJSON = function() { return this.href; };
-		URL.canParse = function(url, base) {
-			try { new URL(url, base); return true; } catch(e) { return false; }
-		};
-		URL.parse = function(url, base) {
-			try { return new URL(url, base); } catch(e) { return null; }
-		};
-	}
-
 	// --- url (Node.js module) ---
 	var url = {
 		parse: function(s) {
@@ -2254,6 +2166,9 @@ func nodeCompatJSSource() string {
 			var seen = new Map();
 			function clone(val) {
 				if (val === null || typeof val !== 'object') return val;
+				if ((typeof URL === 'function' && val instanceof URL) || (typeof URLSearchParams === 'function' && val instanceof URLSearchParams)) {
+					throw new DOMException('The object can not be cloned.', 'DataCloneError');
+				}
 				if (seen.has(val)) return seen.get(val);
 				if (val instanceof Date) { var d = new Date(val.getTime()); seen.set(val, d); return d; }
 				if (val instanceof RegExp) { var r = new RegExp(val.source, val.flags); seen.set(val, r); return r; }

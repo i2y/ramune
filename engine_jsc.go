@@ -396,6 +396,15 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 		return
 	}
 
+	// Install WHATWG URL before Node.js, WinterTC or fetch polyfills use it.
+	if cfg.nodeCompat || cfg.winterTC || cfg.withFetch {
+		if err := r.installWebURL(); err != nil {
+			releaseCtx()
+			initErr <- fmt.Errorf("ramune: failed to install WHATWG URL: %w", err)
+			return
+		}
+	}
+
 	// Install Node.js compatibility layer if requested.
 	if cfg.nodeCompat {
 		if err := r.installNodeCompat(); err != nil {

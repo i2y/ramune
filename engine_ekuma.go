@@ -257,6 +257,14 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 		return
 	}
 
+	// Install WHATWG URL before Node.js, WinterTC or fetch polyfills use it.
+	if cfg.nodeCompat || cfg.winterTC || cfg.withFetch {
+		if err := r.installWebURL(); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to install WHATWG URL: %w", err)
+			return
+		}
+	}
+
 	// The polyfills go through registerFuncLocked and execLocked, which every
 	// backend implements, so they are the ones JavaScriptCore runs.
 	if cfg.nodeCompat {
