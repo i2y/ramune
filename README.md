@@ -151,7 +151,7 @@ The goja backend wraps [dop251/goja](https://github.com/dop251/goja) unchanged, 
 go install -tags nosqlite -ldflags="-s -w" github.com/i2y/ramune/cmd/ramune@latest
 ```
 
-The main `ramune` binary above is ~30MB and holds the runtime; `ramune-toolchain` (~60MB) is a separate development-only binary for `check` / `fmt` / `lint` / `compile` / `transpile` / `typegen`. If you only need `ramune run` / `serve` / `eval` / `repl` / `test`, you can skip installing `ramune-toolchain` entirely.
+The main `ramune` binary above is ~85MB and holds the runtime; `ramune-toolchain` (~85MB) is a separate development-only binary for `check` / `fmt` / `lint` / `compile` / `transpile` / `typegen`. If you only need `ramune run` / `serve` / `eval` / `repl` / `test`, you can skip installing `ramune-toolchain` entirely.
 
 `-tags nosqlite` excludes bun:sqlite. `-ldflags="-s -w"` strips debug info. Combine with `-tags qjswasm,nosqlite` for the smallest possible binary.
 
