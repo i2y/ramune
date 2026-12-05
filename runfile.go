@@ -63,6 +63,7 @@ func RunFile(rt *Runtime, path string, opts RunFileOptions) error {
 	if err != nil {
 		return fmt.Errorf("ramune: RunFile: %w", err)
 	}
+	originalCode := code
 
 	if err := setRunGlobals(rt, abs, opts.Argv); err != nil {
 		return err
@@ -74,18 +75,28 @@ func RunFile(rt *Runtime, path string, opts RunFileOptions) error {
 			return err
 		}
 	}
+	asyncEntry := false
 	if isESMSource(abs, string(code)) {
-		code, err = bundleESMForRun(abs, code)
+		var esmAsync bool
+		code, esmAsync, err = bundleESMForRun(abs, code)
 		if err != nil {
 			return err
 		}
+		asyncEntry = esmAsync
+	} else if tsgotranspile.HasTopLevelAwait(string(originalCode), abs) {
+		code = []byte("(async function(){\n" + string(code) + "\n})()")
+		asyncEntry = true
 	} else {
 		// Already CJS-shaped (post-tsgo or hand-written) — wrap in an IIFE
 		// so top-level vars don't leak to the global scope.
 		code = []byte("(function(){\n" + string(code) + "\n})();\n")
 	}
 
-	if err := rt.Exec(string(code)); err != nil {
+	if asyncEntry {
+		if _, err := rt.EvalAsync(string(code)); err != nil {
+			return err
+		}
+	} else if err := rt.Exec(string(code)); err != nil {
 		return err
 	}
 	return rt.RunEventLoop()
@@ -141,11 +152,11 @@ func transformTypeScriptForRun(filename string, code []byte) ([]byte, error) {
 	return []byte(r.JS), nil
 }
 
-func bundleESMForRun(filename string, code []byte) ([]byte, error) {
+func bundleESMForRun(filename string, code []byte) ([]byte, bool, error) {
 	external := append([]string{}, NodeBuiltins...)
 	external = append(external, "bun:sqlite", "native:*")
 
-	result := esbuild.Build(esbuild.BuildOptions{
+	buildOptions := esbuild.BuildOptions{
 		EntryPoints: []string{filename},
 		Bundle:      true,
 		Format:      esbuild.FormatCommonJS,
@@ -155,18 +166,47 @@ func bundleESMForRun(filename string, code []byte) ([]byte, error) {
 		LogLevel:    esbuild.LogLevelSilent,
 		MainFields:  []string{"module", "main"},
 		Conditions:  []string{"import", "node", "default"},
-	})
-	if len(result.Errors) > 0 || len(result.OutputFiles) == 0 {
-		return nil, fmt.Errorf("ramune: bundleESM %s: %s", filename, esbuildErrorSummary(result.Errors))
 	}
-	out := string(result.OutputFiles[0].Contents)
-	out = strings.ReplaceAll(out, "import(", "__dynamicImport(")
-	if strings.Contains(string(code), "await ") {
-		out = "(async function() {\n" + out + "\n})();\n"
-	} else {
+	result := esbuild.Build(buildOptions)
+	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
+		out := string(result.OutputFiles[0].Contents)
+		out = strings.ReplaceAll(out, "import(", "__dynamicImport(")
 		out = "(function() {\n" + out + "\n})();\n"
+		return []byte(out), false, nil
 	}
-	return []byte(out), nil
+	buildErr := fmt.Errorf("ramune: bundleESM %s: %s", filename, esbuildErrorSummary(result.Errors))
+
+	buildOptions.Format = esbuild.FormatESModule
+	buildOptions.Define = map[string]string{"import.meta": "{}"}
+	result = esbuild.Build(buildOptions)
+	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
+		out := string(result.OutputFiles[0].Contents)
+		if tsgotranspile.HasTopLevelAwait(out, "bundle.js") {
+			converted, err := transpileBundledESMForRun(out)
+			if err != nil {
+				return nil, false, fmt.Errorf("ramune: bundleESM %s: %w", filename, err)
+			}
+			converted = strings.ReplaceAll(converted, "import(", "__dynamicImport(")
+			converted = "(async function(){\n" + converted + "\n})()"
+			return []byte(converted), true, nil
+		}
+	}
+	return nil, false, buildErr
+}
+
+func transpileBundledESMForRun(source string) (string, error) {
+	r, err := tsgotranspile.Transpile(source, tsgotranspile.Options{
+		FileName: "bundle.js",
+		Target:   tsgoTarget(),
+		Module:   core.ModuleKindCommonJS,
+	})
+	if err != nil {
+		return "", err
+	}
+	if e := tsgotranspile.FirstError(r.Diagnostics); e != nil {
+		return "", e
+	}
+	return r.JS, nil
 }
 
 func esbuildErrorSummary(errs []esbuild.Message) string {

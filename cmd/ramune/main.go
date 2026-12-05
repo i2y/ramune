@@ -375,6 +375,7 @@ func runCmd(args []string) {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+	originalCode := code
 
 	// Build permissions.
 	var perms *ramune.Permissions
@@ -567,6 +568,12 @@ func runCmd(args []string) {
 			rt.Exec(fmt.Sprintf(`globalThis.import_meta_url = "file://%s";`, filename))
 		}
 		if _, err := rt.EvalAsync(strings.TrimRight(string(code), ";\n\r\t ")); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
+	} else if tsgotranspile.HasTopLevelAwait(string(originalCode), filename) {
+		wrapped := "(async function(){\n" + string(code) + "\n})()"
+		if _, err := rt.EvalAsync(wrapped); err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
 			os.Exit(1)
 		}
@@ -1084,7 +1091,7 @@ func bundleESM(filename string, code []byte) ([]byte, error) {
 
 	external := append(ramune.NodeBuiltins, "bun:sqlite", "native:*")
 
-	result := api.Build(api.BuildOptions{
+	buildOptions := api.BuildOptions{
 		EntryPoints: []string{entryPoint},
 		Bundle:      true,
 		Format:      api.FormatCommonJS,
@@ -1094,26 +1101,49 @@ func bundleESM(filename string, code []byte) ([]byte, error) {
 		LogLevel:    api.LogLevelSilent,
 		MainFields:  []string{"module", "main"},
 		Conditions:  []string{"import", "node", "default"},
-	})
-
-	if len(result.Errors) > 0 || len(result.OutputFiles) == 0 {
-		// Fall back to regex-based transform if bundling fails.
-		return transformESM(filename, code)
 	}
+	result := api.Build(buildOptions)
+	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
+		out := string(result.OutputFiles[0].Contents)
 
-	out := string(result.OutputFiles[0].Contents)
-
-	// Replace dynamic import() with __dynamicImport() polyfill.
-	out = strings.ReplaceAll(out, "import(", "__dynamicImport(")
-
-	// Wrap in IIFE. Use async if source has top-level await.
-	if strings.Contains(string(code), "await ") {
-		out = "(async function() {\n" + out + "\n})();\n"
-	} else {
+		// Replace dynamic import() with __dynamicImport() polyfill.
+		out = strings.ReplaceAll(out, "import(", "__dynamicImport(")
 		out = "(function() {\n" + out + "\n})();\n"
+		return []byte(out), nil
 	}
 
-	return []byte(out), nil
+	buildOptions.Format = api.FormatESModule
+	buildOptions.Define = map[string]string{"import.meta": "{}"}
+	result = api.Build(buildOptions)
+	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
+		out := string(result.OutputFiles[0].Contents)
+		if tsgotranspile.HasTopLevelAwait(out, "bundle.js") {
+			converted, err := transpileBundledESM(out)
+			if err == nil {
+				converted = strings.ReplaceAll(converted, "import(", "__dynamicImport(")
+				converted = "(async function(){\n" + converted + "\n})()"
+				return []byte(converted), nil
+			}
+		}
+	}
+
+	// Fall back to regex-based transform if neither bundle shape can run.
+	return transformESM(filename, code)
+}
+
+func transpileBundledESM(source string) (string, error) {
+	r, err := tsgotranspile.Transpile(source, tsgotranspile.Options{
+		FileName: "bundle.js",
+		Target:   tsgoTarget(),
+		Module:   core.ModuleKindCommonJS,
+	})
+	if err != nil {
+		return "", err
+	}
+	if e := tsgotranspile.FirstError(r.Diagnostics); e != nil {
+		return "", e
+	}
+	return r.JS, nil
 }
 
 // transformESM transpiles ESM to IIFE using esbuild (single-file, no bundling).
