@@ -449,6 +449,12 @@ func (r *Runtime) awaitAsyncResultWithContext(ctx context.Context, timeout time.
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
+			// deadline comes from ctx.Deadline() when ctx has one, and the
+			// context's own timer may fire a moment after ours, before
+			// ctx.Err() is set.
+			if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
+				return nil, context.DeadlineExceeded
+			}
 			return nil, &JSError{Context: "EvalAsyncWithContext", Message: "timeout waiting for Promise"}
 		}
 
