@@ -43,12 +43,14 @@ test:
 	go test -run "^TestHTTPCreateServer" -count=1 -timeout 60s .
 	go test -run "^TestWorker" -count=1 -timeout 60s .
 	go test -run "^Test[^DWHP]|^TestPool|^TestPerm|^TestProcess" -count=1 -timeout 120s .
+	go test -count=1 -timeout 120s ./cmd/ramune
 	go test -count=1 -timeout 300s ./cmd/ramune-toolchain
 
 # The toolchain tests build the ramune binary with the same tags, so lint
 # configs are evaluated on Ekuma too.
 test-ekuma:
 	go test -tags ekuma -count=1 -timeout 600s .
+	go test -tags ekuma -count=1 -timeout 120s ./cmd/ramune
 	go test -tags ekuma -count=1 -timeout 300s ./cmd/ramune-toolchain
 
 # Simulates a downstream consumer resolving Ramune through go.mod.

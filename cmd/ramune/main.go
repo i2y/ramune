@@ -1181,43 +1181,64 @@ func transformESM(filename string, code []byte) ([]byte, error) {
 	return result.OutputFiles[0].Contents, nil
 }
 
-func testCmd(args []string) {
-	fset := flag.NewFlagSet("test", flag.ExitOnError)
-	var packages packageList
-	fset.Var(&packages, "p", "npm package to include (repeatable)")
-	fset.Parse(args)
+type testResult struct {
+	Name    string `json:"name"`
+	Pass    bool   `json:"pass"`
+	MS      int    `json:"ms"`
+	Error   string `json:"error"`
+	Skipped bool   `json:"skipped"`
+	Todo    bool   `json:"todo"`
+}
 
-	// Find test files.
-	pattern := "."
-	if fset.NArg() > 0 {
-		pattern = fset.Arg(0)
+func runTestFile(file string, packages packageList) ([]testResult, error) {
+	code, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
 	}
 
-	var testFiles []string
-	filepath.Walk(pattern, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			if info != nil && info.IsDir() && info.Name() == "node_modules" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		name := info.Name()
-		if strings.HasSuffix(name, ".test.js") || strings.HasSuffix(name, ".test.ts") ||
-			strings.HasSuffix(name, ".spec.js") || strings.HasSuffix(name, ".spec.ts") ||
-			strings.HasSuffix(name, "_test.js") || strings.HasSuffix(name, "_test.ts") {
-			testFiles = append(testFiles, path)
-		}
-		return nil
-	})
+	rt, err := createRuntime(packages)
+	if err != nil {
+		return nil, err
+	}
+	defer rt.Close()
 
-	if len(testFiles) == 0 {
-		fmt.Fprintln(os.Stderr, "No test files found")
-		os.Exit(1)
+	rt.Exec(testFrameworkJS)
+
+	// Set __filename/__dirname.
+	abs, _ := filepath.Abs(file)
+	rt.Exec(fmt.Sprintf(`globalThis.__filename = %q; globalThis.__dirname = %q;`,
+		abs, filepath.Dir(abs)))
+
+	// Transpile TypeScript, and JavaScript that uses ESM syntax.
+	src := string(code)
+	if isTypeScript(file) || isESM(file, code) {
+		transformed, err := transformTypeScript(file, code)
+		if err != nil {
+			return nil, err
+		}
+		src = string(transformed)
 	}
 
-	// Test framework JS — injected into each test runtime.
-	// Phase 5d: beforeEach/afterEach/beforeAll/afterAll, test.skip/only/todo, async tests.
-	testFramework := `
+	if err := rt.Exec(src); err != nil {
+		return nil, err
+	}
+
+	// Read results.
+	v, err := rt.Eval("JSON.stringify(globalThis.__tests)")
+	if err != nil {
+		return nil, nil
+	}
+	resultsJSON, _ := v.GoString()
+	v.Close()
+
+	var results []testResult
+	json.Unmarshal([]byte(resultsJSON), &results)
+	return results, nil
+}
+
+// Test framework JS — injected into each test runtime.
+// Phase 5d: beforeEach/afterEach/beforeAll/afterAll, test.skip/only/todo, async tests.
+const testFrameworkJS = `
 globalThis.__tests = [];
 globalThis.__currentDescribe = '';
 globalThis.__beforeEach = [];
@@ -1396,7 +1417,59 @@ globalThis.jest = {
 	clearAllMocks: function() { _allMocks.forEach(function(m) { m.mockClear(); }); },
 	resetAllMocks: function() { _allMocks.forEach(function(m) { m.mockReset(); }); }
 };
+
+(function() {
+	if (typeof globalThis.require === 'function' && globalThis.require._modules) {
+		globalThis.require._modules['bun:test'] = {
+			describe: globalThis.describe,
+			test: globalThis.test,
+			it: globalThis.it,
+			expect: globalThis.expect,
+			beforeEach: globalThis.beforeEach,
+			afterEach: globalThis.afterEach,
+			beforeAll: globalThis.beforeAll,
+			afterAll: globalThis.afterAll,
+			jest: globalThis.jest,
+			mock: globalThis.jest.fn,
+			spyOn: globalThis.jest.spyOn
+		};
+	}
+})();
 `
+
+func testCmd(args []string) {
+	fset := flag.NewFlagSet("test", flag.ExitOnError)
+	var packages packageList
+	fset.Var(&packages, "p", "npm package to include (repeatable)")
+	fset.Parse(args)
+
+	// Find test files.
+	pattern := "."
+	if fset.NArg() > 0 {
+		pattern = fset.Arg(0)
+	}
+
+	var testFiles []string
+	filepath.Walk(pattern, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			if info != nil && info.IsDir() && info.Name() == "node_modules" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := info.Name()
+		if strings.HasSuffix(name, ".test.js") || strings.HasSuffix(name, ".test.ts") ||
+			strings.HasSuffix(name, ".spec.js") || strings.HasSuffix(name, ".spec.ts") ||
+			strings.HasSuffix(name, "_test.js") || strings.HasSuffix(name, "_test.ts") {
+			testFiles = append(testFiles, path)
+		}
+		return nil
+	})
+
+	if len(testFiles) == 0 {
+		fmt.Fprintln(os.Stderr, "No test files found")
+		os.Exit(1)
+	}
 
 	totalPass := 0
 	totalFail := 0
@@ -1406,66 +1479,12 @@ globalThis.jest = {
 	for _, file := range testFiles {
 		fmt.Fprintf(os.Stderr, " %s\n", file)
 
-		code, err := os.ReadFile(file)
+		results, err := runTestFile(file, packages)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "  error: %v\n", err)
 			totalFail++
 			continue
 		}
-
-		rt, err := createRuntime(packages)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "  error: %v\n", err)
-			totalFail++
-			continue
-		}
-
-		rt.Exec(testFramework)
-
-		// Set __filename/__dirname.
-		abs, _ := filepath.Abs(file)
-		rt.Exec(fmt.Sprintf(`globalThis.__filename = %q; globalThis.__dirname = %q;`,
-			abs, filepath.Dir(abs)))
-
-		// Transpile if TypeScript.
-		src := string(code)
-		if isTypeScript(file) {
-			transformed, err := transformTypeScript(file, code)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "  error: %v\n", err)
-				totalFail++
-				rt.Close()
-				continue
-			}
-			src = string(transformed)
-		}
-
-		if err := rt.Exec(src); err != nil {
-			fmt.Fprintf(os.Stderr, "  error: %v\n", err)
-			totalFail++
-			rt.Close()
-			continue
-		}
-
-		// Read results.
-		v, err := rt.Eval("JSON.stringify(globalThis.__tests)")
-		if err != nil {
-			rt.Close()
-			continue
-		}
-		resultsJSON, _ := v.GoString()
-		v.Close()
-		rt.Close()
-
-		var results []struct {
-			Name    string `json:"name"`
-			Pass    bool   `json:"pass"`
-			MS      int    `json:"ms"`
-			Error   string `json:"error"`
-			Skipped bool   `json:"skipped"`
-			Todo    bool   `json:"todo"`
-		}
-		json.Unmarshal([]byte(resultsJSON), &results)
 
 		for _, r := range results {
 			if r.Skipped {
