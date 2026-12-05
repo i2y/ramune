@@ -207,6 +207,9 @@ func (r *Runtime) installTCPServer() error {
 				port = int(p)
 			}
 		}
+		if err := r.perms.CheckNet(netAddress(host, port)); err != nil {
+			return nil, err
+		}
 		id, actualPort, err := mgr.listen(host, port)
 		if err != nil {
 			return nil, err
@@ -248,6 +251,9 @@ func (r *Runtime) installTCPServer() error {
 		keyPEM := ""
 		if len(args) >= 4 {
 			keyPEM, _ = args[3].(string)
+		}
+		if err := r.perms.CheckNet(netAddress(host, port)); err != nil {
+			return nil, err
 		}
 		id, actualPort, err := mgr.listenTLS(host, port, certPEM, keyPEM)
 		if err != nil {

@@ -5,6 +5,7 @@ import (
 	"net"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
@@ -93,6 +94,8 @@ func (p *Permissions) CheckWrite(path string) error {
 // CheckNet checks if network access to address, a host or a host and port,
 // is allowed. When NetHosts lists hosts, only they are: each with its
 // subdomains, on the port it names or, when it names none, on every port.
+// An address without a port, the name of a DNS lookup, is allowed when its
+// host is.
 func (p *Permissions) CheckNet(address string) error {
 	if p == nil {
 		return nil
@@ -106,7 +109,7 @@ func (p *Permissions) CheckNet(address string) error {
 	host, port := splitNetAddress(address)
 	for _, allowed := range p.NetHosts {
 		allowedHost, allowedPort := splitNetAddress(strings.TrimSpace(allowed))
-		if allowedPort != "" && allowedPort != port {
+		if allowedPort != "" && port != "" && allowedPort != port {
 			continue
 		}
 		if host == allowedHost || strings.HasSuffix(host, "."+allowedHost) {
@@ -165,6 +168,32 @@ func (p *Permissions) CheckRun(cmd string) error {
 		}
 	}
 	return fmt.Errorf("PermissionDenied: run '%s'", cmd)
+}
+
+// allowsAllReadsAndNet reports whether the policy lets scripts read every
+// file and reach every host, as a browser engine they drive can.
+func (p *Permissions) allowsAllReadsAndNet() bool {
+	return p == nil || p.Read == PermGranted && len(p.ReadPaths) == 0 && p.Net == PermGranted && len(p.NetHosts) == 0
+}
+
+// netAddress is the address a socket on host and port uses.
+func netAddress(host string, port int) string {
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// withHostCheck wraps fn, whose first argument is a host name or address,
+// so that it runs only for hosts the Runtime's policy lets scripts reach.
+func (r *Runtime) withHostCheck(fn GoFunc) GoFunc {
+	return func(args []any) (any, error) {
+		host := ""
+		if len(args) > 0 {
+			host, _ = args[0].(string)
+		}
+		if err := r.perms.CheckNet(host); err != nil {
+			return nil, err
+		}
+		return fn(args)
+	}
 }
 
 // pathAccess is the access a GoFunc needs to the path that is its argument

@@ -77,13 +77,15 @@ type http2Manager struct {
 	nextID   int
 	streamID int
 	wakeFn   func()
+	checkNet func(address string) error // the Runtime's network permission
 }
 
-func newHTTP2Manager() *http2Manager {
+func newHTTP2Manager(checkNet func(address string) error) *http2Manager {
 	return &http2Manager{
 		sessions: make(map[int]*h2Session),
 		nextID:   1,
 		streamID: 1,
+		checkNet: checkNet,
 	}
 }
 
@@ -271,6 +273,9 @@ func goH2Connect(m *http2Manager) GoFunc {
 			} else {
 				host += ":80"
 			}
+		}
+		if err := m.checkNet(host); err != nil {
+			return nil, err
 		}
 
 		m.mu.Lock()
@@ -596,6 +601,9 @@ func goH2CreateServer(m *http2Manager, useTLS bool) GoFunc {
 		}
 
 		addr := fmt.Sprintf("%s:%d", opts.Host, opts.Port)
+		if err := m.checkNet(netAddress(opts.Host, opts.Port)); err != nil {
+			return nil, err
+		}
 
 		var ln net.Listener
 		var err error
@@ -839,7 +847,7 @@ func goH2SendTrailers(m *http2Manager) GoFunc {
 // ---------- installation ----------
 
 func (r *Runtime) installHTTP2() error {
-	m := newHTTP2Manager()
+	m := newHTTP2Manager(func(address string) error { return r.perms.CheckNet(address) })
 	m.wakeFn = r.Wake
 	r.http2Mgr = m
 

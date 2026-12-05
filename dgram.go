@@ -194,7 +194,10 @@ func (m *udpManager) closeAll() {
 	m.mu.Lock()
 	for id, sock := range m.sockets {
 		sock.closed = true
-		sock.conn.Close()
+		// A socket that was never bound has no connection.
+		if sock.conn != nil {
+			sock.conn.Close()
+		}
 		delete(m.sockets, id)
 	}
 	m.mu.Unlock()
@@ -233,6 +236,13 @@ func (r *Runtime) installDgram() error {
 		if len(args) >= 3 {
 			address, _ = args[2].(string)
 		}
+		bindHost := address
+		if bindHost == "" {
+			bindHost = "0.0.0.0"
+		}
+		if err := r.perms.CheckNet(netAddress(bindHost, port)); err != nil {
+			return nil, err
+		}
 		actualPort, err := mgr.bind(int(id), port, address)
 		if err != nil {
 			return nil, err
@@ -250,6 +260,9 @@ func (r *Runtime) installDgram() error {
 		data, _ := args[1].(string)
 		port, _ := args[2].(float64)
 		address, _ := args[3].(string)
+		if err := r.perms.CheckNet(netAddress(address, int(port))); err != nil {
+			return nil, err
+		}
 		return nil, mgr.send(int(id), data, int(port), address)
 	}); err != nil {
 		return err

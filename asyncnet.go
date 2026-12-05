@@ -323,7 +323,16 @@ func (r *Runtime) installAsyncNet() error {
 	sm.wakeFn = r.Wake
 	r.sockMgr = sm
 
-	if err := r.registerFuncLocked("__go_net_connect", goNetConnect(sm)); err != nil {
+	if err := r.registerFuncLocked("__go_net_connect", func(args []any) (any, error) {
+		if len(args) >= 2 {
+			host, _ := args[0].(string)
+			port, _ := args[1].(float64)
+			if err := r.perms.CheckNet(netAddress(host, int(port))); err != nil {
+				return nil, err
+			}
+		}
+		return goNetConnect(sm)(args)
+	}); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_net_write", goNetWrite(sm)); err != nil {

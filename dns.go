@@ -201,7 +201,7 @@ func (r *Runtime) installDNS() error {
 		"__go_dns_reverse":       goDNSReverse,
 	}
 	for name, fn := range funcs {
-		if err := r.registerFuncLocked(name, fn); err != nil {
+		if err := r.registerFuncLocked(name, r.withHostCheck(fn)); err != nil {
 			return err
 		}
 	}

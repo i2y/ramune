@@ -73,6 +73,10 @@ func (r *Runtime) installBunCompat() error {
 				r.bunSrv.idleTimeout = time.Duration(ms) * time.Millisecond
 			}
 		}
+		// The server listens on every interface.
+		if err := r.perms.CheckNet(netAddress("0.0.0.0", int(port))); err != nil {
+			return nil, err
+		}
 		actualPort, err := r.bunSrv.start(int(port))
 		if err != nil {
 			return nil, err

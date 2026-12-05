@@ -361,6 +361,11 @@ func installDockerModule(r *Runtime) error {
 
 	// __docker_connect is the only synchronous callback (creates the client).
 	if err := r.registerFuncLocked("__docker_connect", func(args []any) (any, error) {
+		// The Docker daemon runs whatever it is asked to, with the host's
+		// files at hand: using it needs the permission to run docker.
+		if err := r.perms.CheckRun("docker"); err != nil {
+			return nil, err
+		}
 		ensureInit()
 		socketPath := ""
 		if len(args) > 0 {

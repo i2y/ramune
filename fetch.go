@@ -256,7 +256,7 @@ func (r *Runtime) installFetch() error {
 				fail(err)
 				return
 			}
-			if err := r.perms.CheckNet(netAddress(req.URL)); err != nil {
+			if err := r.perms.CheckNet(urlAddress(req.URL)); err != nil {
 				fail(err)
 				return
 			}
@@ -283,7 +283,7 @@ func (r *Runtime) installFetch() error {
 					if len(via) >= 10 {
 						return fmt.Errorf("too many redirects")
 					}
-					if err := r.perms.CheckNet(netAddress(req.URL)); err != nil {
+					if err := r.perms.CheckNet(urlAddress(req.URL)); err != nil {
 						return err
 					}
 					redirected = true
@@ -364,9 +364,9 @@ func (r *Runtime) installFetch() error {
 	return r.execLocked(fetchJSSource())
 }
 
-// netAddress is the host and port a request to u connects to: the port of
+// urlAddress is the host and port a request to u connects to: the port of
 // u, or the default port of its scheme.
-func netAddress(u *url.URL) string {
+func urlAddress(u *url.URL) string {
 	port := u.Port()
 	if port == "" {
 		port = "80"
@@ -423,14 +423,14 @@ func goHTTPRequest(perms *Permissions, args []any) (any, error) {
 		req.Header.Set(k, v)
 	}
 
-	if err := perms.CheckNet(netAddress(req.URL)); err != nil {
+	if err := perms.CheckNet(urlAddress(req.URL)); err != nil {
 		return nil, err
 	}
 	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 10 {
 			return fmt.Errorf("stopped after 10 redirects")
 		}
-		return perms.CheckNet(netAddress(req.URL))
+		return perms.CheckNet(urlAddress(req.URL))
 	}}
 	resp, err := client.Do(req)
 	if err != nil {

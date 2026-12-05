@@ -204,6 +204,10 @@ func (r *Runtime) installWebView() error {
 	r.webviewMgr = mgr
 
 	if err := r.registerFuncLocked("__go_webview_create", func(args []any) (any, error) {
+		// A WebView loads files and pages on its own.
+		if !r.perms.allowsAllReadsAndNet() {
+			return nil, fmt.Errorf("PermissionDenied: a WebView reads files and reaches the network on its own. Use --allow-read and --allow-net to grant")
+		}
 		if len(args) < 1 {
 			return nil, fmt.Errorf("WebView: options required")
 		}

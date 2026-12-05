@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -404,5 +405,111 @@ func TestWorkerInheritsPermissions(t *testing.T) {
 	defer v.Close()
 	if s, _ := v.GoString(); !strings.Contains(s, "PermissionDenied: read access to '"+secret+"'") {
 		t.Errorf("got %q", s)
+	}
+}
+
+// The network permission holds for sockets, servers, UDP, DNS, HTTP/2 and
+// Bun.serve, and the run permission for the Docker daemon. A WebView needs
+// unrestricted read and network access.
+func TestSandboxCoversNetworkAPIs(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	run := func(perms *ramune.Permissions, script string) string {
+		t.Helper()
+		r, err := ramune.New(ramune.NodeCompat(), ramune.DockerModule(), ramune.WithPermissions(perms))
+		if err != nil {
+			t.Skipf("runtime not available: %v", err)
+		}
+		defer r.Close()
+		v, err := r.EvalAsync(fmt.Sprintf(`(async function() {
+			var port = %d, results = [];
+			function message(e) { return String(e && e.message || e); }
+			// Resolves with '' when creating the object or its first event
+			// is refused by the policy.
+			function denied(name, create) {
+				return new Promise(function(resolve) {
+					var settled = false;
+					function done(result) { if (!settled) { settled = true; resolve(result); } }
+					function refused(e) { done(message(e).indexOf('PermissionDenied') >= 0 ? '' : name + ': ' + message(e)); }
+					try {
+						var emitter = create(refused);
+						if (emitter && typeof emitter.on === 'function') {
+							emitter.on('error', refused);
+							emitter.on('connect', function() { done(name + ': connected'); });
+							emitter.on('listening', function() { done(name + ': listening'); });
+						} else if (emitter && typeof emitter.then === 'function') {
+							emitter.then(function() { done(name + ': allowed'); }, refused);
+						} else {
+							done(name + ': allowed');
+						}
+					} catch (e) { refused(e); }
+				}).then(function(result) { if (result) results.push(result); });
+			}
+			%s
+			return results.join('\n');
+		})()`, port, script))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.Close()
+		s, _ := v.GoString()
+		return s
+	}
+
+	sandboxed := run(ramune.SandboxPermissions(), `
+		await denied('net.connect', function() { return require('net').connect({ host: '127.0.0.1', port: port }); });
+		await denied('server.listen', function() { return require('net').createServer().listen(0, '127.0.0.1'); });
+		await denied('dgram bind', function() { return require('dgram').createSocket('udp4').bind(0); });
+		await denied('dgram send', function(refused) {
+			require('dgram').createSocket('udp4').send('x', 9, '127.0.0.1', function(e) { if (e) refused(e); });
+		});
+		await denied('dns.lookup', function(refused) {
+			return new Promise(function(resolve, reject) {
+				require('dns').lookup('localhost', function(e) { e ? reject(e) : resolve(); });
+			});
+		});
+		await denied('http2.connect', function() { return require('http2').connect('http://127.0.0.1:' + port); });
+		await denied('http2 server', function() { return require('http2').createServer().listen(0); });
+		await denied('Bun.serve', function() { Bun.serve({ port: 0, fetch: function() { return new Response('x'); } }); });
+		await denied('dockerode', function() { var Docker = require('dockerode'); new Docker(); });
+	`)
+	if sandboxed != "" {
+		t.Errorf("not denied as expected:\n%s", sandboxed)
+	}
+
+	only := ramune.SandboxPermissions()
+	only.NetHosts = []string{"127.0.0.1:" + strconv.Itoa(port)}
+	allowed := run(only, `
+		await new Promise(function(resolve) {
+			var socket = require('net').connect({ host: '127.0.0.1', port: port });
+			socket.on('connect', function() { socket.destroy(); resolve(); });
+			socket.on('error', function(e) { results.push('listed host: ' + message(e)); resolve(); });
+		});
+		await denied('another port', function() { return require('net').connect({ host: '127.0.0.1', port: port + 1 }); });
+	`)
+	if allowed != "" {
+		t.Errorf("listed host:\n%s", allowed)
+	}
+
+	var p *ramune.Permissions
+	if err := p.CheckNet("example.com"); err != nil {
+		t.Errorf("no policy: %v", err)
+	}
+	if err := (&ramune.Permissions{Net: ramune.PermDenied, NetHosts: []string{"example.com:443"}}).CheckNet("example.com"); err != nil {
+		t.Errorf("a lookup of a listed host: %v", err)
 	}
 }
