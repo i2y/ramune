@@ -81,3 +81,80 @@ func TestDeriveBitsRejectsBadLength(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// AES checks that used to be missing: GCM authenticated no additional data
+// and only took 12-byte IVs, a wrong CBC IV or counter length panicked in Go,
+// AES-CTR ignored the counter length, a view IV used its whole buffer, and
+// failures were synchronous throws instead of rejected promises.
+func TestSubtleAESParameters(t *testing.T) {
+	r := newNodeCompatOrSkip(t)
+	defer r.Close()
+
+	if err := r.Exec(`
+		globalThis.__aes = [];
+		(async function() {
+			var s = crypto.subtle, out = __aes;
+			function name(p) { return p.then(function() { return 'ok'; }, function(e) { return e.name; }); }
+			function hex(b) { return Array.from(new Uint8Array(b)).map(function(x) { return x.toString(16).padStart(2, '0'); }).join(''); }
+			var raw = new Uint8Array(16).fill(7), data = new TextEncoder().encode('attack at dawn, attack at dusk!!');
+			var gcm = await s.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+			var iv = new Uint8Array(12).fill(1), aad = new TextEncoder().encode('header');
+			var ct = await s.encrypt({ name: 'AES-GCM', iv: iv, additionalData: aad }, gcm, data);
+			out.push(new TextDecoder().decode(await s.decrypt({ name: 'AES-GCM', iv: iv, additionalData: aad }, gcm, ct)).length);
+			out.push(await name(s.decrypt({ name: 'AES-GCM', iv: iv, additionalData: new TextEncoder().encode('Header') }, gcm, ct)));
+			out.push(await name(s.decrypt({ name: 'AES-GCM', iv: iv }, gcm, ct)));
+			var ct96 = await s.encrypt({ name: 'AES-GCM', iv: new Uint8Array(7), tagLength: 96 }, gcm, data);
+			out.push(ct96.byteLength - data.length);
+			out.push((await s.decrypt({ name: 'AES-GCM', iv: new Uint8Array(7), tagLength: 96 }, gcm, ct96)).byteLength);
+			var bad = new Uint8Array(ct96); bad[bad.length - 1] ^= 1;
+			out.push(await name(s.decrypt({ name: 'AES-GCM', iv: new Uint8Array(7), tagLength: 96 }, gcm, bad)));
+			out.push(await name(s.encrypt({ name: 'AES-GCM', iv: iv, tagLength: 100 }, gcm, data)));
+
+			var cbc = await s.importKey('raw', raw, 'AES-CBC', false, ['encrypt', 'decrypt']);
+			out.push(await name(s.encrypt({ name: 'AES-CBC', iv: new Uint8Array(15) }, cbc, data)));
+			out.push(await name(s.decrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, cbc, new Uint8Array(20))));
+			out.push(await name(s.decrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, cbc, new Uint8Array(16))));
+
+			var ctr = await s.importKey('raw', raw, 'AES-CTR', false, ['encrypt']);
+			out.push(await name(s.encrypt({ name: 'AES-CTR', counter: new Uint8Array(8), length: 64 }, ctr, data)));
+			out.push(await name(s.encrypt({ name: 'AES-CTR', counter: new Uint8Array(16), length: 0 }, ctr, data)));
+			var c0 = new Uint8Array(16).fill(0xff), c1 = new Uint8Array(16).fill(0xff); c1[15] = 0;
+			var both = hex(await s.encrypt({ name: 'AES-CTR', counter: c0, length: 8 }, ctr, data));
+			var second = hex(await s.encrypt({ name: 'AES-CTR', counter: c1, length: 8 }, ctr, data.slice(16)));
+			out.push(both.slice(32) === second);
+			var wide = hex(await s.encrypt({ name: 'AES-CTR', counter: c0, length: 128 }, ctr, data));
+			out.push(wide.slice(32) === second);
+
+			var buf = new Uint8Array(32); buf.set(iv, 4);
+			var viaView = hex(await s.encrypt({ name: 'AES-GCM', iv: new Uint8Array(buf.buffer, 4, 12) }, gcm, data));
+			out.push(viaView === hex(await s.encrypt({ name: 'AES-GCM', iv: iv }, gcm, data)));
+
+			var p = s.encrypt({ name: 'AES-GCM', iv: iv }, {}, data);
+			out.push(p instanceof Promise, await name(p));
+			out.push(await name(s.encrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, gcm, data)));
+			var pb = await s.importKey('raw', raw, 'PBKDF2', false, ['deriveBits']);
+			out.push(await name(s.deriveBits({ name: 'PBKDF2', salt: raw, hash: 'SHA-256', iterations: 0 }, pb, 128)));
+			out.push(await name(s.deriveBits({ name: 'PBKDF2', salt: raw, hash: 'SHA256', iterations: 1 }, pb, 128)));
+			out.push(await name(s.deriveKey({ name: 'PBKDF2', salt: raw, hash: 'SHA-256', iterations: 1 }, pb, { name: 'AES-GCM', length: 128 }, false, ['encrypt'])));
+		})().catch(function(e) { __aes.push('threw ' + e); });
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RunEventLoop(); err != nil {
+		t.Fatal(err)
+	}
+	v, err := r.Eval(`__aes.join(',')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	got, _ := v.GoString()
+	want := "32,OperationError,OperationError,12,32,OperationError,OperationError," +
+		"OperationError,OperationError,OperationError," +
+		"OperationError,OperationError,true,false," +
+		"true," +
+		"true,TypeError,InvalidAccessError,OperationError,NotSupportedError,InvalidAccessError"
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
