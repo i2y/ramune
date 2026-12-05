@@ -722,3 +722,59 @@ func TestAbortSignalTimeoutRange(t *testing.T) {
 		}, 20);
 	`)
 }
+
+func TestBroadcastChannel(t *testing.T) {
+	r := newWebEventsRuntime(t, ramune.WithWinterTC())
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var names = 'abcdo';
+		var channels = ['room', 'room', 'room', 'room', 'elsewhere'].map(function(name) { return new BroadcastChannel(name); });
+		var a = channels[0], b = channels[1], c = channels[2];
+		var log = [];
+		channels.forEach(function(channel, i) {
+			channel.onmessage = function(e) {
+				log.push(names[i] + ':' + e.data.text);
+				check(e instanceof MessageEvent, 'a MessageEvent');
+				checkEq(e.origin, 'null', 'the origin of an environment without one');
+				checkEq(e.source, null, 'source');
+				e.data.text = 'changed by ' + names[i];
+			};
+		});
+		a.postMessage({ text: 'from a' });
+		c.postMessage({ text: 'from c' });
+		b.close();
+		checkEq(b.name, 'room', 'name');
+
+		var threw = null;
+		try { b.postMessage('x'); } catch (e) { threw = e; }
+		check(threw instanceof DOMException && threw.name === 'InvalidStateError', 'postMessage after close throws InvalidStateError');
+		threw = null;
+		try { a.postMessage(Symbol()); } catch (e) { threw = e; }
+		check(threw instanceof DOMException && threw.name === 'DataCloneError', 'an uncloneable message throws DataCloneError');
+		threw = null;
+		try { BroadcastChannel('x'); } catch (e) { threw = e; }
+		check(threw instanceof TypeError, 'the constructor needs new');
+		checkEq(new BroadcastChannel(null).name, 'null', 'the name is a DOMString');
+
+		setTimeout(function() {
+			// b was closed before its tasks ran, and each destination
+			// deserializes a message of its own: c's change does not reach d.
+			checkEq(log.join(', '), 'c:from a, d:from a, a:from c, d:from c', 'delivery');
+			channels.forEach(function(channel) { channel.close(); });
+
+			// An embedder's location gives the environment an origin.
+			var x = new BroadcastChannel('origin'), y = new BroadcastChannel('origin');
+			y.onmessage = function(e) {
+				checkEq(e.origin, 'https://example.com', 'the origin of the location');
+				globalThis.__broadcastOriginChecked = true;
+				x.close(); y.close();
+			};
+			globalThis.location = { href: 'https://example.com/app/' };
+			x.postMessage('hi');
+			delete globalThis.location;
+		}, 10);
+	`)
+	if got := mustEvalString(t, r, "String(globalThis.__broadcastOriginChecked)"); got != "true" {
+		t.Fatal("the message posted with a location was not delivered")
+	}
+}

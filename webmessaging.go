@@ -642,6 +642,91 @@ Object.defineProperty(MessageChannel.prototype, 'constructor', {
 });
 defineGlobal('MessageChannel', MessageChannel);
 
+// --- BroadcastChannel (HTML, "Broadcasting to other browsing contexts") ---
+
+// A Runtime is one agent with one global, so a message reaches the channels
+// of the same name in it, in the order they were made. A channel is listed
+// until it is closed.
+var broadcastChannels = [];
+var broadcastChannelStates = new WeakMap();
+
+function broadcastChannelStateOf(object, operation) {
+	var state = broadcastChannelStates.get(object);
+	if (!state) throw new TypeError("Failed to execute '" + operation + "' on 'BroadcastChannel': Illegal invocation");
+	return state;
+}
+
+// The task postMessage() queues for a destination: deserialize the message
+// in it, and fire message, or messageerror when that fails. origin is the
+// serialization of the sender's origin.
+function* deliverBroadcast(destination, serialized, origin) {
+	if (broadcastChannelStates.get(destination).closed) return;
+	var data, failed = false;
+	try {
+		data = serializeWithTransfer(serialized, [], null).value;
+	} catch (e) {
+		failed = true;
+	}
+	if (failed) {
+		yield* web.dispatchSteps(destination, new MessageEvent('messageerror', { origin: origin }), true);
+		return;
+	}
+	yield* web.dispatchSteps(destination, new MessageEvent('message', { data: data, origin: origin }), true);
+}
+
+function queueBroadcast(destination, serialized, origin) {
+	web.queueSteps(function() { return deliverBroadcast(destination, serialized, origin); });
+}
+
+class BroadcastChannel extends EventTarget {
+	constructor(name) {
+		if (arguments.length === 0) throw new TypeError("Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.");
+		name = webIDLString(name);
+		super();
+		broadcastChannelStates.set(this, { name: name, closed: false });
+		broadcastChannels.push(this);
+	}
+	get name() { return broadcastChannelStateOf(this, 'name').name; }
+	postMessage(message) {
+		var state = broadcastChannelStateOf(this, 'postMessage');
+		if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.");
+		if (state.closed) throw web.invalidStateError("Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed");
+		// The message is serialized once, and each destination deserializes it
+		// in its own task: a clone of the clone, which only holds what the
+		// serialization kept.
+		var serialized = serializeWithTransfer(message, [], null).value;
+		// The environment's origin: "null", an opaque origin's, unless the
+		// embedder gave the global a location (see the URL polyfill's
+		// environmentOrigin).
+		var origin = globalThis.__ramuneWebInternal.environmentOrigin();
+		for (var i = 0; i < broadcastChannels.length; i++) {
+			var destination = broadcastChannels[i];
+			if (destination === this || broadcastChannelStates.get(destination).name !== state.name) continue;
+			queueBroadcast(destination, serialized, origin);
+		}
+	}
+	close() {
+		var state = broadcastChannelStateOf(this, 'close');
+		if (state.closed) return;
+		state.closed = true;
+		var i = broadcastChannels.indexOf(this);
+		if (i >= 0) broadcastChannels.splice(i, 1);
+	}
+}
+defineToStringTag(BroadcastChannel.prototype, 'BroadcastChannel');
+Object.defineProperty(BroadcastChannel.prototype, 'constructor', {
+	value: BroadcastChannel, writable: true, enumerable: false, configurable: true
+});
+setLength(BroadcastChannel, 1);
+defineAccessor(BroadcastChannel.prototype, 'name', Object.getOwnPropertyDescriptor(BroadcastChannel.prototype, 'name').get);
+[['postMessage', 1], ['close', 0]].forEach(function(pair) {
+	setLength(BroadcastChannel.prototype[pair[0]], pair[1]);
+	defineMethod(BroadcastChannel.prototype, pair[0], BroadcastChannel.prototype[pair[0]]);
+});
+web.defineEventHandlerAttribute(BroadcastChannel.prototype, 'message', 'onmessage');
+web.defineEventHandlerAttribute(BroadcastChannel.prototype, 'messageerror', 'onmessageerror');
+defineGlobal('BroadcastChannel', BroadcastChannel);
+
 // --- structuredClone ---
 
 defineGlobal('structuredClone', Object.defineProperty(function structuredClone(value, options) {
