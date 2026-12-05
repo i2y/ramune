@@ -161,6 +161,25 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 				return webInternal.createFetchResponse(webInternal.streams.createBytesStream(bytes),
 					status, statusText, type === null ? [] : [['content-type', type]], url, false);
 			}
+			// The WPT server handlers the shell stands in for, by the path
+			// they are served at.
+			var handlers = {
+				// fetch/api/resources/echo-content.py: the request body, and
+				// the request's method, Content-Length and Content-Type in
+				// headers.
+				'fetch/api/resources/echo-content.py': function(request, url) {
+					var contentType = request.headers.get('content-type');
+					return request.arrayBuffer().then(function(buffer) {
+						var bytes = new Uint8Array(buffer);
+						return webInternal.createFetchResponse(webInternal.streams.createBytesStream(bytes), 200, 'OK', [
+							['x-request-method', request.method],
+							['x-request-content-length', request.body === null ? 'NO' : String(bytes.length)],
+							['x-request-content-type', contentType === null ? 'NO' : contentType],
+							['content-type', 'text/plain']
+						], url, false);
+					});
+				}
+			};
 			globalThis.fetch = function fetch(input, init) {
 				// The steps of fetch() up to the network: the Request and
 				// its checks, the signal.
@@ -168,13 +187,16 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 				try { request = new Request(input, init); } catch (e) { return Promise.reject(e); }
 				if (request.signal.aborted) return Promise.reject(request.signal.reason);
 				var s = request.url;
-				if (s.slice(0, 5) === 'data:' && typeof runtimeFetch === 'function') return runtimeFetch(request);
+				// Neither a data: nor a blob: URL goes to the network: the
+				// runtime's fetch() gives its response.
+				if ((s.slice(0, 5) === 'data:' || s.slice(0, 5) === 'blob:') && typeof runtimeFetch === 'function') return runtimeFetch(request);
 				var path = resolve(s);
 				if (path === null) return Promise.reject(new TypeError('WPT shell: no network access to ' + s));
-				// A .py resource is a handler of the WPT server, which the
-				// shell cannot run.
-				if (/\.py$/.test(path)) return Promise.reject(new TypeError('WPT shell: no server handler for ' + s));
 				var url = s.split('#')[0];
+				if (Object.prototype.hasOwnProperty.call(handlers, path)) return handlers[path](request, url);
+				// Any other .py resource is a handler of the WPT server, which
+				// the shell cannot run.
+				if (/\.py$/.test(path)) return Promise.reject(new TypeError('WPT shell: no server handler for ' + s));
 				return new Promise(function(resolve) {
 					var bytes;
 					try { bytes = __wpt_read(path); } catch (e) { resolve(fileResponse(404, 'Not Found', null, new Uint8Array(0), url)); return; }
@@ -376,6 +398,7 @@ func TestWPT(t *testing.T) {
 		{"fetch/api/response", discoverWPTTests("fetch/api/response")},
 		{"fetch/api/body", discoverWPTTests("fetch/api/body")},
 		{"fetch/data-urls", discoverWPTTests("fetch/data-urls")},
+		{"fetch/range", discoverWPTTests("fetch/range")},
 		{"xhr/formdata", discoverWPTTests("xhr/formdata")},
 		// The (Blob/File) subtests expect a Blob's type to be parsed as a
 		// MIME type, which the File API does not do: it only lowercases the

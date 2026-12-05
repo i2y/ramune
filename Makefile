@@ -66,7 +66,7 @@ test-verbose:
 	go test -v -count=1 -timeout 120s ./...
 
 test-wpt:
-	@test -d test/wpt/resources || { echo "WPT checkout not found. Run:"; echo "  git clone --depth 1 --filter=blob:none --sparse https://github.com/web-platform-tests/wpt.git test/wpt"; echo "  cd test/wpt && git sparse-checkout set resources common interfaces compression encoding url urlpattern streams WebCryptoAPI webidl webmessaging FileAPI hr-time performance-timeline user-timing console html/webappapis/timers html/webappapis/atob html/webappapis/microtask-queuing html/webappapis/structured-clone dom/abort dom/events fetch/api fetch/data-urls xhr/formdata mimesniff/mime-types"; exit 1; }
+	@test -d test/wpt/resources || { echo "WPT checkout not found. Run:"; echo "  git clone --depth 1 --filter=blob:none --sparse https://github.com/web-platform-tests/wpt.git test/wpt"; echo "  cd test/wpt && git sparse-checkout set resources common interfaces compression encoding url urlpattern streams WebCryptoAPI webidl webmessaging FileAPI hr-time performance-timeline user-timing console html/webappapis/timers html/webappapis/atob html/webappapis/microtask-queuing html/webappapis/structured-clone dom/abort dom/events fetch/api fetch/data-urls fetch/range xhr/formdata mimesniff/mime-types"; exit 1; }
 	go test -run "^TestWPT$$" -count=1 -timeout 300s -v .
 
 ci: fmt build vet test
