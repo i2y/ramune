@@ -424,6 +424,11 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 			initErr <- fmt.Errorf("ramune: failed to install WHATWG URL: %w", err)
 			return
 		}
+		if err := r.installWebEncoding(); err != nil {
+			releaseCtx()
+			initErr <- fmt.Errorf("ramune: failed to install WHATWG encoding: %w", err)
+			return
+		}
 	}
 
 	// Install Node.js compatibility layer if requested.

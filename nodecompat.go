@@ -2126,45 +2126,6 @@ func nodeCompatJSSource() string {
 	if (!Symbol.dispose) Symbol.dispose = Symbol('Symbol.dispose');
 	if (!Symbol.asyncDispose) Symbol.asyncDispose = Symbol('Symbol.asyncDispose');
 
-	// --- TextEncoder / TextDecoder ---
-	if (typeof globalThis.TextEncoder === 'undefined') {
-		globalThis.TextEncoder = function() {};
-		globalThis.TextEncoder.prototype.encode = function(str) {
-			var arr = [];
-			for (var i = 0; i < str.length; i++) {
-				var c = str.charCodeAt(i);
-				if (c < 0x80) { arr.push(c); }
-				else if (c < 0x800) { arr.push(0xC0 | (c >> 6), 0x80 | (c & 0x3F)); }
-				else if (c < 0xD800 || c >= 0xE000) { arr.push(0xE0 | (c >> 12), 0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F)); }
-				else {
-					i++;
-					c = 0x10000 + (((c & 0x3FF) << 10) | (str.charCodeAt(i) & 0x3FF));
-					arr.push(0xF0 | (c >> 18), 0x80 | ((c >> 12) & 0x3F), 0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F));
-				}
-			}
-			return new Uint8Array(arr);
-		};
-	}
-	if (typeof globalThis.TextDecoder === 'undefined') {
-		globalThis.TextDecoder = function() {};
-		globalThis.TextDecoder.prototype.decode = function(buf) {
-			var arr = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
-			var str = '', i = 0;
-			while (i < arr.length) {
-				var c = arr[i++];
-				if (c < 0x80) { str += String.fromCharCode(c); }
-				else if (c < 0xE0) { str += String.fromCharCode(((c & 0x1F) << 6) | (arr[i++] & 0x3F)); }
-				else if (c < 0xF0) { str += String.fromCharCode(((c & 0x0F) << 12) | ((arr[i++] & 0x3F) << 6) | (arr[i++] & 0x3F)); }
-				else {
-					var cp = ((c & 0x07) << 18) | ((arr[i++] & 0x3F) << 12) | ((arr[i++] & 0x3F) << 6) | (arr[i++] & 0x3F);
-					cp -= 0x10000;
-					str += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
-				}
-			}
-			return str;
-		};
-	}
-
 	// --- performance ---
 	// An engine may pre-install a partial performance object with only
 	// now/timeOrigin. In that case we still

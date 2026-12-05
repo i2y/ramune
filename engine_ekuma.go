@@ -267,6 +267,10 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 			initErr <- fmt.Errorf("ramune: failed to install WHATWG URL: %w", err)
 			return
 		}
+		if err := r.installWebEncoding(); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to install WHATWG encoding: %w", err)
+			return
+		}
 	}
 
 	// The polyfills go through registerFuncLocked and execLocked, which every
