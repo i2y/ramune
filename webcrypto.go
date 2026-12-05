@@ -52,7 +52,24 @@ func (r *Runtime) installWebCrypto() error {
 	if err := r.registerFuncLocked("__go_subtle_derive_bits", goSubtleDeriveBits); err != nil {
 		return err
 	}
+	if err := r.registerFuncLocked("__go_crypto_random_fill", goCryptoRandomFill); err != nil {
+		return err
+	}
 	return r.execLocked(webCryptoJSSource())
+}
+
+// goCryptoRandomFill: args [n] → n random bytes (a Uint8Array in JS).
+// getRandomValues caps n at 65536.
+func goCryptoRandomFill(args []any) (any, error) {
+	n, _ := args[0].(float64)
+	if n < 0 || n > 65536 {
+		return nil, fmt.Errorf("getRandomValues: invalid length %v", n)
+	}
+	buf := make([]byte, int(n))
+	if _, err := rand.Read(buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
 }
 
 // --- Go callbacks ---
@@ -584,6 +601,11 @@ func goSubtleDeriveBits(args []any) (any, error) {
 	}
 	json.Unmarshal([]byte(args[1].(string)), &keyData)
 	length, _ := args[2].(float64)
+	// HKDF and PBKDF2 derive whole bytes; PBKDF2 also rejects zero.
+	if length < 0 || length != float64(int(length)) || int(length)%8 != 0 ||
+		(length == 0 && strings.EqualFold(alg.Name, "PBKDF2")) {
+		return nil, fmt.Errorf("OperationError: deriveBits: invalid length %v", length)
+	}
 	byteLen := int(length) / 8
 
 	rawKey, _ := hex.DecodeString(keyData.Raw)
@@ -909,12 +931,33 @@ func webCryptoJSSource() string {
 	};
 
 	function Crypto() {}
-	Crypto.prototype.getRandomValues = function(arr) {
-		var hex = __go_crypto_random_bytes(arr.length);
-		var bytes = [];
-		for (var i = 0; i < hex.length; i += 2) { bytes.push(parseInt(hex.substr(i, 2), 16)); }
-		for (var i = 0; i < arr.length; i++) arr[i] = bytes[i];
-		return arr;
+	// [[TypedArrayName]] of a typed array, undefined for anything else
+	// (the getter of %TypedArray%.prototype[@@toStringTag]).
+	var _typedArrayName = Object.getOwnPropertyDescriptor(
+		Object.getPrototypeOf(Object.getPrototypeOf(new Uint8Array(0))), Symbol.toStringTag).get;
+	var _integerArrayNames = {
+		Int8Array: 1, Uint8Array: 1, Uint8ClampedArray: 1, Int16Array: 1, Uint16Array: 1,
+		Int32Array: 1, Uint32Array: 1, BigInt64Array: 1, BigUint64Array: 1
+	};
+	// Fills every byte of an integer typed array with random data
+	// (WebCrypto §10.1.1).
+	Crypto.prototype.getRandomValues = function getRandomValues(array) {
+		if (!ArrayBuffer.isView(array)) {
+			throw new TypeError("getRandomValues: parameter 1 is not of type 'ArrayBufferView'");
+		}
+		var name = _typedArrayName.call(array);
+		if (!_integerArrayNames[name]) {
+			throw new DOMException('getRandomValues: ' + (name || 'DataView') + ' is not an integer array type', 'TypeMismatchError');
+		}
+		var n = array.byteLength;
+		if (n > 65536) {
+			var msg = 'getRandomValues: the byte length ' + n + ' exceeds 65536';
+			throw typeof QuotaExceededError === 'function'
+				? new QuotaExceededError(msg, { quota: 65536, requested: n })
+				: new DOMException(msg, 'QuotaExceededError');
+		}
+		if (n > 0) new Uint8Array(array.buffer, array.byteOffset, n).set(__go_crypto_random_fill(n));
+		return array;
 	};
 	Crypto.prototype.randomUUID = function() {
 		var hex = __go_crypto_random_bytes(16);
