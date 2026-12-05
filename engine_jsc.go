@@ -78,7 +78,6 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
@@ -181,6 +180,7 @@ type Runtime struct {
 	jsObjectGetArrayBufferBytesPtr   func(uintptr, uintptr, *uintptr) uintptr
 	jsObjectGetArrayBufferByteLength func(uintptr, uintptr, *uintptr) uint64
 	jsValueGetTypedArrayType         func(uintptr, uintptr, *uintptr) int32
+	jsObjectGetTypedArrayBuffer      func(uintptr, uintptr, *uintptr) uintptr
 
 	// --- Private API (optional, nil if unsupported) ---
 	jsGlobalContextSetUnhandledRejectionCallback func(uintptr, uintptr, *uintptr)
@@ -188,6 +188,7 @@ type Runtime struct {
 	callbacks          []uintptr           // prevent GC of purego callbacks
 	jsonStringifyFn    uintptr             // cached JSON.stringify JSObjectRef
 	jsonParseFn        uintptr             // cached JSON.parse JSObjectRef
+	copyBytesFn        uintptr             // copies a buffer's bytes into a new Uint8Array (bytes_jsc.go)
 	goFuncs            []GoFunc            // registered Go functions (ID dispatch)
 	dispatcherReady    bool                // single dispatcher callback created
 	nativeMethodSeq    int                 // counter for unique native method callback names
@@ -388,6 +389,12 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 	releaseCtx := func() {
 		r.jsGlobalContextRelease(r.ctx)
 		r.jsContextGroupRelease(r.group)
+	}
+
+	if err := r.initByteCopy(); err != nil {
+		releaseCtx()
+		initErr <- fmt.Errorf("ramune: failed to set up byte conversion: %w", err)
+		return
 	}
 
 	// Install event loop (always — provides working setTimeout/setInterval).
@@ -700,6 +707,10 @@ func (r *Runtime) Close() error {
 				r.jsValueUnprotect(r.ctx, r.jsonParseFn)
 				r.jsonParseFn = 0
 			}
+			if r.copyBytesFn != 0 {
+				r.jsValueUnprotect(r.ctx, r.copyBytesFn)
+				r.copyBytesFn = 0
+			}
 			if r.poolHandleFn != 0 {
 				r.jsValueUnprotect(r.ctx, r.poolHandleFn)
 				r.poolHandleFn = 0
@@ -950,25 +961,10 @@ func (r *Runtime) NewUint8Array(data []byte) (*Value, error) {
 	var val *Value
 	var err error
 	r.dispatch(func() {
-		var exc uintptr
-		obj := r.jsObjectMakeTypedArray(r.ctx, jsTypedArrayTypeUint8Array, uint64(len(data)), &exc)
-		if exc != 0 {
-			msg := r.jsValueToGoString(exc)
-			err = &JSError{Context: "NewUint8Array", Message: msg}
+		obj, mkErr := r.makeUint8Array(data)
+		if mkErr != nil {
+			err = &JSError{Context: "NewUint8Array", Message: mkErr.Error()}
 			return
-		}
-		if obj == 0 {
-			err = &JSError{Context: "NewUint8Array", Message: "JSObjectMakeTypedArray returned NULL"}
-			return
-		}
-		if len(data) > 0 {
-			bytesPtr := r.jsObjectGetTypedArrayBytesPtr(r.ctx, obj, nil)
-			if bytesPtr == 0 {
-				err = &JSError{Context: "NewUint8Array", Message: "failed to get TypedArray bytes pointer"}
-				return
-			}
-			dst := unsafe.Slice((*byte)(unsafe.Pointer(bytesPtr)), len(data))
-			copy(dst, data)
 		}
 		val = r.newValue(obj)
 	})
@@ -1070,6 +1066,7 @@ func (r *Runtime) bindTypedArrayFunctions() {
 			r.jsObjectGetArrayBufferBytesPtr = nil
 			r.jsObjectGetArrayBufferByteLength = nil
 			r.jsValueGetTypedArrayType = nil
+			r.jsObjectGetTypedArrayBuffer = nil
 		}
 	}()
 
@@ -1080,6 +1077,7 @@ func (r *Runtime) bindTypedArrayFunctions() {
 	purego.RegisterLibFunc(&r.jsObjectGetArrayBufferBytesPtr, r.handle, "JSObjectGetArrayBufferBytesPtr")
 	purego.RegisterLibFunc(&r.jsObjectGetArrayBufferByteLength, r.handle, "JSObjectGetArrayBufferByteLength")
 	purego.RegisterLibFunc(&r.jsValueGetTypedArrayType, r.handle, "JSValueGetTypedArrayType")
+	purego.RegisterLibFunc(&r.jsObjectGetTypedArrayBuffer, r.handle, "JSObjectGetTypedArrayBuffer")
 }
 
 // bindUnhandledRejectionCallback binds JSGlobalContextSetUnhandledRejectionCallback,

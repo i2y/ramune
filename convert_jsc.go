@@ -10,7 +10,6 @@ import (
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
-	"unsafe"
 )
 
 // JSType constants matching JavaScriptCore's JSType enum.
@@ -131,23 +130,7 @@ func (r *Runtime) goToJS(v any) (uintptr, error) {
 	case nil:
 		return r.jsValueMakeNull(r.ctx), nil
 	case []byte:
-		if r.jsObjectMakeTypedArray == nil {
-			return 0, fmt.Errorf("ramune: TypedArray API not available")
-		}
-		var exc uintptr
-		obj := r.jsObjectMakeTypedArray(r.ctx, jsTypedArrayTypeUint8Array, uint64(len(val)), &exc)
-		if exc != 0 {
-			msg := r.jsValueToGoString(exc)
-			return 0, fmt.Errorf("ramune: JSObjectMakeTypedArray: %s", msg)
-		}
-		if len(val) > 0 {
-			bytesPtr := r.jsObjectGetTypedArrayBytesPtr(r.ctx, obj, nil)
-			if bytesPtr != 0 {
-				dst := unsafe.Slice((*byte)(unsafe.Pointer(bytesPtr)), len(val))
-				copy(dst, val)
-			}
-		}
-		return obj, nil
+		return r.makeUint8Array(val)
 	case map[string]any:
 		return r.jsonParseToJS(val)
 	case []any:

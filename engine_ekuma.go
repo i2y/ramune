@@ -96,15 +96,15 @@ type ekumaBuiltins struct {
 	uint8Array    ekuma.Value // Uint8Array
 	isArray       ekuma.Value // Array.isArray
 	keys          ekuma.Value // the property names that for-in lists
-	bytes         ekuma.Value // a Uint8Array over a view or an ArrayBuffer
+	bytes         ekuma.Value // a Uint8Array over a buffer's bytes and its length (bufferSourceViewJS)
 	goError       ekuma.Value // the exception that a GoFunc's error throws
 }
 
 // ekumaHelpersJS defines the helpers of ekumaBuiltins.
 const ekumaHelpersJS = `(() => {
-	const toString = Object.prototype.toString;
-	const isView = ArrayBuffer.isView;
-	const U8 = Uint8Array;
+	const call = Function.prototype.call.bind(Function.prototype.call);
+	const lengthOf = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'length').get;
+	const view = ` + bufferSourceViewJS + `;
 	return {
 		keys(o) {
 			const names = [];
@@ -112,10 +112,8 @@ const ekumaHelpersJS = `(() => {
 			return names;
 		},
 		bytes(v) {
-			if (isView(v)) return new U8(v.buffer, v.byteOffset, v.byteLength);
-			const tag = toString.call(v);
-			if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]') return new U8(v);
-			return undefined;
+			const u = view(v);
+			return u === undefined ? undefined : [u, call(lengthOf, u)];
 		},
 		// JavaScriptCore throws a GoFunc's error as its message, a string. An
 		// Error whose string form is the message also works for code that

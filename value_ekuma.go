@@ -462,11 +462,15 @@ func (r *Runtime) bytesOf(x ekuma.Value) ([]byte, error) {
 		return nil, &JSError{Context: "Bytes", Message: "value is not an object"}
 	}
 	ctx := context.Background()
-	view, err := r.builtins.bytes.Invoke(ctx, x)
-	if err != nil || view.IsUndefined() {
+	pair, err := r.builtins.bytes.Invoke(ctx, x)
+	if err != nil || pair.IsUndefined() {
 		return nil, &JSError{Context: "Bytes", Message: "value is not a TypedArray or ArrayBuffer"}
 	}
-	n, err := view.Get(ctx, "length")
+	view, err := pair.Index(ctx, 0)
+	if err != nil {
+		return nil, r.jsError("Bytes", err)
+	}
+	n, err := pair.Index(ctx, 1)
 	if err != nil {
 		return nil, r.jsError("Bytes", err)
 	}

@@ -1,0 +1,54 @@
+package ramune
+
+// bufferSourceViewJS evaluates to a function that tells which values scripts
+// pass to Go are bytes. Given an ArrayBuffer, a SharedArrayBuffer or a view on
+// one (a typed array or a DataView), it returns a new Uint8Array over the
+// bytes the value covers; given anything else, undefined. A detached buffer,
+// and a view whose buffer was detached or no longer covers it, give an empty
+// Uint8Array. It checks the internal slots through the built-in accessors,
+// which it keeps when it is evaluated, before any polyfill: neither objects
+// that only look like buffers nor scripts that later replace the built-ins
+// change what Go receives.
+const bufferSourceViewJS = `(function() {
+	'use strict';
+	var U8 = Uint8Array;
+	var call = Function.prototype.call.bind(Function.prototype.call);
+	function getter(prototype, name) {
+		return Object.getOwnPropertyDescriptor(prototype, name).get;
+	}
+	var typedArray = Object.getPrototypeOf(Uint8Array.prototype);
+	var views = [
+		[getter(typedArray, 'buffer'), getter(typedArray, 'byteOffset'), getter(typedArray, 'byteLength')],
+		[getter(DataView.prototype, 'buffer'), getter(DataView.prototype, 'byteOffset'), getter(DataView.prototype, 'byteLength')]
+	];
+	var buffers = [getter(ArrayBuffer.prototype, 'byteLength')];
+	if (typeof SharedArrayBuffer === 'function') buffers.push(getter(SharedArrayBuffer.prototype, 'byteLength'));
+	return function bufferSourceView(value) {
+		for (var i = 0; i < views.length; i++) {
+			var buffer, offset, length;
+			try {
+				buffer = call(views[i][0], value);
+			} catch (notThisView) {
+				continue;
+			}
+			try {
+				offset = call(views[i][1], value);
+				length = call(views[i][2], value);
+			} catch (outOfBounds) {
+				// A DataView whose buffer was detached or shrank.
+				return new U8(0);
+			}
+			return length === 0 ? new U8(0) : new U8(buffer, offset, length);
+		}
+		for (var j = 0; j < buffers.length; j++) {
+			var byteLength;
+			try {
+				byteLength = call(buffers[j], value);
+			} catch (notThisBuffer) {
+				continue;
+			}
+			return byteLength === 0 ? new U8(0) : new U8(value, 0, byteLength);
+		}
+		return undefined;
+	};
+})()`

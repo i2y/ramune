@@ -1912,6 +1912,101 @@ func TestRegisterFuncBinaryArgs(t *testing.T) {
 	}
 }
 
+// Bytes cross to Go and back as copies: the buffers stay detachable, so
+// transfer() moves them instead of copying, and a WebAssembly memory gives Go
+// its bytes like any other buffer.
+func TestBinaryConversionCopies(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+
+	if err := r.RegisterFunc("toGo", func(args []any) (any, error) {
+		b, ok := args[0].([]byte)
+		if !ok {
+			return fmt.Sprintf("%T", args[0]), nil
+		}
+		return fmt.Sprint(b), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RegisterFunc("fromGo", func(args []any) (any, error) {
+		return []byte{1, 2, 3}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	made, err := r.NewUint8Array([]byte{4, 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer made.Close()
+	if err := r.GlobalObject().SetAttr("made", made); err != nil {
+		t.Fatal(err)
+	}
+	v, err := r.Eval(`
+		var failures = [];
+		function expect(what, got, want) {
+			if (got !== want) failures.push(what + ': got ' + got + ', want ' + want);
+		}
+		var views = {
+			ArrayBuffer: [function(b) { return b; }, '[1 2 3 4]'],
+			Uint8Array: [function(b) { return new Uint8Array(b, 1); }, '[2 3 4]'],
+			DataView: [function(b) { return new DataView(b, 1, 2); }, '[2 3]'],
+			Int16Array: [function(b) { return new Int16Array(b, 2, 1); }, '[3 4]']
+		};
+		if (typeof Float16Array === 'function') views.Float16Array = [function(b) { return new Float16Array(b, 0, 1); }, '[1 2]'];
+		for (var name in views) {
+			var buffer = new Uint8Array([1, 2, 3, 4]).buffer;
+			expect(name, toGo(views[name][0](buffer)), views[name][1]);
+			var moved = buffer.transfer();
+			expect(name + ' detached after transfer', buffer.detached, true);
+			expect(name + ' moved bytes', moved.byteLength, 4);
+		}
+		var detached = new Uint8Array([1, 2]);
+		detached.buffer.transfer();
+		expect('view on a detached buffer', toGo(detached), '[]');
+		expect('detached buffer', toGo(detached.buffer), '[]');
+		var detachedView = new DataView(new ArrayBuffer(2));
+		detachedView.buffer.transfer();
+		expect('DataView on a detached buffer', toGo(detachedView), '[]');
+		expect('array-like', toGo({ length: 1, 0: 1 }), 'map[string]interface {}');
+		expect('DataView prototype', toGo(Object.create(DataView.prototype)), 'map[string]interface {}');
+
+		var returned = fromGo();
+		expect('returned bytes', Array.from(returned).join(), '1,2,3');
+		expect('returned type', Object.getPrototypeOf(returned) === Uint8Array.prototype, true);
+		expect('returned buffer moves', returned.buffer.transfer().byteLength, 3);
+		expect('returned buffer detached', returned.buffer.detached, true);
+		expect('made bytes', Array.from(made).join(), '4,5');
+		expect('made buffer moves', made.buffer.transfer().byteLength, 2);
+		expect('made buffer detached', made.buffer.detached, true);
+
+		if (typeof WebAssembly === 'object') {
+			var memory = new WebAssembly.Memory({ initial: 1 });
+			new Uint8Array(memory.buffer).set([7, 8, 9], 100);
+			expect('WebAssembly memory view', toGo(new Uint8Array(memory.buffer, 100, 3)), '[7 8 9]');
+			expect('WebAssembly memory', toGo(memory.buffer).length, ('[' + new Array(65536).fill(0).join(' ') + ']').length);
+		}
+
+		// Scripts that replace the built-ins do not change what Go receives.
+		var offsetView = new Int8Array([1, 2, 3, 4]).subarray(2);
+		var dataView = new DataView(new Int8Array([1, 2, 3]).buffer, 1);
+		var typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+		Object.defineProperty(typedArrayPrototype, 'byteOffset', { get: function() { return 0; } });
+		Object.defineProperty(typedArrayPrototype, 'buffer', { get: function() { throw new Error('replaced'); } });
+		Object.defineProperty(DataView.prototype, 'byteLength', { get: function() { return 0; } });
+		globalThis.Uint8Array = function() { throw new Error('replaced'); };
+		expect('after replacing built-ins', toGo(offsetView), '[3 4]');
+		expect('DataView after replacing built-ins', toGo(dataView), '[2 3]');
+		failures.join('; ');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if got, _ := v.GoString(); got != "" {
+		t.Fatal(got)
+	}
+}
+
 func TestRegisterByteSliceParam(t *testing.T) {
 	r := newOrSkip(t)
 	defer r.Close()

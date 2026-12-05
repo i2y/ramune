@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"runtime"
 	"sync/atomic"
-	"unsafe"
 )
 
 // Value wraps a JavaScriptCore JSValueRef with lifecycle management.
@@ -149,47 +148,6 @@ func (v *Value) Bytes() ([]byte, error) {
 		result = b
 	})
 	return result, err
-}
-
-// bufferSourceBytes returns a copy of the bytes obj holds when it is an
-// ArrayBuffer or an ArrayBuffer view (a typed array or a DataView); a view's
-// bytes start at its byteOffset. ok is false for any other object. Must be
-// called on the engine goroutine.
-//
-// JavaScriptCore pins and locks a buffer whose bytes the C API hands out, so
-// transferring that buffer later copies it instead of detaching it.
-func (r *Runtime) bufferSourceBytes(obj uintptr) (b []byte, ok bool) {
-	if obj == 0 || r.jsValueGetTypedArrayType == nil || r.jsObjectGetTypedArrayByteOffset == nil {
-		return nil, false
-	}
-	var data uintptr
-	var offset, length uint64
-	switch r.jsValueGetTypedArrayType(r.ctx, obj, nil) {
-	case jsTypedArrayTypeArrayBuffer:
-		data = r.jsObjectGetArrayBufferBytesPtr(r.ctx, obj, nil)
-		length = r.jsObjectGetArrayBufferByteLength(r.ctx, obj, nil)
-	case jsTypedArrayTypeNone:
-		// DataView, and typed arrays the C API has no type constant for
-		// (Float16Array), are views as well. JSObjectGetTypedArrayBytesPtr
-		// accepts any view and returns NULL for every other object.
-		data = r.jsObjectGetTypedArrayBytesPtr(r.ctx, obj, nil)
-		if data == 0 {
-			return nil, false
-		}
-		offset = r.jsObjectGetTypedArrayByteOffset(r.ctx, obj, nil)
-		length = r.jsObjectGetTypedArrayByteLength(r.ctx, obj, nil)
-	default:
-		data = r.jsObjectGetTypedArrayBytesPtr(r.ctx, obj, nil)
-		offset = r.jsObjectGetTypedArrayByteOffset(r.ctx, obj, nil)
-		length = r.jsObjectGetTypedArrayByteLength(r.ctx, obj, nil)
-	}
-	if data == 0 || length == 0 {
-		// A detached buffer has no data.
-		return []byte{}, true
-	}
-	out := make([]byte, length)
-	copy(out, unsafe.Slice((*byte)(unsafe.Pointer(data+uintptr(offset))), length))
-	return out, true
 }
 
 // GoString returns the JavaScript string value as a Go string.
