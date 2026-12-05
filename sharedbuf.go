@@ -579,24 +579,31 @@ func sharedArrayBufferJSSource() string {
 		Float64Array: { orig: globalThis.Float64Array,  bpe: 8 }
 	};
 
+	// A Proxy keeps everything about the native constructor (prototype,
+	// name, length, statics, [[Prototype]], TypeError without new, and
+	// subclassing through newTarget); only a view over an emulated
+	// SharedArrayBuffer is built differently.
 	Object.keys(_types).forEach(function(name) {
 		var info = _types[name];
-		var Orig = info.orig;
-		globalThis[name] = function(bufferOrLength, byteOffset, length) {
-			if (bufferOrLength && bufferOrLength._sabId !== undefined) {
-				return makeSharedTypedArray(info.bpe, bufferOrLength, byteOffset, length);
+		globalThis[name] = new Proxy(info.orig, {
+			construct: function(target, args, newTarget) {
+				var buffer = args[0];
+				if (buffer !== null && typeof buffer === 'object' && buffer._sabId !== undefined) {
+					return makeSharedTypedArray(info.bpe, buffer, args[1], args[2]);
+				}
+				return Reflect.construct(target, args, newTarget);
 			}
-			if (arguments.length === 3) return new Orig(bufferOrLength, byteOffset, length);
-			if (arguments.length === 2) return new Orig(bufferOrLength, byteOffset);
-			return new Orig(bufferOrLength);
-		};
-		globalThis[name].BYTES_PER_ELEMENT = info.bpe;
-		globalThis[name].from = Orig.from ? Orig.from.bind(Orig) : undefined;
-		globalThis[name].of = Orig.of ? Orig.of.bind(Orig) : undefined;
+		});
 	});
 
 	// --- Atomics ---
-	globalThis.Atomics = {
+	// Views over an emulated SharedArrayBuffer go through Go; everything
+	// else, ordinary typed arrays included, keeps the native Atomics.
+	var NativeAtomics = globalThis.Atomics;
+	function emulated(ta) {
+		return ta !== null && typeof ta === 'object' && ta._sabId !== undefined && !ArrayBuffer.isView(ta);
+	}
+	var EmulatedAtomics = {
 		load: function(ta, index) {
 			if (!ta._sabId && ta._sabId !== 0) throw new TypeError('Atomics: not a shared typed array');
 			return __go_atomics_op('load', ta._sabId, ta.byteOffset + index * ta.BYTES_PER_ELEMENT);
@@ -662,6 +669,29 @@ func sharedArrayBufferJSSource() string {
 			return size === 1 || size === 2 || size === 4 || size === 8;
 		}
 	};
+	var SharedAtomics = Object.create(Object.prototype);
+	Reflect.ownKeys(NativeAtomics || {}).forEach(function(key) {
+		Object.defineProperty(SharedAtomics, key, Object.getOwnPropertyDescriptor(NativeAtomics, key));
+	});
+	Object.keys(EmulatedAtomics).forEach(function(name) {
+		if (name === 'isLockFree') return;
+		var native = NativeAtomics && NativeAtomics[name];
+		var viaGo = EmulatedAtomics[name];
+		var fn = {
+			[name]: function(ta) {
+				if (emulated(ta)) return viaGo.apply(this, arguments);
+				if (typeof native !== 'function') throw new TypeError('Atomics.' + name + ' is not supported');
+				return native.apply(NativeAtomics, arguments);
+			}
+		}[name];
+		Object.defineProperty(fn, 'length', { value: native ? native.length : viaGo.length, configurable: true });
+		Object.defineProperty(SharedAtomics, name, { value: fn, writable: true, enumerable: false, configurable: true });
+	});
+	if (!NativeAtomics) {
+		Object.defineProperty(SharedAtomics, 'isLockFree', { value: EmulatedAtomics.isLockFree, writable: true, enumerable: false, configurable: true });
+		Object.defineProperty(SharedAtomics, Symbol.toStringTag, { value: 'Atomics', configurable: true });
+	}
+	Object.defineProperty(globalThis, 'Atomics', { value: SharedAtomics, writable: true, enumerable: false, configurable: true });
 
 	globalThis.__atomicsWaitAsyncResolve = function(asyncId, result) {
 		var pending = globalThis.__atomicsWaitAsyncPending;

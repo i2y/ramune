@@ -271,3 +271,39 @@ func TestAtomicsNotifyCount(t *testing.T) {
 		t.Fatalf("got %v, want 0 (no waiters)", f)
 	}
 }
+
+// The SharedArrayBuffer emulation wraps the typed-array constructors and
+// Atomics. Ordinary typed arrays must keep every native behavior: identity,
+// subclassing, TypeError without new, and Atomics on non-shared buffers.
+func TestTypedArraysKeepNativeBehavior(t *testing.T) {
+	r := newNodeCompatOrSkip(t)
+	defer r.Close()
+
+	v, err := r.Eval(`(function() {
+		var out = [];
+		class Sub extends Uint8Array {}
+		var s = new Sub(4);
+		out.push(s instanceof Sub, s instanceof Uint8Array, Object.getPrototypeOf(s) === Sub.prototype, s.length);
+		out.push(new Float64Array(2) instanceof Float64Array);
+		out.push(Object.getPrototypeOf(new Int16Array(1)) === Int16Array.prototype);
+		out.push(Uint8Array.name, Uint8Array.length, Int32Array.BYTES_PER_ELEMENT);
+		out.push(Object.getPrototypeOf(Uint8Array) === Object.getPrototypeOf(Int8Array));
+		try { Uint8Array(2); out.push('no error'); } catch (e) { out.push(e.name); }
+		out.push(Uint8Array.from([1, 2, 3]) instanceof Uint8Array, Int32Array.of(7)[0]);
+		var ia = new Int32Array(4);
+		out.push(Atomics.add(ia, 0, 5), Atomics.load(ia, 0), Atomics.compareExchange(ia, 0, 5, 9), ia[0]);
+		out.push(Object.prototype.toString.call(Atomics));
+		var sab = new SharedArrayBuffer(16), shared = new Int32Array(sab);
+		Atomics.store(shared, 1, 11);
+		out.push(Atomics.add(shared, 1, 1), Atomics.load(shared, 1));
+		return out.join(',');
+	})()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	want := "true,true,true,4,true,true,Uint8Array,3,4,true,TypeError,true,7,0,5,5,9,[object Atomics],11,12"
+	if got := v.String(); got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
