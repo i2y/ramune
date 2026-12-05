@@ -1182,6 +1182,9 @@ Request.prototype = Object.create(Object.prototype);
 defineClass('Request', Request, Request.prototype, 1);
 // createRequest makes a Request for one the host received: url is its URL,
 // serialized by the URL parser (see incomingRequestHref in buncompat.go).
+// The MIME type parser, for FileReader's readAsText().
+internal.parseMIMEType = parseMIMEType;
+internal.mimeParameter = mimeParameter;
 internal.createRequest = function(url, init) {
 	var object = Object.create(Request.prototype);
 	initializeRequest(object, url, init, url);

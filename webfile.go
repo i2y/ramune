@@ -552,6 +552,10 @@ internal.blobBytes = function(value) {
 	var state = blobStates.get(value);
 	return state ? state.bytes : null;
 };
+internal.blobType = function(value) {
+	var state = blobStates.get(value);
+	return state ? state.type : null;
+};
 internal.fileName = function(value) {
 	var state = fileStates.get(value);
 	return state ? state.name : null;

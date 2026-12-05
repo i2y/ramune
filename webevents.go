@@ -1029,6 +1029,45 @@ Object.defineProperty(PromiseRejectionEvent.prototype, 'constructor', {
 });
 defineGlobal('PromiseRejectionEvent', PromiseRejectionEvent);
 
+// --- ProgressEvent (XMLHttpRequest Standard), which FileReader fires ---
+
+var progressEventStates = new WeakMap();
+function progressEventDouble(value, member) {
+	var number = +value;
+	if (!isFinite(number)) {
+		throw new TypeError("Failed to construct 'ProgressEvent': member " + member + ' is not a finite floating-point value');
+	}
+	return number;
+}
+class ProgressEvent extends Event {
+	constructor(type, eventInitDict) {
+		if (arguments.length === 0) throw new TypeError("Failed to construct 'ProgressEvent': 1 argument required");
+		super(type, eventInitDict);
+		var init = dictionaryObject(eventInitDict);
+		var lengthComputable = init === null || init.lengthComputable === undefined ? false : !!init.lengthComputable;
+		var loaded = init === null || init.loaded === undefined ? 0 : progressEventDouble(init.loaded, 'loaded');
+		var total = init === null || init.total === undefined ? 0 : progressEventDouble(init.total, 'total');
+		progressEventStates.set(this, { lengthComputable: lengthComputable, loaded: loaded, total: total });
+	}
+	get lengthComputable() { return progressEventStateOf(this).lengthComputable; }
+	get loaded() { return progressEventStateOf(this).loaded; }
+	get total() { return progressEventStateOf(this).total; }
+}
+setLength(ProgressEvent, 1);
+function progressEventStateOf(object) {
+	var state = progressEventStates.get(object);
+	if (!state) throw new TypeError('ProgressEvent attribute getter called on an incompatible object');
+	return state;
+}
+defineToStringTag(ProgressEvent.prototype, 'ProgressEvent');
+Object.defineProperty(ProgressEvent.prototype, 'constructor', {
+	value: ProgressEvent, writable: true, enumerable: false, configurable: true
+});
+['lengthComputable', 'loaded', 'total'].forEach(function(name) {
+	defineAccessor(ProgressEvent.prototype, name, Object.getOwnPropertyDescriptor(ProgressEvent.prototype, name).get);
+});
+defineGlobal('ProgressEvent', ProgressEvent);
+
 // --- Global object event target and error reporting ---
 
 if (!eventTargetStates.has(globalThis)) eventTargetStates.set(globalThis, newEventTargetState());

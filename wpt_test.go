@@ -363,7 +363,7 @@ func TestWPT(t *testing.T) {
 		{"compression", discoverWPTTests("compression")},
 		{"streams", discoverWPTTests("streams")},
 		{"webmessaging", discoverWPTTests("webmessaging")},
-		{"FileAPI/blob", discoverWPTTests("FileAPI/blob")},
+		{"FileAPI", discoverWPTTests("FileAPI")},
 		{"hr-time", discoverWPTTests("hr-time")},
 		{"performance-timeline", discoverWPTTests("performance-timeline")},
 		{"user-timing", discoverWPTTests("user-timing")},
@@ -388,7 +388,6 @@ func TestWPT(t *testing.T) {
 		// WebIDL checks of interfaces whose other tests are not run here.
 		{"idlharness", []string{
 			filepath.Join(wptDir, "dom", "idlharness.any.js"),
-			filepath.Join(wptDir, "FileAPI", "idlharness.any.js"),
 			filepath.Join(wptDir, "fetch", "api", "idlharness.https.any.js"),
 		}},
 	}

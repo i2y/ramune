@@ -355,6 +355,10 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 			initErr <- fmt.Errorf("ramune: failed to install Fetch API: %w", err)
 			return
 		}
+		if err := r.installFileReader(); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to install FileReader: %w", err)
+			return
+		}
 		if err := r.installFetch(); err != nil {
 			initErr <- fmt.Errorf("ramune: failed to install fetch: %w", err)
 			return

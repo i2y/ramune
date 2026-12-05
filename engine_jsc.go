@@ -603,6 +603,11 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 			initErr <- fmt.Errorf("ramune: failed to install Fetch API: %w", err)
 			return
 		}
+		if err := r.installFileReader(); err != nil {
+			releaseCtx()
+			initErr <- fmt.Errorf("ramune: failed to install FileReader: %w", err)
+			return
+		}
 		if err := r.installFetch(); err != nil {
 			releaseCtx()
 			initErr <- fmt.Errorf("ramune: failed to install fetch: %w", err)
