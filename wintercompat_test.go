@@ -785,3 +785,50 @@ func TestAtobForgivingBase64(t *testing.T) {
 		t.Fatalf("got  %s\nwant %s", s, want)
 	}
 }
+
+// WithWinterTC alone provides the whole surface of the WinterTC Minimum
+// Common Web API (ECMA-429): its interfaces and its global functions and
+// properties. WebAssembly, which only the JSC backend has, is left out.
+func TestWithWinterTCMinimumCommonAPI(t *testing.T) {
+	r, err := ramune.New(ramune.WithWinterTC())
+	if err != nil {
+		t.Skipf("runtime not available: %v", err)
+	}
+	defer r.Close()
+
+	v, err := r.Eval(`
+		var interfaces = [
+			'AbortController', 'AbortSignal', 'Blob', 'ByteLengthQueuingStrategy', 'CompressionStream',
+			'CountQueuingStrategy', 'Crypto', 'CryptoKey', 'CustomEvent', 'DecompressionStream', 'DOMException',
+			'ErrorEvent', 'Event', 'EventTarget', 'File', 'FormData', 'Headers', 'MessageChannel',
+			'MessageEvent', 'MessagePort', 'Performance', 'PromiseRejectionEvent',
+			'ReadableByteStreamController', 'ReadableStream', 'ReadableStreamBYOBReader',
+			'ReadableStreamBYOBRequest', 'ReadableStreamDefaultController', 'ReadableStreamDefaultReader',
+			'Request', 'Response', 'SubtleCrypto', 'TextDecoder', 'TextDecoderStream', 'TextEncoder',
+			'TextEncoderStream', 'TransformStream', 'TransformStreamDefaultController', 'URL', 'URLPattern',
+			'URLSearchParams', 'WritableStream', 'WritableStreamDefaultController', 'WritableStreamDefaultWriter'
+		];
+		var functions = [
+			'atob', 'btoa', 'clearInterval', 'clearTimeout', 'fetch', 'queueMicrotask', 'reportError',
+			'setInterval', 'setTimeout', 'structuredClone'
+		];
+		var missing = [];
+		interfaces.forEach(function(name) { if (typeof globalThis[name] !== 'function') missing.push(name); });
+		functions.forEach(function(name) { if (typeof globalThis[name] !== 'function') missing.push(name + '()'); });
+		if (typeof console !== 'object' || typeof console.log !== 'function') missing.push('console');
+		if (typeof crypto !== 'object' || !(crypto instanceof Crypto) ||
+			crypto.getRandomValues(new Uint8Array(4)).length !== 4) missing.push('crypto');
+		if (typeof navigator !== 'object' || typeof navigator.userAgent !== 'string') missing.push('navigator.userAgent');
+		if (typeof performance !== 'object' || typeof performance.now !== 'function' ||
+			typeof performance.timeOrigin !== 'number') missing.push('performance');
+		if (globalThis.self !== globalThis) missing.push('self');
+		missing.join(',');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if s, _ := v.GoString(); s != "" {
+		t.Fatalf("missing: %s", s)
+	}
+}

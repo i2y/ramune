@@ -322,22 +322,24 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 	}
 
 	// Without NodeCompat, WinterTC and fetch install the Web Streams they
-	// build on, once; fetch also needs the stream bridge.
+	// build on, once, with the stream bridge fetch() reads bodies through.
 	if !cfg.nodeCompat && (cfg.winterTC || cfg.withFetch) {
 		if err := r.installWebStreams(); err != nil {
 			initErr <- fmt.Errorf("ramune: failed to install Web Streams: %w", err)
 			return
 		}
-		if cfg.withFetch {
-			if err := r.installStreamBridge(); err != nil {
-				initErr <- fmt.Errorf("ramune: failed to install stream bridge: %w", err)
-				return
-			}
+		if err := r.installStreamBridge(); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to install stream bridge: %w", err)
+			return
 		}
 	}
 	if cfg.winterTC && !cfg.nodeCompat {
 		if err := r.installWinterTC(); err != nil {
 			initErr <- fmt.Errorf("ramune: failed to install WinterTC: %w", err)
+			return
+		}
+		if err := r.installWebCrypto(); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to install Web Crypto: %w", err)
 			return
 		}
 	}
@@ -353,8 +355,6 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 			initErr <- fmt.Errorf("ramune: failed to install Fetch API: %w", err)
 			return
 		}
-	}
-	if cfg.withFetch || cfg.nodeCompat {
 		if err := r.installFetch(); err != nil {
 			initErr <- fmt.Errorf("ramune: failed to install fetch: %w", err)
 			return

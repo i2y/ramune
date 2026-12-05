@@ -14,8 +14,8 @@ import (
 	"time"
 )
 
-// WithFetch installs a globalThis.fetch polyfill backed by Go's net/http.
-// This is also automatically enabled when NodeCompat() is used.
+// WithFetch installs fetch(), backed by Go's net/http, with the Fetch and
+// File API classes it uses. NodeCompat() and WithWinterTC() install it too.
 func WithFetch() Option {
 	return func(c *config) { c.withFetch = true }
 }
