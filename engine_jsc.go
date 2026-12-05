@@ -206,6 +206,7 @@ type Runtime struct {
 	nativePromiseCount atomic.Int32        // pending Go *promise.Promise[T] -> JS Promise bridges
 	sqliteMgr          *sqliteManager      // bun:sqlite database manager
 	streamMgr          *streamManager      // bidirectional stream bridge
+	compressionMgr     *compressionManager // CompressionStream / DecompressionStream contexts
 	fetchMgr           *fetchManager       // streaming fetch request manager
 	bunSrv             *bunServerState     // Bun.serve() state
 	customTickMgrs     []TickManager       // user-registered event loop managers
@@ -640,6 +641,9 @@ func (r *Runtime) Close() error {
 		}
 		if r.streamMgr != nil {
 			r.streamMgr.closeAll()
+		}
+		if r.compressionMgr != nil {
+			r.compressionMgr.closeAll()
 		}
 		if r.fswatchMgr != nil {
 			r.fswatchMgr.closeAll()

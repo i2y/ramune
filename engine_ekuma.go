@@ -63,6 +63,7 @@ type Runtime struct {
 	nativePromiseCount atomic.Int32 // pending Go *promise.Promise[T] -> JS Promise bridges
 	sqliteMgr          *sqliteManager
 	streamMgr          *streamManager
+	compressionMgr     *compressionManager
 	fetchMgr           *fetchManager
 	bunSrv             *bunServerState
 	poolHandleFn       ekuma.Value // __poolHandleFast, once a RuntimePool looks it up
@@ -466,6 +467,9 @@ func (r *Runtime) Close() error {
 		}
 		if r.streamMgr != nil {
 			r.streamMgr.closeAll()
+		}
+		if r.compressionMgr != nil {
+			r.compressionMgr.closeAll()
 		}
 		if r.fswatchMgr != nil {
 			r.fswatchMgr.closeAll()
