@@ -22,6 +22,11 @@ var RECORD = useSymbols ? Symbol('ramune.url.record') : '__ramuneURLRecord';
 var PARAMS = useSymbols ? Symbol('ramune.url.params') : '__ramuneURLParams';
 var LIST = useSymbols ? Symbol('ramune.urlsp.list') : '__ramuneURLSPList';
 var OWNER = useSymbols ? Symbol('ramune.urlsp.owner') : '__ramuneURLSPOwner';
+// A list whose pairs are still the query string held here, parsed when the
+// list is first read: most URLs never have their searchParams read.
+var PENDING = useSymbols ? Symbol('ramune.urlsp.pending') : '__ramuneURLSPPending';
+var goParse = __go_whatwg_url_parse, goSet = __go_whatwg_url_set, goFormParse = __go_whatwg_url_form_parse;
+var stringToWellFormed = String.prototype.toWellFormed;
 
 function typeError(message) { return new TypeError(message); }
 function webidlString(value) {
@@ -30,6 +35,7 @@ function webidlString(value) {
 }
 function usv(value) {
 	var s = webidlString(value), out = '', i, code, next;
+	if (typeof stringToWellFormed === 'function') return stringToWellFormed.call(s);
 	for (i = 0; i < s.length; i++) {
 		code = s.charCodeAt(i);
 		if (code >= 0xD800 && code <= 0xDBFF) {
@@ -88,15 +94,51 @@ function formEncode(value) {
 }
 function spBrand(self) {
 	if (!self || typeof self !== 'object' || !self[LIST]) throw typeError('Illegal invocation');
+	if (self[LIST][PENDING] !== undefined) parsePending(self[LIST]);
 	return self;
 }
-function setPairs(params, pairs) {
-	var list = params[LIST], i;
+function fillList(list, pairs) {
+	var i;
+	list[PENDING] = undefined;
 	list.length = 0;
 	if (!pairs) return;
 	for (i = 0; i < pairs.length; i++) {
 		if (pairs[i] && pairs[i].length >= 2) list.push([String(pairs[i][0]), String(pairs[i][1])]);
 	}
+}
+function setPairs(params, pairs) { fillList(params[LIST], pairs); }
+function parsePending(list) {
+	var query = list[PENDING];
+	fillList(list, query === null || query === '' ? null : goFormParse(query));
+}
+// The list of a URL's query object is the URL's query, parsed.
+function deferPairs(params, query) {
+	var list = params[LIST];
+	list.length = 0;
+	list[PENDING] = query;
+}
+// A URL record comes from Go as one string: fields joined by U+0001, which no
+// field contains (see webURL.encode in weburl.go). path is the opaque path,
+// or "/" before each segment.
+var RECORD_SEPARATOR = String.fromCharCode(1);
+function decodeRecord(encoded) {
+	var f = encoded.split(RECORD_SEPARATOR), flags = f[0];
+	return {
+		scheme: f[1], username: f[2], password: f[3],
+		host: flags.indexOf('h') >= 0 ? f[4] : null,
+		port: flags.indexOf('p') >= 0 ? Number(f[5]) : null,
+		opaque: flags.indexOf('o') >= 0, path: f[6],
+		query: flags.indexOf('q') >= 0 ? f[7] : null,
+		fragment: flags.indexOf('f') >= 0 ? f[8] : null,
+		href: f[9], origin: f[10], pathname: f[11]
+	};
+}
+function encodeRecord(rec) {
+	var flags = (rec.host !== null ? 'h' : '') + (rec.port !== null ? 'p' : '') + (rec.opaque ? 'o' : '') +
+		(rec.query !== null ? 'q' : '') + (rec.fragment !== null ? 'f' : '');
+	return [flags, rec.scheme, rec.username, rec.password, rec.host === null ? '' : rec.host,
+		rec.port === null ? '' : String(rec.port), rec.path, rec.query === null ? '' : rec.query,
+		rec.fragment === null ? '' : rec.fragment, rec.href, rec.origin, rec.pathname].join(RECORD_SEPARATOR);
 }
 function serializeRecord(rec) {
 	var out = rec.scheme + ':';
@@ -111,12 +153,13 @@ function serializeRecord(rec) {
 		out += rec.host;
 		if (rec.port !== null && rec.port !== undefined) out += ':' + rec.port;
 	}
-	if (rec.opaque) out += rec.opaquePath;
+	if (rec.opaque) out += rec.path;
 	else {
-		var path = '', i;
-		if (!hasHost && rec.path.length > 1 && rec.path[0] === '') path = '/.';
-		for (i = 0; i < rec.path.length; i++) path += '/' + rec.path[i];
-		if (hasHost && rec.path.length === 0 && /^(ftp|file|http|https|ws|wss)$/.test(rec.scheme)) path = '/';
+		var path = rec.path;
+		// Two segments or more, the first one empty: "/." keeps that
+		// segment from reparsing as a host.
+		if (!hasHost && path.length > 1 && path.charAt(1) === '/') path = '/.' + path;
+		if (hasHost && path === '' && /^(ftp|file|http|https|ws|wss)$/.test(rec.scheme)) path = '/';
 		out += path;
 	}
 	if (rec.query !== null && rec.query !== undefined) out += '?' + rec.query;
@@ -179,7 +222,7 @@ function URLSearchParams(init) {
 		} else {
 			var input = usv(init);
 			if (input.charAt(0) === '?') input = input.slice(1);
-			setPairs(this, __go_whatwg_url_form_parse(input));
+			setPairs(this, goFormParse(input));
 		}
 	}
 }
@@ -254,6 +297,7 @@ hideMethod(URLSearchParams.prototype, 'toString', function() {
 function makeSPIterator(list, kind) {
 	var index = 0, it = {};
 	it.next = function() {
+		if (list[PENDING] !== undefined) parsePending(list);
 		if (index >= list.length) return { done: true, value: undefined };
 		var pair = list[index++];
 		var value = kind === 'keys' ? pair[0] : kind === 'values' ? pair[1] : [pair[0], pair[1]];
@@ -279,12 +323,12 @@ function urlBrand(self) {
 function installRecord(self, rec) {
 	self[RECORD] = rec;
 	var params = self[PARAMS];
-	if (params) setPairs(params, rec.queryPairs);
+	if (params) deferPairs(params, rec.query);
 }
 function makeURL(input, base, hasBase) {
-	var rec = __go_whatwg_url_parse(input, base, hasBase);
-	if (!rec || rec.error) throw typeError('Invalid URL');
-	return rec;
+	var encoded = goParse(input, base, hasBase);
+	if (!encoded) throw typeError('Invalid URL');
+	return decodeRecord(encoded);
 }
 function URL(url, base) {
 	if (!(this instanceof URL)) throw typeError('Constructor URL requires new');
@@ -293,13 +337,13 @@ function URL(url, base) {
 	hide(this, RECORD, rec);
 	var params = new URLSearchParams();
 	hide(params, OWNER, this);
-	setPairs(params, rec.queryPairs);
+	deferPairs(params, rec.query);
 	hide(this, PARAMS, params);
 }
 function mutate(self, property, value) {
 	var rec = urlBrand(self)[RECORD];
-	var next = __go_whatwg_url_set(rec, property, usv(value));
-	if (next && !next.error) installRecord(self, next);
+	var next = goSet(encodeRecord(rec), property, usv(value));
+	if (next) installRecord(self, decodeRecord(next));
 }
 
 hideAccessor(URL.prototype, 'href', function() {
@@ -326,7 +370,7 @@ hideAccessor(URL.prototype, 'port', function() {
 	var rec = urlBrand(this)[RECORD];
 	return rec.port === null || rec.port === undefined ? '' : String(rec.port);
 }, function(value) { mutate(this, 'port', value); });
-hideAccessor(URL.prototype, 'pathname', function() { return urlBrand(this)[RECORD].pathnameOut; }, function(value) { mutate(this, 'pathname', value); });
+hideAccessor(URL.prototype, 'pathname', function() { return urlBrand(this)[RECORD].pathname; }, function(value) { mutate(this, 'pathname', value); });
 hideAccessor(URL.prototype, 'search', function() {
 	var rec = urlBrand(this)[RECORD];
 	return rec.query === null || rec.query === undefined || rec.query === '' ? '' : '?' + rec.query;
@@ -343,6 +387,22 @@ function urlParseStatic(url, base) {
 	try { return new URL(url, base); } catch (e) { return null; }
 }
 hideMethod(URL, 'parse', urlParseStatic, 1);
+
+// The polyfills installed later (fetch's Request and Response) parse URLs
+// through this: the URL record for the USV strings input and base (or no
+// base when it is null or undefined), or null for failure. It makes no URL
+// or URLSearchParams object.
+var webInternal = globalThis.__ramuneWebInternal;
+if (!webInternal) {
+	webInternal = {};
+	Object.defineProperty(globalThis, '__ramuneWebInternal', {
+		value: webInternal, writable: false, enumerable: false, configurable: true
+	});
+}
+webInternal.parseURL = function(input, base) {
+	var encoded = base === null || base === undefined ? goParse(input, '', false) : goParse(input, base, true);
+	return encoded ? decodeRecord(encoded) : null;
+};
 hideMethod(URL, 'canParse', function(url, base) {
 	try { new URL(url, base); return true; } catch (e) { return false; }
 }, 1);

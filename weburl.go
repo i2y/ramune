@@ -3,6 +3,7 @@ package ramune
 import (
 	"fmt"
 	"net/netip"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -370,79 +371,88 @@ func (u *webURL) tupleOrigin() string {
 	return b.String()
 }
 
-func (u *webURL) toMap() map[string]any {
-	var host any
+// webURLRecordSeparator joins the fields of a URL record that crosses to
+// JavaScript as one string. No field contains it: the parser percent-encodes
+// every C0 control in every component, and a scheme or port has none.
+const webURLRecordSeparator = "\x01"
+
+// webURLRecordFields is the number of fields encode writes.
+const webURLRecordFields = 12
+
+// encode returns u as one string for the JavaScript URL class: flags (h:
+// host, p: port, o: opaque path, q: query, f: fragment), scheme, username,
+// password, host, port, path, query, fragment, and then the href, origin and
+// pathname getters' values. The path is the opaque path, or "/" before each
+// segment; no segment contains "/", which ends one in the parser. One string
+// takes a single conversion where an object takes one per field.
+func (u *webURL) encode() string {
+	flags := make([]byte, 0, 5)
 	if u.hasHost {
-		host = u.host
+		flags = append(flags, 'h')
 	}
-	var port any
 	if u.hasPort {
-		port = float64(u.port)
+		flags = append(flags, 'p')
 	}
-	var query any
+	path := u.opaquePath
+	if u.opaque {
+		flags = append(flags, 'o')
+	} else {
+		var b strings.Builder
+		for _, segment := range u.path {
+			b.WriteByte('/')
+			b.WriteString(segment)
+		}
+		path = b.String()
+	}
 	if u.hasQuery {
-		query = u.query
+		flags = append(flags, 'q')
 	}
-	var fragment any
 	if u.hasFragment {
-		fragment = u.fragment
+		flags = append(flags, 'f')
 	}
-	path := make([]any, len(u.path))
-	for i, segment := range u.path {
-		path[i] = segment
+	port := ""
+	if u.hasPort {
+		port = strconv.Itoa(u.port)
 	}
-	var queryPairs any = []any{}
-	if u.hasQuery {
-		queryPairs = formParsePairs(u.query)
-	}
-	return map[string]any{
-		"scheme":      u.scheme,
-		"username":    u.username,
-		"password":    u.password,
-		"host":        host,
-		"port":        port,
-		"path":        path,
-		"opaquePath":  u.opaquePath,
-		"opaque":      u.opaque,
-		"query":       query,
-		"fragment":    fragment,
-		"queryPairs":  queryPairs,
-		"href":        u.serialize(),
-		"origin":      u.origin(),
-		"pathnameOut": u.pathname(),
-	}
+	return strings.Join([]string{
+		string(flags), u.scheme, u.username, u.password, u.host, port, path,
+		u.query, u.fragment, u.serialize(), u.origin(), u.pathname(),
+	}, webURLRecordSeparator)
 }
 
-func webURLFromMap(m map[string]any) *webURL {
-	u := &webURL{}
-	u.scheme, _ = m["scheme"].(string)
-	u.username, _ = m["username"].(string)
-	u.password, _ = m["password"].(string)
-	if host, ok := m["host"].(string); ok {
-		u.host = host
-		u.hasHost = true
+// decodeWebURLRecord is the inverse of encode; the getter values it ignores.
+func decodeWebURLRecord(s string) (*webURL, bool) {
+	f := strings.Split(s, webURLRecordSeparator)
+	if len(f) != webURLRecordFields {
+		return nil, false
 	}
-	if port, ok := m["port"].(float64); ok {
-		u.port = int(port)
-		u.hasPort = true
+	flags := f[0]
+	u := &webURL{scheme: f[1], username: f[2], password: f[3]}
+	if strings.IndexByte(flags, 'h') >= 0 {
+		u.host, u.hasHost = f[4], true
 	}
-	if path, ok := m["path"].([]any); ok {
-		u.path = make([]string, len(path))
-		for i, segment := range path {
-			u.path[i], _ = segment.(string)
+	if strings.IndexByte(flags, 'p') >= 0 {
+		port, err := strconv.Atoi(f[5])
+		if err != nil {
+			return nil, false
 		}
+		u.port, u.hasPort = port, true
 	}
-	u.opaquePath, _ = m["opaquePath"].(string)
-	u.opaque, _ = m["opaque"].(bool)
-	if query, ok := m["query"].(string); ok {
-		u.query = query
-		u.hasQuery = true
+	if strings.IndexByte(flags, 'o') >= 0 {
+		u.opaquePath, u.opaque = f[6], true
+	} else if f[6] != "" {
+		if f[6][0] != '/' {
+			return nil, false
+		}
+		u.path = strings.Split(f[6][1:], "/")
 	}
-	if fragment, ok := m["fragment"].(string); ok {
-		u.fragment = fragment
-		u.hasFragment = true
+	if strings.IndexByte(flags, 'q') >= 0 {
+		u.query, u.hasQuery = f[7], true
 	}
-	return u
+	if strings.IndexByte(flags, 'f') >= 0 {
+		u.fragment, u.hasFragment = f[8], true
+	}
+	return u, true
 }
 
 var urlIDNAProfile = idna.New(
@@ -1473,29 +1483,37 @@ func applyURLSetter(u *webURL, property, value string) *webURL {
 	return out
 }
 
+// goWebURLParse parses args[0] against the base args[1] when args[2] is
+// true, and returns the encoded URL record, or "" for failure.
 func goWebURLParse(args []any) (any, error) {
+	if len(args) < 3 {
+		return "", nil
+	}
 	input, _ := args[0].(string)
 	base, _ := args[1].(string)
 	hasBase, _ := args[2].(bool)
 	u, err := parseWhatwgURLWithBase(input, base, hasBase)
 	if err != nil {
-		return map[string]any{"error": "Invalid URL"}, nil
+		return "", nil
 	}
-	return u.toMap(), nil
+	return u.encode(), nil
 }
 
+// goWebURLSet runs the setter args[1] with the value args[2] on the encoded
+// URL record args[0], and returns the encoded result, or "" when the record
+// does not decode.
 func goWebURLSet(args []any) (any, error) {
 	if len(args) < 3 {
-		return map[string]any{"error": "Invalid URL operation"}, nil
+		return "", nil
 	}
-	record, ok := args[0].(map[string]any)
+	record, _ := args[0].(string)
+	u, ok := decodeWebURLRecord(record)
 	if !ok {
-		return map[string]any{"error": "Invalid URL record"}, nil
+		return "", nil
 	}
 	property, _ := args[1].(string)
 	value, _ := args[2].(string)
-	u := applyURLSetter(webURLFromMap(record), property, value)
-	return u.toMap(), nil
+	return applyURLSetter(u, property, value).encode(), nil
 }
 
 func goWebURLFormParse(args []any) (any, error) {

@@ -123,3 +123,55 @@ func TestWebURLWinterTCExposure(t *testing.T) {
 		t.Fatalf("WinterTC URL exposure: %s", got)
 	}
 }
+
+// A URL's searchParams list follows its query through every setter, also
+// while an iterator walks it, and the JavaScript serializer that runs when
+// the list changes keeps the "/." of a path whose first segment is empty.
+func TestWebURLSearchParamsFollowQuery(t *testing.T) {
+	r := webURLTestRuntime(t, false)
+	defer r.Close()
+	v, err := r.Eval(`(function(){
+		var out = [];
+		var u = new URL('http://h/?a=1&b=2');
+		var p = u.searchParams, it = p.keys();
+		out.push(it.next().value);
+		u.search = '?x=9&y=8';
+		out.push(it.next().value, p.get('x'));
+		u.href = 'http://h/?q=%20';
+		out.push(p.get('q'));
+		p.append('z', '1');
+		out.push(u.search);
+		u.pathname = '/p';
+		out.push(p.toString(), u.href);
+		var v = new URL('http://h/');
+		out.push(v.searchParams.size);
+		v.search = 'a=b';
+		out.push(v.searchParams.get('a'));
+		var w = new URL('web+demo:/.//not-a-host/');
+		out.push(w.href, w.pathname);
+		w.searchParams.append('q', '1');
+		out.push(w.href);
+		var m = new URL('mailto:a@b?x=1');
+		out.push(m.pathname, m.searchParams.get('x'));
+		m.searchParams.set('x', '2');
+		out.push(m.href);
+		var f = new URL('file:///C:/a/../b');
+		f.hash = 'h';
+		out.push(f.href, f.origin);
+		return out.join('|');
+	})()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	want := strings.Join([]string{
+		"a", "y", "9", " ", "?q=+&z=1", "q=+&z=1", "http://h/p?q=+&z=1",
+		"0", "b",
+		"web+demo:/.//not-a-host/", "//not-a-host/", "web+demo:/.//not-a-host/?q=1",
+		"a@b", "1", "mailto:a@b?x=2",
+		"file:///C:/b#h", "null",
+	}, "|")
+	if got := v.String(); got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
