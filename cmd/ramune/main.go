@@ -34,7 +34,6 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
-	_ "github.com/crgimenes/glaze/embedded"
 	"github.com/ergochat/readline"
 	"github.com/evanw/esbuild/pkg/api"
 	"github.com/fsnotify/fsnotify"
