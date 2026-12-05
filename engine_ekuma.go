@@ -264,6 +264,10 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 			initErr <- fmt.Errorf("ramune: failed to install web events: %w", err)
 			return
 		}
+		if err := r.installWebPerformance(); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to install performance: %w", err)
+			return
+		}
 		if err := r.installWebURL(); err != nil {
 			initErr <- fmt.Errorf("ramune: failed to install WHATWG URL: %w", err)
 			return

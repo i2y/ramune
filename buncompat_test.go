@@ -127,36 +127,6 @@ func TestBunBuildErrors(t *testing.T) {
 	}
 }
 
-func TestPerformanceObserver(t *testing.T) {
-	r := sharedNodeCompat(t)
-
-	v, err := r.Eval(`
-		var entries = [];
-		var obs = new PerformanceObserver(function(list, observer) {
-			entries = entries.concat(list.getEntries());
-		});
-		obs.observe({ entryTypes: ['mark', 'measure'] });
-		performance.mark('start');
-		performance.mark('end');
-		performance.measure('duration', 'start', 'end');
-		obs.disconnect();
-		performance.mark('ignored');
-		JSON.stringify({
-			count: entries.length,
-			types: entries.map(function(e) { return e.entryType; }),
-			names: entries.map(function(e) { return e.name; })
-		});
-	`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer v.Close()
-	s, _ := v.GoString()
-	if s != `{"count":3,"types":["mark","mark","measure"],"names":["start","end","duration"]}` {
-		t.Fatalf("got %s", s)
-	}
-}
-
 func TestBunMarkdown(t *testing.T) {
 	r := sharedNodeCompat(t)
 

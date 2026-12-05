@@ -2126,61 +2126,6 @@ func nodeCompatJSSource() string {
 	if (!Symbol.dispose) Symbol.dispose = Symbol('Symbol.dispose');
 	if (!Symbol.asyncDispose) Symbol.asyncDispose = Symbol('Symbol.asyncDispose');
 
-	// --- performance ---
-	// An engine may pre-install a partial performance object with only
-	// now/timeOrigin. In that case we still
-	// need to add mark/measure/clear*/getEntries* or the PerformanceObserver
-	// wrapper below would capture an undefined _origMark. Guard on
-	// performance.mark rather than performance itself so both fresh-slate
-	// and partially-populated environments work.
-	if (typeof globalThis.performance === 'undefined' || typeof globalThis.performance.mark !== 'function') {
-		var _perfOriginNs = JSON.parse(__go_hrtime());
-		var _perfMarks = {};
-		var _perfMeasures = [];
-		var __perf = globalThis.performance;
-		if (!__perf || typeof __perf.now !== 'function') {
-			function Performance() {}
-			Performance.prototype.now = function() {
-				var raw = JSON.parse(__go_hrtime());
-				var ds = raw[0] - _perfOriginNs[0];
-				var dn = raw[1] - _perfOriginNs[1];
-				return ds * 1e3 + dn / 1e6;
-			};
-			Object.defineProperty(Performance.prototype, Symbol.toStringTag, { value: 'Performance', writable: false, enumerable: false, configurable: true });
-			__perf = new Performance();
-			__perf.timeOrigin = Date.now();
-			globalThis.Performance = Performance;
-			globalThis.performance = __perf;
-		} else if (typeof globalThis.Performance === 'undefined' && __perf.constructor) {
-			globalThis.Performance = __perf.constructor;
-		}
-		if (typeof __perf.timeOrigin !== 'number') __perf.timeOrigin = Date.now();
-		__perf.mark = function(name) {
-			var t = this.now();
-			_perfMarks[name] = t;
-			return { name: name, entryType: 'mark', startTime: t, duration: 0 };
-		};
-		__perf.measure = function(name, startMark, endMark) {
-			var s = startMark && _perfMarks[startMark] !== undefined ? _perfMarks[startMark] : 0;
-			var e = endMark && _perfMarks[endMark] !== undefined ? _perfMarks[endMark] : this.now();
-			var entry = { name: name, entryType: 'measure', startTime: s, duration: e - s };
-			_perfMeasures.push(entry);
-			return entry;
-		};
-		__perf.getEntriesByName = function(name) {
-			return _perfMeasures.filter(function(e) { return e.name === name; });
-		};
-		__perf.getEntriesByType = function(type) {
-			if (type === 'mark') {
-				return Object.keys(_perfMarks).map(function(k) { return { name: k, entryType: 'mark', startTime: _perfMarks[k], duration: 0 }; });
-			}
-			if (type === 'measure') return _perfMeasures.slice();
-			return [];
-		};
-		__perf.clearMarks = function(name) { if (name) delete _perfMarks[name]; else _perfMarks = {}; };
-		__perf.clearMeasures = function(name) { if (name) _perfMeasures = _perfMeasures.filter(function(e) { return e.name !== name; }); else _perfMeasures = []; };
-	}
-
 	// --- async_hooks: AsyncLocalStorage ---
 	function AsyncLocalStorage() {
 		this._store = undefined;
@@ -2618,57 +2563,16 @@ func nodeCompatJSSource() string {
 		setInterval: function() { throw new Error('timers/promises.setInterval is not supported'); },
 		setImmediate: function(value) { return new Promise(function(resolve) { globalThis.setImmediate(function() { resolve(value); }); }); }
 	};
-	// --- PerformanceObserver ---
-	(function() {
-		var _observers = [];
-		var _origMark = globalThis.performance.mark;
-		var _origMeasure = globalThis.performance.measure;
-		globalThis.performance.mark = function(name) {
-			var entry = _origMark.call(globalThis.performance, name);
-			_notifyObservers('mark', entry);
-			return entry;
-		};
-		globalThis.performance.measure = function(name, startMark, endMark) {
-			var entry = _origMeasure.call(globalThis.performance, name, startMark, endMark);
-			_notifyObservers('measure', entry);
-			return entry;
-		};
-		function _notifyObservers(type, entry) {
-			for (var i = 0; i < _observers.length; i++) {
-				var obs = _observers[i];
-				if (obs._types.indexOf(type) !== -1) {
-					obs._buffer.push(entry);
-					if (obs._callback) {
-						var list = { getEntries: function() { return obs._buffer.slice(); },
-							getEntriesByType: function(t) { return obs._buffer.filter(function(e) { return e.entryType === t; }); },
-							getEntriesByName: function(n) { return obs._buffer.filter(function(e) { return e.name === n; }); } };
-						try { obs._callback(list, obs); } catch(e) {}
-						obs._buffer = [];
-					}
-				}
-			}
-		}
-		globalThis.PerformanceObserver = function(callback) {
-			this._callback = callback;
-			this._types = [];
-			this._buffer = [];
-		};
-		globalThis.PerformanceObserver.prototype.observe = function(opts) {
-			if (opts && opts.entryTypes) this._types = opts.entryTypes;
-			else if (opts && opts.type) this._types = [opts.type];
-			if (_observers.indexOf(this) === -1) _observers.push(this);
-		};
-		globalThis.PerformanceObserver.prototype.disconnect = function() {
-			var idx = _observers.indexOf(this);
-			if (idx !== -1) _observers.splice(idx, 1);
-		};
-		globalThis.PerformanceObserver.prototype.takeRecords = function() {
-			var r = this._buffer; this._buffer = []; return r;
-		};
-		globalThis.PerformanceObserver.prototype.getEntries = function() { return this._buffer.slice(); };
-		globalThis.PerformanceObserver.supportedEntryTypes = ['mark', 'measure'];
-	})();
-	_modules['perf_hooks'] = { performance: globalThis.performance, PerformanceObserver: globalThis.PerformanceObserver };
+	// The web platform layer installs High Resolution Time, the performance
+	// timeline and user timing.
+	_modules['perf_hooks'] = {
+		performance: globalThis.performance,
+		PerformanceEntry: globalThis.PerformanceEntry,
+		PerformanceMark: globalThis.PerformanceMark,
+		PerformanceMeasure: globalThis.PerformanceMeasure,
+		PerformanceObserver: globalThis.PerformanceObserver,
+		PerformanceObserverEntryList: globalThis.PerformanceObserverEntryList
+	};
 
 	// require - file-based module loading with ESM-to-CJS transform
 	var _cache = {};

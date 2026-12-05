@@ -1,10 +1,26 @@
 package ramune
 
+import "time"
+
 // installWebEvents installs the DOM event primitives shared by the Node.js
 // compatibility layer, the WinterTC surface, fetch, streams, and workers.
 // The implementation is JavaScript so both engine backends observe the same
 // object model. It must run before any polyfill that uses these classes.
 func (r *Runtime) installWebEvents() error {
+	// The clock of High Resolution Time, which event timestamps and
+	// performance.now() read: milliseconds from the time origin, now, on
+	// Go's monotonic clock.
+	origin := time.Now()
+	if err := r.registerFuncLocked("__go_performance_now", func([]any) (any, error) {
+		return coarsenTime(time.Since(origin)), nil
+	}); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_performance_time_origin", func([]any) (any, error) {
+		return float64(origin.UnixNano()) / 1e6, nil
+	}); err != nil {
+		return err
+	}
 	if err := r.execLocked(webEventsJSSource()); err != nil {
 		return err
 	}
@@ -12,6 +28,19 @@ func (r *Runtime) installWebEvents() error {
 		return err
 	}
 	return r.reportUnhandledRejections()
+}
+
+// highResolutionTimeResolution is the resolution of the times scripts read.
+// High Resolution Time coarsens them against timing attacks, to at least 100
+// microseconds, or at least 5 in a cross-origin isolated global; a server
+// runtime has no other origin's content in its process, so it is the latter.
+// 10 microseconds makes every time a whole hundredth of a millisecond, which
+// formatting to two decimals does not round across a half.
+const highResolutionTimeResolution = 10 * time.Microsecond
+
+// coarsenTime returns d, coarsened, in milliseconds.
+func coarsenTime(d time.Duration) float64 {
+	return float64(d.Truncate(highResolutionTimeResolution)) / float64(time.Millisecond)
 }
 
 func webEventsJSSource() string {
@@ -75,10 +104,16 @@ function setLength(fn, n) {
 	Object.defineProperty(fn, 'length', { value: n, configurable: true });
 }
 
+// The current high resolution time, in milliseconds from the time origin,
+// and the time origin as a time from the Unix epoch.
+var currentHighResolutionTime = globalThis.__go_performance_now;
+var timeOrigin = globalThis.__go_performance_time_origin();
+delete globalThis.__go_performance_now;
+delete globalThis.__go_performance_time_origin;
+
 // Event timestamps are relative to the time origin, like performance.now().
 function eventNow() {
-	var performance = globalThis.performance;
-	return performance && typeof performance.now === 'function' ? performance.now() : Date.now();
+	return currentHighResolutionTime();
 }
 
 function dictionaryObject(value) {
@@ -1100,6 +1135,8 @@ Object.defineProperty(globalThis, '__webEvents', {
 		defineToStringTag: defineToStringTag,
 		dictionaryObject: dictionaryObject,
 		setLength: setLength,
+		now: currentHighResolutionTime,
+		timeOrigin: timeOrigin,
 		cloneDOMException: cloneDOMException,
 		dataCloneError: function(message) { return new DOMException(message || 'The object could not be cloned.', 'DataCloneError'); },
 		invalidStateError: function(message) { return new DOMException(message || 'The object is in an invalid state.', 'InvalidStateError'); }

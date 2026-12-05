@@ -334,6 +334,8 @@ func TestWPT(t *testing.T) {
 		{"webmessaging", discoverWPTTests("webmessaging")},
 		{"FileAPI/blob", discoverWPTTests("FileAPI/blob")},
 		{"hr-time", discoverWPTTests("hr-time")},
+		{"performance-timeline", discoverWPTTests("performance-timeline")},
+		{"user-timing", discoverWPTTests("user-timing")},
 		{"html/webappapis/atob", discoverWPTTests("html/webappapis/atob")},
 		{"html/webappapis/timers", discoverWPTTests("html/webappapis/timers")},
 		{"html/webappapis/microtask-queuing", discoverWPTTests("html/webappapis/microtask-queuing")},
