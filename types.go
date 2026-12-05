@@ -76,10 +76,10 @@ func WithTickManager(m TickManager) Option {
 	return func(c *config) { c.tickManagers = append(c.tickManagers, m) }
 }
 
-// ResourceLimits caps the resources a Runtime may consume. Only qjswasm
-// honors these today (mapping to QuickJS-NG's JS_SetMemoryLimit /
-// JS_SetMaxStackSize / JS_SetGCThreshold / JS_SetInterruptHandler); other
-// backends silently ignore them. Zero means "unlimited" (backend default).
+// ResourceLimits caps the resources a Runtime may consume. The Ekuma backend
+// honors MaxExecutionTime; no backend honors the memory, stack and GC
+// fields today, and JSC ignores them all. Zero means "unlimited" (backend
+// default).
 type ResourceLimits struct {
 	// MaxMemoryBytes caps total JS heap in bytes. When exceeded, the engine
 	// aborts the current operation with an OOM-like error.
@@ -90,15 +90,12 @@ type ResourceLimits struct {
 	// GCThresholdBytes tunes when the GC kicks in. Lower = more aggressive.
 	GCThresholdBytes int64
 	// MaxExecutionTime caps wall-clock time from Runtime creation. When
-	// exceeded, the engine aborts the running JS invocation with an
-	// "interrupted" InternalError. Granularity is 1 second (the underlying
-	// QuickJS-NG interrupt handler uses time_t): values strictly below 1
-	// second are rounded up to 1 second; longer values are truncated to
-	// whole seconds (so 1.999s becomes a 1s budget). Once the timeout
-	// fires the runtime should be considered spent: it will abort future
-	// Eval calls instantly because the start time is fixed at
-	// construction. Create a fresh Runtime per untrusted-code invocation
-	// for per-call timeout semantics.
+	// exceeded, the engine stops the running JavaScript at its next loop
+	// iteration or call, and the call returns an "interrupted" error that
+	// wraps context.DeadlineExceeded. Once the time is up the runtime is
+	// spent: every later call fails at once, because the start time is
+	// fixed at construction. Create a fresh Runtime per untrusted-code
+	// invocation for per-call timeout semantics.
 	MaxExecutionTime time.Duration
 }
 
@@ -130,7 +127,7 @@ type config struct {
 type Option func(*config)
 
 // WithLibraryPath sets an explicit path to the JavaScriptCore shared library.
-// Ignored when using the QuickJS backend.
+// Ignored by the Ekuma backend.
 func WithLibraryPath(path string) Option {
 	return func(c *config) { c.libraryPath = path }
 }

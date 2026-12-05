@@ -119,8 +119,8 @@ function VariantB() {
           maxWidth: 760, margin: "0 0 32px", textWrap: "pretty",
         }}>
           {tr(
-            "Three backends behind one API — JSC+JIT on macOS/Linux, pure-Go portability to Windows (QuickJS-NG on wazero, goja). Embed in Go, or self-host Cloudflare Workers-style handlers on your own infrastructure.",
-            "3 バックエンドを 1 つの API で。macOS/Linux は JSC+JIT、Windows は純 Go (QuickJS-NG on wazero, goja)。Go に組み込むか、Cloudflare Workers 形式のハンドラを自前インフラでセルフホスト。"
+            "Two backends behind one API — JSC+JIT on macOS/Linux, pure-Go portability to Windows with Ekuma. Embed in Go, or self-host Cloudflare Workers-style handlers on your own infrastructure.",
+            "2 つのバックエンドを 1 つの API で。macOS/Linux は JSC+JIT、Windows には純 Go の Ekuma。Go に組み込むか、Cloudflare Workers 形式のハンドラを自前インフラでセルフホスト。"
           )}
         </p>
 
@@ -154,8 +154,8 @@ function VariantB() {
         }}>
           {[
             { n: "01", t: tr("Run TS from CLI","CLIでTS実行"), d: tr("npm i -g @ramunejs/cli → ramune run hello.ts. One binary with run · test · compile · check · fmt · lint · repl, --sandbox, and --docker for untrusted code. Go toolchain optional.","npm i -g @ramunejs/cli → ramune run hello.ts。run · test · compile · check · fmt · lint · repl がバイナリ 1 本、--sandbox / --docker で信頼できないコードも扱える。Go 環境は任意。"), h: "cli", href: "#quickstart" },
-            { n: "02", t: tr("Sandbox & permissions","サンドボックスと権限"), d: tr("Layered: language-level deny-all + allow-lists on every backend, plus WASM VM isolation via wazero when built with -tags qjswasm. Docker is an optional extra layer.","多層: どのバックエンドでも言語層の deny-all + allow-list、-tags qjswasm ビルドなら wazero の WASM VM 隔離も追加。Docker は任意の追加層。"), h: "sandbox", href: "#quickstart" },
-            { n: "03", t: tr("Embed in Go","Go に埋め込む"), d: tr("Call any Go lib from JS. Same API across all three backends, zero Cgo at build time.","GoライブラリをJSから呼出し、3バックエンド共通API、ビルド時Cgo不要。"), h: "embed", href: "#backends" },
+            { n: "02", t: tr("Sandbox & permissions","サンドボックスと権限"), d: tr("Layered: language-level deny-all + allow-lists on every backend, plus execution-time caps when built with -tags ekuma. Docker is an optional extra layer.","多層: どのバックエンドでも言語層の deny-all + allow-list、-tags ekuma ビルドなら実行時間の上限も追加。Docker は任意の追加層。"), h: "sandbox", href: "#quickstart" },
+            { n: "03", t: tr("Embed in Go","Go に埋め込む"), d: tr("Call any Go lib from JS. Same API on both backends, zero Cgo at build time.","GoライブラリをJSから呼出し、2バックエンド共通API、ビルド時Cgo不要。"), h: "embed", href: "#backends" },
             { n: "04", t: tr("Self-host Workers","Workersセルフホスト"), d: tr("export default { fetch }. Compile handler + runtime into a single Go binary; run on your VM, bare metal, or scratch container.","export default { fetch }。ハンドラとランタイムを 1 つの Go バイナリに、自分の VM / bare metal / scratch コンテナで実行。"), h: "workers", href: "https://github.com/i2y/ramune/tree/main/examples/workers" },
             { n: "05", t: tr("Terminal UI","ターミナルUI"), d: tr("Ramune.tui: Bubbletea + Lipgloss + glamour, authored in TSX. Elm-style init/update/view; components, block layout, chord keymap; runs locally or over SSH via wish.","Ramune.tui: Bubbletea + Lipgloss + glamour を TSX で記述。Elm 風 init/update/view、コンポーネント・ブロックレイアウト・和音キーマップ。ローカル実行と wish 経由 SSH 提供。"), h: "tui", href: "https://github.com/i2y/ramune/tree/main/examples" },
           ].map((p) => {
@@ -194,7 +194,7 @@ function VariantB() {
 
       {/* Backend comparison table */}
       <section id="backends" style={{ padding: "40px 56px 40px", maxWidth: 1280, margin: "0 auto", scrollMarginTop: 80 }}>
-        <SectionEyebrow num="II">{tr("Three backends, one API", "3 バックエンド / 1 API")}</SectionEyebrow>
+        <SectionEyebrow num="II">{tr("Two backends, one API", "2 バックエンド / 1 API")}</SectionEyebrow>
         <h2 style={{
           fontFamily: "Inter Tight", fontSize: 40, letterSpacing: "-.025em",
           fontWeight: 600, margin: "10px 0 8px",
@@ -214,11 +214,11 @@ function VariantB() {
           boxShadow: "0 10px 30px -12px rgba(10,30,70,.35)",
         }}>
           <div style={{ color: "#5e7a9b", fontStyle: "italic" }}>{tr("# CLI install", "# CLI の install 時")}</div>
-          <div>$ <span style={{ color: "#7ad9ff" }}>go install</span> <span style={{ color: "#ff7ab6" }}>-tags</span> qjswasm github.com/i2y/ramune/cmd/ramune@latest</div>
+          <div>$ <span style={{ color: "#7ad9ff" }}>go install</span> <span style={{ color: "#ff7ab6" }}>-tags</span> ekuma github.com/i2y/ramune/cmd/ramune@latest</div>
           <div style={{ marginTop: 8, color: "#5e7a9b", fontStyle: "italic" }}>{tr("# single-binary compile","# 単一バイナリコンパイル")}</div>
-          <div>$ <span style={{ color: "#7ad9ff" }}>ramune</span> compile app.ts <span style={{ color: "#ff7ab6" }}>--tags</span> qjswasm <span style={{ color: "#ff7ab6" }}>-o</span> myapp</div>
+          <div>$ <span style={{ color: "#7ad9ff" }}>ramune</span> compile app.ts <span style={{ color: "#ff7ab6" }}>--tags</span> ekuma <span style={{ color: "#ff7ab6" }}>-o</span> myapp</div>
           <div style={{ marginTop: 8, color: "#5e7a9b", fontStyle: "italic" }}>{tr("# embed in your Go program","# Go プログラムへの組み込み")}</div>
-          <div>$ <span style={{ color: "#7ad9ff" }}>go build</span> <span style={{ color: "#ff7ab6" }}>-tags</span> qjswasm ./...</div>
+          <div>$ <span style={{ color: "#7ad9ff" }}>go build</span> <span style={{ color: "#ff7ab6" }}>-tags</span> ekuma ./...</div>
         </div>
         <BackendTable/>
       </section>
@@ -231,36 +231,36 @@ function VariantB() {
         <h2 style={{
           fontFamily: "Inter Tight", fontSize: 40, letterSpacing: "-.025em",
           fontWeight: 600, margin: "10px 0 8px",
-        }}>{tr("60× over goja on CPU. 62k req/s on multi-runtime pool.", "CPU で goja 比 60×。multi-runtime pool で 62k req/s。")}</h2>
+        }}>{tr("66× over goja on CPU. 59k req/s on multi-runtime pool.", "CPU で goja 比 66×。multi-runtime pool で 59k req/s。")}</h2>
         <p style={{ fontSize: 15, color: "rgba(10,22,40,.6)", maxWidth: 720, margin: "0 0 36px" }}>
           {tr(
-            "Apple M4 Max, JSC backend (the default). Fib(35) vs other Go-embedded JS runtimes and RuntimePool req/s scaling on a JSON handler (wrk -t4 -c100 -d10s). Reproduce with make bench-go.",
-            "Apple M4 Max、JSC バックエンド (デフォルト)。Fib(35) の他 Go 組み込み JS ランタイム比較と、JSON ハンドラでの RuntimePool req/s スケーリング (wrk -t4 -c100 -d10s)。make bench-go で再現可能。"
+            "Apple M4 Max. Fib(35) vs other Go-embedded JS runtimes, and RuntimePool req/s scaling of the JSC backend (the default) on a JSON handler (wrk -t4 -c100 -d10s). Reproduce with make bench-go.",
+            "Apple M4 Max。Fib(35) の他 Go 組み込み JS ランタイム比較と、JSC バックエンド (デフォルト) の JSON ハンドラでの RuntimePool req/s スケーリング (wrk -t4 -c100 -d10s)。make bench-go で再現可能。"
           )}
         </p>
 
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 48 }}>
           <BenchChart title={tr("Fibonacci(35) · ms, lower better", "Fibonacci(35) · ms, 低いほど良い")}
             bars={[
-              { l: "Ramune JSC+JIT", v: 35, label: "35 ms", hi: true },
-              { l: "Ramune qjswasm", v: 1987, label: "1,987 ms" },
-              { l: "Ramune goja", v: 2400, label: "2,400 ms" },
-              { l: "otto", v: 26413, label: "26,413 ms" },
-            ]} max={26413}/>
+              { l: "Ramune JSC+JIT", v: 30, label: "30 ms", hi: true },
+              { l: "Ramune Ekuma", v: 388, label: "388 ms" },
+              { l: "goja", v: 2010, label: "2,010 ms" },
+              { l: "otto", v: 23829, label: "23,829 ms" },
+            ]} max={23829}/>
           <BenchChart title={tr("RuntimePool JSC · req/s, higher better","RuntimePool JSC · req/s, 高いほど良い")}
             bars={[
-              { l: "1 worker", v: 40511, label: "40,511" },
-              { l: "2 workers", v: 54500, label: "54,500" },
-              { l: "3 workers", v: 58401, label: "58,401" },
-              { l: "4 workers", v: 59706, label: "59,706" },
-              { l: "5 workers", v: 60913, label: "60,913" },
-              { l: "6 workers", v: 62407, label: "62,407", hi: true },
+              { l: "1 worker", v: 44273, label: "44,273" },
+              { l: "2 workers", v: 52624, label: "52,624" },
+              { l: "3 workers", v: 56309, label: "56,309" },
+              { l: "4 workers", v: 57674, label: "57,674" },
+              { l: "5 workers", v: 58709, label: "58,709" },
+              { l: "6 workers", v: 59420, label: "59,420", hi: true },
             ]} max={64000}/>
         </div>
         <p style={{ fontSize: 13, color: "rgba(10,22,40,.5)", maxWidth: 720, margin: "20px 0 0", lineHeight: 1.55 }}>
           {tr(
-            "Pure-Go scaling story: qjswasm goes 2,348 → 13,435 req/s from 1 → 6 workers (5.72×, near-linear), the best multiplicative scaling among pure-Go backends. JSC wins on absolute throughput; qjswasm wins on scaling factor and Windows/scratch-image portability.",
-            "純 Go 系のスケーリングは qjswasm が 1→6 workers で 2,348 → 13,435 req/s (5.72× ほぼ線形) と純 Go 系では最も良い。絶対値は JSC、スケーリング係数と Windows/scratch イメージ対応は qjswasm。"
+            "Pure-Go scaling story: Ekuma goes 14,833 → 46,062 req/s from 1 → 6 workers (3.11×), reaching 78% of JSC's throughput at 6 workers. JSC wins on absolute throughput; Ekuma wins on scaling factor and Windows/scratch-image portability.",
+            "純 Go の Ekuma は 1→6 workers で 14,833 → 46,062 req/s (3.11×) までスケールし、6 workers で JSC の 78% に達する。絶対値は JSC、スケーリング係数と Windows/scratch イメージ対応は Ekuma。"
           )}
         </p>
 
@@ -273,16 +273,16 @@ function VariantB() {
           <BenchChart
             title={tr("fib(30) · ms, lower better (examples/hybrid/)", "fib(30) · ms, 低いほど良い (examples/hybrid/)")}
             bars={[
-              { l: "qjswasm · JS-only", v: 185.8, label: "185.8 ms" },
-              { l: "qjswasm · --hybrid", v: 2.0, label: "2.0 ms", hi: true, badge: "92×" },
-              { l: "JSC+JIT · JS-only", v: 3.1, label: "3.1 ms" },
-              { l: "JSC+JIT · --hybrid", v: 2.0, label: "2.0 ms", badge: "1.55×" },
-            ]} max={186}
+              { l: "Ekuma · JS-only", v: 34.2, label: "34.2 ms" },
+              { l: "Ekuma · --hybrid", v: 2.2, label: "2.2 ms", hi: true, badge: "15.6×" },
+              { l: "JSC+JIT · JS-only", v: 3.0, label: "3.0 ms" },
+              { l: "JSC+JIT · --hybrid", v: 2.0, label: "2.0 ms", badge: "1.47×" },
+            ]} max={35}
           />
           <p style={{ fontSize: 13, color: "rgba(10,22,40,.55)", maxWidth: 760, margin: "20px 0 0", lineHeight: 1.6 }}>
             {tr(
-              "The picker proves semantic equivalence, not speed. On qjswasm (no JS JIT), recursion-heavy kernels like fib go near-native — 92× here. On JSC+JIT the JIT already specialises integer-typed JS aggressively, so hybrid is a targeted tool: some kernels regress (countPrimes 60× slower when integer modulo dominates; sumSquares over a 1000-element array 103× slower when marshalling dominates). Rule of thumb: extract recursive / loop kernels with primitive arguments; leave array-arg APIs and tight methods on the JS floor. Run with --hybrid-report to see what got extracted and measure.",
-              "picker は意味等価性を証明するだけで、速度は保証しない。qjswasm (JIT 無し) では fib のような再帰カーネルがここでは 92× とほぼネイティブ相当。JSC+JIT では JIT が既に整数型付き JS を最適化しているので、hybrid はピンポイントで使う — 整数 modulo 支配の countPrimes は 60× 遅化、1000 要素配列引数の sumSquares は marshal コストが支配して 103× 遅化する。基本的には再帰 / ループ系でプリミティブ引数のカーネルを抽出し、配列引数 API や呼出頻度の高いメソッドは JS フロアに残す。--hybrid-report で抽出結果を確認して必ず計測する。"
+              "The picker proves semantic equivalence, not speed. On Ekuma (no JIT), recursion-heavy kernels like fib gain the most — 15.6× here. On JSC+JIT the JIT already specialises integer-typed JS aggressively, so the gains are narrower and hybrid is a targeted tool. On both backends some kernels regress: tight integer-modulo loops (countPrimes) and array-arg marshalling (sumSquares over a 1000-element array). Rule of thumb: extract recursive or control-flow-heavy kernels with primitive arguments; leave integer-modulo loops, array-arg APIs and tight methods on the JS floor. Run with --hybrid-report to see what got extracted and measure.",
+              "picker は意味等価性を証明するだけで、速度は保証しない。Ekuma (JIT 無し) では fib のような再帰カーネルの効果が最も大きく、ここでは 15.6×。JSC+JIT では JIT が既に整数型付き JS を最適化しているので効果は小さく、hybrid はピンポイントで使う。どちらのバックエンドでも遅くなるカーネルがあり、整数 modulo 中心のタイトなループ (countPrimes) と、配列引数の marshal (1000 要素配列を渡す sumSquares) がその例。基本的には再帰や分岐の多いプリミティブ引数のカーネルを抽出し、整数 modulo のループ、配列引数 API、呼出頻度の高いメソッドは JS フロアに残す。--hybrid-report で抽出結果を確認して必ず計測する。"
             )}
           </p>
 
@@ -343,7 +343,7 @@ ${sy.c("#     fib(float64) float64")}` },
           fontSize: 13, color: "rgba(10,22,40,.6)", lineHeight: 1.9,
           fontFamily: "JetBrains Mono, monospace",
         }}>
-          JavaScriptCore · QuickJS-NG · goja · wazero · fastschema/qjs · purego · esbuild · typescript-go · rslint
+          JavaScriptCore · Ekuma · purego · esbuild · typescript-go · rslint
         </div>
       </section>
 
@@ -367,8 +367,8 @@ ${sy.c("#     fib(float64) float64")}` },
             </div>
             <div style={{ fontSize: 13, color: "rgba(10,22,40,.55)", lineHeight: 1.55 }}>
               {tr(
-                "A JS/TS runtime with soundness-gated AOT native compilation. Embed it in Go, or install via npm. Three backends behind one API (JSC+JIT, QuickJS-NG on wazero, goja), self-hosted Workers-style modules.",
-                "健全性ゲート付き AOT native コンパイルを備えた JS/TS ランタイム。Go に組み込むか npm で入れる。3 バックエンド (JSC+JIT / QuickJS-NG on wazero / goja) を 1 つの API で、セルフホスト Workers 対応。"
+                "A JS/TS runtime with soundness-gated AOT native compilation. Embed it in Go, or install via npm. Two backends behind one API (JSC+JIT, pure-Go Ekuma), self-hosted Workers-style modules.",
+                "健全性ゲート付き AOT native コンパイルを備えた JS/TS ランタイム。Go に組み込むか npm で入れる。2 バックエンド (JSC+JIT / 純 Go の Ekuma) を 1 つの API で、セルフホスト Workers 対応。"
               )}
             </div>
           </div>
@@ -414,10 +414,7 @@ ${sy.c("#     fib(float64) float64")}` },
               }}>
                 {[
                   { name: "JavaScriptCore",  url: "https://webkit.org/",                          tag: tr("engine · JIT","エンジン · JIT") },
-                  { name: "QuickJS-NG",      url: "https://github.com/quickjs-ng/quickjs",        tag: tr("engine · wasm","エンジン · wasm") },
-                  { name: "goja",            url: "https://github.com/dop251/goja",               tag: tr("engine · pure Go","エンジン · pure Go") },
-                  { name: "wazero",          url: "https://github.com/tetratelabs/wazero",        tag: tr("wasm runtime","wasm runtime") },
-                  { name: "fastschema/qjs",  url: "https://github.com/fastschema/qjs",            tag: tr("qjs wrapper","qjs wrapper") },
+                  { name: "Ekuma",           url: "https://github.com/hajimehoshi/ekuma",         tag: tr("engine · pure Go","エンジン · pure Go") },
                   { name: "purego",          url: "https://github.com/ebitengine/purego",         tag: tr("Cgo-free FFI","Cgo-free FFI") },
                   { name: "esbuild",         url: "https://github.com/evanw/esbuild",             tag: tr("bundler","バンドラ") },
                   { name: "typescript-go",   url: "https://github.com/microsoft/typescript-go",   tag: tr("checker · fmt · emit","check · fmt · emit") },
@@ -463,12 +460,12 @@ function SectionEyebrow({ num, children }) {
 
 function BackendTable() {
   const rows = [
-    { k: tr("Engine","エンジン"), jsc: "JavaScriptCore (purego)", qjs: "QuickJS-NG on wazero", goja: "dop251/goja" },
-    { k: "JIT", jsc: "✓", qjs: "—", goja: "—" },
-    { k: tr("Platforms","対応OS"), jsc: "macOS · Linux", qjs: "macOS · Linux · Windows", goja: "macOS · Linux · Windows" },
-    { k: tr("System deps","システム依存"), jsc: tr("mac: none · linux: libjsc","mac: 無 · linux: libjsc"), qjs: tr("none","無"), goja: tr("none","無") },
-    { k: tr("Spec coverage","仕様準拠"), jsc: "ES2023", qjs: "ES2023", goja: "ES2023 eff." },
-    { k: tr("Best for","最適用途"), jsc: tr("throughput · HTTP","スループット · HTTP"), qjs: tr("portability · scratch img","ポータビリティ · scratch image"), goja: tr("drop-in · pure Go","ドロップイン · 純Go") },
+    { k: tr("Engine","エンジン"), jsc: "JavaScriptCore (purego)", ek: tr("Ekuma (pure Go)","Ekuma (純 Go)") },
+    { k: "JIT", jsc: "✓", ek: "—" },
+    { k: tr("Platforms","対応OS"), jsc: "macOS · Linux", ek: "macOS · Linux · Windows" },
+    { k: tr("System deps","システム依存"), jsc: tr("mac: none · linux: libjsc","mac: 無 · linux: libjsc"), ek: tr("none","無") },
+    { k: tr("Spec coverage","仕様準拠"), jsc: "ES2023", ek: tr("nearly all ES2026 · no Intl / Wasm","ES2026 のほぼ全部 · Intl / Wasm 無し") },
+    { k: tr("Best for","最適用途"), jsc: tr("throughput · HTTP","スループット · HTTP"), ek: tr("portability · scratch img · time limits","ポータビリティ · scratch image · 実行時間制限") },
   ];
   const colHead = (name, tag, hi) => (
     <th style={{
@@ -490,8 +487,7 @@ function BackendTable() {
               {tr("Backend","バックエンド")}
             </th>
             {colHead("JSC", "default", true)}
-            {colHead("qjswasm", "-tags qjswasm")}
-            {colHead("goja", "-tags goja")}
+            {colHead("Ekuma", "-tags ekuma")}
           </tr>
         </thead>
         <tbody>
@@ -499,8 +495,7 @@ function BackendTable() {
             <tr key={r.k} style={{ borderBottom: i === rows.length - 1 ? "none" : "1px solid rgba(10,22,40,.05)" }}>
               <td style={{ padding: "12px 16px", fontWeight: 500, color: "rgba(10,22,40,.75)" }}>{r.k}</td>
               <td style={{ padding: "12px 16px", background: "#f8fbff", color: RAMUNE_INK, fontWeight: 500 }}>{r.jsc}</td>
-              <td style={{ padding: "12px 16px", color: "rgba(10,22,40,.8)" }}>{r.qjs}</td>
-              <td style={{ padding: "12px 16px", color: "rgba(10,22,40,.8)" }}>{r.goja}</td>
+              <td style={{ padding: "12px 16px", color: "rgba(10,22,40,.8)" }}>{r.ek}</td>
             </tr>
           ))}
         </tbody>
@@ -518,9 +513,9 @@ $ ${sy.f("go install")} github.com/i2y/ramune/cmd/ramune@latest
 $ ${sy.f("go install")} github.com/i2y/ramune/cmd/ramune-toolchain@latest
 $ ${sy.f("ramune")} setup-jit   ${sy.c("# macOS: enable JIT (~10× faster)")}
 
-${sy.c("# stronger isolation: build with -tags qjswasm → JS runs")}
-${sy.c("# inside a wazero WASM VM (no host syscalls by default)")}
-$ ${sy.f("go install")} ${sy.k("-tags")} qjswasm github.com/i2y/ramune/cmd/ramune@latest
+${sy.c("# pure Go on any OS, Windows included: build with -tags ekuma")}
+${sy.c("# (no JIT; add nowebview for a static Linux binary)")}
+$ ${sy.f("go install")} ${sy.k("-tags")} ekuma github.com/i2y/ramune/cmd/ramune@latest
 
 ${sy.c("# run a .ts file")}
 $ ${sy.f("ramune")} run hello.ts
@@ -554,15 +549,14 @@ rt, _ := ramune.${sy.f("New")}(
     Run:       ramune.PermDenied,
   }),
   ramune.${sy.f("WithResourceLimits")}(ramune.ResourceLimits{
-    MaxMemoryBytes: 64 &lt;&lt; 20,  ${sy.c("// 64 MiB")}
-    MaxStackBytes:  1 &lt;&lt; 20,   ${sy.c("//  1 MiB")}
+    MaxExecutionTime: 5 * time.Second,  ${sy.c("// stop runaway scripts")}
   }),
 )
 ${sy.k("defer")} rt.${sy.f("Close")}()
 rt.${sy.f("Eval")}(userScript)
 
-${sy.c("// build with -tags qjswasm to run JS inside a wazero WASM VM")}
-${sy.c("// (no host syscalls by default, stacks on top of the above)")}
+${sy.c("// build with -tags ekuma for the time limit above;")}
+${sy.c("// JSC ignores ResourceLimits")}
 
 ${sy.c("// optional extra layer: Docker containment")}
 ramune.${sy.f("SandboxRun")}(${sy.s('"untrusted.ts"')}, &ramune.SandboxConfig{
@@ -583,13 +577,13 @@ ramune.${sy.f("SandboxRun")}(${sy.s('"untrusted.ts"')}, &ramune.SandboxConfig{
           )}</h2>
           <p style={{ fontSize: 15.5, color: "rgba(10,22,40,.65)", lineHeight: 1.6, marginBottom: 22, maxWidth: 520 }}>
             {tr(
-              "One go install and you have run · test · repl · check · fmt · lint · compile · serve. Sandboxing is layered — language-level deny-all / allow-lists on every backend, plus WASM VM isolation via wazero when you build with -tags qjswasm (JS has no host syscalls by default). Same knobs from CLI flags, ramune.toml, or Go options.",
-              "go install 一度で run · test · repl · check · fmt · lint · compile · serve が揃う。サンドボックスは多層構造 — どのバックエンドでも言語層の deny-all / allow-list が効き、-tags qjswasm でビルドすれば wazero の WASM VM 内に JS が隔離される (host syscall は既定で無い)。CLI フラグ・ramune.toml・Go Option いずれも同じ設定項目。"
+              "One go install and you have run · test · repl · check · fmt · lint · compile · serve. Sandboxing is layered — language-level deny-all / allow-lists on every backend, plus execution-time caps from Go when you build with -tags ekuma. Permissions use the same knobs from CLI flags, ramune.toml, or Go options.",
+              "go install 一度で run · test · repl · check · fmt · lint · compile · serve が揃う。サンドボックスは多層構造 — どのバックエンドでも言語層の deny-all / allow-list が効き、-tags ekuma でビルドすれば Go から実行時間の上限もかけられる。権限は CLI フラグ・ramune.toml・Go Option いずれも同じ設定項目。"
             )}
           </p>
           <div style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 520 }}>
             {[
-              { k: "-tags qjswasm", v: tr("Build-time: JS runs inside a wazero WASM VM — no host syscalls by default. Complements (doesn't replace) --sandbox.","ビルド時: JS は wazero の WASM VM 内で動作、host syscall は既定で無い。--sandbox とは補完関係 (置き換えではない)。") },
+              { k: "-tags ekuma", v: tr("Build-time: a pure-Go engine with no file, network or process APIs of its own, so scripts reach the host only through permission-gated bridges. From Go, ResourceLimits.MaxExecutionTime stops runaway scripts. Complements (doesn't replace) --sandbox.","ビルド時: 自前のファイル・ネットワーク・プロセス API を持たない純 Go エンジンで、スクリプトがホストに触れるのは権限チェック付きのブリッジ経由だけ。Go からは ResourceLimits.MaxExecutionTime で暴走スクリプトを止められる。--sandbox とは補完関係 (置き換えではない)。") },
               { k: "--sandbox", v: tr("Runtime: deny read / write / net / env / subprocess by default.","実行時: read / write / net / env / subprocess を既定で deny。") },
               { k: "--allow-{read,write,net,env,run}", v: tr("Comma-separated allowlists; empty value grants all.","カンマ区切りの allowlist (空指定で全許可)。") },
               { k: "ramune.toml", v: tr("[permissions] — commit the policy next to your handler.","[permissions] セクションにハンドラと並べてコミット。") },
@@ -639,8 +633,8 @@ ${sy.k("func")} ${sy.f("Fib")}(n ${sy.t("float64")}) ${sy.t("float64")} {
   ${sy.k("return")} ${sy.f("Fib")}(n-1) + ${sy.f("Fib")}(n-2)
 }
 
-${sy.c("// fib(30) on qjswasm: 186 ms → 2 ms  (92×)")}
-${sy.c("// fib(30) on JSC+JIT: 3.1 ms → 2.0 ms (1.55×)")}`;
+${sy.c("// fib(30) on Ekuma:   34.2 ms → 2.2 ms (15.6×)")}
+${sy.c("// fib(30) on JSC+JIT: 3.0 ms → 2.0 ms  (1.47×)")}`;
 
   return (
     <section id="hybrid" style={{ padding: "40px 56px 60px", maxWidth: 1280, margin: "0 auto", scrollMarginTop: 80 }}>
@@ -658,8 +652,8 @@ ${sy.c("// fib(30) on JSC+JIT: 3.1 ms → 2.0 ms (1.55×)")}`;
           </h2>
           <p style={{ fontSize: 15.5, color: "rgba(10,22,40,.65)", lineHeight: 1.6, marginBottom: 22, maxWidth: 520 }}>
             {tr(
-              "ramune compile --hybrid statically picks every function whose signature and body are provably semantically equivalent in Go, emits the Go source, and links it into the same binary. Rejected functions keep running on the JS floor — adding --hybrid never breaks correctness. Biggest wins on no-JIT pure-Go backends (qjswasm, goja).",
-              "ramune compile --hybrid は、シグネチャと本体が Go と静的に等価と証明できる関数だけを抽出し、Go ソースを生成して同一バイナリにリンクします。抽出されなかった関数は JS フロアでそのまま動作 — --hybrid 追加で挙動が壊れることはありません。JIT のない純 Go バックエンド (qjswasm / goja) で最大の効果。"
+              "ramune compile --hybrid statically picks every function whose signature and body are provably semantically equivalent in Go, emits the Go source, and links it into the same binary. Rejected functions keep running on the JS floor — adding --hybrid never breaks correctness. Biggest wins on Ekuma, the no-JIT pure-Go backend.",
+              "ramune compile --hybrid は、シグネチャと本体が Go と静的に等価と証明できる関数だけを抽出し、Go ソースを生成して同一バイナリにリンクします。抽出されなかった関数は JS フロアでそのまま動作 — --hybrid 追加で挙動が壊れることはありません。JIT のない純 Go バックエンド Ekuma で最大の効果。"
             )}
           </p>
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -667,7 +661,7 @@ ${sy.c("// fib(30) on JSC+JIT: 3.1 ms → 2.0 ms (1.55×)")}`;
               { k: tr("Picker","ピッカー"), v: tr("Soundness-gated: signature + body AST must be statically equivalent to Go. No runtime profiling.","健全性ゲート: シグネチャと本体 AST が Go と静的に等価と証明できる関数のみ。実行時プロファイリングは使わない。") },
               { k: tr("Codegen","コード生成"), v: tr(".go files emitted alongside app.ts; go build links them into the compiled binary",".go ファイルを app.ts と並べて生成、go build でコンパイル済みバイナリにリンク") },
               { k: tr("Rejected","不採用関数"), v: tr("Keep running on the JS floor at the same speed as a JS-only build","JS フロアでそのまま実行、JS-only ビルドと同速度") },
-              { k: tr("Biggest wins","最大の効果"), v: tr("qjswasm / goja (no JS JIT): typically 10×–350× on extractable kernels","qjswasm / goja (JIT 無し): 抽出可能カーネルで通常 10×–350×") },
+              { k: tr("Biggest wins","最大の効果"), v: tr("Ekuma (no JIT): 8×–17× on the recursive fib kernel in the examples","Ekuma (JIT 無し): examples の再帰 fib カーネルで 8×–17×") },
             ].map((r) => (
               <div key={r.k} style={{
                 display: "grid", gridTemplateColumns: "130px 1fr", gap: 14,
@@ -686,7 +680,7 @@ ${sy.c("// fib(30) on JSC+JIT: 3.1 ms → 2.0 ms (1.55×)")}`;
             fontSize: 12, fontWeight: 600, fontFamily: "JetBrains Mono, monospace",
           }}>
             <Marble size={12}/>
-            fib(30) on qjswasm: 186 ms → 2 ms · 92×
+            fib(30) on Ekuma: 34.2 ms → 2.2 ms · 15.6×
           </div>
         </div>
         <CodeBlock

@@ -15,7 +15,8 @@
 #                    darwin-arm64/  linux-x64/     linux-arm64/
 #                    win32-x64/     win32-arm64/
 #                  Each subdir must contain `ramune` and `ramune-toolchain`
-#                  (append `.exe` on Windows targets).
+#                  (append `.exe` on Windows targets), and the subdirs of
+#                  Ekuma builds a THIRD_PARTY_NOTICES file.
 #   OUT_DIR        destination for the assembled packages.
 #
 # After this script succeeds, each assembled package directory is ready for
@@ -74,6 +75,9 @@ for row in "${PLATFORMS[@]}"; do
 
   cp "$ROOT/LICENSE"                "$pkg_dir/LICENSE"
   cp "$ROOT/npm/platform/README.md" "$pkg_dir/README.md"
+  if [[ -f "$src_dir/THIRD_PARTY_NOTICES" ]]; then
+    cp "$src_dir/THIRD_PARTY_NOTICES" "$pkg_dir/THIRD_PARTY_NOTICES"
+  fi
 
   echo "assembled platform package: $pkg_dir"
 done

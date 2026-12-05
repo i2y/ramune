@@ -55,7 +55,7 @@ var wv = new Ramune.WebView({
       <div class="card">
         <h1>Ramune WebView</h1>
         <p>Native desktop window powered by<br/>
-          <span class="badge">JSC / QuickJS</span>
+          <span class="badge">JSC / Ekuma</span>
           <span class="badge">purego</span>
           <span class="badge">WebKit</span>
         </p>

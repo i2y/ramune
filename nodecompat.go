@@ -2193,8 +2193,8 @@ func nodeCompatJSSource() string {
 	}
 
 	// --- performance ---
-	// Some backends (fastschema/qjs on qjswasm) pre-install a partial
-	// performance object with only now/timeOrigin. In that case we still
+	// An engine may pre-install a partial performance object with only
+	// now/timeOrigin. In that case we still
 	// need to add mark/measure/clear*/getEntries* or the PerformanceObserver
 	// wrapper below would capture an undefined _origMark. Guard on
 	// performance.mark rather than performance itself so both fresh-slate

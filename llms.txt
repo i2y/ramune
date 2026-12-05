@@ -1,13 +1,12 @@
 # Ramune
 
-> Foundation for building Workers-style platforms in Go; Cloudflare-Workers-compatible out of the box. Author handlers as Workers-style ES modules (`export default { fetch(req, env, ctx), scheduled }`), serve them with the `ramune serve` CLI or the `workers.Register` Go API, and **design your own `env`** (Redis, Postgres, S3, SMTP, your own gRPC service, anything) by registering a callback and a tiny JS facade. Code written against Cloudflare Workers runs unchanged because the default surface is CF-compatible. `ramune compile --hybrid` performs soundness-gated AOT native compilation: functions whose signature and body are statically provable to be semantics-equivalent to Go are extracted into native Go at compile time; the rest stay on the JS floor. Also a complete JS/TS runtime (run/test/check/fmt/lint/repl/compile) and embeddable JS engine. Tri-backend: JavaScriptCore (JIT, macOS/Linux) via [purego](https://github.com/ebitengine/purego), qjswasm (pure Go, cross-platform incl. Windows — QuickJS-NG compiled to WebAssembly and driven by wazero) via [fastschema/qjs](https://github.com/fastschema/qjs), and goja (pure Go, reflect-based) via [dop251/goja](https://github.com/dop251/goja) — no Cgo required for any of them.
+> Foundation for building Workers-style platforms in Go; Cloudflare-Workers-compatible out of the box. Author handlers as Workers-style ES modules (`export default { fetch(req, env, ctx), scheduled }`), serve them with the `ramune serve` CLI or the `workers.Register` Go API, and **design your own `env`** (Redis, Postgres, S3, SMTP, your own gRPC service, anything) by registering a callback and a tiny JS facade. Code written against Cloudflare Workers runs unchanged because the default surface is CF-compatible. `ramune compile --hybrid` performs soundness-gated AOT native compilation: functions whose signature and body are statically provable to be semantics-equivalent to Go are extracted into native Go at compile time; the rest stay on the JS floor. Also a complete JS/TS runtime (run/test/check/fmt/lint/repl/compile) and embeddable JS engine. Two backends: JavaScriptCore (JIT, macOS/Linux) via [purego](https://github.com/ebitengine/purego) and Ekuma (pure Go, cross-platform incl. Windows) via [hajimehoshi/ekuma](https://github.com/hajimehoshi/ekuma) — no Cgo required for either.
 
 ## Backends
 
-Three backends, same API:
+Two backends, same API:
 - **JSC** (default): Apple JavaScriptCore via purego. JIT, macOS/Linux.
-- **qjswasm** (`-tags qjswasm`): QuickJS-NG compiled to WebAssembly, driven by wazero's compiler-mode JIT (AOT WASM→native). Pure Go, macOS/Linux/Windows/FreeBSD. Beats the previous modernc.org/quickjs backend (removed 2026-04) by 1.7-2.3× on req/s and scales 5.72× to 6 workers.
-- **goja** (`-tags goja`): dop251/goja, pure Go, reflect-based. Smallest footprint (no ~1 MB wasm embed). ~94% ECMAScript coverage, macOS/Linux/Windows/FreeBSD.
+- **Ekuma** (`-tags ekuma`): [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in pure Go that implements nearly all of ES2026 (no `Intl`, no `WebAssembly`). No cgo and no shared library, so it builds for every Go target, Windows included. About 5× faster than goja on CPU and JSON benchmarks; scales 3.11× to 6 workers. Honors `ResourceLimits.MaxExecutionTime` (no memory limits).
 
 ## Getting Started
 
@@ -129,37 +128,24 @@ Three backends, same API:
 | JSON 10K | 20.5 ms | 10.0 ms | 24.6 ms |
 | HTTP req/s (single) | 90.5 K | 111 K | 89.8 K |
 
-### qjswasm backend (`-tags qjswasm`)
+### Ekuma backend (`-tags ekuma`)
 
 Multi-Runtime Pool scaling (JSON handler, Apple M4 Max, wrk):
 
 | Workers | req/s | Scaling |
 |---------|-------|---------|
-| 1 | 2,348 | 1.0x |
-| 2 | 4,666 | 1.99x |
-| 3 | 6,782 | 2.89x |
-| 4 | 9,152 | 3.90x |
-| 6 | 13,435 | 5.72x |
+| 1 | 14,833 | 1.0x |
+| 2 | 25,873 | 1.74x |
+| 3 | 33,762 | 2.28x |
+| 4 | 39,336 | 2.65x |
+| 5 | 43,336 | 2.92x |
+| 6 | 46,062 | 3.11x |
 
-Monotonic out to 6 workers and still linear. QuickJS-NG on wazero sidesteps the global-allocator contention that required a forked libc for the previous modernc backend.
+Monotonic out to 6 workers and still climbing: at 6 workers Ekuma serves 78% of JSC's throughput.
 
-### goja backend (`-tags goja`)
+Multi-runtime pool (JSC): 1 worker 44K → 3 workers 56K → 6 workers 59K req/s (JSON handler).
 
-Multi-Runtime Pool scaling (JSON handler, Apple M4 Max, wrk):
-
-| Workers | req/s | Scaling |
-|---------|-------|---------|
-| 1 | 3,518 | 1.0x |
-| 2 | 5,833 | 1.66x |
-| 3 | 7,404 | 2.10x |
-| 4 | 8,374 | 2.38x |
-| 6 | 10,173 | 2.89x |
-
-Faster than qjswasm at 1-3 workers (lower setup cost); qjswasm pulls ahead at 4+ workers.
-
-Multi-runtime pool (JSC): 1 worker 40K → 3 workers 58K req/s (JSON handler).
-
-vs Go runtimes (fib(35)): Ramune (JSC+JIT) 35ms vs Ramune (qjswasm) 1,987ms vs Ramune (goja) 2,400ms vs otto 26,413ms.
+vs Go runtimes (fib(35)): Ramune (JSC+JIT) 30ms vs Ramune (Ekuma) 388ms vs goja 2,010ms vs otto 23,829ms.
 
 Run `make bench` to reproduce.
 
@@ -173,5 +159,5 @@ Ramune ships with an embedded [Agent Skill](https://agentskills.io/) that teache
 
 - macOS: JavaScriptCore built-in, JIT via `ramune setup-jit`
 - Linux: libjavascriptcoregtk (4.0/4.1/6.0)
-- Windows / FreeBSD: qjswasm backend (`-tags qjswasm`) or goja backend (`-tags goja`), no system deps
+- Windows / FreeBSD: Ekuma backend (`-tags ekuma`), no system deps
 - [CI](https://github.com/i2y/ramune/blob/main/.github/workflows/ci.yml): macOS + Ubuntu 22.04/24.04

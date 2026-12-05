@@ -53,13 +53,8 @@ jobs:
       - name: Build
         run: make build
 
-      - name: Build qjswasm
-        run: make build-qjswasm
-        env:
-          CGO_ENABLED: "0"
-
-      - name: Build goja
-        run: make build-goja
+      - name: Build ekuma
+        run: make build-ekuma
         env:
           CGO_ENABLED: "0"
 
@@ -81,9 +76,9 @@ jobs:
         if: runner.os == 'macOS'
         run: make test
 
-      - name: Test qjswasm (Linux)
+      - name: Test ekuma (Linux)
         if: matrix.os == 'ubuntu-24.04'
-        run: make test-qjswasm-ci
+        run: make test-ekuma
         env:
           CGO_ENABLED: "0"
 

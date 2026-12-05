@@ -2,5 +2,5 @@ node_modules
 ramune.lock
 server-js
 server-hybrid
-server-js-qjs
-server-hybrid-qjs
+server-js-ekuma
+server-hybrid-ekuma

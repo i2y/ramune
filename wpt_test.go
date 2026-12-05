@@ -18,15 +18,7 @@ const wptDir = "test/wpt"
 // wptSkipByEngine lists test files that hang or panic on a specific backend
 // and must be skipped to let the rest of the suite complete. Entries are
 // tracked as bugs to fix rather than permanent skips.
-var wptSkipByEngine = map[string]map[string]string{
-	"goja": {
-		"gb18030-decoder.any.js":                "goja parser panic on \\u{10FFFF} string literal",
-		"AddEventListenerOptions-signal.any.js": "hangs (AbortSignal + passive listener interaction)",
-	},
-	"qjswasm": {
-		"AddEventListenerOptions-signal.any.js": "hangs (AbortSignal + passive listener interaction)",
-	},
-}
+var wptSkipByEngine = map[string]map[string]string{}
 
 // wptResult collects results from a single WPT test assertion.
 type wptResult struct {

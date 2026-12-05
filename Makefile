@@ -1,4 +1,4 @@
-.PHONY: all build build-cli build-toolchain build-goja build-qjswasm fmt fmt-check vet test test-goja test-qjswasm test-qjswasm-ci test-downstream test-wpt ci bench bench-go clean sync-tsgo sync-tsgo-pinned sync-rslint sync site tui-gifs
+.PHONY: all build build-cli build-toolchain build-ekuma fmt fmt-check vet test test-ekuma test-downstream test-wpt ci bench bench-go clean sync-tsgo sync-tsgo-pinned sync-rslint sync site tui-gifs
 
 all: ci
 
@@ -21,14 +21,10 @@ build-toolchain:
 	go build -ldflags "-X main.version=$(VERSION)" -o ramune-toolchain ./cmd/ramune-toolchain
 	codesign --force --sign - --entitlements entitlements.plist ramune-toolchain 2>/dev/null || true
 
-build-goja:
-	go build -tags goja -ldflags "-X main.version=$(VERSION)" -o ramune-goja ./cmd/ramune
-
-# qjswasm backend wraps fastschema/qjs (QuickJS-NG compiled to WebAssembly,
-# driven by wazero). The wasm binary ships inside the fastschema/qjs Go
-# module so no wasi-sdk or submodule-based build is needed here.
-build-qjswasm:
-	go build -tags qjswasm -ldflags "-X main.version=$(VERSION)" -o ramune-qjsw ./cmd/ramune
+# The Ekuma backend is a JavaScript engine written in Go: no JavaScriptCore
+# library and no cgo, so it builds for every Go target, Windows included.
+build-ekuma:
+	go build -tags ekuma -ldflags "-X main.version=$(VERSION)" -o ramune-ekuma ./cmd/ramune
 
 fmt:
 	find . -name '*.go' -not -path './third_party/*' -not -path './internal/tsgo/*' -not -path './internal/rslint/*' | xargs gofmt -w
@@ -36,8 +32,10 @@ fmt:
 fmt-check:
 	@find . -name '*.go' -not -path './third_party/*' -not -path './internal/tsgo/*' -not -path './internal/rslint/*' | xargs gofmt -w && test -z "$$(git diff --name-only)" || (echo "gofmt produced changes:"; git diff --name-only; exit 1)
 
+# The Ekuma files are only in these two packages.
 vet:
 	go vet -unsafeptr=false $$(go list ./... | grep -v '/internal/tsgo/' | grep -v '/internal/rslint/')
+	go vet -tags ekuma -unsafeptr=false . ./cmd/ramune
 
 test:
 	go test -run "^TestDependencies" -count=1 -timeout 120s .
@@ -47,22 +45,11 @@ test:
 	go test -run "^Test[^DWHP]|^TestPool|^TestPerm|^TestProcess" -count=1 -timeout 120s .
 	go test -count=1 -timeout 300s ./cmd/ramune-toolchain
 
-test-goja:
-	go test -tags goja -count=1 -timeout 120s .
-
-test-qjswasm:
-	go test -tags qjswasm -count=1 -timeout 180s .
-
-# Partitioned qjswasm tests mirroring the JSC Linux split. Running the
-# full qjswasm test binary in one shot is prone to state-pollution hangs
-# (see project notes); the same partitioning that JSC uses keeps qjswasm
-# test runs bounded in CI.
-test-qjswasm-ci:
-	go test -tags qjswasm -run "^TestDependencies" -count=1 -timeout 180s .
-	go test -tags qjswasm -run "^TestWebSocket" -count=1 -timeout 120s .
-	go test -tags qjswasm -run "^TestHTTPCreateServer" -count=1 -timeout 120s .
-	go test -tags qjswasm -run "^TestWorker" -count=1 -timeout 120s .
-	go test -tags qjswasm -run "^Test[^DWHP]|^TestPool|^TestPerm|^TestProcess" -count=1 -timeout 240s .
+# The toolchain tests build the ramune binary with the same tags, so lint
+# configs are evaluated on Ekuma too.
+test-ekuma:
+	go test -tags ekuma -count=1 -timeout 600s .
+	go test -tags ekuma -count=1 -timeout 300s ./cmd/ramune-toolchain
 
 # Simulates a downstream consumer resolving Ramune through go.mod.
 # Uses a local-path replace so the working tree is picked up, but the

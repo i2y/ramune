@@ -125,21 +125,23 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      - name: Build ramune + ramune-toolchain (qjswasm, static)
+      - name: Build ramune + ramune-toolchain (ekuma)
         env:
           CGO_ENABLED: '0'
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
           VERSION: ${{ needs.setup.outputs.version }}
         run: |
-          go build -tags qjswasm -ldflags "-X main.version=${VERSION}" -o ramune${{ matrix.ext }}           ./cmd/ramune
-          go build -tags qjswasm -ldflags "-X main.version=${VERSION}" -o ramune-toolchain${{ matrix.ext }} ./cmd/ramune-toolchain
+          go build -tags ekuma -ldflags "-X main.version=${VERSION}" -o ramune${{ matrix.ext }}           ./cmd/ramune
+          go build -tags ekuma -ldflags "-X main.version=${VERSION}" -o ramune-toolchain${{ matrix.ext }} ./cmd/ramune-toolchain
 
+      # Ekuma builds must ship the notices of the Unicode data they embed.
       - name: Stage artifact
         run: |
           mkdir -p out/${{ matrix.artifact }}
           mv ramune${{ matrix.ext }}           out/${{ matrix.artifact }}/
           mv ramune-toolchain${{ matrix.ext }} out/${{ matrix.artifact }}/
+          ./scripts/ekuma-notices.sh ${{ matrix.goos }} > out/${{ matrix.artifact }}/THIRD_PARTY_NOTICES
 
       - uses: actions/upload-artifact@v7
         with:
@@ -226,7 +228,11 @@ jobs:
               (cd "$dir" && zip -r "$GITHUB_WORKSPACE/dist/${base}.zip" .)
             else
               chmod 0755 "$dir"/ramune "$dir"/ramune-toolchain
-              tar -C "$dir" -czf "dist/${base}.tar.gz" ramune ramune-toolchain
+              files=(ramune ramune-toolchain)
+              if [[ -f "$dir/THIRD_PARTY_NOTICES" ]]; then
+                files+=(THIRD_PARTY_NOTICES)
+              fi
+              tar -C "$dir" -czf "dist/${base}.tar.gz" "${files[@]}"
             fi
           done
           echo "--- dist ---"

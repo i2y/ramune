@@ -1,4 +1,4 @@
-//go:build !goja && !qjswasm
+//go:build !ekuma
 
 // Package ramune provides Go bindings for JavaScriptCore via [purego] — no Cgo required.
 // The JSC runtime is dynamically loaded at startup and works with the system framework

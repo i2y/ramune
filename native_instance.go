@@ -283,16 +283,6 @@ func (r *Runtime) installNativeReleaseBridge() {
 		}); err != nil {
 			return
 		}
-		// Install the JS-side FinalizationRegistry hook (backend-specific). On
-		// backends whose GC doesn't fire FR callbacks synchronously during
-		// allocation (JSC / goja), FR is wired to __nativeRelease so JS GC
-		// decrements the Go registry. On qjswasm (fastschema/qjs) the GC is
-		// aggressive enough that FR would fire during the creation loop
-		// itself, making NativeInstanceCount impossible to observe; there we
-		// skip FR and rely on Runtime.Close() / explicit __nativeRelease
-		// calls. This matches the CLAUDE.md documented behavior
-		// ("struct instances returned to JS are not freed
-		// on JS GC").
 		r.installFinalizationRegistryHook()
 	})
 }
@@ -309,4 +299,19 @@ func (r *Runtime) NativeInstanceCount() int {
 // generateJSObject returns the JS IIFE code for creating an instance object.
 func (info *nativeTypeInfo) generateJSObject(instanceID int64) string {
 	return strings.Replace(info.jsTemplate, jsInstanceIDPlaceholder, strconv.FormatInt(instanceID, 10), 1)
+}
+
+// installFinalizationRegistryHook wires the JS-side FinalizationRegistry to
+// Ramune's __nativeRelease callback so JS GC of a native wrapper object
+// decrements the Go-side registry. JSC and Ekuma both run FR callbacks
+// asynchronously (never inline with a single allocation), so
+// NativeInstanceCount remains observable between allocation and the next
+// GC cycle.
+func (r *Runtime) installFinalizationRegistryHook() {
+	// FinalizationRegistry is ES2021; JSC (Safari 14.1+) and Ekuma both
+	// provide it. If unavailable, instances are still cleaned up on
+	// Runtime.Close().
+	r.execLocked(`if(typeof FinalizationRegistry!=='undefined'){` +
+		`globalThis.__nativeInstanceRegistry=new FinalizationRegistry(function(id){__nativeRelease(id)})` +
+		`}`)
 }

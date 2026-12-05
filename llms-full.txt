@@ -1,8 +1,8 @@
 # Ramune — Full Documentation
 
-Foundation for Workers-style platforms in Go, embeddable and extensible; Cloudflare-Workers-compatible out of the box. Primary use case: build your own Workers-style platform (your `env`, your backends, your bindings) on a runtime that already speaks the Workers handler shape, so Cloudflare-authored handlers (`export default { fetch(req, env, ctx), scheduled }`) run unchanged as a consequence of the default surface. Deploy to your own hardware with full Go interop. Core scope: [WinterCG](https://wintercg.org/) + fetch + `env.DB` / `env.KV` / `env.SECRETS` + `ctx.waitUntil` + cron. Advanced CF bindings (Durable Objects / Queues / R2 / AI Gateway) are **not shipped**; they are implemented as user-supplied `env.*` bindings via `RegisterFunc` + `WithExtraEnvJS`, and the same mechanism is how you design bindings that have no CF analogue at all. **No Cgo**: JSC via `purego`, qjswasm and goja pure Go; `go build` cross-compiles to any GOOS/GOARCH without a C toolchain, and qjswasm/goja run on `FROM scratch` Docker. Ramune is also a complete JS/TS runtime (`run` / `test` / `check` / `fmt` / `lint` / `repl` / `compile`) and an embeddable JS engine for any Go program.
+Foundation for Workers-style platforms in Go, embeddable and extensible; Cloudflare-Workers-compatible out of the box. Primary use case: build your own Workers-style platform (your `env`, your backends, your bindings) on a runtime that already speaks the Workers handler shape, so Cloudflare-authored handlers (`export default { fetch(req, env, ctx), scheduled }`) run unchanged as a consequence of the default surface. Deploy to your own hardware with full Go interop. Core scope: [WinterCG](https://wintercg.org/) + fetch + `env.DB` / `env.KV` / `env.SECRETS` + `ctx.waitUntil` + cron. Advanced CF bindings (Durable Objects / Queues / R2 / AI Gateway) are **not shipped**; they are implemented as user-supplied `env.*` bindings via `RegisterFunc` + `WithExtraEnvJS`, and the same mechanism is how you design bindings that have no CF analogue at all. **No Cgo**: JSC via `purego`, Ekuma pure Go; `go build` cross-compiles to any GOOS/GOARCH without a C toolchain, and Ekuma builds run on `FROM scratch` Docker. Ramune is also a complete JS/TS runtime (`run` / `test` / `check` / `fmt` / `lint` / `repl` / `compile`) and an embeddable JS engine for any Go program.
 
-> Ramune is a JS/TS runtime with soundness-gated AOT native compilation. `ramune compile --hybrid` walks every user TS file and extracts each function whose signature and body are statically provable to behave identically in Go; rejected functions keep running as JS unchanged. Tri-backend: JavaScriptCore (JIT, macOS/Linux) via [purego](https://github.com/ebitengine/purego), qjswasm (pure Go, cross-platform incl. Windows — QuickJS-NG compiled to WebAssembly and driven by wazero) via [fastschema/qjs](https://github.com/fastschema/qjs), and goja (pure Go, reflect-based) via [dop251/goja](https://github.com/dop251/goja) — no Cgo required for any of them.
+> Ramune is a JS/TS runtime with soundness-gated AOT native compilation. `ramune compile --hybrid` walks every user TS file and extracts each function whose signature and body are statically provable to behave identically in Go; rejected functions keep running as JS unchanged. Two backends: JavaScriptCore (JIT, macOS/Linux) via [purego](https://github.com/ebitengine/purego) and Ekuma (pure Go, cross-platform incl. Windows) via [hajimehoshi/ekuma](https://github.com/hajimehoshi/ekuma) — no Cgo required for either.
 
 ## Install
 
@@ -12,18 +12,15 @@ go install github.com/i2y/ramune/cmd/ramune@latest
 go install github.com/i2y/ramune/cmd/ramune-toolchain@latest  # needed for check / fmt / lint / compile / transpile / typegen
 ramune setup-jit   # macOS only: enable JSC JIT for full performance
 
-# qjswasm backend (Windows / zero-dependency)
-go install -tags qjswasm github.com/i2y/ramune/cmd/ramune@latest
-go install -tags qjswasm github.com/i2y/ramune/cmd/ramune-toolchain@latest  # optional
-
-# Goja backend (smallest pure-Go build, reflect-based)
-go install -tags goja github.com/i2y/ramune/cmd/ramune@latest
+# Ekuma backend (pure Go, Windows / zero-dependency)
+go install -tags ekuma github.com/i2y/ramune/cmd/ramune@latest
+go install -tags ekuma github.com/i2y/ramune/cmd/ramune-toolchain@latest  # optional
 
 # Smaller binary
 go install -tags nosqlite -ldflags="-s -w" github.com/i2y/ramune/cmd/ramune@latest
 ```
 
-The `ramune` binary (~85MB) holds the runtime. `ramune-toolchain` (~85MB) is a separate dev-only binary that `ramune` exec-dispatches to for `check` / `fmt` / `lint` / `compile` / `transpile` / `typegen`. Splitting the tsgo + rslint + gotranspiler trees out of the main binary keeps `ramune run` / `serve` / `eval` startup fast. If you only run / serve / eval / repl / test, you can skip `ramune-toolchain`.
+The `ramune` binary (~85MB) holds the runtime. `ramune-toolchain` (~85MB) is a separate dev-only binary that `ramune` exec-dispatches to for `check` / `fmt` / `lint` / `compile` / `transpile` / `typegen`. Splitting the tsgo + rslint + gotranspiler trees out of the main binary keeps `ramune run` / `serve` / `eval` startup fast. If you only run / serve / eval / repl / test, you can skip `ramune-toolchain`. The Ekuma backend adds about 9MB.
 
 ## CLI Commands
 
@@ -540,7 +537,7 @@ Also: TextEncoder/TextDecoder, AbortController/AbortSignal, Symbol.dispose/async
 
 ## TypeScript
 
-- `.ts`/`.tsx` files transpiled via typescript-go (TS 7) — same compiler as `ramune check`/`fmt`. esbuild is kept for bundling and as the parse-failure lowerer on the goja backend.
+- `.ts`/`.tsx` files transpiled via typescript-go (TS 7) — same compiler as `ramune check`/`fmt`. esbuild is kept for bundling.
 - `require('./module.ts')` resolves and transpiles `.ts` files via typescript-go
 - REPL accepts TypeScript syntax
 - `ramune eval` handles TypeScript expressions
@@ -578,8 +575,8 @@ test("mock", () => {
 - Multi-core via RuntimePool (N independent JSC contexts on separate OS threads)
 - Map/slice conversion uses JSON.parse to avoid JSC structure table corruption from rapid C API calls
 - Async handlers support setTimeout via real-time tick loop
-- qjswasm backend: QuickJS-NG compiled to WebAssembly (via fastschema/qjs), executed by wazero's compiler-mode JIT (AOT WASM→native). Pure Go. Thread-pinned like JSC/goja because wazero module isn't goroutine-safe. Sandbox-friendly: WithPermissions(SandboxPermissions()) auto-sets DisableFS to skip the ambient WASI FS mount; WithResourceLimits maps to QuickJS-NG memory/stack/GC caps.
-- Backend selected at build time via `-tags qjswasm` or `-tags goja` (default = JSC).
+- Ekuma backend: [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in pure Go (nearly all of ES2026, no `Intl`, no `WebAssembly`). Runs on the same dispatch goroutine model as JSC because an Ekuma VM is not goroutine-safe. `WithResourceLimits` honors `MaxExecutionTime` (counted from `New`), and `EvalWithContext` stops a running script when its context ends; memory, stack and GC limits are ignored. JSC ignores `ResourceLimits`.
+- Backend selected at build time via `-tags ekuma` (default = JSC).
 
 ## Performance
 
@@ -595,46 +592,34 @@ test("mock", () => {
 | HTTP req/s (single) | 90.5 K | 111 K | 89.8 K |
 | HTTP req/s (3 workers, fib(35)) | 85 | 32 | 22 |
 
-### qjswasm backend (pool scaling, Apple M4 Max, wrk)
+### Ekuma backend (pool scaling, Apple M4 Max, wrk)
 
 | Workers | req/s | Scaling |
 |---------|-------|---------|
-| 1 | 2,348 | 1.0x |
-| 2 | 4,666 | 1.99x |
-| 3 | 6,782 | 2.89x |
-| 4 | 9,152 | 3.90x |
-| 5 | 11,331 | 4.83x |
-| 6 | 13,435 | 5.72x |
+| 1 | 14,833 | 1.0x |
+| 2 | 25,873 | 1.74x |
+| 3 | 33,762 | 2.28x |
+| 4 | 39,336 | 2.65x |
+| 5 | 43,336 | 2.92x |
+| 6 | 46,062 | 3.11x |
 
-Monotonic out to 6 workers and still linear. Replaces the removed modernc/quickjs backend: qjswasm is 1.7-2.3× faster at every worker count and scales 5.72× vs modernc's 4.14× (6w).
-
-### goja backend (pool scaling, same machine)
-
-| Workers | req/s | Scaling |
-|---------|-------|---------|
-| 1 | 3,518 | 1.0x |
-| 2 | 5,833 | 1.66x |
-| 3 | 7,404 | 2.10x |
-| 4 | 8,374 | 2.38x |
-| 6 | 10,173 | 2.89x |
-
-Faster than qjswasm at 1-3 workers (no wasm compile cost); qjswasm pulls ahead at 4+ workers.
+Monotonic out to 6 workers and still climbing: at 6 workers Ekuma serves 78% of JSC's throughput.
 
 ### Multi-Runtime Pool (JSC)
 
 | Workers | req/s | Scaling |
 |---------|-------|---------|
-| 1 | 40.5K | 1.0x |
-| 2 | 54.5K | 1.35x |
-| 3 | 58.4K | 1.44x |
-| 6 | 62.4K | 1.54x |
+| 1 | 44.3K | 1.0x |
+| 2 | 52.6K | 1.19x |
+| 3 | 56.3K | 1.27x |
+| 6 | 59.4K | 1.34x |
 
 ### vs Go JS Runtimes
 
-| Test | Ramune (JSC+JIT) | Ramune (qjswasm) | Ramune (goja) | otto |
-|------|-----------------|------------------|---------------|------|
-| Fibonacci(35) | **35ms** | 1,987ms | 2,400ms | 26,413ms |
-| JSON 10K objects | **0.98ms** | 19.6ms | 12.3ms | 27ms |
+| Test | Ramune (JSC+JIT) | Ramune (Ekuma) | goja | otto |
+|------|-----------------|----------------|------|------|
+| Fibonacci(35) | **30ms** | 388ms | 2,010ms | 23,829ms |
+| JSON 10K objects | **0.72ms** | 2.05ms | 9.9ms | 21.8ms |
 
 ### Hybrid AOT (`compile --hybrid`) vs Bun / Node / JSC
 
@@ -667,20 +652,19 @@ Run `make bench` to reproduce.
 
 - **N-API / Native addons**: Not supported. Packages requiring `.node` native binaries won't work — use pure JS alternatives.
 - **HTTP self-fetch**: Ramune.serve() handlers cannot fetch their own server (same JS context deadlock).
-- **Windows**: JSC backend not available. Use `-tags qjswasm` or `-tags goja` for Windows support.
+- **Windows**: JSC backend not available. Use `-tags ekuma` for Windows support.
 - **Linux multi-runtime (JSC)**: On arm64, `CGO_ENABLED=1` and gcc required (cgo signal forwarding for JSC GC). On x86_64, works without cgo.
 - **Multi-worker scaling (JSC)**: Scaling flattens around 4+ workers on macOS due to JSC shared-cache threading constraints.
-- **qjswasm backend**: No JS JIT (wazero AOT-compiles the WASM but QuickJS-NG itself is an interpreter). CPU-bound JS is slower than JSC. JS error stack traces not yet round-tripped. `ResourceLimits.MaxExecutionTime` silently ignored until the C-shim interrupt handler is wired (memory/stack/GC limits work).
-- **goja backend**: ~94% ECMAScript spec coverage. No SharedArrayBuffer/Atomics/WebAssembly. Raw `for await` / async generator syntax not accepted by the parser (the CLI TS→JS path lowers them through tsgo at ES2017; direct `Runtime.Eval`/`Exec` with raw modern JS triggers a second-chance esbuild lowering on parse failure — esbuild is kept for that one site because tsc does not lower top-level await in CJS). WebSocket upgrade path is not wired for goja. No JS error stack traces.
+- **Ekuma backend**: No JIT, so CPU-bound JS is slower than JSC. No `Intl`: Ramune does not link Ekuma's optional `intl` package, which adds about 9MB. No `WebAssembly`. `ResourceLimits` enforces `MaxExecutionTime` only; memory, stack and GC limits are ignored.
 - **Native module instance lifecycle**: Struct instances returned to JS are not automatically freed when JS GC collects the object. Cleaned up on Runtime.Close().
 - **Generic native exports**: Generic functions cannot be exposed as native module exports; wrap in a non-generic function.
 
 ## Requirements
 
-| | JSC backend (default) | qjswasm backend (`-tags qjswasm`) | goja backend (`-tags goja`) |
-|---|---|---|---|
-| **Go** | 1.26+ | 1.26+ | 1.26+ |
-| **Platforms** | macOS, Linux | macOS, Linux, Windows, FreeBSD | macOS, Linux, Windows, FreeBSD |
-| **System deps** | macOS: none. Linux: `apt install libjavascriptcoregtk-4.1-dev` | None | None |
+| | JSC backend (default) | Ekuma backend (`-tags ekuma`) |
+|---|---|---|
+| **Go** | 1.27.1+ | 1.27.1+ |
+| **Platforms** | macOS, Linux | macOS, Linux, Windows, FreeBSD |
+| **System deps** | macOS: none. Linux: `apt install libjavascriptcoregtk-4.1-dev` | None |
 
 All tools are built in — no external dependencies needed for `check`, `fmt`, `lint`, or TypeScript transpilation. npm packages are fetched directly from the npm registry — no npm or bun CLI required.

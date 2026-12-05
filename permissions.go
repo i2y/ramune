@@ -142,11 +142,8 @@ func (p *Permissions) CheckRun(cmd string) error {
 }
 
 // DeniesFS reports whether the policy forbids filesystem access in either
-// direction. Callers use this to decide whether to close ambient FS
-// surfaces that bypass CheckRead/CheckWrite (e.g. WASI FS mounts on the
-// qjswasm backend). WASI mounts can't be read-only without read-only
-// being granular at the mount layer, so denying either side closes the
-// whole mount.
+// direction. Embedders use this to decide whether to close filesystem
+// access of their own that bypasses CheckRead/CheckWrite.
 func (p *Permissions) DeniesFS() bool {
 	return p != nil && (p.Read == PermDenied || p.Write == PermDenied)
 }

@@ -44,7 +44,7 @@ cd "$tmp"
 echo "--- downstream simulation in $tmp (ramune=$here) ---"
 go mod tidy
 
-for tags in "" "qjswasm" "goja"; do
+for tags in "" "ekuma"; do
 	if [ -z "$tags" ]; then
 		echo "--- go build (default JSC backend) ---"
 		go build ./...

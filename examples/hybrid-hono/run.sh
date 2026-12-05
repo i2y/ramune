@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build JSC and qjswasm (JS-only vs hybrid) Hono servers and wrk-benchmark
+# Build JSC and Ekuma (JS-only vs hybrid) Hono servers and wrk-benchmark
 # the extractable routes against the JS floor.
 #
 # Requires: ramune / ramune-toolchain on PATH, wrk, curl.
@@ -26,9 +26,9 @@ $TOOLCHAIN compile --http --hybrid --hybrid-report -o server-hybrid app.ts
 
 echo ""
 echo "=== Building remaining 3 binaries ==="
-$TOOLCHAIN compile --http                         -o server-js         app.ts
-$TOOLCHAIN compile --http --tags qjswasm          -o server-js-qjs     app.ts
-$TOOLCHAIN compile --http --tags qjswasm --hybrid -o server-hybrid-qjs app.ts
+$TOOLCHAIN compile --http                       -o server-js           app.ts
+$TOOLCHAIN compile --http --tags ekuma          -o server-js-ekuma     app.ts
+$TOOLCHAIN compile --http --tags ekuma --hybrid -o server-hybrid-ekuma app.ts
 
 echo ""
 
@@ -61,5 +61,5 @@ run_backend() {
   echo ""
 }
 
-run_backend "JSC + JIT (default)"       server-js     server-hybrid
-run_backend "qjswasm (pure-Go, no JIT)" server-js-qjs server-hybrid-qjs
+run_backend "JSC + JIT (default)"     server-js       server-hybrid
+run_backend "Ekuma (pure-Go, no JIT)" server-js-ekuma server-hybrid-ekuma

@@ -1,0 +1,758 @@
+//go:build ekuma
+
+package ramune
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"sync"
+	"sync/atomic"
+
+	"github.com/hajimehoshi/ekuma"
+)
+
+// Engine returns the name of the JS engine backend.
+func (r *Runtime) Engine() string { return "ekuma" }
+
+// Runtime holds an Ekuma VM, a JavaScript engine written in Go.
+// Multiple Runtimes can coexist in the same process. A VM must not be used
+// from two goroutines at once, so each Runtime has a dedicated goroutine and
+// every VM operation is dispatched to it. Unlike JavaScriptCore, Ekuma does
+// not need that goroutine pinned to an OS thread.
+// The Runtime is safe for concurrent use from multiple goroutines.
+type Runtime struct {
+	vm *ekuma.VM
+
+	// jsCtx bounds the JavaScript that the Runtime runs: Close cancels it,
+	// and ResourceLimits.MaxExecutionTime gives it a deadline.
+	jsCtx    context.Context
+	jsCancel context.CancelFunc
+	// depth counts the calls into the VM that are running on the engine
+	// goroutine through entry(). Only the outermost one passes jsCtx to the
+	// VM: a context stops every call that runs under it, nested ones
+	// included, and each call given a cancelable context pays for it.
+	depth int
+
+	// Dedicated engine goroutine dispatch.
+	callCh    chan func()
+	stopCh    chan struct{}
+	doneCh    chan struct{}
+	wakeCh    chan struct{}
+	engineGID atomic.Int64
+
+	scripts  scriptCache
+	builtins ekumaBuiltins
+
+	nativeMethodSeq    int
+	nativeReg          *nativeTypeRegistry
+	fsMgr              *fsManager
+	fswatchMgr         *fsWatchManager
+	vmMgr              *vmManager
+	procMgr            *processManager
+	sockMgr            *socketManager
+	tcpSrvMgr          *tcpServerManager
+	udpMgr             *udpManager
+	webviewMgr         *webviewManager
+	workerMgr          *workerManager
+	http2Mgr           *http2Manager
+	waitAsyncCount     atomic.Int32
+	nativePromiseCount atomic.Int32 // pending Go *promise.Promise[T] -> JS Promise bridges
+	sqliteMgr          *sqliteManager
+	streamMgr          *streamManager
+	fetchMgr           *fetchManager
+	bunSrv             *bunServerState
+	poolHandleFn       ekuma.Value // __poolHandleFast, once a RuntimePool looks it up
+	customTickMgrs     []TickManager
+	gcConfig           GCConfig
+	perms              *Permissions
+	stdout             io.Writer
+	stderr             io.Writer
+
+	// OnReady hook: fn is invoked once when the event loop first
+	// observes no pending work during a RunEventLoop[For] call.
+	onReadyMu   sync.Mutex
+	onReadyFn   func()
+	onReadyDone bool
+
+	closeOnce sync.Once
+	closed    atomic.Bool
+}
+
+// ekumaBuiltins are the built-ins the backend calls to convert values, and
+// helpers written in JavaScript for what Ekuma's Go API does not offer.
+// They are taken before any other code runs, so changes that scripts make
+// to the globals do not affect them.
+type ekumaBuiltins struct {
+	objectFn      ekuma.Value // Object: ToObject, which wraps primitives
+	stringFn      ekuma.Value // String: ToString, which also describes symbols
+	numberFn      ekuma.Value // Number: ToNumber, which also converts BigInts
+	jsonParse     ekuma.Value // JSON.parse
+	jsonStringify ekuma.Value // JSON.stringify
+	uint8Array    ekuma.Value // Uint8Array
+	isArray       ekuma.Value // Array.isArray
+	keys          ekuma.Value // the property names that for-in lists
+	bytes         ekuma.Value // a Uint8Array over a view or an ArrayBuffer
+	goError       ekuma.Value // the exception that a GoFunc's error throws
+}
+
+// ekumaHelpersJS defines the helpers of ekumaBuiltins.
+const ekumaHelpersJS = `(() => {
+	const toString = Object.prototype.toString;
+	const isView = ArrayBuffer.isView;
+	const U8 = Uint8Array;
+	return {
+		keys(o) {
+			const names = [];
+			for (const name in o) names.push(name);
+			return names;
+		},
+		bytes(v) {
+			if (isView(v)) return new U8(v.buffer, v.byteOffset, v.byteLength);
+			const tag = toString.call(v);
+			if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]') return new U8(v);
+			return undefined;
+		},
+		// JavaScriptCore throws a GoFunc's error as its message, a string. An
+		// Error whose string form is the message also works for code that
+		// reads e.message or checks e instanceof Error.
+		goError(message) {
+			const e = new Error(message);
+			e.toString = () => message;
+			return e;
+		},
+	};
+})()`
+
+// scriptName names evaluated sources in stack traces and syntax errors.
+const scriptName = "<eval>"
+
+// scriptCache keeps the parses of short sources that are evaluated more than
+// once, such as the event loop's "__eventLoop.tick()". A source is cached on
+// its second evaluation, so the sources made for a single use, such as a
+// call with an instance ID in it, do not fill the cache. Evaluating a parsed
+// script again behaves as evaluating its source again.
+type scriptCache struct {
+	seen    map[string]struct{}
+	scripts map[string]*ekuma.Script
+}
+
+const (
+	scriptCacheMaxLen = 256  // the longest source cached
+	scriptCacheCap    = 256  // the most scripts kept, before the cache is emptied
+	scriptSeenCap     = 4096 // the most sources seen once, before they are forgotten
+)
+
+func (c *scriptCache) parse(vm *ekuma.VM, code string) (*ekuma.Script, error) {
+	if len(code) > scriptCacheMaxLen {
+		return vm.ParseScript(scriptName, code)
+	}
+	if s, ok := c.scripts[code]; ok {
+		return s, nil
+	}
+	s, err := vm.ParseScript(scriptName, code)
+	if err != nil {
+		return nil, err
+	}
+	if c.seen == nil {
+		c.seen = make(map[string]struct{})
+		c.scripts = make(map[string]*ekuma.Script)
+	}
+	if _, ok := c.seen[code]; !ok {
+		if len(c.seen) >= scriptSeenCap {
+			clear(c.seen)
+		}
+		c.seen[code] = struct{}{}
+		return s, nil
+	}
+	delete(c.seen, code)
+	if len(c.scripts) >= scriptCacheCap {
+		clear(c.scripts)
+	}
+	c.scripts[code] = s
+	return s, nil
+}
+
+// New creates a new Ekuma runtime.
+func New(opts ...Option) (*Runtime, error) {
+	return newRuntime(opts)
+}
+
+// newInternal creates a Runtime without any restrictions.
+// Used internally by worker_threads which requires a child Runtime.
+func newInternal(opts ...Option) (*Runtime, error) {
+	return newRuntime(opts)
+}
+
+func newRuntime(opts []Option) (*Runtime, error) {
+	cfg := config{}
+	for _, o := range opts {
+		o(&cfg)
+	}
+
+	r := &Runtime{
+		callCh: make(chan func(), 64),
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
+		wakeCh: make(chan struct{}, 1),
+	}
+	if limits := cfg.resourceLimits; limits != nil && limits.MaxExecutionTime > 0 {
+		r.jsCtx, r.jsCancel = context.WithTimeout(context.Background(), limits.MaxExecutionTime)
+	} else {
+		r.jsCtx, r.jsCancel = context.WithCancel(context.Background())
+	}
+
+	if cfg.gc != nil {
+		r.gcConfig = *cfg.gc
+	} else {
+		r.gcConfig = DefaultGCConfig()
+	}
+	if cfg.permissions != nil {
+		r.perms = cfg.permissions
+	}
+	r.customTickMgrs = cfg.tickManagers
+	r.stdout = cfg.stdout
+	if r.stdout == nil {
+		r.stdout = os.Stdout
+	}
+	r.stderr = cfg.stderr
+	if r.stderr == nil {
+		r.stderr = os.Stderr
+	}
+
+	initErr := make(chan error, 1)
+	go r.ekumaLoop(cfg, initErr)
+
+	if err := <-initErr; err != nil {
+		r.jsCancel()
+		return nil, err
+	}
+	return r, nil
+}
+
+// ekumaLoop is the dedicated goroutine for VM operations.
+func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
+	defer close(r.doneCh)
+
+	r.engineGID.Store(goid())
+	r.vm = &ekuma.VM{}
+
+	if err := r.initBuiltins(); err != nil {
+		initErr <- fmt.Errorf("ramune: failed to initialize Ekuma: %w", err)
+		return
+	}
+
+	// Install event loop (always — provides working setTimeout/setInterval).
+	if err := r.installEventLoop(); err != nil {
+		initErr <- fmt.Errorf("ramune: failed to install event loop: %w", err)
+		return
+	}
+
+	// Install console (always — console.log should work in all modes).
+	if err := r.installConsole(); err != nil {
+		initErr <- fmt.Errorf("ramune: failed to install console: %w", err)
+		return
+	}
+
+	// The polyfills go through registerFuncLocked and execLocked, which every
+	// backend implements, so they are the ones JavaScriptCore runs.
+	if cfg.nodeCompat {
+		for _, in := range []struct {
+			name    string
+			install func() error
+		}{
+			{"Node.js compat", r.installNodeCompat},
+			{"async spawn", r.installAsyncSpawn},
+			{"async fs", r.installAsyncFS},
+			{"fs.watch", r.installFSWatch},
+			{"vm module", r.installVM},
+			{"async net", r.installAsyncNet},
+			{"tcp server", r.installTCPServer},
+			{"dgram", r.installDgram},
+			{"worker_threads", r.installWorkerThreads},
+			{"http2", r.installHTTP2},
+			{"SharedArrayBuffer", r.installSharedArrayBuffer},
+			{"Web Streams", r.installWebStreams},
+			{"stream bridge", r.installStreamBridge},
+			{"Web Crypto", r.installWebCrypto},
+			{"Bun compat", r.installBunCompat},
+			{"CSRF", r.installCSRF},
+			{"Archive", r.installArchive},
+			{"cron", r.installCron},
+			{"markdown", r.installMarkdown},
+			{"WebView", r.installWebView},
+			{"CDP", r.installCDP},
+			{"bun:sqlite", r.installSQLite},
+			// WinterTC gap APIs (CompressionStream, MessageChannel, etc.)
+			{"WinterTC", r.installWinterTC},
+		} {
+			if err := in.install(); err != nil {
+				initErr <- fmt.Errorf("ramune: failed to install %s: %w", in.name, err)
+				return
+			}
+		}
+	}
+
+	// Install WinterTC standalone (without NodeCompat).
+	if cfg.winterTC && !cfg.nodeCompat {
+		if r.streamMgr == nil {
+			if err := r.installWebStreams(); err != nil {
+				initErr <- fmt.Errorf("ramune: failed to install Web Streams: %w", err)
+				return
+			}
+		}
+		if err := r.installWinterTC(); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to install WinterTC: %w", err)
+			return
+		}
+	}
+
+	// Install fetch polyfill if requested (or if nodeCompat is enabled).
+	if cfg.withFetch || cfg.nodeCompat {
+		// Ensure web streams and stream bridge are available for streaming fetch.
+		if r.streamMgr == nil {
+			if err := r.installWebStreams(); err != nil {
+				initErr <- fmt.Errorf("ramune: failed to install Web Streams: %w", err)
+				return
+			}
+			if err := r.installStreamBridge(); err != nil {
+				initErr <- fmt.Errorf("ramune: failed to install stream bridge: %w", err)
+				return
+			}
+		}
+		if err := r.installFetch(); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to install fetch: %w", err)
+			return
+		}
+	}
+
+	// Install user-provided modules.
+	for _, m := range cfg.modules {
+		if err := r.loadModuleLocked(m); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to load module %q: %w", m.Name, err)
+			return
+		}
+	}
+
+	// Execute preload JS (polyfills, etc.) before loading dependency bundles.
+	if cfg.preloadJS != "" {
+		if err := r.execLocked(cfg.preloadJS); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to execute preload JS: %w", err)
+			return
+		}
+	}
+
+	// If Dependencies were specified, bundle and evaluate them.
+	if len(cfg.dependencies) > 0 {
+		bundle, nodeModulesDir, err := ensureBundle(cfg.dependencies, cfg.nodeCompat)
+		if err != nil {
+			initErr <- err
+			return
+		}
+		if nodeModulesDir != "" {
+			r.execLocked(fmt.Sprintf("globalThis.__nodeModulesDir = %q;", nodeModulesDir))
+			r.execLocked(fmt.Sprintf("if (globalThis.process && globalThis.process.env) { globalThis.process.env.PATH = %q + ':' + (globalThis.process.env.PATH || ''); }", nodeModulesDir+"/.bin"))
+		}
+		if err := r.execLocked(bundle); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to load bundle: %w", err)
+			return
+		}
+	}
+
+	initErr <- nil
+
+	for {
+		select {
+		case fn := <-r.callCh:
+			fn()
+		case <-r.stopCh:
+			return
+		}
+	}
+}
+
+// initBuiltins takes the built-ins and helpers of r.builtins.
+func (r *Runtime) initBuiltins() error {
+	ctx := context.Background()
+	get := func(v ekuma.Value, path ...string) (ekuma.Value, error) {
+		for _, name := range path {
+			var err error
+			if v, err = v.Get(ctx, name); err != nil {
+				return ekuma.Undefined, err
+			}
+		}
+		if v.Type() != ekuma.TypeFunction {
+			return ekuma.Undefined, fmt.Errorf("%v is not a function", path)
+		}
+		return v, nil
+	}
+	helpers, err := r.evaluate(ekumaHelpersJS)
+	if err != nil {
+		return err
+	}
+	global := r.vm.Global()
+	b := &r.builtins
+	for _, f := range []struct {
+		dst  *ekuma.Value
+		from ekuma.Value
+		path []string
+	}{
+		{&b.objectFn, global, []string{"Object"}},
+		{&b.stringFn, global, []string{"String"}},
+		{&b.numberFn, global, []string{"Number"}},
+		{&b.jsonParse, global, []string{"JSON", "parse"}},
+		{&b.jsonStringify, global, []string{"JSON", "stringify"}},
+		{&b.uint8Array, global, []string{"Uint8Array"}},
+		{&b.isArray, global, []string{"Array", "isArray"}},
+		{&b.keys, helpers, []string{"keys"}},
+		{&b.bytes, helpers, []string{"bytes"}},
+		{&b.goError, helpers, []string{"goError"}},
+	} {
+		if *f.dst, err = get(f.from, f.path...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// dispatch executes fn on the dedicated engine goroutine and waits for it.
+// If called from the engine goroutine (e.g., inside a GoFunc callback),
+// fn runs directly to avoid deadlock. After the engine goroutine has
+// exited, fn does not run.
+func (r *Runtime) dispatch(fn func()) {
+	if r.engineGID.Load() == goid() {
+		fn()
+		return
+	}
+	done := make(chan struct{})
+	select {
+	case r.callCh <- func() {
+		fn()
+		close(done)
+	}:
+	case <-r.doneCh:
+		return
+	}
+	select {
+	case <-done:
+	case <-r.doneCh:
+		// The engine goroutine exited, before or after running fn.
+	}
+}
+
+// Close stops the dedicated engine goroutine, after stopping any JavaScript
+// it is running. Every later operation fails with ErrAlreadyClosed.
+func (r *Runtime) Close() error {
+	r.closeOnce.Do(func() {
+		r.closed.Store(true)
+		if r.fetchMgr != nil {
+			r.fetchMgr.closeAll()
+		}
+		if r.streamMgr != nil {
+			r.streamMgr.closeAll()
+		}
+		if r.fswatchMgr != nil {
+			r.fswatchMgr.closeAll()
+		}
+		if r.tcpSrvMgr != nil {
+			r.tcpSrvMgr.closeAll()
+		}
+		if r.udpMgr != nil {
+			r.udpMgr.closeAll()
+		}
+		if r.http2Mgr != nil {
+			r.http2Mgr.closeAll()
+		}
+		if r.webviewMgr != nil {
+			r.webviewMgr.closeAll()
+		}
+		if r.sqliteMgr != nil {
+			r.sqliteMgr.closeAll()
+		}
+		for _, m := range r.customTickMgrs {
+			m.Close()
+		}
+		if r.nativeReg != nil {
+			r.nativeReg.clearInstances()
+		}
+		// Stop the JavaScript that is running, so the engine goroutine
+		// gets back to its loop. The VM's memory is garbage collected.
+		r.jsCancel()
+		close(r.stopCh)
+		<-r.doneCh
+	})
+	return nil
+}
+
+// Eval evaluates JavaScript code and returns the result.
+func (r *Runtime) Eval(code string) (*Value, error) {
+	if r.closed.Load() {
+		return nil, ErrAlreadyClosed
+	}
+	var val *Value
+	err := ErrAlreadyClosed
+	r.dispatch(func() {
+		val, err = r.evalLocked(code)
+	})
+	return val, err
+}
+
+// EvalWithContext evaluates JavaScript code and returns the result. When ctx
+// is done, the evaluation stops at its next loop iteration or call, or does
+// not start, and EvalWithContext returns ctx.Err() at once.
+func (r *Runtime) EvalWithContext(ctx context.Context, code string) (*Value, error) {
+	if r.closed.Load() {
+		return nil, ErrAlreadyClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var val *Value
+	var err error
+	eval := func() {
+		if e := ctx.Err(); e != nil {
+			err = e
+			return
+		}
+		// Within a call, the evaluation may still use its own context: the
+		// VM stops all the calls when the context of any of them is done.
+		evalCtx, cancel := context.WithCancel(r.jsCtx)
+		defer cancel()
+		defer context.AfterFunc(ctx, cancel)()
+		r.depth++
+		defer r.leave()
+		result, e := r.evaluateIn(evalCtx, code)
+		if e != nil {
+			if ctx.Err() != nil && errors.Is(e, context.Canceled) {
+				err = ctx.Err()
+				return
+			}
+			err = r.jsError("Eval", e)
+			return
+		}
+		val = r.wrapValue(result)
+	}
+	if r.engineGID.Load() == goid() {
+		eval()
+		return val, err
+	}
+	done := make(chan struct{})
+	select {
+	case r.callCh <- func() {
+		eval()
+		close(done)
+	}:
+	case <-r.doneCh:
+		return nil, ErrAlreadyClosed
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	select {
+	case <-done:
+		return val, err
+	case <-r.doneCh:
+		return nil, ErrAlreadyClosed
+	case <-ctx.Done():
+		// eval stops the evaluation, or does not start it.
+		return nil, ctx.Err()
+	}
+}
+
+// Exec executes JavaScript code, discarding the result.
+func (r *Runtime) Exec(code string) error {
+	if r.closed.Load() {
+		return ErrAlreadyClosed
+	}
+	err := ErrAlreadyClosed
+	r.dispatch(func() {
+		err = r.execLocked(code)
+	})
+	return err
+}
+
+// entry returns the context for a call into the VM, and a function to call
+// when the call returns. The outermost call gets r.jsCtx; a nested one runs
+// under the context of the call it is nested in.
+// Must be called on the engine goroutine.
+func (r *Runtime) entry() (context.Context, func()) {
+	ctx := context.Background()
+	if r.depth == 0 {
+		ctx = r.jsCtx
+	}
+	r.depth++
+	return ctx, r.leave
+}
+
+func (r *Runtime) leave() { r.depth-- }
+
+// evaluate parses and evaluates code. Must be called on the engine goroutine.
+func (r *Runtime) evaluate(code string) (ekuma.Value, error) {
+	ctx, leave := r.entry()
+	defer leave()
+	return r.evaluateIn(ctx, code)
+}
+
+func (r *Runtime) evaluateIn(ctx context.Context, code string) (ekuma.Value, error) {
+	s, err := r.scripts.parse(r.vm, code)
+	if err != nil {
+		return ekuma.Undefined, err
+	}
+	return s.Evaluate(ctx)
+}
+
+// call calls the function fn with undefined as this.
+// Must be called on the engine goroutine.
+func (r *Runtime) call(fn ekuma.Value, args ...any) (ekuma.Value, error) {
+	ctx, leave := r.entry()
+	defer leave()
+	return fn.Invoke(ctx, args...)
+}
+
+// jsError converts an error from the VM into the error the Runtime returns:
+// a *JSError for an exception or a syntax error, and an error wrapping the
+// cause of r.jsCtx when that stopped the call.
+func (r *Runtime) jsError(where string, err error) error {
+	var se *ekuma.ScriptError
+	if errors.As(err, &se) {
+		msg, stack := r.exceptionInfo(se.Value)
+		return &JSError{Context: where, Message: msg, Stack: stack}
+	}
+	var syntaxErr *ekuma.SyntaxError
+	if errors.As(err, &syntaxErr) {
+		return &JSError{Context: where, Message: syntaxErr.Error()}
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("ramune: %s: interrupted: execution time limit exceeded: %w", where, err)
+	}
+	if errors.Is(err, context.Canceled) && r.closed.Load() {
+		return fmt.Errorf("ramune: %s: interrupted: %w", where, ErrAlreadyClosed)
+	}
+	return &JSError{Context: where, Message: err.Error()}
+}
+
+// exceptionInfo returns the string form of a thrown value and, for an
+// object, its stack property.
+func (r *Runtime) exceptionInfo(exc ekuma.Value) (msg, stack string) {
+	msg = r.toGoString(exc)
+	if t := exc.Type(); t != ekuma.TypeObject && t != ekuma.TypeFunction {
+		return msg, ""
+	}
+	s, err := exc.Get(context.Background(), "stack")
+	if err != nil || s.Type() != ekuma.TypeString {
+		return msg, ""
+	}
+	return msg, s.String()
+}
+
+// evalLocked evaluates JS on the engine goroutine.
+func (r *Runtime) evalLocked(code string) (*Value, error) {
+	result, err := r.evalScriptLocked(code, "Eval")
+	if err != nil {
+		return nil, err
+	}
+	return r.wrapValue(result), nil
+}
+
+// evalScriptLocked evaluates JS on the engine goroutine and returns the raw
+// value.
+func (r *Runtime) evalScriptLocked(code, context string) (ekuma.Value, error) {
+	result, err := r.evaluate(code)
+	if err != nil {
+		return ekuma.Undefined, r.jsError(context, err)
+	}
+	return result, nil
+}
+
+// execLocked evaluates JS on the engine goroutine, discarding the result.
+func (r *Runtime) execLocked(code string) error {
+	_, err := r.evalScriptLocked(code, "Exec")
+	return err
+}
+
+// GlobalObject returns the global object.
+func (r *Runtime) GlobalObject() *Value {
+	if r.closed.Load() {
+		return nil
+	}
+	var val *Value
+	r.dispatch(func() {
+		val = r.wrapValue(r.vm.Global())
+	})
+	return val
+}
+
+// NewObject creates a new JavaScript object with the given properties.
+func (r *Runtime) NewObject(props map[string]any) (*Value, error) {
+	if r.closed.Load() {
+		return nil, ErrAlreadyClosed
+	}
+	var val *Value
+	err := ErrAlreadyClosed
+	r.dispatch(func() {
+		obj := r.vm.ValueOf(map[string]any{})
+		keys := make([]string, 0, len(props))
+		for key := range props {
+			keys = append(keys, key)
+		}
+		slices.Sort(keys)
+		for _, key := range keys {
+			jsVal, e := r.goToJS(props[key])
+			if e != nil {
+				err = fmt.Errorf("ramune: NewObject property %q: %w", key, e)
+				return
+			}
+			if e := obj.Set(context.Background(), key, jsVal); e != nil {
+				err = r.jsError("NewObject", e)
+				return
+			}
+		}
+		val, err = r.wrapValue(obj), nil
+	})
+	return val, err
+}
+
+// NewArray creates a new JavaScript array with the given items.
+func (r *Runtime) NewArray(items ...any) (*Value, error) {
+	if r.closed.Load() {
+		return nil, ErrAlreadyClosed
+	}
+	var val *Value
+	err := ErrAlreadyClosed
+	r.dispatch(func() {
+		elems := make([]any, len(items))
+		for i, item := range items {
+			jsVal, e := r.goToJS(item)
+			if e != nil {
+				err = fmt.Errorf("ramune: NewArray item %d: %w", i, e)
+				return
+			}
+			elems[i] = jsVal
+		}
+		val, err = r.wrapValue(r.vm.ValueOf(elems)), nil
+	})
+	return val, err
+}
+
+// NewUint8Array creates a JavaScript Uint8Array containing a copy of the
+// given bytes.
+func (r *Runtime) NewUint8Array(data []byte) (*Value, error) {
+	if r.closed.Load() {
+		return nil, ErrAlreadyClosed
+	}
+	var val *Value
+	err := ErrAlreadyClosed
+	r.dispatch(func() {
+		var v ekuma.Value
+		if v, err = r.newUint8Array(data); err != nil {
+			return
+		}
+		val = r.wrapValue(v)
+	})
+	return val, err
+}
+
+// drainUnprotectQueue is a no-op: Ekuma values are garbage collected.
+func (r *Runtime) drainUnprotectQueue() {}

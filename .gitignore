@@ -1,8 +1,7 @@
 # Binaries
 /ramune
 /ramune-toolchain
-/ramune-qjsw
-/ramune-goja
+/ramune-ekuma
 /bench/fib_jsc
 /bench/fib_hybrid
 /bench/hello_jsc

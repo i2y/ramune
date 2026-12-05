@@ -244,9 +244,9 @@ type bunServerState struct {
 	wsMgr       *wsManager    // WebSocket connection manager
 	idleTimeout time.Duration // configurable idle timeout
 
-	// Cached JSC references for direct function calls (avoids JS parsing per request).
-	handleFastFn uintptr // JSObjectRef for __bunHandleFast
-	handleFn     uintptr // JSObjectRef for __bunHandle
+	// The JS request handlers, cached for direct calls (avoids JS parsing
+	// per request). Each backend defines bunHandlers.
+	handlers bunHandlers
 
 	// upgradeRequests maps request IDs to pending upgrade state.
 	upgradeMu       sync.Mutex
@@ -272,8 +272,7 @@ type pendingHTTPReq struct {
 	ID          int
 	Method      string
 	URL         string
-	HeadersJSON string            // pre-marshaled off the JSC thread (JSC/QuickJS paths)
-	Headers     map[string]string // raw map (goja path passes directly via reflect to skip JSON round-trip)
+	HeadersJSON string // marshaled off the engine goroutine
 	Body        string
 }
 
@@ -298,7 +297,7 @@ func (s *bunServerState) start(port int) (int, error) {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 
-		// Pre-marshal headers to JSON off the JSC thread.
+		// Pre-marshal headers to JSON off the engine goroutine.
 		headers := make(map[string]string, len(r.Header))
 		for k := range r.Header {
 			headers[strings.ToLower(k)] = r.Header.Get(k)
@@ -329,7 +328,6 @@ func (s *bunServerState) start(port int) (int, error) {
 				Method:      r.Method,
 				URL:         r.URL.String(),
 				HeadersJSON: string(hdJSON),
-				Headers:     headers,
 				Body:        string(body),
 			}
 			// Wake the event loop so it ticks the request out of the
@@ -370,7 +368,6 @@ func (s *bunServerState) start(port int) (int, error) {
 			Method:      r.Method,
 			URL:         r.URL.String(),
 			HeadersJSON: string(hdJSON),
-			Headers:     headers,
 			Body:        string(body),
 		}
 		// Wake the event loop so it ticks the request out of the
@@ -559,8 +556,8 @@ func asyncRespKey(reqID int) string {
 
 // encodeBodyForJS prepares an HTTP request body string for safe
 // transport into a JS string literal. The Go->JS path goes through
-// JSStringCreateWithUTF8CString (or equivalents in qjswasm / goja),
-// so any non-UTF-8 byte sequence corrupts the string. We pass non-
+// JSStringCreateWithUTF8CString on JSC and ekuma.VM.ValueOf on Ekuma, which
+// both take UTF-8, so any non-UTF-8 byte sequence corrupts the string. We pass non-
 // printable ASCII control bytes (apart from tab / CR / LF) and any
 // 0x80+ byte through base64 instead; the JS side detects the b64
 // flag and decodes back into a Uint8Array Request body.

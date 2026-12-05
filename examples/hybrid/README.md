@@ -8,7 +8,7 @@ extract keeps running on the JS floor.
 ## Files
 
 - `app.ts` — four workloads plus a bench harness.
-- `run.sh` — builds four binaries (JSC / qjswasm × JS-only / hybrid) and runs
+- `run.sh` — builds four binaries (JSC / Ekuma × JS-only / hybrid) and runs
   them side by side.
 
 ## Run it
@@ -22,8 +22,8 @@ Or manually:
 ```sh
 ramune compile app.ts                         -o bench-js
 ramune compile app.ts --hybrid                -o bench-hybrid
-ramune compile app.ts --tags qjswasm          -o bench-js-qjs
-ramune compile app.ts --tags qjswasm --hybrid -o bench-hybrid-qjs
+ramune compile app.ts --tags ekuma            -o bench-js-ekuma
+ramune compile app.ts --tags ekuma --hybrid   -o bench-hybrid-ekuma
 ```
 
 ## Picker report
@@ -35,14 +35,17 @@ ramune compile app.ts --tags qjswasm --hybrid -o bench-hybrid-qjs
   extracted  function isPrime
   extracted  function countPrimes
   extracted  function sumSquares
-  skipped    function bucketSign  [object-type]  local `buckets`: object/reference type not supported
-  skipped    function bench       [object-type]  param 2 (fn): object/reference type not supported
+  skipped    function bucketSign  [unhandled-ast-kind]  for-of destructuring not supported
+  skipped    function bench  [object-type]  param 2 (fn): object/reference type not supported (try: ...)
   4 extracted, 2 skipped
 ```
 
-`bucketSign` uses `Map`, which is outside the picker's safelist — it stays on
-the JS floor. `bench` takes a callback whose return type is `unknown`, which
-the picker also declines. Both still run (as JS) in the hybrid binary.
+`bucketSign` destructures `[k, v]` in a `for...of`, which the picker does not
+support — it stays on the JS floor. `bench` takes a callback whose return type
+is `unknown`, which the picker also declines. Both still run (as JS) in the
+hybrid binary. The module-scope `const ys = Array.from(...)` is not extracted
+either: a top-level const is extracted only when its initializer is an
+expression the picker accepts in a function body.
 
 ## Results (Apple M4 Max)
 
@@ -50,28 +53,28 @@ the picker also declines. Both still run (as JS) in the hybrid binary.
 ### JSC + JIT (default) ###
 workload                          JS-only      Hybrid       Ratio
 -----------------------------------------------------------------
-fib(30)                          3107 us/op   1998 us/op    1.55x
-countPrimes(10000)                 48 us/op   2935 us/op    0.02x  (60x SLOWER)
-sumSquares(1000 arr)             0.95 us/op   98.2 us/op    0.01x  (103x SLOWER)
-bucketSign(1000) [JS floor]      5.93 us/op   5.66 us/op    1.0x   (not extracted)
+fib(30)                          2958 us/op   2016 us/op    1.47x
+countPrimes(10000)                 44 us/op   2632 us/op    0.02x  (60x SLOWER)
+sumSquares(1000 arr)             0.62 us/op    106 us/op    0.01x  (172x SLOWER)
+bucketSign(1000) [JS floor]      4.63 us/op   4.65 us/op    1.0x   (not extracted)
 
-### qjswasm (pure-Go, no JIT) ###
+### Ekuma (pure-Go, no JIT) ###
 workload                          JS-only      Hybrid       Ratio
 -----------------------------------------------------------------
-fib(30)                        185771 us/op   2008 us/op   92.5x
-countPrimes(10000)               5849 us/op   2862 us/op    2.0x
-sumSquares(1000 arr)             65.3 us/op    204 us/op    0.32x  (3x SLOWER)
-bucketSign(1000) [JS floor]       281 us/op    283 us/op    1.0x   (not extracted)
+fib(30)                         34239 us/op   2199 us/op   15.6x
+countPrimes(10000)                620 us/op   2699 us/op    0.23x  (4.4x SLOWER)
+sumSquares(1000 arr)             5.15 us/op    106 us/op    0.05x  (21x SLOWER)
+bucketSign(1000) [JS floor]      56.7 us/op   55.3 us/op    1.0x   (not extracted)
 ```
 
 ## Reading the results
 
-**`--hybrid` is a big win on no-JIT backends (qjswasm, goja).** `fib(30)` goes
-92× faster on qjswasm because the native Go recursion destroys interpreted
-QuickJS-NG. `countPrimes`, `isPrime`, even array kernels that lose on JSC all
-pick up 2×+ on qjswasm. If your deployment target is a pure-Go `FROM scratch`
-container or a Windows binary — where JSC isn't available — `--hybrid` is a
-meaningful accelerant almost for free.
+**`--hybrid` pays off most on Ekuma, which has no JIT.** `fib(30)` goes 15.6×
+faster on Ekuma because native Go recursion beats the bytecode interpreter.
+If your deployment target is a pure-Go `FROM scratch` container or a Windows
+binary — where JSC isn't available — `--hybrid` is a meaningful accelerant for
+recursion- and call-heavy kernels. It is not a blanket win there either: the
+two cliffs below apply to Ekuma too.
 
 **On JSC + JIT the picture is mixed.** JSC's JIT aggressively specialises
 integer-typed JavaScript (it notices `n % 2` and emits a single-cycle integer
@@ -79,20 +82,22 @@ modulo; it notices loops and unrolls them). The naive Go emitted by the
 transpiler uses `math.Mod` (IEEE-754 float remainder, software-implemented,
 ~10 ns per call) for `%` on `number` operands because JS `%` is float-correct
 by default. For `countPrimes`, that single cost difference makes the native
-Go path 60× slower than JSC's JIT-compiled JS. `fib(30)` still wins 1.55× —
-recursive function calls are an area JSC's JIT handles less well.
+Go path 60× slower than JSC's JIT-compiled JS. Ekuma's interpreter also takes
+a fast path for integer `%`, so the native version loses there too (4.4×).
+`fib(30)` still wins 1.47× on JSC — recursive function calls are an area JSC's
+JIT handles less well.
 
 **Array marshalling is the other cliff.** `sumSquares(xs)` crosses the JS/Go
 boundary once per call, but has to convert a 1000-element JavaScript array to
 `[]float64` on each crossing. That marshalling cost (~100 ns per element)
-dominates the ~1 µs of body work; on JSC+JIT the hybrid version is 103× slower
-than staying in JS. On qjswasm the JS baseline is slower, so the regression is
-only 3×, but the sign is the same.
+dominates the ~1 µs of body work; on JSC+JIT the hybrid version is 172× slower
+than staying in JS. On Ekuma the JS baseline is slower, so the regression is
+21×, but the sign is the same.
 
-**Rejected functions keep working.** `bucketSign` uses `Map`, which the picker
-refuses to extract. The hybrid binary still runs it — at exactly the same
-speed as the JS-only build, because it _is_ the JS-only version. No silent
-skip, no broken behavior.
+**Rejected functions keep working.** `bucketSign` uses a destructuring
+`for...of`, which the picker refuses to extract. The hybrid binary still runs
+it — at the same speed as the JS-only build, because it _is_ the JS-only
+version. No silent skip, no broken behavior.
 
 ## Binary size
 
@@ -100,16 +105,15 @@ The extracted Go adds to the compiled binary. Measured on this example
 (4 functions + 1 class):
 
 ```
-             JSC           qjswasm
-JS-only     28.64 MB      34.24 MB
-Hybrid      28.66 MB      34.26 MB
-delta       +17 KB        +17 KB
+             JSC           Ekuma
+JS-only     86.13 MB      94.74 MB
+Hybrid      86.17 MB      94.78 MB
+delta       +34 KB        +34 KB
 ```
 
-The 28-34 MB baseline is dominated by the embedded ramune runtime; the
+The 86-95 MB baseline is dominated by the embedded ramune runtime; the
 extraction itself is a rounding-error contribution for typical kernel
-sizes. The Hono example (3 extracted functions) measured +1 KB; the
-multi-file example (5 extracted functions across 3 files) measured +17 KB.
+sizes. The Hono example (3 extracted functions) measured +18 KB.
 
 ## Rules of thumb
 
@@ -118,9 +122,9 @@ before reaching for `--hybrid`:
 
 - **Backend choice dominates.** If you're deploying on JSC, treat `--hybrid`
   as a targeted tool (recursive functions, complex control flow), not a
-  blanket win. If you're deploying on qjswasm / goja, `--hybrid` is close to
-  a free speedup for any CPU-heavy extractable kernel.
+  blanket win. On Ekuma the wins are larger (15× on `fib` here) because there
+  is no JIT to beat, but the same two cliffs apply.
 - **Measure per-endpoint when arrays or per-call-frequency is high.** Integer
   modulo in tight loops and array-arg marshalling are the two known regression
-  sources on JSC. For everything else, `--hybrid-report` + a quick `wrk` tells
+  sources on both backends. For everything else, `--hybrid-report` + a quick `wrk` tells
   you whether the extraction was worth it for that specific function.

@@ -7,7 +7,7 @@
 //   ramune compile app.ts --hybrid --hybrid-report -o bench-hybrid
 //     # (--hybrid-report prints which functions the picker extracted vs skipped)
 //
-// Run `./run.sh` for a side-by-side benchmark across both JSC and qjswasm
+// Run `./run.sh` for a side-by-side benchmark across both JSC and Ekuma
 // backends.
 
 // === Extractable: small-arg, CPU-heavy kernels ===
@@ -41,7 +41,7 @@ export function countPrimes(limit: number): number {
 // === Extractable but the shape is a bridge-cost trap ===
 // Same picker rules accept this — body is provable-safe — but each call has
 // to marshal a 1000-element array across the JS/Go boundary. On JSC+JIT the
-// native version is actually SLOWER than staying in JS; on qjswasm it's still
+// native version is actually SLOWER than staying in JS; on Ekuma it's still
 // slower, just less dramatically. Good teaching case: hybrid ≠ free win.
 
 export function sumSquares(xs: number[]): number {
@@ -51,9 +51,10 @@ export function sumSquares(xs: number[]): number {
 }
 
 // === Not extractable — stays on the JS floor ===
-// The picker rejects this because `Map` is an object/reference type outside
-// its safelist. The binary still runs the function; it just runs as JS.
-// `--hybrid-report` shows it with reason code `object-type`.
+// The picker rejects this because it destructures `[k, v]` in a `for...of`,
+// which the picker does not support. The binary still runs the function; it
+// just runs as JS. `--hybrid-report` shows it with reason code
+// `unhandled-ast-kind`.
 
 export function bucketSign(xs: number[]): string {
   const buckets = new Map<string, number>();

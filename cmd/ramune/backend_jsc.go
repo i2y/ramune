@@ -1,4 +1,4 @@
-//go:build !goja && !qjswasm
+//go:build !ekuma
 
 package main
 

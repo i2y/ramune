@@ -192,7 +192,7 @@ func TestTranspileTopLevelAwaitVerbatimInCJS(t *testing.T) {
 	// tsc / tsgo CJS emit does NOT lower top-level await. The standard
 	// TypeScript behaviour is to emit it verbatim and raise the semantic
 	// diagnostic "TS1378". Callers that need TLA-in-CJS lowered to an
-	// IIFE (the goja fallback) must pre-wrap or stay on esbuild.
+	// IIFE must pre-wrap or stay on esbuild.
 	src := `const v = await Promise.resolve(1);
 `
 	r, err := Transpile(src, Options{

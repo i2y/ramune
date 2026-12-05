@@ -11,7 +11,7 @@ typed kernel functions that the picker _does_ extract to native Go.
 - `app.ts` — Hono app with two compute-heavy routes (`/fib/:n`, `/primes/:limit`)
   and a `/health` control endpoint.
 - `package.json` — declares `hono` as a dependency.
-- `run.sh` — installs deps, builds four binaries (JSC / qjswasm × JS-only /
+- `run.sh` — installs deps, builds four binaries (JSC / Ekuma × JS-only /
   hybrid), and runs a `wrk` benchmark across the routes.
 
 ## Run it
@@ -26,8 +26,8 @@ Or manually:
 ```sh
 ramune compile app.ts --http                         -o server-js
 ramune compile app.ts --http --hybrid --hybrid-report -o server-hybrid
-ramune compile app.ts --http --tags qjswasm          -o server-js-qjs
-ramune compile app.ts --http --tags qjswasm --hybrid -o server-hybrid-qjs
+ramune compile app.ts --http --tags ekuma            -o server-js-ekuma
+ramune compile app.ts --http --tags ekuma --hybrid   -o server-hybrid-ekuma
 ./server-hybrid &                        # listens on :3001
 curl http://localhost:3001/fib/30
 curl http://localhost:3001/primes/10000
@@ -54,43 +54,43 @@ the shim rewires to the native Go functions at boot.
 ```
 endpoint               JS req/s     Hybrid req/s ratio
 -----------------------------------------------------------
-/fib/30                314          484          1.54x
-/fib/20                12302        13433        1.09x
-/primes/10000          10666        331          0.03x   (32x SLOWER)
-/primes/1000           8641         6445         0.75x   (1.3x slower)
-/health                6701         6510         ~1.0x   (control)
+/fib/30                347          529          1.53x
+/fib/20                25689        30588        1.19x
+/primes/10000          18956        375          0.02x   (51x SLOWER)
+/primes/1000           88372        9274         0.10x   (9.5x SLOWER)
+/health                87692        88588        ~1.0x   (control)
 ```
 
-### qjswasm (pure-Go, no JIT)
+### Ekuma (pure-Go, no JIT)
 
 ```
 endpoint               JS req/s     Hybrid req/s ratio
 -----------------------------------------------------------
-/fib/30                5.3          457          86.3x
-/fib/20                609          6046         9.9x
-/primes/10000          166          323          1.95x
-/primes/1000           2105         4029         1.91x
-/health                8449         8479         ~1.0x   (control)
+/fib/30                29           483          16.6x
+/fib/20                3195         25808        8.1x
+/primes/10000          1497         375          0.25x   (4x SLOWER)
+/primes/1000           14000        7380         0.53x   (1.9x slower)
+/health                73987        74358        ~1.0x   (control)
 ```
 
 ## Reading the results
 
 **`/fib/30` is the hybrid-extraction win in its purest form.** Recursive
 calls with small integer arguments. JSC's JIT doesn't optimise recursion as
-aggressively as straight-line arithmetic, so native Go wins 1.54× even at the
-top of the JIT's skill ladder. On qjswasm (interpreter, no JIT), the same
-kernel wins **86×** — that's the real ceiling of hybrid extraction.
+aggressively as straight-line arithmetic, so native Go wins 1.53× even at the
+top of the JIT's skill ladder. On Ekuma (interpreter, no JIT), the same
+kernel wins **16.6×**.
 
-**`/primes/10000` regresses 32× on JSC.** The kernel is a tight loop of
+**`/primes/10000` regresses 51× on JSC.** The kernel is a tight loop of
 `n % i === 0` checks. JSC's JIT detects that `n` and `i` are always integer at
 runtime and emits a single-cycle integer modulo. The native Go emitted by the
-transpiler uses `math.Mod` — the IEEE-754 float remainder, ~10 ns per call,
-software-implemented — because `number` in TypeScript is float64 and the
+transpiler uses `math.Mod` — the IEEE-754 float remainder, tens of ns per
+call, software-implemented — because `number` in TypeScript is float64 and the
 transpiler can't prove the operand is integer without wider static analysis.
-`countPrimes(10000)` makes ~500k `math.Mod` calls → ~5 ms of pure Go work
-per request, where the JIT-compiled JS does it in ~100 µs. On qjswasm the
-picture flips: the JS baseline is an interpreter with no integer-modulo
-specialisation, so the native Go path wins 2×.
+`countPrimes(10000)` makes ~66k `math.Mod` calls → ~2.6 ms of pure Go work
+per request, where the JIT-compiled JS does it in ~50 µs. Ekuma's interpreter
+also has an integer fast path for `%`, so the native path loses there too,
+by 4×.
 
 **`/health` is a control.** It returns a static `{ok:true}` — no extractable
 kernel involved. Throughput is unchanged between JS-only and hybrid builds,
@@ -103,7 +103,7 @@ path is recursion-heavy or otherwise outside JSC's JIT sweet spot; don't reach
 for it when the kernel is "tight integer loop with `%`" because JSC JIT is
 hard to beat there.
 
-For Hono-on-qjswasm (or any no-JIT backend — `goja`, `FROM scratch` Docker,
-Windows), `--hybrid` is close to a free speedup. Every CPU-heavy extractable
-kernel went 2×-86× faster in the table above, and the ones it _couldn't_
-extract (Hono routing, response JSON) ran at exactly the same speed as before.
+For Hono-on-Ekuma (`FROM scratch` Docker, Windows), the recursion-heavy
+kernel went 8×-17× faster, and the routes it _couldn't_ extract (Hono routing,
+response JSON) ran at the same speed as before. The `%`-heavy kernel still
+regresses, so measure per route there too.

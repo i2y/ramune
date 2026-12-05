@@ -1,4 +1,4 @@
-//go:build linux && !goja && !qjswasm
+//go:build linux && !ekuma
 
 package ramune
 

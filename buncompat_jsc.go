@@ -1,10 +1,16 @@
-//go:build !goja && !qjswasm
+//go:build !ekuma
 
 package ramune
 
 import (
 	"time"
 )
+
+// bunHandlers are the JS request handlers, protected while cached.
+type bunHandlers struct {
+	fast   uintptr // JSObjectRef for __bunHandleFast
+	handle uintptr // JSObjectRef for __bunHandle
+}
 
 // processRequests processes pending HTTP requests by calling the JS handler.
 // Must be called with rt.mu held (inside event loop tick).
@@ -46,35 +52,35 @@ done:
 // releaseCachedRefs unprotects cached JSC function references.
 // Must be called on the JSC goroutine during Runtime.Close().
 func (s *bunServerState) releaseCachedRefs(r *Runtime) {
-	if s.handleFastFn != 0 {
-		r.jsValueUnprotect(r.ctx, s.handleFastFn)
-		s.handleFastFn = 0
+	if s.handlers.fast != 0 {
+		r.jsValueUnprotect(r.ctx, s.handlers.fast)
+		s.handlers.fast = 0
 	}
-	if s.handleFn != 0 {
-		r.jsValueUnprotect(r.ctx, s.handleFn)
-		s.handleFn = 0
+	if s.handlers.handle != 0 {
+		r.jsValueUnprotect(r.ctx, s.handlers.handle)
+		s.handlers.handle = 0
 	}
 }
 
 // ensureHandlerCached caches JS function references for direct calls.
 // Must be called with rt.mu held.
 func (s *bunServerState) ensureHandlerCached(r *Runtime) {
-	if s.handleFastFn != 0 {
+	if s.handlers.fast != 0 {
 		return
 	}
 	global := r.jsContextGetGlobalObject(r.ctx)
 
 	fastName := r.jsStringCreateWithUTF8CString("__bunHandleFast")
-	s.handleFastFn = r.jsObjectGetProperty(r.ctx, global, fastName, 0)
-	if s.handleFastFn != 0 {
-		r.jsValueProtect(r.ctx, s.handleFastFn)
+	s.handlers.fast = r.jsObjectGetProperty(r.ctx, global, fastName, 0)
+	if s.handlers.fast != 0 {
+		r.jsValueProtect(r.ctx, s.handlers.fast)
 	}
 	r.jsStringRelease(fastName)
 
 	handleName := r.jsStringCreateWithUTF8CString("__bunHandle")
-	s.handleFn = r.jsObjectGetProperty(r.ctx, global, handleName, 0)
-	if s.handleFn != 0 {
-		r.jsValueProtect(r.ctx, s.handleFn)
+	s.handlers.handle = r.jsObjectGetProperty(r.ctx, global, handleName, 0)
+	if s.handlers.handle != 0 {
+		r.jsValueProtect(r.ctx, s.handlers.handle)
 	}
 	r.jsStringRelease(handleName)
 }
@@ -100,13 +106,13 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 	}
 
 	var result uintptr
-	if s.wsEnabled && s.handleFn != 0 {
+	if s.wsEnabled && s.handlers.handle != 0 {
 		reqIDJS := r.jsValueMakeNumber(r.ctx, float64(req.ID))
-		fnObj := r.jsValueToObject(r.ctx, s.handleFn, 0)
+		fnObj := r.jsValueToObject(r.ctx, s.handlers.handle, 0)
 		args := []uintptr{reqIDJS, methodJS, urlJS, bodyJS, headersJS, bodyB64JS}
 		result = r.jsObjectCallAsFunction(r.ctx, fnObj, 0, uint64(len(args)), args, 0)
-	} else if s.handleFastFn != 0 {
-		fnObj := r.jsValueToObject(r.ctx, s.handleFastFn, 0)
+	} else if s.handlers.fast != 0 {
+		fnObj := r.jsValueToObject(r.ctx, s.handlers.fast, 0)
 		args := []uintptr{methodJS, urlJS, bodyJS, headersJS, bodyB64JS}
 		result = r.jsObjectCallAsFunction(r.ctx, fnObj, 0, uint64(len(args)), args, 0)
 	} else {

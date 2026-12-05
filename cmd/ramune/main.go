@@ -227,7 +227,7 @@ Run options:
   --check           Type-check before running
   --workers N       Run N parallel workers for Ramune.serve()
 
-Build with -tags qjswasm or -tags goja to use a pure-Go backend.
+Build with -tags ekuma to use the pure-Go backend.
 Supported file types: .js, .mjs, .ts, .tsx
 
 Examples:

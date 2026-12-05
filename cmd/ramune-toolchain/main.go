@@ -774,7 +774,7 @@ func compileCmd(args []string) {
 	fs.BoolVar(&hybrid, "hybrid", false, "extract type-confirmed TS functions to native Go (JS runtime remains the fallback)")
 	fs.BoolVar(&hybridReport, "hybrid-report", false, "print the picker's extraction report to stderr (implies --hybrid)")
 	fs.Var(&nativeFiles, "native", "TypeScript file to transpile as native extension (repeatable)")
-	fs.StringVar(&buildTags, "tags", "", "comma-separated Go build tags for the embedded runtime (e.g. qjswasm,goja)")
+	fs.StringVar(&buildTags, "tags", "", "comma-separated Go build tags for the embedded runtime (e.g. ekuma)")
 	fs.StringVar(&hybridBackend, "hybrid-backend", "", "emit Go for backend: \"go\" (default, drags ramune host) or \"tinygo\" (jsbridge.Func interface, TinyGo-compat). Empty = \"go\".")
 	fs.StringVar(&target, "target", "", "build target: empty (default, native binary with JS runtime) or \"wasm-wasi\" (TinyGo standalone .wasm of picker-extracted Go, no JS runtime). \"wasm-wasi\" implies --hybrid --hybrid-backend tinygo and requires `tinygo` on PATH.")
 	fs.Parse(args)
