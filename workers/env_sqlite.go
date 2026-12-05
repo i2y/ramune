@@ -3,7 +3,9 @@
 package workers
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -11,7 +13,7 @@ import (
 
 	"github.com/i2y/ramune"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 // sqliteDBs caches open *sql.DB handles keyed by the resolved path.
@@ -26,16 +28,39 @@ type sharedDB struct {
 	err  error
 }
 
+// d1Driver opens the databases behind env.DB and env.KV. As D1 does, it
+// refuses ATTACH, which would let a worker read and write any database file
+// on the host, and with it VACUUM INTO, which attaches its target.
+var d1Driver = func() *sqlite.Driver {
+	drv := &sqlite.Driver{}
+	drv.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, _ string) error {
+		registerer, ok := conn.(sqlite.AuthorizerRegisterer)
+		if !ok {
+			return fmt.Errorf("workers: the sqlite driver has no authorizer")
+		}
+		return registerer.RegisterAuthorizer(func(action sqlite.AuthorizerActionCode, _, _, _, _ string) sqlite.AuthorizerReturnCode {
+			if action == sqlite.AuthAttach || action == sqlite.AuthDetach {
+				return sqlite.AuthorizerDeny
+			}
+			return sqlite.AuthorizerOK
+		})
+	})
+	return drv
+}()
+
+// d1Connector opens connections to dsn through d1Driver.
+type d1Connector struct{ dsn string }
+
+func (c d1Connector) Connect(context.Context) (driver.Conn, error) { return d1Driver.Open(c.dsn) }
+
+func (c d1Connector) Driver() driver.Driver { return d1Driver }
+
 func openSharedDB(path string) (*sql.DB, error) {
 	key := canonicalisePath(path)
 	v, _ := sqliteDBs.LoadOrStore(key, &sharedDB{path: key})
 	sh := v.(*sharedDB)
 	sh.once.Do(func() {
-		db, err := sql.Open("sqlite", key)
-		if err != nil {
-			sh.err = fmt.Errorf("workers: sqlite open %s: %w", key, err)
-			return
-		}
+		db := sql.OpenDB(d1Connector{dsn: key})
 		if err := db.Ping(); err != nil {
 			db.Close()
 			sh.err = fmt.Errorf("workers: sqlite ping %s: %w", key, err)
