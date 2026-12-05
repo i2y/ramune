@@ -585,7 +585,7 @@ func sharedArrayBufferJSSource() string {
 	// SharedArrayBuffer is built differently.
 	Object.keys(_types).forEach(function(name) {
 		var info = _types[name];
-		globalThis[name] = new Proxy(info.orig, {
+		var constructor = new Proxy(info.orig, {
 			construct: function(target, args, newTarget) {
 				var buffer = args[0];
 				if (buffer !== null && typeof buffer === 'object' && buffer._sabId !== undefined) {
@@ -594,6 +594,13 @@ func sharedArrayBufferJSSource() string {
 				return Reflect.construct(target, args, newTarget);
 			}
 		});
+		// An array finds its constructor through the prototype, which has to
+		// name the constructor scripts see: new Uint8Array(1).constructor is
+		// Uint8Array.
+		Object.defineProperty(info.orig.prototype, 'constructor', {
+			value: constructor, writable: true, enumerable: false, configurable: true
+		});
+		globalThis[name] = constructor;
 	});
 
 	// --- Atomics ---

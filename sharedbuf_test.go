@@ -288,6 +288,9 @@ func TestTypedArraysKeepNativeBehavior(t *testing.T) {
 		out.push(Object.getPrototypeOf(new Int16Array(1)) === Int16Array.prototype);
 		out.push(Uint8Array.name, Uint8Array.length, Int32Array.BYTES_PER_ELEMENT);
 		out.push(Object.getPrototypeOf(Uint8Array) === Object.getPrototypeOf(Int8Array));
+		out.push(new Uint8Array(1).constructor === Uint8Array, Int16Array.prototype.constructor === Int16Array);
+		var mapped = new Int32Array(2).map(function(x) { return x; });
+		out.push(new Float32Array(2).slice(1) instanceof Float32Array, mapped.constructor === Int32Array);
 		try { Uint8Array(2); out.push('no error'); } catch (e) { out.push(e.name); }
 		out.push(Uint8Array.from([1, 2, 3]) instanceof Uint8Array, Int32Array.of(7)[0]);
 		var ia = new Int32Array(4);
@@ -302,7 +305,7 @@ func TestTypedArraysKeepNativeBehavior(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer v.Close()
-	want := "true,true,true,4,true,true,Uint8Array,3,4,true,TypeError,true,7,0,5,5,9,[object Atomics],11,12"
+	want := "true,true,true,4,true,true,Uint8Array,3,4,true,true,true,true,true,TypeError,true,7,0,5,5,9,[object Atomics],11,12"
 	if got := v.String(); got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
