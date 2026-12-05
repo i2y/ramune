@@ -628,12 +628,13 @@ func TestByteLengthQueuingStrategy(t *testing.T) {
 	r := newWinterTCOrSkip(t)
 	defer r.Close()
 
+	// size returns the chunk's byteLength, which an Array does not have.
 	v, err := r.Eval(`
 		var s = new ByteLengthQueuingStrategy({ highWaterMark: 1024 });
 		JSON.stringify({
 			hwm: s.highWaterMark,
 			sizeU8: s.size(new Uint8Array(42)),
-			sizeArr: s.size([1, 2, 3])
+			sizeArr: String(s.size([1, 2, 3]))
 		});
 	`)
 	if err != nil {
@@ -642,7 +643,7 @@ func TestByteLengthQueuingStrategy(t *testing.T) {
 	defer v.Close()
 
 	s, _ := v.GoString()
-	want := `{"hwm":1024,"sizeU8":42,"sizeArr":3}`
+	want := `{"hwm":1024,"sizeU8":42,"sizeArr":"undefined"}`
 	if s != want {
 		t.Fatalf("got %s, want %s", s, want)
 	}
