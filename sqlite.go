@@ -4,12 +4,15 @@ package ramune
 
 import (
 	"container/list"
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 // stmtCache is an LRU cache for prepared statements.
@@ -120,16 +123,71 @@ type sqliteManager struct {
 	mu     sync.Mutex
 	dbs    map[int]*sqliteDB
 	nextID int
+	perms  *Permissions // the Runtime's permission policy
 }
 
-func newSQLiteManager() *sqliteManager {
+func newSQLiteManager(perms *Permissions) *sqliteManager {
 	return &sqliteManager{
-		dbs: make(map[int]*sqliteDB),
+		dbs:   make(map[int]*sqliteDB),
+		perms: perms,
 	}
 }
 
+// openDB opens the database at path. Under a policy that restricts files,
+// path is only a file name, of a file scripts may read and write, and SQL
+// may attach only such files: a URI file name, the driver's DSN parameters
+// (whose _pragma runs SQL as the connection opens) and ATTACH would each
+// reach files the policy does not name.
+func (m *sqliteManager) openDB(path string) (*sql.DB, error) {
+	p := m.perms
+	if p.allowsAllFiles() {
+		return sql.Open("sqlite", path)
+	}
+	if strings.HasPrefix(path, "file:") || strings.ContainsRune(path, '?') {
+		return nil, fmt.Errorf("PermissionDenied: SQLite URI file names and parameters under a permission policy: '%s'", path)
+	}
+	if path != ":memory:" {
+		if err := p.CheckRead(path); err != nil {
+			return nil, err
+		}
+		if err := p.CheckWrite(path); err != nil {
+			return nil, err
+		}
+	}
+	drv := &sqlite.Driver{}
+	drv.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, _ string) error {
+		registerer, ok := conn.(sqlite.AuthorizerRegisterer)
+		if !ok {
+			return fmt.Errorf("sqlite: the driver has no authorizer")
+		}
+		return registerer.RegisterAuthorizer(func(action sqlite.AuthorizerActionCode, file, _, _, _ string) sqlite.AuthorizerReturnCode {
+			if action != sqlite.AuthAttach || file == ":memory:" {
+				return sqlite.AuthorizerOK
+			}
+			// An empty name is also what an expression, such as a bound
+			// parameter, gives: its file is not known here.
+			if file == "" || strings.HasPrefix(file, "file:") || p.CheckRead(file) != nil || p.CheckWrite(file) != nil {
+				return sqlite.AuthorizerDeny
+			}
+			return sqlite.AuthorizerOK
+		})
+	})
+	return sql.OpenDB(sqliteConnector{driver: drv, dsn: path}), nil
+}
+
+// sqliteConnector opens connections to dsn through its own driver, whose
+// connection hooks apply to those connections alone.
+type sqliteConnector struct {
+	driver *sqlite.Driver
+	dsn    string
+}
+
+func (c sqliteConnector) Connect(context.Context) (driver.Conn, error) { return c.driver.Open(c.dsn) }
+
+func (c sqliteConnector) Driver() driver.Driver { return c.driver }
+
 func (m *sqliteManager) open(path string) (int, error) {
-	db, err := sql.Open("sqlite", path)
+	db, err := m.openDB(path)
 	if err != nil {
 		return 0, fmt.Errorf("sqlite open: %w", err)
 	}
@@ -264,7 +322,7 @@ func parseParams(paramsJSON string) ([]any, error) {
 // installSQLite registers bun:sqlite Go callbacks and the JS module.
 // Must be called with rt.mu held.
 func (r *Runtime) installSQLite() error {
-	mgr := newSQLiteManager()
+	mgr := newSQLiteManager(r.perms)
 	r.sqliteMgr = mgr
 
 	// __go_sqlite_open(path) → db ID (float64)

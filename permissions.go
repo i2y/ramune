@@ -3,6 +3,7 @@ package ramune
 import (
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -49,7 +50,9 @@ func SandboxPermissions() *Permissions {
 	}
 }
 
-// CheckRead checks if reading the given path is allowed.
+// CheckRead checks if reading the given path is allowed. When ReadPaths
+// lists paths, only they and what is inside them are, compared as the file
+// system resolves them: see pathAllowed.
 func (p *Permissions) CheckRead(path string) error {
 	if p == nil {
 		return nil
@@ -60,17 +63,15 @@ func (p *Permissions) CheckRead(path string) error {
 	if p.Read == PermDenied && len(p.ReadPaths) == 0 {
 		return fmt.Errorf("PermissionDenied: read access to '%s'. Use --allow-read to grant", path)
 	}
-	abs, _ := filepath.Abs(path)
-	for _, allowed := range p.ReadPaths {
-		allowedAbs, _ := filepath.Abs(allowed)
-		if abs == allowedAbs || strings.HasPrefix(abs, allowedAbs+"/") {
-			return nil
-		}
+	if pathAllowed(path, p.ReadPaths) {
+		return nil
 	}
 	return fmt.Errorf("PermissionDenied: read access to '%s'", path)
 }
 
-// CheckWrite checks if writing to the given path is allowed.
+// CheckWrite checks if writing to the given path is allowed. When
+// WritePaths lists paths, only they and what is inside them are, compared as
+// the file system resolves them: see pathAllowed.
 func (p *Permissions) CheckWrite(path string) error {
 	if p == nil {
 		return nil
@@ -81,14 +82,58 @@ func (p *Permissions) CheckWrite(path string) error {
 	if p.Write == PermDenied && len(p.WritePaths) == 0 {
 		return fmt.Errorf("PermissionDenied: write access to '%s'. Use --allow-write to grant", path)
 	}
-	abs, _ := filepath.Abs(path)
-	for _, allowed := range p.WritePaths {
-		allowedAbs, _ := filepath.Abs(allowed)
-		if abs == allowedAbs || strings.HasPrefix(abs, allowedAbs+"/") {
-			return nil
-		}
+	if pathAllowed(path, p.WritePaths) {
+		return nil
 	}
 	return fmt.Errorf("PermissionDenied: write access to '%s'", path)
+}
+
+// pathAllowed reports whether path is one of allowed or inside one of them,
+// with the symbolic links of both resolved: a link inside an allowed
+// directory does not open what it points to elsewhere, and an allowed
+// directory is the same under every name it has.
+func pathAllowed(path string, allowed []string) bool {
+	resolved := resolvePath(path)
+	for _, a := range allowed {
+		dir := resolvePath(a)
+		prefix := dir
+		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+			prefix += string(filepath.Separator)
+		}
+		if resolved == dir || strings.HasPrefix(resolved, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolvePath is the absolute path of the file the file system reaches for
+// path: the symbolic links of its longest existing part resolved, with the
+// rest, which does not exist yet, appended. Each ".." is taken as the file
+// system takes it, after the links before it.
+func resolvePath(path string) string {
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return filepath.Clean(path)
+		}
+		path = wd + string(filepath.Separator) + path
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	i := len(path) - 1
+	for i >= 0 && !os.IsPathSeparator(path[i]) {
+		i--
+	}
+	base := path[i+1:]
+	// A path whose last element is "." or "..", or that ends in a
+	// separator, names no new file: below a directory that does not exist,
+	// it is what it reads.
+	if i <= 0 || base == "" || base == "." || base == ".." {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(resolvePath(path[:i]), base)
 }
 
 // CheckNet checks if network access to address, a host or a host and port,
@@ -168,6 +213,12 @@ func (p *Permissions) CheckRun(cmd string) error {
 		}
 	}
 	return fmt.Errorf("PermissionDenied: run '%s'", cmd)
+}
+
+// allowsAllFiles reports whether the policy lets scripts read and write
+// every file.
+func (p *Permissions) allowsAllFiles() bool {
+	return p == nil || p.Read == PermGranted && len(p.ReadPaths) == 0 && p.Write == PermGranted && len(p.WritePaths) == 0
 }
 
 // allowsAllReadsAndNet reports whether the policy lets scripts read every

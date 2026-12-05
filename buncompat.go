@@ -128,14 +128,19 @@ func (r *Runtime) installBunCompat() error {
 		return err
 	}
 
-	if err := r.registerFuncLocked("__go_bun_build", goBunBuild); err != nil {
+	if err := r.registerFuncLocked("__go_bun_build", func(args []any) (any, error) {
+		return goBunBuild(r.perms, args)
+	}); err != nil {
 		return err
 	}
 
 	return r.execLocked(bunCompatJSSource())
 }
 
-func goBunBuild(args []any) (any, error) {
+// goBunBuild runs Bun.build. Under a policy that restricts files, it reads
+// only files the policy lets scripts read and writes only into an outdir
+// they may write.
+func goBunBuild(perms *Permissions, args []any) (any, error) {
 	if len(args) < 1 {
 		return nil, fmt.Errorf("build: options required")
 	}
@@ -162,8 +167,24 @@ func goBunBuild(args []any) (any, error) {
 	}
 
 	if opts.Outdir != "" {
+		if err := perms.CheckWrite(opts.Outdir); err != nil {
+			return nil, err
+		}
 		buildOpts.Outdir = opts.Outdir
 		buildOpts.Write = true
+	}
+	if !perms.allowsAllFiles() {
+		buildOpts.Plugins = append(buildOpts.Plugins, api.Plugin{
+			Name: "ramune-permissions",
+			Setup: func(build api.PluginBuild) {
+				// Every file esbuild loads, entry points included, comes
+				// through here; a load that returns no contents goes on to
+				// esbuild's own.
+				build.OnLoad(api.OnLoadOptions{Filter: ".*", Namespace: "file"}, func(args api.OnLoadArgs) (api.OnLoadResult, error) {
+					return api.OnLoadResult{}, perms.CheckRead(args.Path)
+				})
+			},
+		})
 	}
 
 	switch opts.Target {

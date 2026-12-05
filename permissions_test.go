@@ -513,3 +513,100 @@ func TestSandboxCoversNetworkAPIs(t *testing.T) {
 		t.Errorf("a lookup of a listed host: %v", err)
 	}
 }
+
+// Under a policy that restricts files, Bun.build reads only files scripts
+// may read and writes only into an outdir they may write.
+func TestBunBuildHonorsFilePermissions(t *testing.T) {
+	secretDir, allowedDir := t.TempDir(), t.TempDir()
+	secret := filepath.Join(secretDir, "secret.js")
+	if err := os.WriteFile(secret, []byte(`export const secret = "secret";`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entry := filepath.Join(allowedDir, "entry.js")
+	if err := os.WriteFile(entry, []byte(fmt.Sprintf(`export { secret } from %q;`, secret)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(allowedDir, "plain.js")
+	if err := os.WriteFile(plain, []byte(`export const plain = 1;`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	perms := ramune.SandboxPermissions()
+	perms.ReadPaths = []string{allowedDir}
+	perms.WritePaths = []string{allowedDir}
+	r, err := ramune.New(ramune.NodeCompat(), ramune.WithPermissions(perms))
+	if err != nil {
+		t.Skipf("runtime not available: %v", err)
+	}
+	defer r.Close()
+	v, err := r.EvalAsync(fmt.Sprintf(`(async function() {
+		var results = [];
+		var imported = await Bun.build({ entrypoints: [%q] });
+		if (imported.success || JSON.stringify(imported.logs).indexOf('PermissionDenied') < 0) {
+			results.push('import of a file it may not read: ' + JSON.stringify(imported.logs));
+		}
+		try { await Bun.build({ entrypoints: [%q], outdir: %q }); results.push('wrote into an outdir it may not write'); }
+		catch (e) { if (String(e && e.message || e).indexOf('PermissionDenied') < 0) results.push('outdir: ' + String(e && e.message || e)); }
+		var allowed = await Bun.build({ entrypoints: [%q], outdir: %q });
+		if (!allowed.success) results.push('allowed build: ' + JSON.stringify(allowed.logs));
+		return results.join('\n');
+	})()`, entry, plain, filepath.Join(secretDir, "out"), plain, filepath.Join(allowedDir, "out")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if s, _ := v.GoString(); s != "" {
+		t.Errorf("%s", s)
+	}
+	if _, err := os.Stat(filepath.Join(secretDir, "out")); err == nil {
+		t.Error("Bun.build wrote into the denied outdir")
+	}
+}
+
+// Paths are compared as the file system resolves them: a symbolic link in
+// an allowed directory does not open the file it points to elsewhere, nor
+// does "..", taken after the link before it.
+func TestPermissionsResolveSymbolicLinks(t *testing.T) {
+	secretDir, allowedDir := t.TempDir(), t.TempDir()
+	secret := filepath.Join(secretDir, "secret.txt")
+	if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(allowedDir, "link.txt")); err != nil {
+		t.Skipf("symbolic links: %v", err)
+	}
+	if err := os.Symlink(secretDir, filepath.Join(allowedDir, "dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(allowedDir, "ok.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	perms := &ramune.Permissions{Read: ramune.PermDenied, ReadPaths: []string{allowedDir}, Write: ramune.PermDenied, WritePaths: []string{allowedDir}}
+	sep := string(filepath.Separator)
+	for _, path := range []string{
+		filepath.Join(allowedDir, "link.txt"),
+		filepath.Join(allowedDir, "dir", "secret.txt"),
+		// Built by hand: filepath.Join would drop the ".." the file system
+		// takes after the link.
+		allowedDir + sep + "dir" + sep + ".." + sep + filepath.Base(secretDir) + sep + "secret.txt",
+	} {
+		if err := perms.CheckRead(path); err == nil {
+			t.Errorf("read %s allowed", path)
+		}
+	}
+	if err := perms.CheckWrite(filepath.Join(allowedDir, "dir", "new.txt")); err == nil {
+		t.Error("write through a link to another directory allowed")
+	}
+	if err := perms.CheckRead(filepath.Join(allowedDir, "ok.txt")); err != nil {
+		t.Errorf("allowed file: %v", err)
+	}
+	if err := perms.CheckWrite(filepath.Join(allowedDir, "new", "file.txt")); err != nil {
+		t.Errorf("new file in an allowed directory: %v", err)
+	}
+	// The same directory under another name, such as /var and /private/var
+	// on macOS, is allowed too.
+	if real, err := filepath.EvalSymlinks(allowedDir); err == nil {
+		if err := perms.CheckRead(filepath.Join(real, "ok.txt")); err != nil {
+			t.Errorf("allowed directory by its resolved name: %v", err)
+		}
+	}
+}
