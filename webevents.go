@@ -1,0 +1,1015 @@
+package ramune
+
+// installWebEvents installs the DOM event primitives shared by the Node.js
+// compatibility layer, the WinterTC surface, fetch, streams, and workers.
+// The implementation is JavaScript so both engine backends observe the same
+// object model. It must run before any polyfill that uses these classes.
+func (r *Runtime) installWebEvents() error {
+	if err := r.execLocked(webEventsJSSource()); err != nil {
+		return err
+	}
+	return r.execLocked(webMessagingJSSource())
+}
+
+func webEventsJSSource() string {
+	return `
+(function() {
+'use strict';
+
+var objectToString = Object.prototype.toString;
+var hasOwn = Object.prototype.hasOwnProperty;
+
+function webIDLString(value) {
+	if (typeof value === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+	return '' + value;
+}
+
+function defineGlobal(name, value) {
+	Object.defineProperty(globalThis, name, {
+		value: value, writable: true, enumerable: false, configurable: true
+	});
+}
+
+function defineData(object, name, value, enumerable) {
+	Object.defineProperty(object, name, {
+		value: value, writable: true, enumerable: enumerable !== false, configurable: true
+	});
+}
+
+function defineAccessor(object, name, getter, setter) {
+	if (getter) {
+		Object.defineProperty(getter, 'name', { value: 'get ' + name, configurable: true });
+		Object.defineProperty(getter, 'length', { value: 0, configurable: true });
+	}
+	if (setter) {
+		Object.defineProperty(setter, 'name', { value: 'set ' + name, configurable: true });
+		Object.defineProperty(setter, 'length', { value: 1, configurable: true });
+	}
+	Object.defineProperty(object, name, {
+		get: getter, set: setter, enumerable: true, configurable: true
+	});
+}
+
+function defineMethod(object, name, fn) {
+	Object.defineProperty(object, name, {
+		value: fn, writable: true, enumerable: true, configurable: true
+	});
+}
+
+function defineConstant(object, name, value) {
+	Object.defineProperty(object, name, {
+		value: value, writable: false, enumerable: true, configurable: false
+	});
+}
+
+function defineToStringTag(prototype, name) {
+	Object.defineProperty(prototype, Symbol.toStringTag, {
+		value: name, writable: false, enumerable: false, configurable: true
+	});
+}
+
+function setLength(fn, n) {
+	Object.defineProperty(fn, 'length', { value: n, configurable: true });
+}
+
+// Event timestamps are relative to the time origin, like performance.now().
+function eventNow() {
+	var performance = globalThis.performance;
+	return performance && typeof performance.now === 'function' ? performance.now() : Date.now();
+}
+
+function dictionaryObject(value) {
+	if (value === undefined || value === null) return null;
+	if ((typeof value !== 'object' && typeof value !== 'function')) {
+		throw new TypeError('The provided value is not a dictionary');
+	}
+	return value;
+}
+
+// --- DOMException ---
+
+var domExceptionStates = new WeakMap();
+var domExceptionCodes = {
+	IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4,
+	InvalidCharacterError: 5, NoModificationAllowedError: 7, NotFoundError: 8,
+	NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11,
+	SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14,
+	InvalidAccessError: 15, TypeMismatchError: 17, SecurityError: 18,
+	NetworkError: 19, AbortError: 20, URLMismatchError: 21,
+	QuotaExceededError: 22, TimeoutError: 23, InvalidNodeTypeError: 24,
+	DataCloneError: 25
+};
+
+function DOMException(message, name) {
+	if (!new.target) throw new TypeError("Failed to construct 'DOMException': please use the 'new' operator");
+	if (arguments.length === 0 || message === undefined) message = '';
+	else message = webIDLString(message);
+	if (arguments.length < 2 || name === undefined) name = 'Error';
+	else name = webIDLString(name);
+	// Reflect.construct produces an object with an [[ErrorData]] internal slot
+	// (so Error.isError is true) while DOMException itself remains a plain
+	// function inheriting from Function.prototype class-side, per Web IDL.
+	var self = Reflect.construct(Error, [message], new.target);
+	domExceptionStates.set(self, {
+		message: message,
+		name: name,
+		code: domExceptionCodes[name] || 0
+	});
+	if (hasOwn.call(self, 'message')) delete self.message;
+	return self;
+}
+
+DOMException.prototype = Object.create(Error.prototype);
+Object.defineProperty(DOMException, 'prototype', {
+	value: DOMException.prototype, writable: false, enumerable: false, configurable: false
+});
+Object.defineProperty(DOMException.prototype, 'constructor', {
+	value: DOMException, writable: true, enumerable: false, configurable: true
+});
+defineAccessor(DOMException.prototype, 'message', function message() {
+	var state = domExceptionStates.get(this);
+	if (!state) throw new TypeError('DOMException message getter called on an incompatible object');
+	return state.message;
+});
+defineAccessor(DOMException.prototype, 'name', function name() {
+	var state = domExceptionStates.get(this);
+	if (!state) throw new TypeError('DOMException name getter called on an incompatible object');
+	return state.name;
+});
+defineAccessor(DOMException.prototype, 'code', function code() {
+	var state = domExceptionStates.get(this);
+	if (!state) throw new TypeError('DOMException code getter called on an incompatible object');
+	return state.code;
+});
+Object.defineProperty(DOMException, 'length', { value: 0, configurable: true });
+Object.defineProperty(DOMException, 'name', { value: 'DOMException', configurable: true });
+defineToStringTag(DOMException.prototype, 'DOMException');
+
+var domExceptionConstantNames = [
+	'INDEX_SIZE_ERR', 'DOMSTRING_SIZE_ERR', 'HIERARCHY_REQUEST_ERR',
+	'WRONG_DOCUMENT_ERR', 'INVALID_CHARACTER_ERR', 'NO_DATA_ALLOWED_ERR',
+	'NO_MODIFICATION_ALLOWED_ERR', 'NOT_FOUND_ERR', 'NOT_SUPPORTED_ERR',
+	'INUSE_ATTRIBUTE_ERR', 'INVALID_STATE_ERR', 'SYNTAX_ERR',
+	'INVALID_MODIFICATION_ERR', 'NAMESPACE_ERR', 'INVALID_ACCESS_ERR',
+	'VALIDATION_ERR', 'TYPE_MISMATCH_ERR', 'SECURITY_ERR', 'NETWORK_ERR',
+	'ABORT_ERR', 'URL_MISMATCH_ERR', 'QUOTA_EXCEEDED_ERR', 'TIMEOUT_ERR',
+	'INVALID_NODE_TYPE_ERR', 'DATA_CLONE_ERR'
+];
+for (var dei = 0; dei < domExceptionConstantNames.length; dei++) {
+	var constantName = domExceptionConstantNames[dei];
+	defineConstant(DOMException, constantName, dei + 1);
+	defineConstant(DOMException.prototype, constantName, dei + 1);
+}
+defineGlobal('DOMException', DOMException);
+
+// --- Event ---
+
+var eventStates = new WeakMap();
+
+function eventStateOf(object, operation) {
+	var state = eventStates.get(object);
+	if (!state) throw new TypeError(operation + ' called on an incompatible Event object');
+	return state;
+}
+
+var eventIsTrustedGetter = function isTrusted() {
+	var state = eventStates.get(this);
+	if (!state) throw new TypeError('isTrusted getter called on an incompatible object');
+	return state.trusted;
+};
+Object.defineProperty(eventIsTrustedGetter, 'name', { value: 'get isTrusted', configurable: true });
+Object.defineProperty(eventIsTrustedGetter, 'length', { value: 0, configurable: true });
+
+class Event {
+	constructor(type, eventInitDict) {
+		if (arguments.length === 0) throw new TypeError("Failed to construct 'Event': 1 argument required");
+		type = webIDLString(type);
+		var init = dictionaryObject(eventInitDict);
+		var bubbles = false, cancelable = false, composed = false;
+		if (init !== null) {
+			bubbles = !!init.bubbles;
+			cancelable = !!init.cancelable;
+			composed = !!init.composed;
+		}
+		eventStates.set(this, {
+			type: type,
+			bubbles: bubbles,
+			cancelable: cancelable,
+			composed: composed,
+			timeStamp: eventNow(),
+			target: null,
+			currentTarget: null,
+			eventPhase: Event.NONE,
+			stopPropagation: false,
+			stopImmediatePropagation: false,
+			canceled: false,
+			inPassiveListener: false,
+			initialized: true,
+			dispatching: false,
+			path: null,
+			trusted: false
+		});
+		Object.defineProperty(this, 'isTrusted', {
+			get: eventIsTrustedGetter, enumerable: false, configurable: false
+		});
+	}
+	get type() { return eventStateOf(this, 'type getter').type; }
+	get target() { return eventStateOf(this, 'target getter').target; }
+	get srcElement() { return eventStateOf(this, 'srcElement getter').target; }
+	get currentTarget() { return eventStateOf(this, 'currentTarget getter').currentTarget; }
+	get eventPhase() { return eventStateOf(this, 'eventPhase getter').eventPhase; }
+	get bubbles() { return eventStateOf(this, 'bubbles getter').bubbles; }
+	get cancelable() { return eventStateOf(this, 'cancelable getter').cancelable; }
+	get defaultPrevented() { return eventStateOf(this, 'defaultPrevented getter').canceled; }
+	get composed() { return eventStateOf(this, 'composed getter').composed; }
+	get timeStamp() { return eventStateOf(this, 'timeStamp getter').timeStamp; }
+	get returnValue() { return !eventStateOf(this, 'returnValue getter').canceled; }
+	set returnValue(value) {
+		var state = eventStateOf(this, 'returnValue setter');
+		if (!value && state.cancelable && !state.inPassiveListener) state.canceled = true;
+	}
+	get cancelBubble() { return eventStateOf(this, 'cancelBubble getter').stopPropagation; }
+	set cancelBubble(value) {
+		var state = eventStateOf(this, 'cancelBubble setter');
+		if (value) state.stopPropagation = true;
+	}
+	composedPath() {
+		var state = eventStateOf(this, 'composedPath');
+		return state.path ? state.path.slice() : [];
+	}
+	stopPropagation() {
+		eventStateOf(this, 'stopPropagation').stopPropagation = true;
+	}
+	stopImmediatePropagation() {
+		var state = eventStateOf(this, 'stopImmediatePropagation');
+		state.stopPropagation = true;
+		state.stopImmediatePropagation = true;
+	}
+	preventDefault() {
+		var state = eventStateOf(this, 'preventDefault');
+		if (state.cancelable && !state.inPassiveListener) state.canceled = true;
+	}
+	initEvent(type, bubbles, cancelable) {
+		var state = eventStateOf(this, 'initEvent');
+		if (arguments.length === 0) throw new TypeError("Failed to execute 'initEvent': 1 argument required");
+		if (state.dispatching) return;
+		state.type = webIDLString(type);
+		state.bubbles = !!bubbles;
+		state.cancelable = !!cancelable;
+		state.initialized = true;
+	}
+}
+
+setLength(Event, 1);
+defineConstant(Event, 'NONE', 0);
+defineConstant(Event, 'CAPTURING_PHASE', 1);
+defineConstant(Event, 'AT_TARGET', 2);
+defineConstant(Event, 'BUBBLING_PHASE', 3);
+defineConstant(Event.prototype, 'NONE', 0);
+defineConstant(Event.prototype, 'CAPTURING_PHASE', 1);
+defineConstant(Event.prototype, 'AT_TARGET', 2);
+defineConstant(Event.prototype, 'BUBBLING_PHASE', 3);
+defineToStringTag(Event.prototype, 'Event');
+Object.defineProperty(Event.prototype, 'constructor', {
+	value: Event, writable: true, enumerable: false, configurable: true
+});
+['type', 'target', 'srcElement', 'currentTarget', 'eventPhase', 'bubbles', 'cancelable',
+ 'defaultPrevented', 'composed', 'timeStamp', 'returnValue', 'cancelBubble'].forEach(function(name) {
+	var desc = Object.getOwnPropertyDescriptor(Event.prototype, name);
+	defineAccessor(Event.prototype, name, desc.get, desc.set);
+});
+[['composedPath', 0], ['stopPropagation', 0], ['stopImmediatePropagation', 0], ['preventDefault', 0], ['initEvent', 3]].forEach(function(pair) {
+	setLength(Event.prototype[pair[0]], pair[1]);
+	defineMethod(Event.prototype, pair[0], Event.prototype[pair[0]]);
+});
+defineGlobal('Event', Event);
+
+class CustomEvent extends Event {
+	constructor(type, eventInitDict) {
+		if (arguments.length === 0) throw new TypeError("Failed to construct 'CustomEvent': 1 argument required");
+		super(type, eventInitDict);
+		var init = dictionaryObject(eventInitDict);
+		customEventStates.set(this, {
+			detail: init === null || init.detail === undefined ? null : init.detail
+		});
+	}
+	get detail() {
+		var state = customEventStates.get(this);
+		if (!state) throw new TypeError('detail getter called on an incompatible object');
+		return state.detail;
+	}
+	initCustomEvent(type, bubbles, cancelable, detail) {
+		if (arguments.length === 0) throw new TypeError("Failed to execute 'initCustomEvent': 1 argument required");
+		var eventState = eventStateOf(this, 'initCustomEvent');
+		if (eventState.dispatching) return;
+		this.initEvent(type, bubbles, cancelable);
+		customEventStates.get(this).detail = detail === undefined ? null : detail;
+	}
+}
+var customEventStates = new WeakMap();
+setLength(CustomEvent, 1);
+setLength(CustomEvent.prototype.initCustomEvent, 4);
+defineToStringTag(CustomEvent.prototype, 'CustomEvent');
+Object.defineProperty(CustomEvent.prototype, 'constructor', {
+	value: CustomEvent, writable: true, enumerable: false, configurable: true
+});
+defineAccessor(CustomEvent.prototype, 'detail', Object.getOwnPropertyDescriptor(CustomEvent.prototype, 'detail').get);
+defineMethod(CustomEvent.prototype, 'initCustomEvent', CustomEvent.prototype.initCustomEvent);
+defineGlobal('CustomEvent', CustomEvent);
+
+// --- EventTarget ---
+
+var eventTargetStates = new WeakMap();
+
+function newEventTargetState() {
+	return {
+		listeners: new Map(),
+		eventHandlers: new Map()
+	};
+}
+
+function eventTargetStateOf(object) {
+	var state = eventTargetStates.get(object);
+	if (!state) throw new TypeError('EventTarget operation called on an incompatible object');
+	return state;
+}
+
+function listenersFor(state, type, create) {
+	var list = state.listeners.get(type);
+	if (!list && create) {
+		list = [];
+		state.listeners.set(type, list);
+	}
+	return list;
+}
+
+function convertEventListenerOptions(options, forRemoval) {
+	var capture = false, passive = false, once = false, signal;
+	if (options === undefined || options === null) {
+		return { capture: false, passive: false, once: false, signal: undefined };
+	}
+	if (typeof options === 'boolean') {
+		return { capture: options, passive: false, once: false, signal: undefined };
+	}
+	if (typeof options !== 'object' && typeof options !== 'function') {
+		throw new TypeError('Event listener options must be a boolean or an object');
+	}
+	capture = !!options.capture;
+	if (forRemoval) return { capture: capture, passive: false, once: false, signal: undefined };
+	passive = !!options.passive;
+	once = !!options.once;
+	signal = options.signal;
+	if (signal !== undefined) {
+		if (signal === null || !abortSignalStates.has(signal)) {
+			throw new TypeError("The 'signal' option is not an AbortSignal");
+		}
+	}
+	return { capture: capture, passive: passive, once: once, signal: signal };
+}
+
+function convertEventListenerCallback(callback) {
+	if (callback === null || callback === undefined) return null;
+	if (typeof callback !== 'function' && typeof callback !== 'object') {
+		throw new TypeError('Event listener callback is not callable or an object');
+	}
+	return callback;
+}
+
+function removeListenerEntry(list, entry) {
+	var index = list.indexOf(entry);
+	if (index >= 0) list.splice(index, 1);
+	entry.removed = true;
+	if (entry.signalState) {
+		entry.signalState.algorithms.delete(entry.signalAlgorithm);
+		entry.signalState = null;
+		entry.signalAlgorithm = null;
+	}
+	if (entry.owner) {
+		updateAbortSignalRetention(entry.owner);
+		entry.owner = null;
+	}
+}
+
+function addEventListenerImpl(target, type, callback, options) {
+	var state = eventTargetStateOf(target);
+	type = webIDLString(type);
+	var converted = convertEventListenerOptions(options, false);
+	callback = convertEventListenerCallback(callback);
+	if (callback === null) return;
+	if (converted.signal && abortSignalStates.get(converted.signal).aborted) return;
+	var list = listenersFor(state, type, true);
+	for (var i = 0; i < list.length; i++) {
+		var existing = list[i];
+		if (!existing.eventHandler && existing.callback === callback && existing.capture === converted.capture) return;
+	}
+	var entry = {
+		callback: callback,
+		capture: converted.capture,
+		passive: converted.passive,
+		once: converted.once,
+		removed: false,
+		eventHandler: false,
+		signalState: null,
+		signalAlgorithm: null,
+		owner: null
+	};
+	list.push(entry);
+	if (converted.signal) {
+		var signalState = abortSignalStates.get(converted.signal);
+		entry.signalState = signalState;
+		entry.signalAlgorithm = function() {
+			if (!entry.removed) removeListenerEntry(list, entry);
+		};
+		signalState.algorithms.add(entry.signalAlgorithm);
+	}
+	trackAbortListener(target, type, entry);
+}
+
+function removeEventListenerImpl(target, type, callback, options) {
+	var state = eventTargetStateOf(target);
+	type = webIDLString(type);
+	var converted = convertEventListenerOptions(options, true);
+	callback = convertEventListenerCallback(callback);
+	if (callback === null) return;
+	var list = listenersFor(state, type, false);
+	if (!list) return;
+	for (var i = 0; i < list.length; i++) {
+		var entry = list[i];
+		if (!entry.eventHandler && entry.callback === callback && entry.capture === converted.capture) {
+			removeListenerEntry(list, entry);
+			return;
+		}
+	}
+}
+
+// HTML's event handler processing algorithm: an error handler on the global
+// object gets the five error arguments and cancels the event by returning
+// true; any other handler cancels it by returning false.
+function invokeEventHandler(target, handler, event, eventState) {
+	var errorState = errorEventStates.get(event);
+	if (eventState.type === 'error' && errorState && target === globalThis) {
+		if (handler.call(target, errorState.message, errorState.filename, errorState.lineno, errorState.colno, errorState.error) === true) {
+			cancelEvent(eventState);
+		}
+	} else if (handler.call(target, event) === false) {
+		cancelEvent(eventState);
+	}
+}
+
+function cancelEvent(eventState) {
+	if (eventState.cancelable && !eventState.inPassiveListener) eventState.canceled = true;
+}
+
+function invokeEventListener(target, entry, event, eventState) {
+	var callback = entry.callback;
+	try {
+		if (entry.eventHandler) {
+			invokeEventHandler(target, callback, event, eventState);
+		} else if (typeof callback === 'function') {
+			callback.call(target, event);
+		} else {
+			var handleEvent = callback.handleEvent;
+			if (typeof handleEvent !== 'function') {
+				throw new TypeError('Event listener object has no callable handleEvent method');
+			}
+			handleEvent.call(callback, event);
+		}
+	} catch (exception) {
+		reportException(exception);
+	} finally {
+		eventState.inPassiveListener = false;
+	}
+}
+
+function dispatchEventImpl(target, event, trusted) {
+	var targetState = eventTargetStateOf(target);
+	var eventState = eventStates.get(event);
+	if (!eventState) throw new TypeError("Failed to execute 'dispatchEvent': parameter is not an Event");
+	if (!eventState.initialized || eventState.dispatching) {
+		throw new DOMException('The event is already being dispatched or is not initialized', 'InvalidStateError');
+	}
+
+	eventState.dispatching = true;
+	eventState.trusted = !!trusted;
+	eventState.target = target;
+	eventState.currentTarget = null;
+	eventState.eventPhase = Event.NONE;
+	eventState.path = [target];
+
+	var list = listenersFor(targetState, eventState.type, false);
+	var snapshot = list ? list.slice() : [];
+	try {
+		eventState.eventPhase = Event.AT_TARGET;
+		eventState.currentTarget = target;
+		// The target is the whole event path here. The DOM Standard invokes it
+		// twice, capturing listeners first, and stopPropagation() in the first
+		// pass skips the second.
+		innerInvoke(target, list, snapshot, event, eventState, true);
+		if (!eventState.stopPropagation) innerInvoke(target, list, snapshot, event, eventState, false);
+	} finally {
+		eventState.dispatching = false;
+		eventState.eventPhase = Event.NONE;
+		eventState.currentTarget = null;
+		eventState.path = null;
+		eventState.inPassiveListener = false;
+	}
+	return !eventState.canceled;
+}
+
+function innerInvoke(target, list, snapshot, event, eventState, capturing) {
+	for (var i = 0; i < snapshot.length; i++) {
+		var entry = snapshot[i];
+		if (entry.removed || entry.capture !== capturing) continue;
+		if (entry.once) removeListenerEntry(list, entry);
+		eventState.inPassiveListener = entry.passive;
+		invokeEventListener(target, entry, event, eventState);
+		if (eventState.stopImmediatePropagation) return;
+	}
+}
+
+class EventTarget {
+	constructor() {
+		eventTargetStates.set(this, newEventTargetState());
+	}
+	addEventListener(type, callback, options) {
+		if (arguments.length < 2) throw new TypeError("Failed to execute 'addEventListener': 2 arguments required");
+		return addEventListenerImpl(this, type, callback, options);
+	}
+	removeEventListener(type, callback, options) {
+		if (arguments.length < 2) throw new TypeError("Failed to execute 'removeEventListener': 2 arguments required");
+		return removeEventListenerImpl(this, type, callback, options);
+	}
+	dispatchEvent(event) {
+		return dispatchEventImpl(this, event, false);
+	}
+}
+defineToStringTag(EventTarget.prototype, 'EventTarget');
+Object.defineProperty(EventTarget.prototype, 'constructor', {
+	value: EventTarget, writable: true, enumerable: false, configurable: true
+});
+[['addEventListener', 2], ['removeEventListener', 2], ['dispatchEvent', 1]].forEach(function(pair) {
+	setLength(EventTarget.prototype[pair[0]], pair[1]);
+	defineMethod(EventTarget.prototype, pair[0], EventTarget.prototype[pair[0]]);
+});
+defineGlobal('EventTarget', EventTarget);
+
+// Event handler IDL attributes occupy the listener list. Replacing one
+// function with another keeps its original position; setting null removes it.
+function defineEventHandlerAttribute(prototype, type, propertyName) {
+	defineAccessor(prototype, propertyName, function() {
+		var state = eventTargetStateOf(this);
+		var entry = state.eventHandlers.get(type);
+		return entry ? entry.callback : null;
+	}, function(value) {
+		var state = eventTargetStateOf(this);
+		var list = listenersFor(state, type, true);
+		var entry = state.eventHandlers.get(type);
+		if (typeof value !== 'function') value = null;
+		if (value === null) {
+			if (entry) {
+				removeListenerEntry(list, entry);
+				state.eventHandlers.delete(type);
+			}
+			return;
+		}
+		if (entry && !entry.removed) {
+			entry.callback = value;
+			return;
+		}
+		entry = {
+			callback: value,
+			capture: false,
+			passive: false,
+			once: false,
+			removed: false,
+			eventHandler: true,
+			signalState: null,
+			signalAlgorithm: null,
+			owner: null
+		};
+		list.push(entry);
+		state.eventHandlers.set(type, entry);
+		trackAbortListener(this, type, entry);
+	});
+}
+
+// --- AbortSignal / AbortController ---
+
+var abortSignalStates = new WeakMap();
+var abortControllerStates = new WeakMap();
+var abortSignalToken = {};
+
+// Sources and dependents (AbortSignal.any) refer to each other weakly, as in
+// the DOM Standard, so combining a long-lived signal with short-lived ones
+// does not keep the short-lived ones alive. A dependent with abort listeners
+// must stay alive while it can still abort, so it is retained here until it
+// aborts, loses its listeners, or loses all of its sources.
+var retainedAbortSignals = new Set();
+var retainedSweepAt = 64;
+
+function newAbortSignalState(signal) {
+	return {
+		object: signal,
+		aborted: false,
+		reason: undefined,
+		algorithms: new Set(),
+		dependents: null,
+		dependentsPruneAt: 8,
+		sourceSignals: null,
+		dependent: false
+	};
+}
+
+function liveSourceStates(state) {
+	var out = [];
+	if (!state.sourceSignals) return out;
+	for (var i = 0; i < state.sourceSignals.length; i++) {
+		var source = state.sourceSignals[i].deref();
+		var sourceState = source && abortSignalStates.get(source);
+		if (sourceState) out.push(sourceState);
+	}
+	return out;
+}
+
+function addDependentSignal(sourceState, dependent) {
+	var set = sourceState.dependents;
+	if (!set) set = sourceState.dependents = new Set();
+	if (set.size >= sourceState.dependentsPruneAt) {
+		set.forEach(function(ref) { if (ref.deref() === undefined) set.delete(ref); });
+		sourceState.dependentsPruneAt = Math.max(8, set.size * 2);
+	}
+	set.add(new WeakRef(dependent));
+}
+
+function trackAbortListener(target, type, entry) {
+	if (type !== 'abort') return;
+	var state = abortSignalStates.get(target);
+	if (!state || !state.dependent) return;
+	entry.owner = target;
+	updateAbortSignalRetention(target);
+}
+
+function updateAbortSignalRetention(signal) {
+	var state = abortSignalStates.get(signal);
+	if (!state) return;
+	var list = eventTargetStates.get(signal).listeners.get('abort');
+	if (state.dependent && !state.aborted && list && list.length > 0) {
+		if (!retainedAbortSignals.has(signal)) {
+			retainedAbortSignals.add(signal);
+			if (retainedAbortSignals.size >= retainedSweepAt) sweepRetainedAbortSignals();
+		}
+	} else {
+		retainedAbortSignals.delete(signal);
+	}
+}
+
+function sweepRetainedAbortSignals() {
+	retainedAbortSignals.forEach(function(signal) {
+		var state = abortSignalStates.get(signal);
+		if (!state || state.aborted || liveSourceStates(state).length === 0) retainedAbortSignals.delete(signal);
+	});
+	retainedSweepAt = Math.max(64, retainedAbortSignals.size * 2);
+}
+
+function abortSignalStateOf(object) {
+	var state = abortSignalStates.get(object);
+	if (!state) throw new TypeError('AbortSignal operation called on an incompatible object');
+	return state;
+}
+
+// "signal abort": every dependent gets the reason before any abort steps
+// run, then the signal's own steps run, then each dependent's.
+function abortSignalImpl(state, reason) {
+	if (state.aborted) return;
+	state.aborted = true;
+	state.reason = reason;
+	var dependents = [];
+	if (state.dependents) {
+		state.dependents.forEach(function(ref) {
+			var dependent = ref.deref();
+			var dependentState = dependent && abortSignalStates.get(dependent);
+			if (dependentState && !dependentState.aborted) {
+				dependentState.aborted = true;
+				dependentState.reason = reason;
+				dependents.push(dependentState);
+			}
+		});
+		state.dependents = null;
+	}
+	runAbortSteps(state);
+	for (var i = 0; i < dependents.length; i++) runAbortSteps(dependents[i]);
+}
+
+function runAbortSteps(state) {
+	var algorithms = Array.from(state.algorithms);
+	state.algorithms.clear();
+	for (var i = 0; i < algorithms.length; i++) algorithms[i]();
+	dispatchEventImpl(state.object, new Event('abort'), true);
+	updateAbortSignalRetention(state.object);
+}
+
+function makeAbortError() {
+	return new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function createAbortSignal() {
+	return new AbortSignal(abortSignalToken);
+}
+
+class AbortSignal extends EventTarget {
+	constructor(token) {
+		super();
+		if (token !== abortSignalToken) throw new TypeError('Illegal constructor');
+		abortSignalStates.set(this, newAbortSignalState(this));
+	}
+	get aborted() { return abortSignalStateOf(this).aborted; }
+	get reason() { return abortSignalStateOf(this).reason; }
+	throwIfAborted() {
+		var state = abortSignalStateOf(this);
+		if (state.aborted) throw state.reason;
+	}
+	static abort(reason) {
+		if (arguments.length === 0 || reason === undefined) reason = makeAbortError();
+		var signal = createAbortSignal();
+		var state = abortSignalStates.get(signal);
+		state.aborted = true;
+		state.reason = reason;
+		return signal;
+	}
+	static timeout(milliseconds) {
+		if (arguments.length === 0) throw new TypeError("Failed to execute 'timeout': 1 argument required");
+		milliseconds = +milliseconds;
+		if (milliseconds < 0 || !isFinite(milliseconds)) throw new TypeError('Invalid timeout');
+		var signal = createAbortSignal();
+		var state = abortSignalStates.get(signal);
+		var fire = function() {
+			abortSignalImpl(state, new DOMException('The operation timed out.', 'TimeoutError'));
+		};
+		if (globalThis.__eventLoop && typeof globalThis.__eventLoop.schedule === 'function') {
+			globalThis.__eventLoop.schedule(fire, milliseconds, false);
+		} else {
+			setTimeout(fire, milliseconds);
+		}
+		return signal;
+	}
+	static any(signals) {
+		if (arguments.length === 0) throw new TypeError("Failed to execute 'any': 1 argument required");
+		var list = sequenceOf(signals, 'AbortSignal.any');
+		var states = [];
+		for (var i = 0; i < list.length; i++) {
+			var state = abortSignalStates.get(list[i]);
+			if (!state) throw new TypeError('AbortSignal.any requires an array of AbortSignals');
+			states.push(state);
+		}
+		var dependent = createAbortSignal();
+		var dependentState = abortSignalStates.get(dependent);
+		for (var k = 0; k < states.length; k++) {
+			if (states[k].aborted) {
+				dependentState.aborted = true;
+				dependentState.reason = states[k].reason;
+				return dependent;
+			}
+		}
+		dependentState.dependent = true;
+		dependentState.sourceSignals = [];
+		var seen = new Set();
+		for (var m = 0; m < states.length; m++) {
+			// A dependent's own sources stand in for it, so sources are never
+			// dependents themselves.
+			var sources = states[m].dependent ? liveSourceStates(states[m]) : [states[m]];
+			for (var n = 0; n < sources.length; n++) {
+				if (seen.has(sources[n])) continue;
+				seen.add(sources[n]);
+				dependentState.sourceSignals.push(new WeakRef(sources[n].object));
+				addDependentSignal(sources[n], dependent);
+			}
+		}
+		return dependent;
+	}
+}
+
+function sequenceOf(value, operation) {
+	if (value === null || value === undefined || typeof value[Symbol.iterator] !== 'function') {
+		throw new TypeError(operation + ' requires an iterable sequence');
+	}
+	var result = [];
+	var iterator = value[Symbol.iterator]();
+	while (true) {
+		var step = iterator.next();
+		if (step.done) break;
+		result.push(step.value);
+	}
+	return result;
+}
+
+defineToStringTag(AbortSignal.prototype, 'AbortSignal');
+Object.defineProperty(AbortSignal.prototype, 'constructor', {
+	value: AbortSignal, writable: true, enumerable: false, configurable: true
+});
+Object.defineProperty(AbortSignal, 'length', { value: 0, configurable: true });
+['aborted', 'reason'].forEach(function(name) {
+	var desc = Object.getOwnPropertyDescriptor(AbortSignal.prototype, name);
+	defineAccessor(AbortSignal.prototype, name, desc.get);
+});
+setLength(AbortSignal.prototype.throwIfAborted, 0);
+defineMethod(AbortSignal.prototype, 'throwIfAborted', AbortSignal.prototype.throwIfAborted);
+setLength(AbortSignal.abort, 0);
+setLength(AbortSignal.timeout, 1);
+setLength(AbortSignal.any, 1);
+defineMethod(AbortSignal, 'abort', AbortSignal.abort);
+defineMethod(AbortSignal, 'timeout', AbortSignal.timeout);
+defineMethod(AbortSignal, 'any', AbortSignal.any);
+defineEventHandlerAttribute(AbortSignal.prototype, 'abort', 'onabort');
+defineGlobal('AbortSignal', AbortSignal);
+
+class AbortController {
+	constructor() {
+		abortControllerStates.set(this, { signal: createAbortSignal() });
+	}
+	get signal() {
+		var state = abortControllerStates.get(this);
+		if (!state) throw new TypeError('AbortController signal getter called on an incompatible object');
+		return state.signal;
+	}
+	abort(reason) {
+		var state = abortControllerStates.get(this);
+		if (!state) throw new TypeError('AbortController abort called on an incompatible object');
+		if (arguments.length === 0 || reason === undefined) reason = makeAbortError();
+		abortSignalImpl(abortSignalStates.get(state.signal), reason);
+	}
+}
+defineToStringTag(AbortController.prototype, 'AbortController');
+Object.defineProperty(AbortController.prototype, 'constructor', {
+	value: AbortController, writable: true, enumerable: false, configurable: true
+});
+defineAccessor(AbortController.prototype, 'signal', Object.getOwnPropertyDescriptor(AbortController.prototype, 'signal').get);
+setLength(AbortController.prototype.abort, 0);
+defineMethod(AbortController.prototype, 'abort', AbortController.prototype.abort);
+defineGlobal('AbortController', AbortController);
+
+// --- ErrorEvent and PromiseRejectionEvent ---
+
+var errorEventStates = new WeakMap();
+class ErrorEvent extends Event {
+	constructor(type, eventInitDict) {
+		if (arguments.length === 0) throw new TypeError("Failed to construct 'ErrorEvent': 1 argument required");
+		super(type, eventInitDict);
+		var init = dictionaryObject(eventInitDict);
+		errorEventStates.set(this, {
+			message: init === null || init.message === undefined ? '' : webIDLString(init.message),
+			filename: init === null || init.filename === undefined ? '' : webIDLString(init.filename),
+			lineno: init === null || init.lineno === undefined ? 0 : +init.lineno,
+			colno: init === null || init.colno === undefined ? 0 : +init.colno,
+			error: init === null || init.error === undefined ? null : init.error
+		});
+	}
+	get message() { return errorEventStateOf(this).message; }
+	get filename() { return errorEventStateOf(this).filename; }
+	get lineno() { return errorEventStateOf(this).lineno; }
+	get colno() { return errorEventStateOf(this).colno; }
+	get error() { return errorEventStateOf(this).error; }
+}
+setLength(ErrorEvent, 1);
+function errorEventStateOf(object) {
+	var state = errorEventStates.get(object);
+	if (!state) throw new TypeError('ErrorEvent attribute getter called on an incompatible object');
+	return state;
+}
+defineToStringTag(ErrorEvent.prototype, 'ErrorEvent');
+Object.defineProperty(ErrorEvent.prototype, 'constructor', {
+	value: ErrorEvent, writable: true, enumerable: false, configurable: true
+});
+['message', 'filename', 'lineno', 'colno', 'error'].forEach(function(name) {
+	defineAccessor(ErrorEvent.prototype, name, Object.getOwnPropertyDescriptor(ErrorEvent.prototype, name).get);
+});
+defineGlobal('ErrorEvent', ErrorEvent);
+
+var promiseRejectionEventStates = new WeakMap();
+class PromiseRejectionEvent extends Event {
+	constructor(type, eventInitDict) {
+		if (arguments.length === 0) throw new TypeError("Failed to construct 'PromiseRejectionEvent': 1 argument required");
+		super(type, eventInitDict);
+		var init = dictionaryObject(eventInitDict);
+		if (init === null || init.promise === undefined) {
+			throw new TypeError("Failed to construct 'PromiseRejectionEvent': promise is required");
+		}
+		promiseRejectionEventStates.set(this, {
+			promise: init.promise,
+			reason: init.reason
+		});
+	}
+	get promise() {
+		var state = promiseRejectionEventStates.get(this);
+		if (!state) throw new TypeError('promise getter called on an incompatible object');
+		return state.promise;
+	}
+	get reason() {
+		var state = promiseRejectionEventStates.get(this);
+		if (!state) throw new TypeError('reason getter called on an incompatible object');
+		return state.reason;
+	}
+}
+setLength(PromiseRejectionEvent, 2);
+defineToStringTag(PromiseRejectionEvent.prototype, 'PromiseRejectionEvent');
+Object.defineProperty(PromiseRejectionEvent.prototype, 'constructor', {
+	value: PromiseRejectionEvent, writable: true, enumerable: false, configurable: true
+});
+['promise', 'reason'].forEach(function(name) {
+	defineAccessor(PromiseRejectionEvent.prototype, name, Object.getOwnPropertyDescriptor(PromiseRejectionEvent.prototype, name).get);
+});
+defineGlobal('PromiseRejectionEvent', PromiseRejectionEvent);
+
+// --- Global object event target and error reporting ---
+
+if (!eventTargetStates.has(globalThis)) eventTargetStates.set(globalThis, newEventTargetState());
+
+defineGlobal('addEventListener', function addEventListener(type, callback, options) {
+	if (arguments.length < 2) throw new TypeError("Failed to execute 'addEventListener': 2 arguments required");
+	return addEventListenerImpl(globalThis, type, callback, options);
+});
+defineGlobal('removeEventListener', function removeEventListener(type, callback, options) {
+	if (arguments.length < 2) throw new TypeError("Failed to execute 'removeEventListener': 2 arguments required");
+	return removeEventListenerImpl(globalThis, type, callback, options);
+});
+defineGlobal('dispatchEvent', function dispatchEvent(event) {
+	return dispatchEventImpl(globalThis, event, false);
+});
+
+defineEventHandlerAttribute(globalThis, 'error', 'onerror');
+defineEventHandlerAttribute(globalThis, 'unhandledrejection', 'onunhandledrejection');
+defineEventHandlerAttribute(globalThis, 'rejectionhandled', 'onrejectionhandled');
+
+var reportDepth = 0;
+function reportException(exception) {
+	if (reportDepth > 2) {
+		if (typeof console !== 'undefined' && console.error) console.error('Uncaught', exception);
+		return;
+	}
+	reportDepth++;
+	try {
+		var message = '';
+		if (exception !== null && exception !== undefined) {
+			try { message = webIDLString(exception.message !== undefined ? exception.message : exception); } catch (_) { message = ''; }
+		}
+		var init = { message: message, error: exception, cancelable: true };
+		if (exception !== null && typeof exception === 'object') {
+			// JavaScriptCore puts the throw site on Error objects.
+			try {
+				if (typeof exception.sourceURL === 'string') init.filename = exception.sourceURL;
+				if (typeof exception.line === 'number') init.lineno = exception.line;
+				if (typeof exception.column === 'number') init.colno = exception.column;
+			} catch (_) {}
+		}
+		var event = new ErrorEvent('error', init);
+		var notCanceled = dispatchEventImpl(globalThis, event, true);
+		if (notCanceled && typeof console !== 'undefined' && console.error) {
+			console.error('Uncaught', exception);
+		}
+	} finally {
+		reportDepth--;
+	}
+}
+
+defineGlobal('reportError', function reportError(exception) {
+	if (arguments.length === 0) throw new TypeError("Failed to execute 'reportError': 1 argument required");
+	reportException(exception);
+});
+
+defineGlobal('queueMicrotask', function queueMicrotask(callback) {
+	if (arguments.length === 0) throw new TypeError("Failed to execute 'queueMicrotask': 1 argument required");
+	if (typeof callback !== 'function') throw new TypeError('The callback is not a function');
+	Promise.resolve().then(function() {
+		try {
+			callback();
+		} catch (exception) {
+			reportException(exception);
+		}
+	});
+});
+
+// Shared with webmessaging.go and the event-loop implementation. This object
+// is deliberately non-enumerable; it is runtime-internal rather than a Web API.
+Object.defineProperty(globalThis, '__webEvents', {
+	value: {
+		reportException: reportException,
+		dispatchEvent: dispatchEventImpl,
+		defineEventHandlerAttribute: defineEventHandlerAttribute,
+		eventTargetStates: eventTargetStates,
+		newEventTargetState: newEventTargetState,
+		sequenceOf: sequenceOf,
+		webIDLString: webIDLString,
+		defineGlobal: defineGlobal,
+		defineAccessor: defineAccessor,
+		defineMethod: defineMethod,
+		defineToStringTag: defineToStringTag,
+		dictionaryObject: dictionaryObject,
+		setLength: setLength,
+		dataCloneError: function(message) { return new DOMException(message || 'The object could not be cloned.', 'DataCloneError'); },
+		invalidStateError: function(message) { return new DOMException(message || 'The object is in an invalid state.', 'InvalidStateError'); }
+	},
+	writable: false, enumerable: false, configurable: true
+});
+
+})();
+`
+}

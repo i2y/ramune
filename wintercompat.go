@@ -294,47 +294,11 @@ func winterTCJSSource() string {
 		return merged;
 	}
 
-	// --- DOMException (full polyfill with legacy error codes) ---
-	if (typeof globalThis.DOMException === 'undefined' || !globalThis.DOMException.ABORT_ERR) {
-		var _domExCodes = {
-			IndexSizeError: 1, HierarchyRequestError: 3, WrongDocumentError: 4,
-			InvalidCharacterError: 5, NoModificationAllowedError: 7, NotFoundError: 8,
-			NotSupportedError: 9, InUseAttributeError: 10, InvalidStateError: 11,
-			SyntaxError: 12, InvalidModificationError: 13, NamespaceError: 14,
-			InvalidAccessError: 15, SecurityError: 18, NetworkError: 19,
-			AbortError: 20, URLMismatchError: 21, QuotaExceededError: 22,
-			TimeoutError: 23, InvalidNodeTypeError: 24, DataCloneError: 25
-		};
-		var _domExConsts = {
-			INDEX_SIZE_ERR: 1, HIERARCHY_REQUEST_ERR: 3, WRONG_DOCUMENT_ERR: 4,
-			INVALID_CHARACTER_ERR: 5, NO_MODIFICATION_ALLOWED_ERR: 7, NOT_FOUND_ERR: 8,
-			NOT_SUPPORTED_ERR: 9, INUSE_ATTRIBUTE_ERR: 10, INVALID_STATE_ERR: 11,
-			SYNTAX_ERR: 12, INVALID_MODIFICATION_ERR: 13, NAMESPACE_ERR: 14,
-			INVALID_ACCESS_ERR: 15, SECURITY_ERR: 18, NETWORK_ERR: 19,
-			ABORT_ERR: 20, URL_MISMATCH_ERR: 21, QUOTA_EXCEEDED_ERR: 22,
-			TIMEOUT_ERR: 23, INVALID_NODE_TYPE_ERR: 24, DATA_CLONE_ERR: 25
-		};
-		globalThis.DOMException = function DOMException(message, name) {
-			var err = new Error(message || '');
-			Object.setPrototypeOf(err, DOMException.prototype);
-			Object.defineProperty(err, 'name', { value: name || 'Error', enumerable: false, configurable: true });
-			Object.defineProperty(err, 'code', { value: _domExCodes[name] || 0, enumerable: false, configurable: true });
-			return err;
-		};
-		globalThis.DOMException.prototype = Object.create(Error.prototype);
-		globalThis.DOMException.prototype.constructor = globalThis.DOMException;
-		var _ck = Object.keys(_domExConsts);
-		for (var _i = 0; _i < _ck.length; _i++) {
-			globalThis.DOMException[_ck[_i]] = _domExConsts[_ck[_i]];
-			globalThis.DOMException.prototype[_ck[_i]] = _domExConsts[_ck[_i]];
-		}
-	}
-
 	// --- atob / btoa (WPT spec-compliant) ---
 	if (typeof globalThis.btoa === 'undefined') {
 		var _b64chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 		globalThis.btoa = function btoa(str) {
-			if (str === undefined) throw new DOMException('The string to be encoded contains characters outside of the Latin1 range.', 'InvalidCharacterError');
+			if (arguments.length === 0) throw new TypeError("Failed to execute 'btoa': 1 argument required");
 			str = String(str);
 			for (var i = 0; i < str.length; i++) {
 				if (str.charCodeAt(i) > 255) throw new DOMException('The string to be encoded contains characters outside of the Latin1 range.', 'InvalidCharacterError');
@@ -366,79 +330,6 @@ func winterTCJSSource() string {
 			}
 			return out;
 		};
-	}
-
-	// --- Minimal Event/EventTarget (if not already provided by NodeCompat) ---
-	if (typeof globalThis.Event === 'undefined') {
-		globalThis.Event = function Event(type, opts) {
-			this.type = type;
-			this.bubbles = !!(opts && opts.bubbles);
-			this.cancelable = !!(opts && opts.cancelable);
-			this.composed = !!(opts && opts.composed);
-			this.defaultPrevented = false;
-			this._stopImmediate = false;
-			this.target = null;
-			this.currentTarget = null;
-		};
-		globalThis.Event.prototype.preventDefault = function() {
-			if (this.cancelable) this.defaultPrevented = true;
-		};
-		globalThis.Event.prototype.stopPropagation = function() {};
-		globalThis.Event.prototype.stopImmediatePropagation = function() { this._stopImmediate = true; };
-		globalThis.Event.prototype.composedPath = function() { return this.target ? [this.target] : []; };
-	}
-	if (typeof globalThis.EventTarget === 'undefined') {
-		globalThis.EventTarget = function EventTarget() {
-			this._listeners = {};
-		};
-		globalThis.EventTarget.prototype.addEventListener = function(type, fn, opts) {
-			if (!fn) return;
-			if (!this._listeners[type]) this._listeners[type] = [];
-			if (this._listeners[type].indexOf(fn) >= 0) return;
-			var entry = fn;
-			if (opts && opts.once) {
-				var self = this;
-				var wrapped = function(e) { self.removeEventListener(type, wrapped); fn.call(self, e); };
-				wrapped._orig = fn;
-				entry = wrapped;
-			}
-			this._listeners[type].push(entry);
-			if (opts && opts.signal && opts.signal.addEventListener) {
-				var self2 = this, listener = entry;
-				opts.signal.addEventListener('abort', function() { self2.removeEventListener(type, listener._orig || listener); });
-			}
-		};
-		globalThis.EventTarget.prototype.removeEventListener = function(type, fn) {
-			if (!this._listeners[type]) return;
-			this._listeners[type] = this._listeners[type].filter(function(f) { return f !== fn && f._orig !== fn; });
-		};
-		globalThis.EventTarget.prototype.dispatchEvent = function(event) {
-			event.target = this;
-			event.currentTarget = this;
-			var fns = (this._listeners[event.type] || []).slice();
-			for (var i = 0; i < fns.length; i++) {
-				if (event._stopImmediate) break;
-				var f = fns[i];
-				if (typeof f === 'object' && f.handleEvent) f.handleEvent(event);
-				else f.call(this, event);
-			}
-			return !event.defaultPrevented;
-		};
-	}
-	// Expose EventTarget methods on globalThis (non-browser environments).
-	if (typeof globalThis.addEventListener === 'undefined' && typeof EventTarget === 'function') {
-		var __globalET = new EventTarget();
-		globalThis.addEventListener = function(t, fn, o) { __globalET.addEventListener(t, fn, o); };
-		globalThis.removeEventListener = function(t, fn) { __globalET.removeEventListener(t, fn); };
-		globalThis.dispatchEvent = function(e) { return __globalET.dispatchEvent(e); };
-	}
-	if (typeof globalThis.CustomEvent === 'undefined') {
-		globalThis.CustomEvent = function CustomEvent(type, opts) {
-			globalThis.Event.call(this, type, opts);
-			this.detail = (opts && opts.detail !== undefined) ? opts.detail : null;
-		};
-		globalThis.CustomEvent.prototype = Object.create(globalThis.Event.prototype);
-		globalThis.CustomEvent.prototype.constructor = globalThis.CustomEvent;
 	}
 
 	// --- CompressionStream (streaming, per-chunk output via Go sessions) ---
@@ -486,104 +377,6 @@ func winterTCJSSource() string {
 		};
 	}
 
-	// --- MessageEvent ---
-	if (typeof globalThis.MessageEvent === 'undefined') {
-		globalThis.MessageEvent = function MessageEvent(type, opts) {
-			globalThis.Event.call(this, type, opts);
-			this.data = (opts && opts.data !== undefined) ? opts.data : null;
-			this.origin = (opts && opts.origin) || '';
-			this.lastEventId = (opts && opts.lastEventId) || '';
-			this.source = (opts && opts.source) || null;
-			this.ports = (opts && opts.ports) || [];
-		};
-		globalThis.MessageEvent.prototype = Object.create(globalThis.Event.prototype);
-		globalThis.MessageEvent.prototype.constructor = globalThis.MessageEvent;
-	}
-
-	// --- MessagePort ---
-	if (typeof globalThis.MessagePort === 'undefined') {
-		var _etAEL = EventTarget.prototype.addEventListener;
-		function MessagePort() {
-			EventTarget.call(this);
-			this._otherPort = null;
-			this.onmessage = null;
-			this.onmessageerror = null;
-			this._started = false;
-			this._queue = [];
-		}
-		MessagePort.prototype = Object.create(EventTarget.prototype);
-		MessagePort.prototype.constructor = MessagePort;
-		MessagePort.prototype._deliver = function(event) {
-			this.dispatchEvent(event);
-			if (this.onmessage) this.onmessage(event);
-		};
-		MessagePort.prototype.postMessage = function(data) {
-			var target = this._otherPort;
-			if (!target) return;
-			var event = new MessageEvent('message', { data: data });
-			if (target._started) {
-				var t = target;
-				queueMicrotask(function() { t._deliver(event); });
-			} else {
-				target._queue.push(event);
-			}
-		};
-		MessagePort.prototype.start = function() {
-			this._started = true;
-			var self = this;
-			while (this._queue.length > 0) {
-				var event = this._queue.shift();
-				(function(e) {
-					queueMicrotask(function() { self._deliver(e); });
-				})(event);
-			}
-		};
-		MessagePort.prototype.close = function() {
-			this._started = false;
-			this._otherPort = null;
-		};
-		MessagePort.prototype.addEventListener = function(type, fn, opts) {
-			_etAEL.call(this, type, fn, opts);
-			if (type === 'message') this.start();
-		};
-		globalThis.MessagePort = MessagePort;
-	}
-
-	// --- MessageChannel ---
-	if (typeof globalThis.MessageChannel === 'undefined') {
-		globalThis.MessageChannel = function MessageChannel() {
-			this.port1 = new MessagePort();
-			this.port2 = new MessagePort();
-			this.port1._otherPort = this.port2;
-			this.port2._otherPort = this.port1;
-		};
-	}
-
-	// --- ErrorEvent ---
-	if (typeof globalThis.ErrorEvent === 'undefined') {
-		globalThis.ErrorEvent = function ErrorEvent(type, opts) {
-			globalThis.Event.call(this, type, opts);
-			this.message = (opts && opts.message) || '';
-			this.filename = (opts && opts.filename) || '';
-			this.lineno = (opts && opts.lineno) || 0;
-			this.colno = (opts && opts.colno) || 0;
-			this.error = (opts && opts.error) || null;
-		};
-		globalThis.ErrorEvent.prototype = Object.create(globalThis.Event.prototype);
-		globalThis.ErrorEvent.prototype.constructor = globalThis.ErrorEvent;
-	}
-
-	// --- PromiseRejectionEvent ---
-	if (typeof globalThis.PromiseRejectionEvent === 'undefined') {
-		globalThis.PromiseRejectionEvent = function PromiseRejectionEvent(type, opts) {
-			globalThis.Event.call(this, type, opts);
-			this.promise = (opts && opts.promise) || null;
-			this.reason = (opts && opts.reason !== undefined) ? opts.reason : undefined;
-		};
-		globalThis.PromiseRejectionEvent.prototype = Object.create(globalThis.Event.prototype);
-		globalThis.PromiseRejectionEvent.prototype.constructor = globalThis.PromiseRejectionEvent;
-	}
-
 	// --- TextEncoderStream / TextDecoderStream ---
 	if (typeof globalThis.TextEncoderStream === 'undefined') {
 		globalThis.TextEncoderStream = function TextEncoderStream() {
@@ -619,27 +412,6 @@ func winterTCJSSource() string {
 			this.ignoreBOM = dec.ignoreBOM || false;
 		};
 	}
-
-	// --- reportError ---
-	if (typeof globalThis.reportError === 'undefined') {
-		globalThis.reportError = function reportError(e) {
-			var ev = new ErrorEvent('error', {
-				message: e && e.message || String(e),
-				error: e,
-				cancelable: true
-			});
-			if (globalThis.dispatchEvent) globalThis.dispatchEvent(ev);
-			if (typeof globalThis.onerror === 'function') globalThis.onerror(ev);
-			if (!ev.defaultPrevented) {
-				if (typeof console !== 'undefined' && console.error) console.error('Uncaught', e);
-			}
-		};
-	}
-
-	// --- Global error handler properties ---
-	if (globalThis.onerror === undefined) globalThis.onerror = null;
-	if (globalThis.onunhandledrejection === undefined) globalThis.onunhandledrejection = null;
-	if (globalThis.onrejectionhandled === undefined) globalThis.onrejectionhandled = null;
 
 	// --- WebAssembly.compileStreaming / instantiateStreaming polyfill ---
 	if (typeof WebAssembly !== 'undefined') {

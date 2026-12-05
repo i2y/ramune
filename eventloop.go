@@ -554,13 +554,51 @@ func eventLoopJSSource() string {
 	var __nextId = 1;
 	var __immediates = [];
 
+	function report(exception) {
+		if (globalThis.__webEvents && globalThis.__webEvents.reportException) {
+			globalThis.__webEvents.reportException(exception);
+		} else if (typeof console !== 'undefined' && console.error) {
+			console.error('Uncaught', exception);
+		}
+	}
+
+	function toTimeout(value) {
+		var n = +value;
+		if (isNaN(n)) n = 0;
+		// Web IDL long conversion is modulo 2^32; HTML then clamps negative
+		// timeouts to zero. This makes 2^32 mean zero as the standard requires.
+		n = n | 0;
+		return n < 0 ? 0 : n;
+	}
+
+	function toTimerString(value) {
+		if (typeof value === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+		return '' + value;
+	}
+
+	function makeCallback(handler, args) {
+		if (typeof handler === 'function') {
+			return function() { handler.apply(undefined, args); };
+		}
+		// HTML's timer handler union historically accepts a string. Evaluate it
+		// globally, like the browser's timer handler compilation step.
+		var source = toTimerString(handler);
+		return function() { (0, eval)(source); };
+	}
+
+	function schedule(fn, delay, keepAlive) {
+		var id = __nextId++;
+		__timers[id] = { fn: fn, fireAt: Date.now() + delay, delay: delay, interval: false, keepAlive: keepAlive !== false };
+		return id;
+	}
+
 	globalThis.__eventLoop = {
 		tick: function() {
-			// Process immediates first (like Node.js setImmediate).
+			// Process queued tasks (including immediates) first.
 			var imms = __immediates.slice();
 			__immediates = [];
 			for (var i = 0; i < imms.length; i++) {
-				try { imms[i](); } catch(e) {}
+				try { imms[i](); } catch(e) { report(e); }
 			}
 
 			// Process ready timers.
@@ -575,12 +613,17 @@ func eventLoopJSSource() string {
 					} else {
 						delete __timers[id];
 					}
-					try { t.fn(); } catch(e) {}
+					try { t.fn(); } catch(e) { report(e); }
 				}
 			}
 		},
 		hasPending: function() {
-			return Object.keys(__timers).length > 0 || __immediates.length > 0;
+			if (__immediates.length > 0) return true;
+			var ids = Object.keys(__timers);
+			for (var i = 0; i < ids.length; i++) {
+				if (__timers[ids[i]].keepAlive) return true;
+			}
+			return false;
 		},
 		nextDelay: function() {
 			if (__immediates.length > 0) return 0;
@@ -595,27 +638,42 @@ func eventLoopJSSource() string {
 				}
 			}
 			return min === Infinity ? -1 : Math.max(0, min);
+		},
+		// queueTask is Ramune's HTML-style task queue. queueing a task keeps the
+		// event loop alive; merely having a disabled MessagePort queue does not.
+		queueTask: function(fn) {
+			__immediates.push(fn);
+		},
+		// schedule is internal. keepAlive=false implements the unref'ed timer
+		// needed by AbortSignal.timeout without making timer objects public.
+		schedule: function(fn, delay, keepAlive) {
+			return schedule(fn, toTimeout(delay), keepAlive);
 		}
 	};
 
-	globalThis.setTimeout = function(fn, delay) {
-		if (typeof fn !== 'function') return 0;
+	globalThis.setTimeout = function setTimeout(handler, timeout) {
+		if (arguments.length === 0) throw new TypeError("Failed to execute 'setTimeout': 1 argument required");
+		var args = Array.prototype.slice.call(arguments, 2);
+		var fn = makeCallback(handler, args);
+		return schedule(fn, toTimeout(timeout), true);
+	};
+	globalThis.clearTimeout = function clearTimeout(id) { delete __timers[id]; };
+
+	globalThis.setInterval = function setInterval(handler, timeout) {
+		if (arguments.length === 0) throw new TypeError("Failed to execute 'setInterval': 1 argument required");
+		var args = Array.prototype.slice.call(arguments, 2);
+		var fn = makeCallback(handler, args);
+		var delay = toTimeout(timeout);
 		var id = __nextId++;
-		__timers[id] = { fn: fn, fireAt: Date.now() + (delay || 0), interval: false };
+		__timers[id] = { fn: fn, fireAt: Date.now() + delay, delay: delay, interval: true, keepAlive: true };
 		return id;
 	};
-	globalThis.clearTimeout = function(id) { delete __timers[id]; };
+	globalThis.clearInterval = function clearInterval(id) { delete __timers[id]; };
 
-	globalThis.setInterval = function(fn, delay) {
+	globalThis.setImmediate = function setImmediate(fn) {
 		if (typeof fn !== 'function') return 0;
-		var id = __nextId++;
-		__timers[id] = { fn: fn, fireAt: Date.now() + (delay || 0), delay: delay || 0, interval: true };
-		return id;
-	};
-	globalThis.clearInterval = function(id) { delete __timers[id]; };
-
-	globalThis.setImmediate = function(fn) {
-		if (typeof fn === 'function') __immediates.push(fn);
+		var args = Array.prototype.slice.call(arguments, 1);
+		__immediates.push(function() { fn.apply(undefined, args); });
 		return __nextId++;
 	};
 	globalThis.clearImmediate = function() {};

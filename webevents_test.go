@@ -1,0 +1,514 @@
+package ramune_test
+
+import (
+	"io"
+	"testing"
+
+	"github.com/i2y/ramune"
+)
+
+func newWebEventsRuntime(t *testing.T, opts ...ramune.Option) *ramune.Runtime {
+	t.Helper()
+	if len(opts) == 0 {
+		opts = []ramune.Option{ramune.NodeCompat()}
+	}
+	r, err := ramune.New(opts...)
+	if err != nil {
+		t.Skipf("runtime not available: %v", err)
+	}
+	return r
+}
+
+func runWebEventsScript(t *testing.T, r *ramune.Runtime, script string) {
+	t.Helper()
+	prefix := `
+		globalThis.__errors = [];
+		function check(cond, msg) { if (!cond) __errors.push(msg); }
+		function checkEq(actual, expected, msg) {
+			if (!Object.is(actual, expected)) __errors.push(msg + ': expected ' + String(expected) + ', got ' + String(actual));
+		}
+	`
+	if err := r.Exec(prefix + script); err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	if err := r.RunEventLoop(); err != nil {
+		t.Fatalf("event loop: %v", err)
+	}
+	v, err := r.Eval(`globalThis.__errors.join("\n")`)
+	if err != nil {
+		t.Fatalf("read errors: %v", err)
+	}
+	defer v.Close()
+	s, _ := v.GoString()
+	if s != "" {
+		t.Fatalf("JS assertions failed:\n%s", s)
+	}
+}
+
+func TestEventListenerOptionsAndDispatch(t *testing.T) {
+	r := newWebEventsRuntime(t)
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var target = new EventTarget();
+		var calls = [];
+		function listener(ev) {
+			calls.push('fn');
+			checkEq(ev.currentTarget, target, 'currentTarget in listener');
+			ev.preventDefault();
+		}
+		target.addEventListener('x', listener, { capture: true, passive: true });
+		target.addEventListener('x', listener, { capture: true, passive: false });
+		target.addEventListener('x', listener, true);
+		var event = new Event('x', { cancelable: true });
+		checkEq(target.dispatchEvent(event), true, 'passive preventDefault must be ignored');
+		checkEq(calls.length, 1, 'capture duplicate listeners');
+		checkEq(event.defaultPrevented, false, 'passive listener did not cancel');
+		checkEq(event.currentTarget, null, 'currentTarget reset after dispatch');
+
+		calls = [];
+		target.removeEventListener('x', listener, false);
+		target.dispatchEvent(new Event('x'));
+		checkEq(calls.length, 1, 'removal with mismatched capture does not remove');
+		target.removeEventListener('x', listener, true);
+		calls = [];
+		target.dispatchEvent(new Event('x'));
+		checkEq(calls.length, 0, 'removal with matching capture removes');
+
+		var onceCalls = 0;
+		target.addEventListener('once', function() { onceCalls++; }, { once: true });
+		target.dispatchEvent(new Event('once'));
+		target.dispatchEvent(new Event('once'));
+		checkEq(onceCalls, 1, 'once listener invocation count');
+
+		var ac = new AbortController();
+		var signalCalls = 0;
+		target.addEventListener('sig', function() { signalCalls++; }, { signal: ac.signal });
+		target.dispatchEvent(new Event('sig'));
+		ac.abort();
+		target.dispatchEvent(new Event('sig'));
+		checkEq(signalCalls, 1, 'abort signal removes listener');
+		var threw = false;
+		try { target.addEventListener('sig', function() {}, { signal: null }); } catch (e) { threw = e instanceof TypeError; }
+		check(threw, 'signal: null throws TypeError');
+
+		var order = [];
+		function removedDuring() { order.push('removed'); }
+		target.addEventListener('mut', function() {
+			order.push('first');
+			target.removeEventListener('mut', removedDuring);
+			target.addEventListener('mut', function() { order.push('added'); });
+		});
+		target.addEventListener('mut', removedDuring);
+		target.dispatchEvent(new Event('mut'));
+		checkEq(order.join(','), 'first', 'dispatch-time add/remove');
+	`)
+}
+
+func TestEventHandlerOrderingAndObjects(t *testing.T) {
+	r := newWebEventsRuntime(t)
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var port = new MessageChannel().port1;
+		var order = [];
+		port.onmessage = function() { order.push('handler1'); };
+		port.addEventListener('message', function() { order.push('listener'); });
+		port.onmessage = function() { order.push('handler2'); };
+		port.start();
+		var channel = new MessageChannel();
+		// Use a second channel simply to place a message in this port's queue is not
+		// possible; instead dispatch directly to check event-handler ordering.
+		port.dispatchEvent(new MessageEvent('message'));
+		checkEq(order.join(','), 'handler2,listener', 'event handler replacement keeps position');
+		port.onmessage = 42;
+		checkEq(port.onmessage, null, 'non-callable event handler becomes null');
+	`)
+}
+
+func TestAbortSignalConformance(t *testing.T) {
+	r := newWebEventsRuntime(t)
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var c = new AbortController();
+		var s = c.signal;
+		check(s instanceof EventTarget, 'AbortSignal extends EventTarget');
+		checkEq(s.aborted, false, 'initial aborted');
+		checkEq(s.reason, undefined, 'initial reason');
+		var events = [];
+		s.onabort = function(ev) {
+			events.push('handler');
+			checkEq(ev.type, 'abort', 'abort event type');
+			checkEq(ev.target, s, 'abort event target');
+			checkEq(ev.isTrusted, true, 'abort event trusted');
+		};
+		var reason = new Error('reason');
+		c.abort(reason);
+		checkEq(s.reason, reason, 'abort reason identity');
+		c.abort(null);
+		checkEq(s.reason, reason, 'second abort ignored');
+		checkEq(events.length, 1, 'abort event once');
+		var threw = false;
+		try { s.throwIfAborted(); } catch (e) { threw = e === reason; }
+		check(threw, 'throwIfAborted throws identical reason');
+
+		var cnull = new AbortController();
+		cnull.abort(null);
+		checkEq(cnull.signal.reason, null, 'abort(null) keeps null');
+
+		var c2 = new AbortController();
+		var one = AbortSignal.any([c2.signal]);
+		var two = AbortSignal.any([one]);
+		var order = [];
+		c2.signal.addEventListener('abort', function() { order.push('source'); });
+		one.addEventListener('abort', function() { order.push('one'); });
+		two.addEventListener('abort', function() { order.push('two'); });
+		c2.abort('x');
+		checkEq(order.join(','), 'source,one,two', 'dependent abort event order');
+		checkEq(two.reason, 'x', 'dependent of dependent follows original source');
+
+		var timeoutSignal = AbortSignal.timeout(1);
+		check(timeoutSignal instanceof AbortSignal, 'timeout returns AbortSignal');
+		checkEq(timeoutSignal.aborted, false, 'timeout not initially aborted');
+		timeoutSignal.onabort = function() {
+			checkEq(timeoutSignal.reason.name, 'TimeoutError', 'timeout reason name');
+			check(timeoutSignal.reason instanceof DOMException, 'timeout reason is DOMException');
+		};
+		setTimeout(function() {}, 20);
+	`)
+}
+
+func TestAbortSignalTimeoutDoesNotKeepLoopAlive(t *testing.T) {
+	r := newWebEventsRuntime(t)
+	defer r.Close()
+	if err := r.Exec(`
+		globalThis.aborted = false;
+		var signal = AbortSignal.timeout(1);
+		signal.onabort = function() { globalThis.aborted = true; };
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RunEventLoop(); err != nil {
+		t.Fatal(err)
+	}
+	v, err := r.Eval(`globalThis.aborted`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	aborted, _ := v.Bool()
+	if aborted {
+		t.Fatal("AbortSignal.timeout's timer kept the event loop alive by itself")
+	}
+}
+
+func TestDOMExceptionConformance(t *testing.T) {
+	r := newWebEventsRuntime(t)
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		checkEq(DOMException.prototype.constructor, DOMException, 'DOMException prototype constructor');
+		checkEq(Object.getPrototypeOf(DOMException.prototype), Error.prototype, 'DOMException prototype chain');
+		checkEq(Object.getPrototypeOf(DOMException), Function.prototype, 'DOMException constructor prototype');
+		var e = new DOMException('boom', 'NotSupportedError');
+		checkEq(e.name, 'NotSupportedError', 'DOMException name');
+		checkEq(e.message, 'boom', 'DOMException message');
+		checkEq(e.code, 9, 'DOMException code');
+		checkEq(e.hasOwnProperty('name'), false, 'name is inherited');
+		checkEq(e.hasOwnProperty('message'), false, 'message is inherited');
+		checkEq(e.toString(), 'NotSupportedError: boom', 'Error.prototype.toString');
+		check(Error.isError(e), 'DOMException is an Error');
+		checkEq(DOMException.ABORT_ERR, 20, 'ABORT_ERR on constructor');
+		checkEq(DOMException.prototype.DATA_CLONE_ERR, 25, 'DATA_CLONE_ERR on prototype');
+		var desc = Object.getOwnPropertyDescriptor(DOMException, 'ABORT_ERR');
+		check(desc && !desc.writable && desc.enumerable && !desc.configurable, 'constant descriptor');
+		var wrongThis = false;
+		try { Object.getOwnPropertyDescriptor(DOMException.prototype, 'message').get.call({}); } catch (err) { wrongThis = err instanceof TypeError; }
+		check(wrongThis, 'message getter brand check');
+	`)
+}
+
+func TestStructuredCloneConformance(t *testing.T) {
+	r := newWebEventsRuntime(t)
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var shared = { n: 1 };
+		var input = { shared1: shared, shared2: shared };
+		input.self = input;
+		input.map = new Map([[shared, { x: 2 }]]);
+		input.set = new Set([shared, 3]);
+		input.date = new Date(1234);
+		input.re = /a+b/gi;
+		input.re.lastIndex = 4;
+		input.buf = new Uint8Array([1, 2, 3]).buffer;
+		input.u8 = new Uint8Array(input.buf, 1, 2);
+		input.dv = new DataView(input.buf, 0, 2);
+		input.err = new TypeError('bad', { cause: 'because' });
+		input.err.stack = 'stack';
+		input.dom = new DOMException('nope', 'InvalidStateError');
+		var copy = structuredClone(input);
+		check(copy !== input, 'clone root is copied');
+		checkEq(copy.self, copy, 'cycle preserved');
+		checkEq(copy.shared1, copy.shared2, 'shared reference preserved');
+		check(copy.map instanceof Map && copy.map.get(copy.shared1).x === 2, 'Map cloned');
+		check(copy.set instanceof Set && copy.set.has(copy.shared1) && copy.set.has(3), 'Set cloned');
+		check(copy.date instanceof Date && copy.date.getTime() === 1234, 'Date cloned');
+		check(copy.re instanceof RegExp && copy.re.source === 'a+b' && copy.re.flags === 'gi' && copy.re.lastIndex === 0, 'RegExp cloned');
+		check(copy.buf instanceof ArrayBuffer && copy.buf.byteLength === 3 && copy.buf !== input.buf, 'ArrayBuffer cloned');
+		check(copy.u8 instanceof Uint8Array && copy.u8.byteOffset === 1 && copy.u8.length === 2 && copy.u8[0] === 2, 'typed array cloned');
+		check(copy.dv instanceof DataView && copy.dv.byteOffset === 0 && copy.dv.byteLength === 2, 'DataView cloned');
+		check(copy.err instanceof TypeError && copy.err.message === 'bad' && copy.err.cause === 'because' && copy.err.stack === 'stack', 'Error cloned');
+		check(copy.dom instanceof DOMException && copy.dom.name === 'InvalidStateError' && copy.dom.code === 11, 'DOMException cloned');
+
+		var dataClone = false;
+		try { structuredClone(function() {}); } catch (e) { dataClone = e instanceof DOMException && e.name === 'DataCloneError' && e.code === 25; }
+		check(dataClone, 'function throws DataCloneError');
+		dataClone = false;
+		try { structuredClone(Symbol('x')); } catch (e2) { dataClone = e2 instanceof DOMException && e2.name === 'DataCloneError'; }
+		check(dataClone, 'symbol throws DataCloneError');
+		dataClone = false;
+		try { structuredClone(new WeakMap()); } catch (e3) { dataClone = e3 instanceof DOMException && e3.name === 'DataCloneError'; }
+		check(dataClone, 'WeakMap throws DataCloneError');
+
+		var ab = new ArrayBuffer(4);
+		var moved = structuredClone(ab, { transfer: [ab] });
+		checkEq(ab.byteLength, 0, 'transferred buffer detached');
+		checkEq(moved.byteLength, 4, 'transferred buffer length');
+	`)
+}
+
+func TestMessageChannelAndPorts(t *testing.T) {
+	r := newWebEventsRuntime(t)
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var channel = new MessageChannel();
+		var seen = [];
+		channel.port2.addEventListener('message', function(ev) { seen.push(ev.data); });
+		channel.port1.postMessage('first');
+		channel.port1.postMessage('second');
+		setTimeout(function() {
+			checkEq(seen.length, 0, 'addEventListener does not start port');
+			channel.port2.start();
+			setTimeout(function() {
+				checkEq(seen.join(','), 'first,second', 'messages are tasks in order');
+			}, 0);
+		}, 0);
+
+		var c2 = new MessageChannel();
+		var onmessageSeen = [];
+		c2.port2.onmessage = function(ev) { onmessageSeen.push(ev.data); };
+		c2.port1.postMessage(1);
+		setTimeout(function() {
+			checkEq(onmessageSeen.join(','), '1', 'setting onmessage starts port');
+		}, 0);
+
+		var c3 = new MessageChannel();
+		var transferred = new MessageChannel();
+		c3.port2.onmessage = function(ev) {
+			checkEq(ev.ports.length, 1, 'transferred port count');
+			check(Object.isFrozen(ev.ports), 'ports array frozen');
+			ev.ports[0].onmessage = function(ev2) {
+				checkEq(ev2.data, 'ping', 'transferred port round trip');
+			};
+			transferred.port1.postMessage('ping');
+		};
+		c3.port1.postMessage('port', [transferred.port2]);
+		var sourceError = false;
+		try { c3.port1.postMessage('bad', [c3.port1]); } catch (e) { sourceError = e instanceof DOMException && e.name === 'DataCloneError'; }
+		check(sourceError, 'source port in transfer list throws');
+		var duplicateError = false;
+		var ab = new ArrayBuffer(1);
+		try { c3.port1.postMessage('bad', [ab, ab]); } catch (e2) { duplicateError = e2 instanceof DOMException && e2.name === 'DataCloneError'; }
+		check(duplicateError, 'duplicate transfer throws');
+	`)
+}
+
+func TestQueueMicrotaskErrorEvent(t *testing.T) {
+	r := newWebEventsRuntime(t)
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var failure = new Error('microtask failure');
+		var got = null;
+		globalThis.addEventListener('error', function(ev) {
+			got = ev;
+			ev.preventDefault();
+		});
+		var argc = -1;
+		queueMicrotask(function() { argc = arguments.length; }, 'ignored');
+		queueMicrotask(function() { throw failure; });
+		var notFunction = false;
+		try { queueMicrotask(42); } catch (e) { notFunction = e instanceof TypeError; }
+		check(notFunction, 'queueMicrotask non-function throws TypeError');
+		setTimeout(function() {
+			check(got instanceof ErrorEvent, 'throwing microtask dispatches ErrorEvent');
+			checkEq(got && got.error, failure, 'ErrorEvent error identity');
+			checkEq(argc, 0, 'microtask callback receives no arguments');
+		}, 0);
+	`)
+}
+
+func TestWebIDLShape(t *testing.T) {
+	r := newWebEventsRuntime(t)
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		[
+			['Event', Event], ['EventTarget', EventTarget], ['CustomEvent', CustomEvent],
+			['AbortController', AbortController], ['AbortSignal', AbortSignal], ['DOMException', DOMException],
+			['ErrorEvent', ErrorEvent], ['PromiseRejectionEvent', PromiseRejectionEvent],
+			['MessageEvent', MessageEvent], ['MessageChannel', MessageChannel], ['MessagePort', MessagePort]
+		].forEach(function(pair) {
+			var name = pair[0], ctor = pair[1];
+			checkEq(ctor.name, name, name + ' constructor name');
+			var tag = Object.getOwnPropertyDescriptor(ctor.prototype, Symbol.toStringTag);
+			check(tag && tag.value === name && !tag.writable && !tag.enumerable && tag.configurable, name + ' toStringTag descriptor');
+			var globalDesc = Object.getOwnPropertyDescriptor(globalThis, name);
+			check(globalDesc && globalDesc.writable && !globalDesc.enumerable && globalDesc.configurable, name + ' global descriptor');
+			var called = false;
+			try { ctor(); } catch (e) { called = e instanceof TypeError; }
+			check(called, name + ' requires new');
+		});
+		checkEq(Event.length, 1, 'Event constructor length');
+		checkEq(EventTarget.length, 0, 'EventTarget constructor length');
+		checkEq(EventTarget.prototype.addEventListener.length, 2, 'addEventListener length');
+		var methodDesc = Object.getOwnPropertyDescriptor(EventTarget.prototype, 'addEventListener');
+		check(methodDesc && methodDesc.writable && methodDesc.enumerable && methodDesc.configurable, 'method descriptor');
+		var wrong = false;
+		try { EventTarget.prototype.addEventListener.call({}, 'x', function() {}); } catch (e) { wrong = e instanceof TypeError; }
+		check(wrong, 'EventTarget method wrong this TypeError');
+	`)
+}
+
+func TestWebEventsInstalledWithWinterTCOnly(t *testing.T) {
+	r := newWebEventsRuntime(t, ramune.WithWinterTC())
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var c = new AbortController();
+		var called = false;
+		c.signal.onabort = function(ev) { called = ev instanceof Event; };
+		c.abort();
+		check(called, 'AbortSignal available with WithWinterTC alone');
+		check(typeof structuredClone === 'function', 'structuredClone available with WithWinterTC alone');
+		check(typeof MessageChannel === 'function', 'MessageChannel available with WithWinterTC alone');
+	`)
+}
+
+// HTML's event handler processing: the global onerror gets the five error
+// arguments and returning true cancels the error event; any other handler
+// cancels its event by returning false.
+func TestEventHandlerReturnValues(t *testing.T) {
+	r := newWebEventsRuntime(t)
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var failure = new TypeError('boom');
+		var args = null;
+		globalThis.onerror = function(message, filename, lineno, colno, error) {
+			args = [typeof message, typeof filename, typeof lineno, typeof colno, error === failure];
+			return true;
+		};
+		var event = new ErrorEvent('error', { message: 'm', error: failure, cancelable: true });
+		checkEq(dispatchEvent(event), false, 'onerror returning true cancels');
+		checkEq(args && args.join(','), 'string,string,number,number,true', 'onerror arguments');
+		globalThis.onerror = function() { return false; };
+		checkEq(dispatchEvent(new ErrorEvent('error', { cancelable: true })), true, 'onerror returning false does not cancel');
+		globalThis.onerror = null;
+
+		var target = new AbortController().signal;
+		target.onabort = function(ev) { return false; };
+		checkEq(target.dispatchEvent(new Event('abort', { cancelable: true })), false, 'handler returning false cancels');
+		target.onabort = function(ev) { return true; };
+		checkEq(target.dispatchEvent(new Event('abort', { cancelable: true })), true, 'handler returning true does not cancel');
+	`)
+}
+
+// At the target, capturing listeners run before the others, and
+// stopPropagation() during the capturing pass skips the rest.
+func TestEventTargetCaptureOrder(t *testing.T) {
+	r := newWebEventsRuntime(t)
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var target = new EventTarget(), order = [];
+		target.addEventListener('x', function() { order.push('bubble1'); });
+		target.addEventListener('x', function() { order.push('capture'); }, true);
+		target.addEventListener('x', function() { order.push('bubble2'); });
+		target.dispatchEvent(new Event('x'));
+		checkEq(order.join(','), 'capture,bubble1,bubble2', 'capture listeners first');
+
+		var stopped = new EventTarget(), seen = [];
+		stopped.addEventListener('y', function() { seen.push('bubble'); });
+		stopped.addEventListener('y', function(ev) { seen.push('capture'); ev.stopPropagation(); }, { capture: true });
+		stopped.addEventListener('y', function() { seen.push('capture2'); }, { capture: true });
+		stopped.dispatchEvent(new Event('y'));
+		checkEq(seen.join(','), 'capture,capture2', 'stopPropagation in the capturing pass');
+	`)
+}
+
+// A listener added with { signal } is removed by the signal's abort steps,
+// which run before the signal's own abort listeners.
+func TestAbortSignalAbortStepsOrder(t *testing.T) {
+	r := newWebEventsRuntime(t)
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var c = new AbortController(), target = new EventTarget(), calls = 0;
+		c.signal.addEventListener('abort', function() { target.dispatchEvent(new Event('x')); });
+		target.addEventListener('x', function() { calls++; }, { signal: c.signal });
+		c.abort();
+		checkEq(calls, 0, 'listener removed before abort listeners run');
+
+		var a = new AbortController(), b = new AbortController();
+		var inner = AbortSignal.any([a.signal]);
+		var outer = AbortSignal.any([inner, b.signal]);
+		var log = [];
+		a.signal.addEventListener('abort', function() { log.push('a:' + inner.aborted + outer.aborted); });
+		inner.addEventListener('abort', function() { log.push('inner'); });
+		outer.addEventListener('abort', function() { log.push('outer'); });
+		var reason = new Error('why');
+		a.abort(reason);
+		checkEq(log.join(','), 'a:truetrue,inner,outer', 'dependents aborted before any abort event');
+		checkEq(outer.reason, reason, 'dependent reason');
+		b.abort();
+		checkEq(outer.reason, reason, 'already aborted dependent keeps its reason');
+
+		var done = AbortSignal.any([AbortSignal.abort('r'), new AbortController().signal]);
+		checkEq(done.aborted && done.reason, 'r', 'any() of an aborted signal is aborted');
+	`)
+}
+
+func TestStructuredCloneKeysAndViews(t *testing.T) {
+	r := newWebEventsRuntime(t)
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var parsed = JSON.parse('{"__proto__": {"x": 1}, "y": 2}');
+		var copy = structuredClone(parsed);
+		checkEq(Object.getPrototypeOf(copy), Object.prototype, '__proto__ key does not set the prototype');
+		check(Object.prototype.hasOwnProperty.call(copy, '__proto__'), '__proto__ is an own property');
+		checkEq(copy.x, undefined, 'no inherited x');
+		checkEq(copy['__proto__'].x, 1, '__proto__ value cloned');
+
+		class Sub extends Uint8Array {}
+		var view = new Sub([1, 2, 3]);
+		view.constructor = Float64Array;
+		var cloned = structuredClone(view);
+		check(!(cloned instanceof Sub) && cloned instanceof Uint8Array, 'typed array cloned as its base type');
+		checkEq(Array.from(cloned).join(','), '1,2,3', 'typed array contents');
+
+		var buffer = new ArrayBuffer(8);
+		buffer.transfer();
+		var detached = '';
+		try { structuredClone(buffer); } catch (e) { detached = e.name; }
+		checkEq(detached, 'DataCloneError', 'detached buffer');
+		var stamp = new Event('t').timeStamp;
+		check(Math.abs(stamp - performance.now()) < 10000, 'Event timeStamp is relative to the time origin');
+	`)
+}
+
+// The web platform layer comes with NodeCompat, WinterTC or fetch; a bare
+// runtime stays a plain JavaScript engine.
+func TestWebEventsNotInstalledInBareRuntime(t *testing.T) {
+	r := newWebEventsRuntime(t, ramune.WithStdout(io.Discard))
+	defer r.Close()
+	v, err := r.Eval(`[typeof EventTarget, typeof AbortController, typeof structuredClone, typeof URL].join(',')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if got, _ := v.GoString(); got != "undefined,undefined,undefined,undefined" {
+		t.Fatalf("got %s", got)
+	}
+}

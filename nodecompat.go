@@ -862,13 +862,119 @@ func nodeCompatJSSource() string {
 		off(event, fn) { return this.removeListener(event, fn); }
 	}
 
+	function eventsOnce(emitter, event, options) {
+		var signal = options && options.signal !== undefined ? options.signal : undefined;
+		if (signal !== undefined && signal !== null && typeof signal.addEventListener !== 'function') {
+			throw new TypeError('The "options.signal" property must be an instance of AbortSignal');
+		}
+		return new Promise(function(resolve, reject) {
+			if (signal && signal.aborted) {
+				reject(signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError'));
+				return;
+			}
+			var settled = false;
+			function cleanup() {
+				emitter.removeListener(event, handler);
+				emitter.removeListener('error', errorHandler);
+				if (signal) signal.removeEventListener('abort', abortHandler);
+			}
+			function handler() {
+				if (settled) return;
+				settled = true;
+				var args = Array.prototype.slice.call(arguments);
+				cleanup();
+				resolve(args);
+			}
+			function errorHandler(err) {
+				if (settled || event === 'error') return;
+				settled = true;
+				cleanup();
+				reject(err);
+			}
+			function abortHandler() {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				reject(signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError'));
+			}
+			emitter.once(event, handler);
+			if (event !== 'error') emitter.once('error', errorHandler);
+			if (signal) signal.addEventListener('abort', abortHandler, { once: true });
+		});
+	}
+
+	function eventsOn(emitter, event, options) {
+		var signal = options && options.signal !== undefined ? options.signal : undefined;
+		if (signal !== undefined && signal !== null && typeof signal.addEventListener !== 'function') {
+			throw new TypeError('The "options.signal" property must be an instance of AbortSignal');
+		}
+		var pending = [];
+		var waiters = [];
+		var finished = false;
+		var failure = null;
+		function pump() {
+			while (waiters.length > 0 && pending.length > 0) {
+				var w = waiters.shift();
+				w.resolve({ value: pending.shift(), done: false });
+			}
+			if (finished) {
+				while (waiters.length > 0) {
+					var w2 = waiters.shift();
+					if (failure) w2.reject(failure);
+					else w2.resolve({ value: undefined, done: true });
+				}
+			}
+		}
+		function listener() {
+			pending.push(Array.prototype.slice.call(arguments));
+			pump();
+		}
+		function finish(err) {
+			if (finished) return;
+			finished = true;
+			if (err !== undefined) failure = err;
+			emitter.removeListener(event, listener);
+			emitter.removeListener('error', errorListener);
+			if (signal) signal.removeEventListener('abort', abortListener);
+			pump();
+		}
+		function errorListener(err) { finish(err); }
+		function abortListener() {
+			finish(signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError'));
+		}
+		emitter.on(event, listener);
+		if (event !== 'error') emitter.on('error', errorListener);
+		if (signal) {
+			if (signal.aborted) abortListener();
+			else signal.addEventListener('abort', abortListener, { once: true });
+		}
+		var iterator = {
+			next: function() {
+				if (pending.length > 0) return Promise.resolve({ value: pending.shift(), done: false });
+				if (finished) {
+					if (failure) { var f = failure; failure = null; return Promise.reject(f); }
+					return Promise.resolve({ value: undefined, done: true });
+				}
+				var self = this;
+				return new Promise(function(resolve, reject) {
+					waiters.push({ resolve: resolve, reject: reject });
+				});
+			},
+			return: function() {
+				finish();
+				return Promise.resolve({ value: undefined, done: true });
+			}
+		};
+		iterator[Symbol.asyncIterator] = function() { return this; };
+		return iterator;
+	}
+
 	var events = {
 		EventEmitter: EventEmitter,
 		setMaxListeners: function() {},
 		getMaxListeners: function() { return 10; },
-		once: function(emitter, event) {
-			return new Promise(function(resolve) { emitter.once(event, resolve); });
-		}
+		once: eventsOnce,
+		on: eventsOn
 	};
 
 	// Patch process to use EventEmitter (process is defined before EventEmitter).
@@ -2020,51 +2126,6 @@ func nodeCompatJSSource() string {
 	if (!Symbol.dispose) Symbol.dispose = Symbol('Symbol.dispose');
 	if (!Symbol.asyncDispose) Symbol.asyncDispose = Symbol('Symbol.asyncDispose');
 
-	// --- AbortController ---
-	if (typeof globalThis.AbortController === 'undefined') {
-		class AbortSignal extends EventEmitter {
-			constructor() {
-				super();
-				this.aborted = false;
-				this.reason = undefined;
-			}
-			addEventListener(event, fn) { this.on(event, fn); }
-			removeEventListener(event, fn) { this.removeListener(event, fn); }
-			throwIfAborted() { if (this.aborted) throw this.reason; }
-			static timeout(ms) { var s = new AbortSignal(); setTimeout(function() { s.aborted = true; s.reason = new DOMException('The operation timed out.', 'TimeoutError'); s.emit('abort'); }, ms); return s; }
-			static abort(reason) { var s = new AbortSignal(); s.aborted = true; s.reason = reason !== undefined ? reason : new DOMException('The operation was aborted.', 'AbortError'); return s; }
-			static any(signals) {
-				var s = new AbortSignal();
-				function onAbort() {
-					if (s.aborted) return;
-					for (var i = 0; i < signals.length; i++) {
-						if (signals[i].aborted) {
-							s.aborted = true;
-							s.reason = signals[i].reason;
-							s.emit('abort');
-							return;
-						}
-					}
-				}
-				for (var i = 0; i < signals.length; i++) {
-					if (signals[i].aborted) { onAbort(); return s; }
-					signals[i].addEventListener('abort', onAbort);
-				}
-				return s;
-			}
-		}
-
-		globalThis.AbortController = class AbortController {
-			constructor() { this.signal = new AbortSignal(); }
-			abort(reason) {
-				this.signal.aborted = true;
-				this.signal.reason = reason || new Error('AbortError');
-				this.signal.emit('abort');
-			}
-		};
-		globalThis.AbortSignal = AbortSignal;
-	}
-
 	// --- TextEncoder / TextDecoder ---
 	if (typeof globalThis.TextEncoder === 'undefined') {
 		globalThis.TextEncoder = function() {};
@@ -2124,7 +2185,7 @@ func nodeCompatJSSource() string {
 				var dn = raw[1] - _perfOriginNs[1];
 				return ds * 1e3 + dn / 1e6;
 			};
-			Performance.prototype[Symbol.toStringTag] = 'Performance';
+			Object.defineProperty(Performance.prototype, Symbol.toStringTag, { value: 'Performance', writable: false, enumerable: false, configurable: true });
 			__perf = new Performance();
 			__perf.timeOrigin = Date.now();
 			globalThis.Performance = Performance;
@@ -2157,59 +2218,6 @@ func nodeCompatJSSource() string {
 		};
 		__perf.clearMarks = function(name) { if (name) delete _perfMarks[name]; else _perfMarks = {}; };
 		__perf.clearMeasures = function(name) { if (name) _perfMeasures = _perfMeasures.filter(function(e) { return e.name !== name; }); else _perfMeasures = []; };
-	}
-
-	// --- structuredClone ---
-	if (typeof globalThis.structuredClone === 'undefined') {
-		globalThis.structuredClone = function(obj) {
-			if (obj === null || typeof obj !== 'object') return obj;
-			var seen = new Map();
-			function clone(val) {
-				if (val === null || typeof val !== 'object') return val;
-				if ((typeof URL === 'function' && val instanceof URL) || (typeof URLSearchParams === 'function' && val instanceof URLSearchParams)) {
-					throw new DOMException('The object can not be cloned.', 'DataCloneError');
-				}
-				if (seen.has(val)) return seen.get(val);
-				if (val instanceof Date) { var d = new Date(val.getTime()); seen.set(val, d); return d; }
-				if (val instanceof RegExp) { var r = new RegExp(val.source, val.flags); seen.set(val, r); return r; }
-				if (val instanceof Map) {
-					var m = new Map();
-					seen.set(val, m);
-					val.forEach(function(v, k) { m.set(clone(k), clone(v)); });
-					return m;
-				}
-				if (val instanceof Set) {
-					var s = new Set();
-					seen.set(val, s);
-					val.forEach(function(v) { s.add(clone(v)); });
-					return s;
-				}
-				if (ArrayBuffer.isView(val)) {
-					return new val.constructor(val.buffer.slice(0));
-				}
-				if (val instanceof ArrayBuffer) {
-					return val.slice(0);
-				}
-				if (Array.isArray(val)) {
-					var arr = [];
-					seen.set(val, arr);
-					for (var i = 0; i < val.length; i++) arr.push(clone(val[i]));
-					return arr;
-				}
-				if (val instanceof Error) {
-					var e = new val.constructor(val.message);
-					seen.set(val, e);
-					e.stack = val.stack;
-					return e;
-				}
-				var out = Object.create(Object.getPrototypeOf(val));
-				seen.set(val, out);
-				var keys = Object.keys(val);
-				for (var i = 0; i < keys.length; i++) out[keys[i]] = clone(val[keys[i]]);
-				return out;
-			}
-			return clone(obj);
-		};
 	}
 
 	// --- Blob / File ---
@@ -2278,7 +2286,7 @@ func nodeCompatJSSource() string {
 		Blob.prototype.bytes = function() {
 			return Promise.resolve(new Uint8Array(new TextEncoder().encode(this._text())));
 		};
-		Blob.prototype[Symbol.toStringTag] = 'Blob';
+		Object.defineProperty(Blob.prototype, Symbol.toStringTag, { value: 'Blob', writable: false, enumerable: false, configurable: true });
 		globalThis.Blob = Blob;
 
 		function File(parts, name, options) {
@@ -2288,7 +2296,7 @@ func nodeCompatJSSource() string {
 		}
 		File.prototype = Object.create(Blob.prototype);
 		File.prototype.constructor = File;
-		File.prototype[Symbol.toStringTag] = 'File';
+		Object.defineProperty(File.prototype, Symbol.toStringTag, { value: 'File', writable: false, enumerable: false, configurable: true });
 		globalThis.File = File;
 	}
 
@@ -2338,68 +2346,8 @@ func nodeCompatJSSource() string {
 			}
 		};
 		FormData.prototype[Symbol.iterator] = FormData.prototype.entries;
-		FormData.prototype[Symbol.toStringTag] = 'FormData';
+		Object.defineProperty(FormData.prototype, Symbol.toStringTag, { value: 'FormData', writable: false, enumerable: false, configurable: true });
 		globalThis.FormData = FormData;
-	}
-
-	// --- EventTarget / Event (DOM-like, needed by many npm packages) ---
-	if (typeof globalThis.Event === 'undefined') {
-		globalThis.Event = function Event(type, opts) {
-			this.type = type;
-			this.bubbles = !!(opts && opts.bubbles);
-			this.cancelable = !!(opts && opts.cancelable);
-			this.composed = !!(opts && opts.composed);
-			this.defaultPrevented = false;
-			this._stopImmediate = false;
-			this.target = null;
-			this.currentTarget = null;
-		};
-		globalThis.Event.prototype.preventDefault = function() {
-			if (this.cancelable) this.defaultPrevented = true;
-		};
-		globalThis.Event.prototype.stopPropagation = function() {};
-		globalThis.Event.prototype.stopImmediatePropagation = function() { this._stopImmediate = true; };
-	}
-	if (typeof globalThis.CustomEvent === 'undefined') {
-		globalThis.CustomEvent = function CustomEvent(type, opts) {
-			globalThis.Event.call(this, type, opts);
-			this.detail = (opts && opts.detail !== undefined) ? opts.detail : null;
-		};
-		globalThis.CustomEvent.prototype = Object.create(globalThis.Event.prototype);
-		globalThis.CustomEvent.prototype.constructor = globalThis.CustomEvent;
-	}
-	if (typeof globalThis.EventTarget === 'undefined') {
-		globalThis.EventTarget = function EventTarget() {
-			this._listeners = {};
-		};
-		globalThis.EventTarget.prototype.addEventListener = function(type, fn, opts) {
-			if (!this._listeners[type]) this._listeners[type] = [];
-			if (this._listeners[type].indexOf(fn) >= 0) return;
-			if (opts && opts.once) {
-				var self = this;
-				var wrapped = function(e) { self.removeEventListener(type, wrapped); fn.call(self, e); };
-				wrapped._orig = fn;
-				this._listeners[type].push(wrapped);
-			} else {
-				this._listeners[type].push(fn);
-			}
-		};
-		globalThis.EventTarget.prototype.removeEventListener = function(type, fn) {
-			if (!this._listeners[type]) return;
-			this._listeners[type] = this._listeners[type].filter(function(f) { return f !== fn && f._orig !== fn; });
-		};
-		globalThis.EventTarget.prototype.dispatchEvent = function(event) {
-			event.target = this;
-			event.currentTarget = this;
-			var fns = (this._listeners[event.type] || []).slice();
-			for (var i = 0; i < fns.length; i++) {
-				if (event._stopImmediate) break;
-				var f = fns[i];
-				if (typeof f === 'object' && f.handleEvent) f.handleEvent(event);
-				else f.call(this, event);
-			}
-			return !event.defaultPrevented;
-		};
 	}
 
 	// --- async_hooks: AsyncLocalStorage ---

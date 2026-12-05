@@ -306,17 +306,24 @@ func TestMessageChannelBidirectional(t *testing.T) {
 	}
 }
 
-func TestMessagePortAutoStartOnAddEventListener(t *testing.T) {
+// The HTML Standard keeps the port message queue disabled until start() or
+// until onmessage is set; addEventListener alone must not enable it.
+func TestMessagePortNoAutoStartOnAddEventListener(t *testing.T) {
 	r := newWinterTCOrSkip(t)
 	defer r.Close()
 
 	if err := r.Exec(`
 		globalThis.__mcResult = '';
+		globalThis.__mcAfterStart = '';
 		var mc = new MessageChannel();
 		mc.port2.addEventListener('message', function(e) {
-			globalThis.__mcResult = e.data;
+			globalThis.__mcResult = globalThis.__mcResult + e.data;
 		});
 		mc.port1.postMessage('auto-start');
+		setTimeout(function() {
+			if (globalThis.__mcResult !== '') globalThis.__mcResult = 'early:' + globalThis.__mcResult;
+			mc.port2.start();
+		}, 0);
 	`); err != nil {
 		t.Fatal(err)
 	}

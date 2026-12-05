@@ -344,67 +344,6 @@ func fetchJSSource() string {
 (function() {
 	if (typeof globalThis.fetch !== 'undefined') return;
 
-	// --- AbortController / AbortSignal polyfill ---
-	if (typeof globalThis.AbortController === 'undefined') {
-		function AbortSignal() {
-			this.aborted = false;
-			this.reason = undefined;
-			this._listeners = [];
-		}
-		AbortSignal.prototype.addEventListener = function(type, fn) {
-			if (type === 'abort') this._listeners.push(fn);
-		};
-		AbortSignal.prototype.removeEventListener = function(type, fn) {
-			if (type === 'abort') this._listeners = this._listeners.filter(function(f) { return f !== fn; });
-		};
-		AbortSignal.prototype.throwIfAborted = function() {
-			if (this.aborted) throw this.reason;
-		};
-		AbortSignal.timeout = function(ms) {
-			var signal = new AbortSignal();
-			setTimeout(function() {
-				signal.aborted = true;
-				signal.reason = new Error('TimeoutError: The operation timed out.');
-				for (var i = 0; i < signal._listeners.length; i++) {
-					try { signal._listeners[i](); } catch(e) {}
-				}
-			}, ms);
-			return signal;
-		};
-		AbortSignal.abort = function(reason) {
-			var signal = new AbortSignal();
-			signal.aborted = true;
-			signal.reason = reason || new Error('AbortError: The operation was aborted.');
-			return signal;
-		};
-
-		function AbortController() {
-			this.signal = new AbortSignal();
-		}
-		AbortController.prototype.abort = function(reason) {
-			var sig = this.signal;
-			if (sig.aborted) return;
-			sig.aborted = true;
-			sig.reason = reason || new Error('AbortError: The operation was aborted.');
-			for (var i = 0; i < sig._listeners.length; i++) {
-				try { sig._listeners[i](); } catch(e) {}
-			}
-		};
-
-		globalThis.AbortController = AbortController;
-		globalThis.AbortSignal = AbortSignal;
-	}
-
-	// --- DOMException polyfill ---
-	if (typeof globalThis.DOMException === 'undefined') {
-		globalThis.DOMException = function(message, name) {
-			this.message = message || '';
-			this.name = name || 'Error';
-		};
-		DOMException.prototype = Object.create(Error.prototype);
-		DOMException.prototype.constructor = DOMException;
-	}
-
 	// Pending streaming fetch requests: reqId -> {resolve, reject}
 	var __fetchPending = {};
 

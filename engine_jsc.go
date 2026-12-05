@@ -396,8 +396,14 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 		return
 	}
 
-	// Install WHATWG URL before Node.js, WinterTC or fetch polyfills use it.
-	if cfg.nodeCompat || cfg.winterTC || cfg.withFetch {
+	// The web platform layer (DOM events, messaging, URL) comes before the
+	// Node.js, WinterTC and fetch polyfills that build on it.
+	if cfg.webPlatform() {
+		if err := r.installWebEvents(); err != nil {
+			releaseCtx()
+			initErr <- fmt.Errorf("ramune: failed to install web events: %w", err)
+			return
+		}
 		if err := r.installWebURL(); err != nil {
 			releaseCtx()
 			initErr <- fmt.Errorf("ramune: failed to install WHATWG URL: %w", err)

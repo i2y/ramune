@@ -123,6 +123,11 @@ type config struct {
 	stderr         io.Writer     // console.error output (default: os.Stderr)
 }
 
+// webPlatform reports whether the runtime gets the web platform layer (DOM
+// events, messaging, URL) that the Node.js, WinterTC and fetch polyfills
+// build on.
+func (c config) webPlatform() bool { return c.nodeCompat || c.winterTC || c.withFetch }
+
 // Option configures a Runtime.
 type Option func(*config)
 

@@ -1,0 +1,611 @@
+package ramune
+
+// webMessagingJSSource implements structured cloning and the HTML message
+// passing objects on top of the event primitives in webevents.go. It is a
+// separate source because the serializer and port transfer logic are tightly
+// coupled, while the event classes are needed by lower-level polyfills.
+func webMessagingJSSource() string {
+	return `
+(function() {
+'use strict';
+
+var web = globalThis.__webEvents;
+var defineGlobal = web.defineGlobal;
+var defineAccessor = web.defineAccessor;
+var defineMethod = web.defineMethod;
+var defineToStringTag = web.defineToStringTag;
+var dictionaryObject = web.dictionaryObject;
+var sequenceOf = web.sequenceOf;
+var setLength = web.setLength;
+var webIDLString = web.webIDLString;
+var hasOwn = Object.prototype.hasOwnProperty;
+var objectToString = Object.prototype.toString;
+
+function dataCloneError(message) {
+	return web.dataCloneError(message || 'The object could not be cloned.');
+}
+
+function enqueueTask(fn) {
+	if (globalThis.__eventLoop && typeof globalThis.__eventLoop.queueTask === 'function') {
+		globalThis.__eventLoop.queueTask(fn);
+	} else {
+		setImmediate(fn);
+	}
+}
+
+// --- MessageEvent ---
+
+var messageEventStates = new WeakMap();
+function messageEventStateOf(object) {
+	var state = messageEventStates.get(object);
+	if (!state) throw new TypeError('MessageEvent attribute getter called on an incompatible object');
+	return state;
+}
+
+function convertPorts(value) {
+	if (value === undefined) return Object.freeze([]);
+	return Object.freeze(sequenceOf(value, 'MessageEvent ports').slice());
+}
+
+class MessageEvent extends Event {
+	constructor(type, eventInitDict) {
+		if (arguments.length === 0) throw new TypeError("Failed to construct 'MessageEvent': 1 argument required");
+		super(type, eventInitDict);
+		var init = dictionaryObject(eventInitDict);
+		messageEventStates.set(this, {
+			data: init === null || init.data === undefined ? null : init.data,
+			origin: init === null || init.origin === undefined ? '' : webIDLString(init.origin),
+			lastEventId: init === null || init.lastEventId === undefined ? '' : webIDLString(init.lastEventId),
+			source: init === null || init.source === undefined ? null : init.source,
+			ports: init === null ? Object.freeze([]) : convertPorts(init.ports),
+			userActivation: null
+		});
+	}
+	get data() { return messageEventStateOf(this).data; }
+	get origin() { return messageEventStateOf(this).origin; }
+	get lastEventId() { return messageEventStateOf(this).lastEventId; }
+	get source() { return messageEventStateOf(this).source; }
+	get ports() { return messageEventStateOf(this).ports; }
+	get userActivation() { return messageEventStateOf(this).userActivation; }
+	initMessageEvent(type, bubbles, cancelable, data, origin, lastEventId, source, ports) {
+		if (arguments.length === 0) throw new TypeError("Failed to execute 'initMessageEvent': 1 argument required");
+		this.initEvent(type, bubbles, cancelable);
+		var state = messageEventStateOf(this);
+		state.data = data === undefined ? null : data;
+		state.origin = origin === undefined ? '' : webIDLString(origin);
+		state.lastEventId = lastEventId === undefined ? '' : webIDLString(lastEventId);
+		state.source = source === undefined ? null : source;
+		state.ports = ports === undefined ? Object.freeze([]) : convertPorts(ports);
+	}
+}
+setLength(MessageEvent, 1);
+setLength(MessageEvent.prototype.initMessageEvent, 3);
+defineToStringTag(MessageEvent.prototype, 'MessageEvent');
+Object.defineProperty(MessageEvent.prototype, 'constructor', {
+	value: MessageEvent, writable: true, enumerable: false, configurable: true
+});
+['data', 'origin', 'lastEventId', 'source', 'ports', 'userActivation'].forEach(function(name) {
+	defineAccessor(MessageEvent.prototype, name, Object.getOwnPropertyDescriptor(MessageEvent.prototype, name).get);
+});
+defineMethod(MessageEvent.prototype, 'initMessageEvent', MessageEvent.prototype.initMessageEvent);
+defineGlobal('MessageEvent', MessageEvent);
+
+// --- MessagePort representation ---
+
+var messagePortToken = {};
+var portStates = new WeakMap();
+
+function createPortEndpoint() {
+	return {
+		entangled: null,
+		queue: [],
+		enabled: false,
+		closed: false,
+		taskScheduled: false,
+		owner: null
+	};
+}
+
+function portStateOf(object) {
+	var state = portStates.get(object);
+	if (!state) throw new TypeError('MessagePort operation called on an incompatible object');
+	return state;
+}
+
+function createPort(endpoint) {
+	return new MessagePort(messagePortToken, endpoint);
+}
+
+// The HTML Standard gives each port a task queue which delivery tasks enter
+// when postMessage is called; the queue is merely disabled until start().
+// Ramune has one flat task queue, so each message gets its own pump task here.
+// A pump that runs while the port is disabled is consumed without effect;
+// start() posts fresh pumps for every still-queued message. This keeps the
+// relative order of messages against tasks created after start() correct.
+function pumpPortMessage(endpoint) {
+	if (!endpoint.enabled) return;
+	var record = endpoint.queue.shift();
+	if (!record) return;
+	var owner = endpoint.owner;
+	if (!owner) return;
+	var event = new MessageEvent('message', {
+		data: record.data,
+		ports: record.ports
+	});
+	web.dispatchEvent(owner, event, true);
+}
+
+function transferArrayBuffer(buffer) {
+	if (isDetached(buffer)) throw dataCloneError('ArrayBuffer is already detached');
+	try {
+		if (typeof buffer.transfer === 'function') {
+			var moved = buffer.transfer();
+			transferredArrayBuffers.add(buffer);
+			return moved;
+		}
+	} catch (_) {}
+	throw dataCloneError('ArrayBuffer could not be transferred');
+}
+
+function transferMessagePort(port) {
+	var state = portStates.get(port);
+	if (!state || state.transferred || state.endpoint.closed) {
+		throw dataCloneError('MessagePort is detached');
+	}
+	state.transferred = true;
+	if (state.endpoint.owner === port) state.endpoint.owner = null;
+	var clone = createPort(state.endpoint);
+	state.endpoint.owner = clone;
+	return clone;
+}
+
+// --- Structured serialization ---
+
+var transferredArrayBuffers = new WeakSet();
+
+function isSharedArrayBuffer(value) {
+	return typeof globalThis.SharedArrayBuffer === 'function' && value instanceof globalThis.SharedArrayBuffer;
+}
+
+function cloneArrayBufferContents(buffer) {
+	if (isDetached(buffer)) throw dataCloneError('ArrayBuffer is detached');
+	var length = buffer.byteLength;
+	var copy;
+	if (buffer.resizable) copy = new ArrayBuffer(length, { maxByteLength: buffer.maxByteLength });
+	else copy = new ArrayBuffer(length);
+	new Uint8Array(copy).set(new Uint8Array(buffer));
+	return copy;
+}
+
+function constructorInPrototypeChain(value, name) {
+	var proto = Object.getPrototypeOf(value);
+	while (proto) {
+		if (proto.constructor && proto.constructor.name === name) return proto.constructor;
+		proto = Object.getPrototypeOf(proto);
+	}
+	return null;
+}
+
+function copyErrorStack(input, output) {
+	if (typeof input.stack === 'string') {
+		try { output.stack = input.stack; } catch (_) {}
+	}
+}
+
+function cloneError(value, memory) {
+	var output;
+	if (value instanceof DOMException) {
+		output = new DOMException(value.message, value.name);
+		memory.set(value, output);
+		copyErrorStack(value, output);
+		return output;
+	}
+	var constructors = {
+		Error: Error, EvalError: EvalError, RangeError: RangeError,
+		ReferenceError: ReferenceError, SyntaxError: SyntaxError,
+		TypeError: TypeError, URIError: URIError
+	};
+	var Ctor = constructors[value.name] || Error;
+	if (hasOwn.call(value, 'message')) output = new Ctor(value.message);
+	else output = new Ctor();
+	memory.set(value, output);
+	if (hasOwn.call(value, 'cause')) {
+		Object.defineProperty(output, 'cause', {
+			value: serializeValue(value.cause, memory), writable: true, enumerable: false, configurable: true
+		});
+	}
+	copyErrorStack(value, output);
+	return output;
+}
+
+function cloneBlobOrFile(value, memory) {
+	var FileCtor = constructorInPrototypeChain(value, 'File');
+	var BlobCtor = constructorInPrototypeChain(value, 'Blob');
+	if (!BlobCtor && typeof globalThis.Blob === 'function' && value instanceof globalThis.Blob) BlobCtor = globalThis.Blob;
+	if (!FileCtor && typeof globalThis.File === 'function' && value instanceof globalThis.File) FileCtor = globalThis.File;
+	if (!BlobCtor) throw dataCloneError('Blob implementation is not serializable');
+	var text = '';
+	if (typeof value._text === 'function') text = value._text();
+	else if (value._parts && typeof value._parts.join === 'function') text = value._parts.join('');
+	var output;
+	if (FileCtor) {
+		output = new FileCtor([text], value.name, { type: value.type, lastModified: value.lastModified });
+	} else {
+		output = new BlobCtor([text], { type: value.type });
+	}
+	memory.set(value, output);
+	return output;
+}
+
+function isKnownPlatformObject(value) {
+	if (value === globalThis) return true;
+	if (typeof Promise === 'function' && value instanceof Promise) return true;
+	if (typeof WeakMap === 'function' && value instanceof WeakMap) return true;
+	if (typeof WeakSet === 'function' && value instanceof WeakSet) return true;
+	if (portStates.has(value)) return true;
+	if (typeof Event === 'function' && value instanceof Event) return true;
+	if (typeof EventTarget === 'function' && value instanceof EventTarget) return true;
+	var names = [
+		'Response', 'Request', 'Headers',
+		'ReadableStream', 'WritableStream', 'TransformStream',
+		'MessageChannel',
+		'URL', 'URLSearchParams', 'URLPattern',
+		'FormData', 'Location'
+	];
+	// Ramune's platform objects are plain-script constructors whose prototype
+	// objects sometimes lack a constructor back-reference, so test instances
+	// against the live constructors as well as constructor names in the chain.
+	for (var ni = 0; ni < names.length; ni++) {
+		var ctor = globalThis[names[ni]];
+		if (typeof ctor === 'function') {
+			try { if (value instanceof ctor) return true; } catch (_) {}
+		}
+	}
+	var namesByName = {};
+	for (var nb = 0; nb < names.length; nb++) namesByName[names[nb]] = true;
+	var proto = Object.getPrototypeOf(value);
+	while (proto) {
+		if (proto.constructor && namesByName[proto.constructor.name]) return true;
+		proto = Object.getPrototypeOf(proto);
+	}
+	return false;
+}
+
+var typedArrayName = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
+var typedArrayConstructors = {
+	Int8Array: Int8Array, Uint8Array: Uint8Array, Uint8ClampedArray: Uint8ClampedArray,
+	Int16Array: Int16Array, Uint16Array: Uint16Array, Int32Array: Int32Array, Uint32Array: Uint32Array,
+	Float32Array: Float32Array, Float64Array: Float64Array,
+	BigInt64Array: BigInt64Array, BigUint64Array: BigUint64Array
+};
+if (typeof Float16Array === 'function') typedArrayConstructors.Float16Array = Float16Array;
+
+// Own data properties of a clone are created, never assigned: assigning a
+// key named __proto__ would change the clone's prototype instead.
+function createDataProperty(object, key, value) {
+	if (key === '__proto__') {
+		Object.defineProperty(object, key, { value: value, writable: true, enumerable: true, configurable: true });
+	} else {
+		object[key] = value;
+	}
+}
+
+function isDetached(buffer) {
+	return transferredArrayBuffers.has(buffer) || buffer.detached === true;
+}
+
+function isError(value) {
+	if (typeof Error.isError === 'function') return Error.isError(value);
+	return value instanceof Error || objectToString.call(value) === '[object Error]';
+}
+
+function serializeView(value, memory) {
+	var isDataView = objectToString.call(value) === '[object DataView]';
+	var buffer = serializeValue(value.buffer, memory);
+	var output;
+	try {
+		if (isDataView) {
+			if (value.byteOffset === 0 && value.byteLength === buffer.byteLength) output = new DataView(buffer);
+			else output = new DataView(buffer, value.byteOffset, value.byteLength);
+		} else {
+			var Ctor = typedArrayConstructors[typedArrayName.call(value)];
+			if (value.byteOffset === 0 && value.byteLength === buffer.byteLength) output = new Ctor(buffer);
+			else output = new Ctor(buffer, value.byteOffset, value.length);
+		}
+	} catch (_) {
+		throw dataCloneError('ArrayBufferView is out of bounds');
+	}
+	memory.set(value, output);
+	return output;
+}
+
+function serializeValue(value, memory) {
+	var type = typeof value;
+	if (value === null || type === 'undefined' || type === 'boolean' || type === 'number' || type === 'string' || type === 'bigint') return value;
+	if (type === 'function' || type === 'symbol') throw dataCloneError('The value is not serializable');
+	if (memory.has(value)) return memory.get(value);
+
+	if (isSharedArrayBuffer(value)) {
+		memory.set(value, value);
+		return value;
+	}
+	if (value instanceof ArrayBuffer) {
+		var bufferCopy = cloneArrayBufferContents(value);
+		memory.set(value, bufferCopy);
+		return bufferCopy;
+	}
+	if (ArrayBuffer.isView(value)) return serializeView(value, memory);
+
+	// Hot-path: plain objects and arrays are the common case in libraries.
+	// Any object whose immediate prototype is Object.prototype (or which has
+	// no prototype) is an ordinary object for the purposes of serialization.
+	if (Array.isArray(value)) {
+		var fastArray = [];
+		fastArray.length = value.length;
+		memory.set(value, fastArray);
+		var fastKeys = Object.keys(value);
+		for (var fa = 0; fa < fastKeys.length; fa++) {
+			var fastKey = fastKeys[fa];
+			createDataProperty(fastArray, fastKey, serializeValue(value[fastKey], memory));
+		}
+		return fastArray;
+	}
+	var fastProto = Object.getPrototypeOf(value);
+	if (fastProto === Object.prototype || fastProto === null) {
+		var fastObject = {};
+		memory.set(value, fastObject);
+		var fastObjKeys = Object.keys(value);
+		for (var fo = 0; fo < fastObjKeys.length; fo++) {
+			var fastObjKey = fastObjKeys[fo];
+			createDataProperty(fastObject, fastObjKey, serializeValue(value[fastObjKey], memory));
+		}
+		return fastObject;
+	}
+
+	var tag = objectToString.call(value);
+	if (tag === '[object Boolean]') {
+		var boolCopy = new Boolean(Boolean.prototype.valueOf.call(value));
+		memory.set(value, boolCopy);
+		return boolCopy;
+	}
+	if (tag === '[object Number]') {
+		var numberCopy = new Number(Number.prototype.valueOf.call(value));
+		memory.set(value, numberCopy);
+		return numberCopy;
+	}
+	if (tag === '[object String]') {
+		var stringCopy = new String(String.prototype.valueOf.call(value));
+		memory.set(value, stringCopy);
+		return stringCopy;
+	}
+	if (tag === '[object BigInt]') {
+		var bigIntCopy = Object(BigInt.prototype.valueOf.call(value));
+		memory.set(value, bigIntCopy);
+		return bigIntCopy;
+	}
+	if (value instanceof Date) {
+		var dateCopy = new Date(value.getTime());
+		memory.set(value, dateCopy);
+		return dateCopy;
+	}
+	if (value instanceof RegExp) {
+		var regexpCopy = new RegExp(value.source, value.flags);
+		memory.set(value, regexpCopy);
+		return regexpCopy;
+	}
+	if (value instanceof DOMException || isError(value)) return cloneError(value, memory);
+
+	var BlobCtor = typeof globalThis.Blob === 'function' ? globalThis.Blob : null;
+	if ((BlobCtor && value instanceof BlobCtor) || constructorInPrototypeChain(value, 'Blob')) {
+		return cloneBlobOrFile(value, memory);
+	}
+
+	if (value instanceof Map) {
+		var mapCopy = new Map();
+		memory.set(value, mapCopy);
+		value.forEach(function(mapValue, mapKey) {
+			mapCopy.set(serializeValue(mapKey, memory), serializeValue(mapValue, memory));
+		});
+		return mapCopy;
+	}
+	if (value instanceof Set) {
+		var setCopy = new Set();
+		memory.set(value, setCopy);
+		value.forEach(function(setValue) {
+			setCopy.add(serializeValue(setValue, memory));
+		});
+		return setCopy;
+	}
+	if (isKnownPlatformObject(value)) throw dataCloneError('The object is not serializable');
+
+	// Class instances and other ordinary objects serialize as plain objects.
+	var objectCopy = {};
+	memory.set(value, objectCopy);
+	var keys = Object.keys(value);
+	for (var i = 0; i < keys.length; i++) {
+		var key = keys[i];
+		createDataProperty(objectCopy, key, serializeValue(value[key], memory));
+	}
+	return objectCopy;
+}
+
+function convertTransferList(value, operation) {
+	if (value === undefined) return [];
+	return sequenceOf(value, operation);
+}
+
+function serializeWithTransfer(value, transferInput, sourcePort) {
+	var transfer = convertTransferList(transferInput, 'transfer list');
+	var seen = new Set();
+	var i;
+	for (i = 0; i < transfer.length; i++) {
+		var item = transfer[i];
+		if ((typeof item !== 'object' && typeof item !== 'function') || item === null) throw dataCloneError('Transfer list item is not transferable');
+		if (seen.has(item)) throw dataCloneError('Transfer list contains a duplicate object');
+		seen.add(item);
+		if (sourcePort && item === sourcePort) throw dataCloneError('The source port cannot be transferred');
+		if (item instanceof ArrayBuffer && !isSharedArrayBuffer(item)) {
+			if (isDetached(item)) throw dataCloneError('ArrayBuffer is already detached');
+		} else if (portStates.has(item)) {
+			var state = portStates.get(item);
+			if (state.transferred || state.endpoint.closed) throw dataCloneError('MessagePort is detached');
+		} else {
+			throw dataCloneError('Object is not transferable');
+		}
+	}
+
+	var memory = new Map();
+	var transferred = [];
+	for (i = 0; i < transfer.length; i++) {
+		var transferable = transfer[i];
+		var moved;
+		if (transferable instanceof ArrayBuffer && !isSharedArrayBuffer(transferable)) moved = transferArrayBuffer(transferable);
+		else moved = transferMessagePort(transferable);
+		memory.set(transferable, moved);
+		transferred.push(moved);
+	}
+	return {
+		value: serializeValue(value, memory),
+		transferred: transferred,
+		transferredPorts: transferred.filter(function(item) { return portStates.has(item); })
+	};
+}
+
+function transferArgument(value) {
+	if (value === undefined) return [];
+	if ((typeof value === 'object' || typeof value === 'function') && value !== null &&
+		!Array.isArray(value) && typeof value[Symbol.iterator] !== 'function') {
+		// The WebIDL union (sequence<object> or StructuredSerializeOptions)
+		// treats a non-iterable object as the options dictionary.
+		return value.transfer === undefined ? [] : convertTransferList(value.transfer, 'postMessage transfer');
+	}
+	return convertTransferList(value, 'postMessage transfer');
+}
+
+// --- MessagePort / MessageChannel ---
+
+class MessagePort extends EventTarget {
+	constructor(token, endpoint) {
+		super();
+		if (token !== messagePortToken) throw new TypeError('Illegal constructor');
+		portStates.set(this, {
+			endpoint: endpoint,
+			transferred: false
+		});
+		endpoint.owner = this;
+	}
+	postMessage(message, transferOrOptions) {
+		if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage': 1 argument required");
+		var state = portStateOf(this);
+		if (state.transferred) return;
+		var transfer = transferArgument(transferOrOptions);
+		var serialized = serializeWithTransfer(message, transfer, this);
+		var endpoint = state.endpoint;
+		var target = endpoint.entangled;
+		if (!target || endpoint.closed) return;
+		target.queue.push({
+			data: serialized.value,
+			ports: Object.freeze(serialized.transferredPorts.slice())
+		});
+		enqueueTask(function() { pumpPortMessage(target); });
+	}
+	start() {
+		var state = portStateOf(this);
+		if (!state.transferred) {
+			var endpoint = state.endpoint;
+			endpoint.enabled = true;
+			for (var i = 0; i < endpoint.queue.length; i++) {
+				enqueueTask(function() { pumpPortMessage(endpoint); });
+			}
+		}
+	}
+	close() {
+		var state = portStateOf(this);
+		if (state.transferred) return;
+		var endpoint = state.endpoint;
+		if (endpoint.closed) return;
+		endpoint.closed = true;
+		var other = endpoint.entangled;
+		endpoint.entangled = null;
+		if (other) other.entangled = null;
+	}
+}
+
+defineToStringTag(MessagePort.prototype, 'MessagePort');
+Object.defineProperty(MessagePort.prototype, 'constructor', {
+	value: MessagePort, writable: true, enumerable: false, configurable: true
+});
+Object.defineProperty(MessagePort, 'length', { value: 0, configurable: true });
+[['postMessage', 1], ['start', 0], ['close', 0]].forEach(function(pair) {
+	setLength(MessagePort.prototype[pair[0]], pair[1]);
+	defineMethod(MessagePort.prototype, pair[0], MessagePort.prototype[pair[0]]);
+});
+web.defineEventHandlerAttribute(MessagePort.prototype, 'message', 'onmessage');
+web.defineEventHandlerAttribute(MessagePort.prototype, 'messageerror', 'onmessageerror');
+['onmessage', 'onmessageerror'].forEach(function(propertyName) {
+	var desc = Object.getOwnPropertyDescriptor(MessagePort.prototype, propertyName);
+	var originalSet = desc.set;
+	defineAccessor(MessagePort.prototype, propertyName, desc.get, function(value) {
+		originalSet.call(this, value);
+		if (typeof value === 'function') this.start();
+	});
+});
+defineGlobal('MessagePort', MessagePort);
+
+var messageChannelStates = new WeakMap();
+class MessageChannel {
+	constructor() {
+		var endpoint1 = createPortEndpoint();
+		var endpoint2 = createPortEndpoint();
+		endpoint1.entangled = endpoint2;
+		endpoint2.entangled = endpoint1;
+		messageChannelStates.set(this, {
+			port1: createPort(endpoint1),
+			port2: createPort(endpoint2)
+		});
+	}
+	get port1() {
+		var state = messageChannelStates.get(this);
+		if (!state) throw new TypeError('MessageChannel port getter called on an incompatible object');
+		return state.port1;
+	}
+	get port2() {
+		var state = messageChannelStates.get(this);
+		if (!state) throw new TypeError('MessageChannel port getter called on an incompatible object');
+		return state.port2;
+	}
+}
+defineToStringTag(MessageChannel.prototype, 'MessageChannel');
+Object.defineProperty(MessageChannel.prototype, 'constructor', {
+	value: MessageChannel, writable: true, enumerable: false, configurable: true
+});
+['port1', 'port2'].forEach(function(name) {
+	defineAccessor(MessageChannel.prototype, name, Object.getOwnPropertyDescriptor(MessageChannel.prototype, name).get);
+});
+defineGlobal('MessageChannel', MessageChannel);
+
+// --- structuredClone ---
+
+defineGlobal('structuredClone', Object.defineProperty(function structuredClone(value, options) {
+	if (arguments.length === 0) throw new TypeError("Failed to execute 'structuredClone': 1 argument required");
+	var transfer;
+	if (options === undefined || options === null) transfer = [];
+	else {
+		var dict = dictionaryObject(options);
+		transfer = dict.transfer === undefined ? [] : convertTransferList(dict.transfer, 'structuredClone transfer');
+	}
+	return serializeWithTransfer(value, transfer, null).value;
+}, 'length', { value: 1, configurable: true }));
+
+// Internal hooks are useful to the runtime's other web-platform polyfills and
+// to tests of the serialization algorithm. They are not enumerable web API.
+Object.defineProperty(web, 'serializeWithTransfer', {
+	value: serializeWithTransfer, writable: false, enumerable: false, configurable: true
+});
+Object.defineProperty(web, 'isMessagePort', {
+	value: function(value) { return portStates.has(value); }, writable: false, enumerable: false, configurable: true
+});
+
+})();
+`
+}
