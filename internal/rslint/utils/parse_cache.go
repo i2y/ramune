@@ -5,8 +5,10 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/shim/binder"
 	"github.com/i2y/ramune/internal/rslint/shim/compiler"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/parser"
@@ -15,17 +17,18 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-// ParseCache owns two run/request-scoped cache layers shared across Programs:
-// a source snapshot generation keyed by the compiler host's exact normalized
-// file name, and an append-mostly parsed SourceFile cache keyed by every parse
-// input. Multiple tsconfigs can therefore reuse both the source text/hash and
-// the resulting *ast.SourceFile object.
+// ParseCache owns two run/request-scoped cache layers shared across compiler
+// hosts: a source snapshot generation keyed by the host's exact normalized file
+// name, and an append-mostly parsed SourceFile cache keyed by every parse input.
+// Multiple tsconfigs can therefore reuse both layers; transient standalone
+// hosts share only immutable source bytes/hashes and parse inputs, then bind
+// their selected ASTs within their own rslint Program generation.
 //
 // The AST key reuses the upstream project.ParseCacheKey — SourceFileParseOptions
 // (FileName + Path + ExternalModuleIndicatorOptions) + ScriptKind + an xxh3
 // hash of the file content. This is exactly the condition under which tsgo's
 // own LSP shares SourceFile objects across projects (see
-// typescript-go/internal/project/parsecache.go), so a cache hit is by
+// typescript-go/tsc/internal/project/parsecache.go), so a cache hit is by
 // construction equivalent to an independent parse of the same inputs.
 //
 // Sharing is an optimization, never a correctness requirement: two Programs
@@ -42,9 +45,10 @@ import (
 //	I3: file.Hash is never written. The --api EncodeAST header encodes
 //	    sourceFile.Hash (bytes 4-19) and is all-zero today; writing it
 //	    would change encoded output bytes.
-//	I4: concurrent source and AST misses resolve via LoadOrStore. Every loser
-//	    uses the published winner; duplicate cold reads/parses may occur, but
-//	    callers within a generation observe one winning snapshot/AST per key.
+//	I4: concurrent source and AST misses are single-flight. Every caller within
+//	    a generation observes one winning snapshot/AST per key, without
+//	    duplicating successful cold reads, content hashes, or parses. Failed
+//	    reads are retried, and a panic never leaves waiters blocked.
 //	I5: the source layer owned by one cache binds to one exact pointer-identity
 //	    FS across its generations. Hosts backed by another or a non-pointer FS
 //	    bypass only the source layer and still use the content-keyed AST cache.
@@ -52,21 +56,33 @@ import (
 //	I7: source invalidation atomically swaps in a fresh generation. It never
 //	    clears a live map, so a pre-invalidation miss can only publish into its
 //	    captured old generation. Invalidation is not a reader barrier.
-//	I8: AST eviction is deletion-only (RetainOnly). A deleted entry is simply
+//	I8: AST eviction deletes entries (RetainOnly), or weak references expire
+//	    when their last Program owner disappears. An expired entry is simply
 //	    re-parsed on next request; selective rewriting of entries is
 //	    forbidden — deletion can cost a parse, never a stale result.
-//	I9: cache ownership is explicit and bounded to one CLI run or API request;
+//	I9: cache ownership is explicit: one CLI run/API request or the LSP
+//	    resident Program set (pruned with RetainOnly);
 //	    no package-level singleton may extend source/AST lifetime implicitly.
 type ParseCache struct {
-	m sync.Map // project.ParseCacheKey -> *ast.SourceFile
+	m        sync.Map // project.ParseCacheKey -> *ast.SourceFile or weak.Pointer[ast.SourceFile]
+	weakASTs atomic.Bool
+	inflight sync.Map // project.ParseCacheKey -> *parseCacheFlight
 
 	sourceGeneration atomic.Pointer[sourceSnapshotGeneration]
 	sourceFSMu       sync.Mutex
 	sourceFS         vfs.FS
 }
 
+// SourceSnapshotFSProvider unwraps pure query-coalescing VFS views (such as
+// parallel Realpath wrappers) whose ReadFile behavior delegates unchanged to
+// an underlying request-scoped VFS instance.
+type SourceSnapshotFSProvider interface {
+	SourceSnapshotFS() vfs.FS
+}
+
 type sourceSnapshotGeneration struct {
-	entries sync.Map // exact opts.FileName -> sourceSnapshot
+	entries  sync.Map // exact opts.FileName -> sourceSnapshot
+	inflight sync.Map // exact opts.FileName -> *sourceSnapshotFlight
 }
 
 type sourceSnapshot struct {
@@ -74,17 +90,51 @@ type sourceSnapshot struct {
 	hash xxh3.Uint128
 }
 
+type sourceSnapshotFlight struct {
+	ready     chan struct{}
+	snapshot  sourceSnapshot
+	ok        bool
+	completed bool
+}
+
+type parseCacheFlight struct {
+	ready      chan struct{}
+	sourceFile *ast.SourceFile
+	completed  bool
+}
+
 // NewParseCache returns a fresh cache, or nil (disabling caching entirely via
 // the WithParseCache nil-passthrough) when RSLINT_DISABLE_PARSE_CACHE is set.
 // The escape hatch is undocumented — it exists for bisecting user issues and
 // A/B verification, not as a user-facing knob.
 func NewParseCache() *ParseCache {
+	return newParseCache(false)
+}
+
+// NewWeakParseCache shares ASTs while Programs still own them, without keeping
+// completed Programs' sources alive during an overlapping load/execute pass.
+// Source text snapshots remain strong and immutable until explicitly invalidated.
+func NewWeakParseCache() *ParseCache {
+	return newParseCache(true)
+}
+
+func newParseCache(weakASTs bool) *ParseCache {
 	if os.Getenv("RSLINT_DISABLE_PARSE_CACHE") != "" {
 		return nil
 	}
 	cache := &ParseCache{}
+	cache.weakASTs.Store(weakASTs)
 	cache.sourceGeneration.Store(&sourceSnapshotGeneration{})
 	return cache
+}
+
+// SetWeakASTs switches future AST cache publications between weak references
+// (used during independent load plans so completed Programs' ASTs reclaim) and
+// strong references (used during whole-binding construction windows).
+func (c *ParseCache) SetWeakASTs(weakASTs bool) {
+	if c != nil {
+		c.weakASTs.Store(weakASTs)
+	}
 }
 
 // acquire returns the shared SourceFile for (opts, text), parsing on miss.
@@ -100,28 +150,123 @@ func (c *ParseCache) acquire(opts ast.SourceFileParseOptions, text string) *ast.
 // immutable value prevents callers from accidentally tearing the pair.
 func (c *ParseCache) acquireSnapshot(opts ast.SourceFileParseOptions, snapshot sourceSnapshot) *ast.SourceFile {
 	// I6: derive ScriptKind exactly like the default host
-	// (typescript-go/internal/compiler/host.go) so the key always matches
-	// what the parse below actually uses.
-	scriptKind := core.GetScriptKindFromFileName(opts.FileName)
+	// (typescript-go/tsc/internal/compiler/host.go) so the key always matches
+	// what the parse below actually uses, including non-TS extensions.
+	scriptKind := core.EnsureScriptKindFromFileName(opts.FileName)
 	key := project.NewParseCacheKey(opts, snapshot.hash, scriptKind)
-	if v, ok := c.m.Load(key); ok {
-		if cached, ok := v.(*ast.SourceFile); ok {
-			return cached
+	if value, ok := c.m.Load(key); ok {
+		if sourceFile := cachedSourceFile(value); sourceFile != nil {
+			return sourceFile
 		}
 	}
-	sf := parser.ParseSourceFile(opts, snapshot.text, scriptKind) // I2/I3: same text, Hash left zero
-	actual, _ := c.m.LoadOrStore(key, sf)                         // I4: winner is the only object handed out
-	if winner, ok := actual.(*ast.SourceFile); ok {
-		return winner
+	return c.acquireParseMiss(key, func() *ast.SourceFile {
+		// Bind before publishing (matching tsgo's project.ParseCache) so
+		// concurrent Programs reading node.Flags during NewProgram never race
+		// with another Program's BindSourceFiles pass.
+		file := parser.ParseSourceFile(opts, snapshot.text, scriptKind) // I2/I3: same text, Hash left zero
+		if file != nil {
+			binder.BindSourceFile(file)
+		}
+		return file
+	})
+}
+
+func (c *ParseCache) acquireParseMiss(
+	key project.ParseCacheKey,
+	parse func() *ast.SourceFile,
+) *ast.SourceFile {
+	for {
+		candidate := &parseCacheFlight{ready: make(chan struct{})}
+		actual, loaded := c.inflight.LoadOrStore(key, candidate)
+		if loaded {
+			flight := mustParseCacheFlight(actual)
+			<-flight.ready
+			if flight.completed {
+				return flight.sourceFile
+			}
+			continue
+		}
+
+		// A previous owner can publish the final entry and remove its flight
+		// between acquireSnapshot's fast-path miss and our LoadOrStore above.
+		if value, ok := c.m.Load(key); ok {
+			if sourceFile := cachedSourceFile(value); sourceFile != nil {
+				candidate.sourceFile = sourceFile
+				candidate.completed = true
+				c.completeParseFlight(key, candidate)
+				return sourceFile
+			}
+		}
+		return c.parseAndPublish(key, candidate, parse)
 	}
-	return sf // unreachable: the map only ever holds *ast.SourceFile
+}
+
+func (c *ParseCache) parseAndPublish(
+	key project.ParseCacheKey,
+	flight *parseCacheFlight,
+	parse func() *ast.SourceFile,
+) *ast.SourceFile {
+	completed := false
+	defer func() {
+		if !completed {
+			// Preserve the panic while allowing a waiting caller to retry.
+			c.completeParseFlight(key, flight)
+		}
+	}()
+
+	sourceFile := parse()
+	if sourceFile != nil && c.weakASTs.Load() {
+		// The single-flight owner is the only publisher for this key. A dead
+		// weak entry can be replaced; its parse inputs and snapshot are equal.
+		c.m.Store(key, weak.Make(sourceFile))
+	} else if sourceFile != nil {
+		actual, _ := c.m.LoadOrStore(key, sourceFile)
+		if winner, ok := actual.(*ast.SourceFile); ok {
+			sourceFile = winner
+		}
+		if winner, ok := actual.(weak.Pointer[ast.SourceFile]); ok {
+			if live := winner.Value(); live != nil {
+				sourceFile = live
+			} else {
+				c.m.Store(key, sourceFile)
+			}
+		}
+	}
+	flight.sourceFile = sourceFile
+	flight.completed = true
+	completed = true
+	c.completeParseFlight(key, flight)
+	return sourceFile
+}
+
+func cachedSourceFile(value any) *ast.SourceFile {
+	switch value := value.(type) {
+	case *ast.SourceFile:
+		return value
+	case weak.Pointer[ast.SourceFile]:
+		return value.Value()
+	default:
+		return nil
+	}
+}
+
+func (c *ParseCache) completeParseFlight(key project.ParseCacheKey, flight *parseCacheFlight) {
+	c.inflight.CompareAndDelete(key, flight)
+	close(flight.ready)
+}
+
+func mustParseCacheFlight(value any) *parseCacheFlight {
+	flight, ok := value.(*parseCacheFlight)
+	if !ok {
+		panic("parse cache in-flight map contains an unexpected value")
+	}
+	return flight
 }
 
 // RetainOnly evicts every entry whose SourceFile is not referenced by any of
 // the given programs (live set = union of all GetSourceFiles() pointers,
 // including gap-fallback programs). One sweep reclaims both --fix
-// intermediate versions (old-hash objects absent from rebuilt programs) and
-// build-time dedup losers (parsed but never included in a program).
+// intermediate versions (old-hash objects absent from rebuilt programs).
 // Deletion-only per I8: an evicted entry that is requested again is re-parsed
 // into a fresh object, which is the no-cache baseline behavior. Source
 // snapshots have a separate generation lifetime and are not pruned here.
@@ -139,8 +284,9 @@ func (c *ParseCache) RetainOnly(programs []*compiler.Program) {
 		}
 	}
 	c.m.Range(func(k, v any) bool {
-		if _, ok := live[v.(*ast.SourceFile)]; !ok {
-			c.m.Delete(k)
+		sourceFile := cachedSourceFile(v)
+		if _, ok := live[sourceFile]; !ok {
+			c.m.CompareAndDelete(k, v)
 		}
 		return true
 	})
@@ -175,6 +321,14 @@ func (c *ParseCache) currentSourceGeneration() *sourceSnapshotGeneration {
 // bypass the source layer. This check runs once per compiler-host wrapper,
 // never on the GetSourceFile hot path.
 func (c *ParseCache) bindSourceSnapshotFS(fs vfs.FS) bool {
+	for fs != nil {
+		provider, ok := fs.(SourceSnapshotFSProvider)
+		if !ok {
+			break
+		}
+		fs = provider.SourceSnapshotFS()
+	}
+
 	c.sourceFSMu.Lock()
 	defer c.sourceFSMu.Unlock()
 
@@ -195,6 +349,7 @@ type cachingCompilerHost struct {
 	compiler.CompilerHost
 	cache              *ParseCache
 	useSourceSnapshots bool
+	cacheAST           bool
 }
 
 // WithParseCache wraps host with the shared parse cache. A nil cache returns
@@ -211,37 +366,153 @@ func WithParseCache(host compiler.CompilerHost, cache *ParseCache) compiler.Comp
 		CompilerHost:       host,
 		cache:              cache,
 		useSourceSnapshots: cache.bindSourceSnapshotFS(host.FS()),
+		cacheAST:           true,
 	}
+}
+
+// WithASTCache shares parsed sources while reading every version from the
+// host's current filesystem. Editor hosts update their overlays between
+// requests; their owner prunes this cache to the resident Programs with RetainOnly.
+func WithASTCache(host compiler.CompilerHost, cache *ParseCache) compiler.CompilerHost {
+	if cache == nil {
+		return host
+	}
+	return &cachingCompilerHost{CompilerHost: host, cache: cache, cacheAST: true}
+}
+
+// WithSourceSnapshots reuses the invocation's immutable source bytes without
+// retaining parsed standalone ASTs in the Program-owned cache.
+func WithSourceSnapshots(host compiler.CompilerHost, cache *ParseCache) compiler.CompilerHost {
+	if cache == nil {
+		return host
+	}
+	return &cachingCompilerHost{
+		CompilerHost:       host,
+		cache:              cache,
+		useSourceSnapshots: cache.bindSourceSnapshotFS(host.FS()),
+	}
+}
+
+// ReadSourceText lets construction preflight share the same immutable bytes
+// later consumed by compiler hosts. It does not parse or retain an AST.
+func (c *ParseCache) ReadSourceText(fsys vfs.FS, fileName string) (string, bool) {
+	if c == nil || !c.bindSourceSnapshotFS(fsys) {
+		return fsys.ReadFile(fileName)
+	}
+	snapshot, ok := c.acquireSourceSnapshot(fsys, c.currentSourceGeneration(), fileName)
+	return snapshot.text, ok
 }
 
 func (h *cachingCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
 	if h.useSourceSnapshots {
 		generation := h.cache.currentSourceGeneration() // I7: capture exactly one generation
-		if value, ok := generation.entries.Load(opts.FileName); ok {
-			if snapshot, ok := value.(sourceSnapshot); ok {
-				return h.cache.acquireSnapshot(opts, snapshot)
-			}
-		}
-
-		text, ok := h.FS().ReadFile(opts.FileName)
+		snapshot, ok := h.cache.acquireSourceSnapshot(h.FS(), generation, opts.FileName)
 		if !ok {
 			return nil // I1: failed reads are never published
 		}
-		candidate := sourceSnapshot{
-			text: text,
-			hash: xxh3.HashString128(text),
+		if h.cacheAST {
+			return h.cache.acquireSnapshot(opts, snapshot)
 		}
-		actual, _ := generation.entries.LoadOrStore(opts.FileName, candidate)
-		snapshot, ok := actual.(sourceSnapshot)
-		if !ok {
-			snapshot = candidate // unreachable: entries only ever stores sourceSnapshot values
-		}
-		return h.cache.acquireSnapshot(opts, snapshot) // I4: always use the winner
+		return parser.ParseSourceFile(opts, snapshot.text, core.EnsureScriptKindFromFileName(opts.FileName))
 	}
 
 	text, ok := h.FS().ReadFile(opts.FileName)
 	if !ok {
 		return nil // same as the default host, and never cached
 	}
-	return h.cache.acquire(opts, text)
+	if h.cacheAST {
+		return h.cache.acquire(opts, text)
+	}
+	return parser.ParseSourceFile(opts, text, core.EnsureScriptKindFromFileName(opts.FileName))
+}
+
+func (c *ParseCache) acquireSourceSnapshot(
+	fsys vfs.FS,
+	generation *sourceSnapshotGeneration,
+	fileName string,
+) (sourceSnapshot, bool) {
+	for {
+		if value, ok := generation.entries.Load(fileName); ok {
+			if snapshot, ok := value.(sourceSnapshot); ok {
+				return snapshot, true
+			}
+		}
+
+		candidate := &sourceSnapshotFlight{ready: make(chan struct{})}
+		actual, loaded := generation.inflight.LoadOrStore(fileName, candidate)
+		if loaded {
+			flight := mustSourceSnapshotFlight(actual)
+			<-flight.ready
+			if flight.completed {
+				return flight.snapshot, flight.ok
+			}
+			// The owner panicked. Retry rather than leaving this caller blocked.
+			continue
+		}
+
+		// As with the AST layer, close the small race between the initial
+		// cache lookup and becoming the single-flight owner.
+		if value, ok := generation.entries.Load(fileName); ok {
+			if snapshot, ok := value.(sourceSnapshot); ok {
+				candidate.snapshot = snapshot
+				candidate.ok = true
+				candidate.completed = true
+				completeSourceSnapshotFlight(generation, fileName, candidate)
+				return snapshot, true
+			}
+		}
+		return c.readAndPublishSourceSnapshot(fsys, generation, fileName, candidate)
+	}
+}
+
+func (c *ParseCache) readAndPublishSourceSnapshot(
+	fsys vfs.FS,
+	generation *sourceSnapshotGeneration,
+	fileName string,
+	flight *sourceSnapshotFlight,
+) (sourceSnapshot, bool) {
+	completed := false
+	defer func() {
+		if !completed {
+			// A panicking VFS must not strand Programs waiting on the same file.
+			completeSourceSnapshotFlight(generation, fileName, flight)
+		}
+	}()
+
+	text, ok := fsys.ReadFile(fileName)
+	if !ok {
+		flight.completed = true
+		completed = true
+		completeSourceSnapshotFlight(generation, fileName, flight)
+		return sourceSnapshot{}, false
+	}
+
+	snapshot := sourceSnapshot{text: text, hash: xxh3.HashString128(text)}
+	actual, _ := generation.entries.LoadOrStore(fileName, snapshot)
+	flight.snapshot = snapshot
+	if winner, ok := actual.(sourceSnapshot); ok {
+		flight.snapshot = winner
+	}
+	flight.ok = true
+	flight.completed = true
+	completed = true
+	completeSourceSnapshotFlight(generation, fileName, flight)
+	return flight.snapshot, true
+}
+
+func completeSourceSnapshotFlight(
+	generation *sourceSnapshotGeneration,
+	fileName string,
+	flight *sourceSnapshotFlight,
+) {
+	generation.inflight.CompareAndDelete(fileName, flight)
+	close(flight.ready)
+}
+
+func mustSourceSnapshotFlight(value any) *sourceSnapshotFlight {
+	flight, ok := value.(*sourceSnapshotFlight)
+	if !ok {
+		panic("source snapshot in-flight map contains an unexpected value")
+	}
+	return flight
 }

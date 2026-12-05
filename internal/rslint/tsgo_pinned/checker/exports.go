@@ -2,7 +2,6 @@ package checker
 
 import (
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast"
-	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/core"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/diagnostics"
 )
 
@@ -54,12 +53,28 @@ func (c *Checker) GetESSymbolType() *Type {
 	return c.esSymbolType
 }
 
+func (c *Checker) GetNonPrimitiveType() *Type {
+	return c.nonPrimitiveType
+}
+
 func (c *Checker) GetBaseTypeOfLiteralType(t *Type) *Type {
 	return c.getBaseTypeOfLiteralType(t)
 }
 
 func (c *Checker) GetUnknownSymbol() *ast.Symbol {
 	return c.unknownSymbol
+}
+
+func (c *Checker) GetUndefinedSymbol() *ast.Symbol {
+	return c.undefinedSymbol
+}
+
+func (c *Checker) GetArgumentsSymbol() *ast.Symbol {
+	return c.argumentsSymbol
+}
+
+func (c *Checker) GetUnknownSignature() *Signature {
+	return c.unknownSignature
 }
 
 func (c *Checker) GetUnionType(types []*Type) *Type {
@@ -97,12 +112,16 @@ func (c *Checker) GetImmediateAliasedSymbol(symbol *ast.Symbol) *ast.Symbol {
 	return c.getImmediateAliasedSymbol(symbol)
 }
 
+func (c *Checker) GetTargetSymbol(symbol *ast.Symbol) *ast.Symbol {
+	return c.getTargetSymbol(symbol)
+}
+
 func (c *Checker) GetTypeOnlyAliasDeclaration(symbol *ast.Symbol) *ast.Node {
 	return c.getTypeOnlyAliasDeclaration(symbol)
 }
 
-func (c *Checker) ResolveExternalModuleName(moduleSpecifier *ast.Node) *ast.Symbol {
-	return c.resolveExternalModuleName(moduleSpecifier, moduleSpecifier, true /*ignoreErrors*/)
+func (c *Checker) ResolveExternalModuleName(moduleSpecifier *ast.Node, importAttributesType *Type) *ast.Symbol {
+	return c.resolveExternalModuleName(moduleSpecifier, moduleSpecifier, true /*ignoreErrors*/, importAttributesType)
 }
 
 func (c *Checker) ResolveExternalModuleSymbol(moduleSymbol *ast.Symbol) *ast.Symbol {
@@ -165,16 +184,24 @@ func (c *Checker) GetTypeOfSymbol(symbol *ast.Symbol) *Type {
 	return c.getTypeOfSymbol(symbol)
 }
 
+func (c *Checker) GetNonMissingTypeOfSymbol(symbol *ast.Symbol) *Type {
+	return c.getNonMissingTypeOfSymbol(symbol)
+}
+
 func (c *Checker) GetConstraintOfTypeParameter(typeParameter *Type) *Type {
 	return c.getConstraintOfTypeParameter(typeParameter)
 }
 
-func (c *Checker) GetDefaultFromTypeParameter(typeParameter *Type) *Type {
-	return c.getDefaultFromTypeParameter(typeParameter)
+func (c *Checker) GetTrueTypeOfConditionalType(t *Type) *Type {
+	return c.getTrueTypeFromConditionalType(t)
 }
 
-func (c *Checker) GetResolutionModeOverride(node *ast.ImportAttributes, reportErrors bool) core.ResolutionMode {
-	return c.getResolutionModeOverride(node, reportErrors)
+func (c *Checker) GetFalseTypeOfConditionalType(t *Type) *Type {
+	return c.getFalseTypeFromConditionalType(t)
+}
+
+func (c *Checker) GetDefaultFromTypeParameter(typeParameter *Type) *Type {
+	return c.getDefaultFromTypeParameter(typeParameter)
 }
 
 func (c *Checker) GetEffectiveDeclarationFlags(n *ast.Node, flagsToCheck ast.ModifierFlags) ast.ModifierFlags {
@@ -191,6 +218,18 @@ func (c *Checker) GetTypePredicateOfSignature(sig *Signature) *TypePredicate {
 
 func IsTupleType(t *Type) bool {
 	return isTupleType(t)
+}
+
+func IsTupleTypeTarget(t *Type) bool {
+	return isTupleType(t) && t.Target() == t
+}
+
+func (c *Checker) IsArrayType(t *Type) bool {
+	return c.isArrayType(t)
+}
+
+func (c *Checker) IsReadonlySymbol(symbol *ast.Symbol) bool {
+	return c.isReadonlySymbol(symbol)
 }
 
 func (c *Checker) GetReturnTypeOfSignature(sig *Signature) *Type {
@@ -266,8 +305,22 @@ func (c *Checker) GetApparentType(t *Type) *Type {
 	return c.getApparentType(t)
 }
 
+func (c *Checker) GetReducedType(t *Type) *Type {
+	return c.getReducedType(t)
+}
+
+// GetFullyQualifiedName returns the fully qualified name of a symbol, walking up
+// its parent chain (e.g. `"/path/to/module".Namespace.Name`).
+func (c *Checker) GetFullyQualifiedName(symbol *ast.Symbol) string {
+	return c.getFullyQualifiedName(symbol, nil /*containingLocation*/)
+}
+
 func (c *Checker) GetBaseConstructorTypeOfClass(t *Type) *Type {
 	return c.getBaseConstructorTypeOfClass(t)
+}
+
+func (c *Checker) GetMemberOverrideModifierStatus(node *ast.Node, member *ast.Node, memberSymbol *ast.Symbol) MemberOverrideStatus {
+	return c.getMemberOverrideModifierStatus(node, member, memberSymbol)
 }
 
 func (c *Checker) GetRestTypeOfSignature(sig *Signature) *Type {
@@ -328,4 +381,8 @@ func (c *Checker) RemoveMissingOrUndefinedType(t *Type) *Type {
 
 func (c *Checker) GetWidenedType(t *Type) *Type {
 	return c.getWidenedType(t)
+}
+
+func (c *Checker) CompareSymbols(s1, s2 *ast.Symbol) int {
+	return c.compareSymbols(s1, s2)
 }

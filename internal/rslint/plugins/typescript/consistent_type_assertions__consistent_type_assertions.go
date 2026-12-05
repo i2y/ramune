@@ -1,12 +1,16 @@
 package typescript
 
 import (
+	_ "embed"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed consistent_type_assertions__consistent_type_assertions.schema.json
+var schemaJSON_consistent_type_assertions []byte
 
 type AssertionStyle string
 
@@ -30,10 +34,247 @@ type ConsistentTypeAssertionsOptions struct {
 	ArrayLiteralTypeAssertions  LiteralAssertion `json:"arrayLiteralTypeAssertions"`
 }
 
+const (
+	objectAnnotationSuggestionID       = "replaceObjectTypeAssertionWithAnnotation"
+	objectAnnotationSuggestionTemplate = "Use const x: {{cast}} = { ... } instead."
+	objectSatisfiesSuggestionID        = "replaceObjectTypeAssertionWithSatisfies"
+	objectSatisfiesSuggestionTemplate  = "Use const x = { ... } satisfies {{cast}} instead."
+	arrayAnnotationSuggestionID        = "replaceArrayTypeAssertionWithAnnotation"
+	arrayAnnotationSuggestionTemplate  = "Use const x: {{cast}} = [ ... ] instead."
+	arraySatisfiesSuggestionID         = "replaceArrayTypeAssertionWithSatisfies"
+	arraySatisfiesSuggestionTemplate   = "Use const x = [ ... ] satisfies {{cast}} instead."
+)
+
+type literalAssertionMessages struct {
+	diagnosticID                     string
+	annotationOrSatisfiesDescription string
+	satisfiesDescription             string
+	annotationSuggestionID           string
+	annotationSuggestionTemplate     string
+	satisfiesSuggestionID            string
+	satisfiesSuggestionTemplate      string
+}
+
+var (
+	objectLiteralAssertionMessages = literalAssertionMessages{
+		diagnosticID:                     "unexpectedObjectTypeAssertion",
+		annotationOrSatisfiesDescription: "Use a type annotation or the `satisfies` operator instead of a type assertion for object literals.",
+		satisfiesDescription:             "Use the `satisfies` operator instead of a type assertion for object literals.",
+		annotationSuggestionID:           objectAnnotationSuggestionID,
+		annotationSuggestionTemplate:     objectAnnotationSuggestionTemplate,
+		satisfiesSuggestionID:            objectSatisfiesSuggestionID,
+		satisfiesSuggestionTemplate:      objectSatisfiesSuggestionTemplate,
+	}
+	arrayLiteralAssertionMessages = literalAssertionMessages{
+		diagnosticID:                     "unexpectedArrayTypeAssertion",
+		annotationOrSatisfiesDescription: "Use a type annotation or the `satisfies` operator instead of a type assertion for array literals.",
+		satisfiesDescription:             "Use the `satisfies` operator instead of a type assertion for array literals.",
+		annotationSuggestionID:           arrayAnnotationSuggestionID,
+		annotationSuggestionTemplate:     arrayAnnotationSuggestionTemplate,
+		satisfiesSuggestionID:            arraySatisfiesSuggestionID,
+		satisfiesSuggestionTemplate:      arraySatisfiesSuggestionTemplate,
+	}
+)
+
+var asExpressionPrecedence = ast.GetOperatorPrecedence(
+	ast.KindAsExpression,
+	ast.KindUnknown,
+	ast.OperatorPrecedenceFlagsNone,
+)
+
+type consistentTypeAssertionsEdits struct {
+	sourceFile *ast.SourceFile
+}
+
+// skipParensUp returns the first non-parenthesis ancestor of node. ESTree has
+// no parenthesis nodes, so upstream's node.parent is exactly this.
+func skipParensUp(node *ast.Node) *ast.Node {
+	parent := node.Parent
+	for parent != nil && parent.Kind == ast.KindParenthesizedExpression {
+		parent = parent.Parent
+	}
+	return parent
+}
+
+// isParameterPosition mirrors upstream isAsParameter after skipParensUp has
+// reconciled tsgo's explicit parenthesis nodes with ESTree.
+func isParameterPosition(parent *ast.Node) bool {
+	if parent == nil {
+		return false
+	}
+	switch parent.Kind {
+	case ast.KindNewExpression, ast.KindCallExpression, ast.KindThrowStatement,
+		ast.KindJsxExpression, ast.KindParameter, ast.KindBindingElement,
+		ast.KindShorthandPropertyAssignment:
+		// Parameter / BindingElement / ShorthandPropertyAssignment cover the
+		// ESTree AssignmentPattern default-value cases; the assertion can only
+		// be the default/initializer in those nodes.
+		return true
+	case ast.KindTemplateSpan:
+		// Only tagged templates count: the substitution's TemplateExpression
+		// must itself be the argument of a TaggedTemplateExpression.
+		return parent.Parent != nil && parent.Parent.Parent != nil &&
+			parent.Parent.Parent.Kind == ast.KindTaggedTemplateExpression
+	}
+	return false
+}
+
+// annotationTarget returns the binding after which upstream can insert a type
+// annotation. Keeping this decision outside the deferred builder lets the
+// diagnostic text describe exactly the suggestions that can be produced.
+func annotationTarget(parent *ast.Node) *ast.Node {
+	if parent == nil || parent.Kind != ast.KindVariableDeclaration {
+		return nil
+	}
+	declaration := parent.AsVariableDeclaration()
+	if declaration == nil || declaration.Type != nil {
+		return nil
+	}
+	return declaration.Name()
+}
+
+func isConstType(typeNode *ast.Node) bool {
+	if typeNode == nil || typeNode.Kind != ast.KindTypeReference {
+		return false
+	}
+	typeReference := typeNode.AsTypeReferenceNode()
+	return typeReference != nil &&
+		typeReference.TypeName != nil &&
+		typeReference.TypeName.Kind == ast.KindIdentifier &&
+		typeReference.TypeName.AsIdentifier().Text == "const"
+}
+
+// shouldReportLiteralType mirrors upstream checkType: only bare any/unknown
+// keywords and const assertions are exempt.
+func shouldReportLiteralType(typeNode *ast.Node) bool {
+	switch typeNode.Kind {
+	case ast.KindAnyKeyword, ast.KindUnknownKeyword:
+		return false
+	case ast.KindTypeReference:
+		return !isConstType(typeNode)
+	default:
+		return true
+	}
+}
+
+func substituteCast(template, cast string) string {
+	return strings.ReplaceAll(template, "{{cast}}", cast)
+}
+
+func wrappedCode(text string, nodePrecedence, parentPrecedence ast.OperatorPrecedence) string {
+	if nodePrecedence > parentPrecedence {
+		return text
+	}
+	return "(" + text + ")"
+}
+
+func (e consistentTypeAssertionsEdits) text(node *ast.Node) string {
+	return utils.TrimmedNodeText(e.sourceFile, node)
+}
+
+// textWithParentheses mirrors upstream getTextWithParentheses: the text of the
+// paren-stripped expression, wrapped in one pair of parentheses when it was
+// parenthesized in source.
+func (e consistentTypeAssertionsEdits) textWithParentheses(expression *ast.Node) string {
+	inner := ast.SkipParentheses(expression)
+	text := e.text(inner)
+	if inner != expression {
+		return "(" + text + ")"
+	}
+	return text
+}
+
+func (e consistentTypeAssertionsEdits) literalSuggestions(
+	node *ast.Node,
+	expression *ast.Node,
+	typeNode *ast.Node,
+	annotationTarget *ast.Node,
+	messages *literalAssertionMessages,
+) []rule.RuleSuggestion {
+	typeText := e.text(typeNode)
+	expressionText := e.textWithParentheses(expression)
+	suggestions := make([]rule.RuleSuggestion, 0, 2)
+	if annotationTarget != nil {
+		suggestions = append(suggestions, rule.RuleSuggestion{
+			Message: rule.RuleMessage{
+				Id:          messages.annotationSuggestionID,
+				Description: substituteCast(messages.annotationSuggestionTemplate, typeText),
+				Data:        map[string]string{"cast": typeText},
+			},
+			FixesArr: []rule.RuleFix{
+				rule.RuleFixInsertAfter(annotationTarget, ": "+typeText),
+				rule.RuleFixReplace(e.sourceFile, node, expressionText),
+			},
+		})
+	}
+	suggestions = append(suggestions, rule.RuleSuggestion{
+		Message: rule.RuleMessage{
+			Id:          messages.satisfiesSuggestionID,
+			Description: substituteCast(messages.satisfiesSuggestionTemplate, typeText),
+			Data:        map[string]string{"cast": typeText},
+		},
+		FixesArr: []rule.RuleFix{
+			rule.RuleFixReplace(e.sourceFile, node, expressionText),
+			rule.RuleFixInsertAfter(node, " satisfies "+typeText),
+		},
+	})
+	return suggestions
+}
+
+// angleToAsFix converts an angle-bracket assertion into an as assertion,
+// preserving the same precedence wrapping as the upstream fixer.
+func (e consistentTypeAssertionsEdits) angleToAsFix(
+	node *ast.Node,
+	expression *ast.Node,
+	typeText string,
+) []rule.RuleFix {
+	innerExpression := ast.SkipParentheses(expression)
+	expressionText := wrappedCode(
+		e.text(innerExpression),
+		ast.GetExpressionPrecedence(innerExpression),
+		asExpressionPrecedence,
+	)
+	text := expressionText + " as " + typeText
+
+	parent := node.Parent
+	if parent != nil && parent.Kind == ast.KindParenthesizedExpression {
+		return []rule.RuleFix{rule.RuleFixReplace(e.sourceFile, node, text)}
+	}
+
+	parentKind := ast.KindUnknown
+	operatorKind := ast.KindUnknown
+	flags := ast.OperatorPrecedenceFlagsNone
+	if parent != nil {
+		parentKind = parent.Kind
+		switch parent.Kind {
+		case ast.KindBinaryExpression:
+			if operator := parent.AsBinaryExpression().OperatorToken; operator != nil {
+				operatorKind = operator.Kind
+			}
+		case ast.KindNewExpression:
+			newExpression := parent.AsNewExpression()
+			if newExpression.Arguments == nil || len(newExpression.Arguments.Nodes) == 0 {
+				flags = ast.OperatorPrecedenceFlagsNewWithoutArguments
+			}
+		}
+	}
+	parentPrecedence := ast.GetOperatorPrecedence(parentKind, operatorKind, flags)
+	return []rule.RuleFix{
+		rule.RuleFixReplace(
+			e.sourceFile,
+			node,
+			wrappedCode(text, asExpressionPrecedence, parentPrecedence),
+		),
+	}
+}
+
 // ConsistentTypeAssertionsRule is the rslint port of upstream
 // `@typescript-eslint/consistent-type-assertions`. It mirrors upstream v8
-// observably: the same diagnostics (message ids + texts), the same
+// observably: the same diagnostic locations and message ids, the same
 // `annotation`/`satisfies` suggestions, and the same angle-bracket→as autofix.
+// Literal-assertion descriptions intentionally name only replacements that
+// are valid in the assertion's context; upstream always recommends a const
+// declaration even when the assertion is not a variable initializer.
 //
 // AST note: upstream runs on ESTree, where parentheses are not nodes, so
 // `node.expression` / `node.parent` transparently see through them. tsgo
@@ -43,242 +284,61 @@ type ConsistentTypeAssertionsOptions struct {
 // `({ ... }) as T` — the parenthesized object literal — get detected, matching
 // upstream.
 var ConsistentTypeAssertionsRule = rule.CreateRule(rule.Rule{
-	Name: "consistent-type-assertions",
-	Run:  run_consistent_type_assertions,
+	Name:   "consistent-type-assertions",
+	Schema: rule.NewSchema(schemaJSON_consistent_type_assertions),
+	Run:    run_consistent_type_assertions,
 })
 
-func run_consistent_type_assertions(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-	options := rule.LegacyUnwrapOptions(_options)
-	opts := ConsistentTypeAssertionsOptions{
-		AssertionStyle:              AssertionStyleAs,
-		ObjectLiteralTypeAssertions: LiteralAssertionAllow,
-		ArrayLiteralTypeAssertions:  LiteralAssertionAllow,
-	}
-	if options != nil {
-		if optArray, isArray := options.([]interface{}); isArray && len(optArray) > 0 {
-			if optsMap, ok := optArray[0].(map[string]interface{}); ok {
-				parseOptionsMap(optsMap, &opts)
-			}
-		} else if optsMap, ok := options.(map[string]interface{}); ok {
-			parseOptionsMap(optsMap, &opts)
-		}
-	}
+func run_consistent_type_assertions(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	opts := parseOptions_consistent_type_assertions(options)
 
-	src := ctx.SourceFile
-	getText := func(n *ast.Node) string {
-		return utils.TrimmedNodeText(src, n)
-	}
+	edits := consistentTypeAssertionsEdits{sourceFile: ctx.SourceFile}
 
-	// isConst reports whether the assertion target is `const` (the `as const` /
-	// `<const>` assertion). Mirrors upstream `isConst`.
-	isConst := func(typeNode *ast.Node) bool {
-		if typeNode == nil || typeNode.Kind != ast.KindTypeReference {
-			return false
+	// Upstream implements object and array literal checks separately. Selecting
+	// the literal once avoids duplicate parenthesis walks and keeps each
+	// diagnostic coupled to the exact suggestions its context permits.
+	checkLiteral := func(node, expression, typeNode *ast.Node) {
+		if opts.AssertionStyle == AssertionStyleNever ||
+			(opts.ObjectLiteralTypeAssertions == LiteralAssertionAllow &&
+				opts.ArrayLiteralTypeAssertions == LiteralAssertionAllow) {
+			return
 		}
-		tr := typeNode.AsTypeReferenceNode()
-		if tr == nil || tr.TypeName == nil || tr.TypeName.Kind != ast.KindIdentifier {
-			return false
-		}
-		return tr.TypeName.AsIdentifier().Text == "const"
-	}
 
-	// checkType reports whether a literal assertion to `typeNode` should be
-	// flagged. Mirrors upstream `checkType`: only the *bare* `any` / `unknown`
-	// keywords are exempt (a union such as `any | string` is NOT), and `as
-	// const` is exempt.
-	checkType := func(typeNode *ast.Node) bool {
-		switch typeNode.Kind {
-		case ast.KindAnyKeyword, ast.KindUnknownKeyword:
-			return false
-		case ast.KindTypeReference:
-			return !isConst(typeNode)
+		var literalOption LiteralAssertion
+		var messages *literalAssertionMessages
+		switch ast.SkipParentheses(expression).Kind {
+		case ast.KindObjectLiteralExpression:
+			literalOption = opts.ObjectLiteralTypeAssertions
+			messages = &objectLiteralAssertionMessages
+		case ast.KindArrayLiteralExpression:
+			literalOption = opts.ArrayLiteralTypeAssertions
+			messages = &arrayLiteralAssertionMessages
 		default:
-			return true
+			return
 		}
-	}
-
-	// skipParensUp returns the first non-parenthesis ancestor of `node`. ESTree
-	// has no parenthesis nodes, so upstream's `node.parent` is exactly this.
-	skipParensUp := func(node *ast.Node) *ast.Node {
-		p := node.Parent
-		for p != nil && p.Kind == ast.KindParenthesizedExpression {
-			p = p.Parent
+		if literalOption == LiteralAssertionAllow {
+			return
 		}
-		return p
-	}
 
-	// isAsParameter mirrors upstream `isAsParameter`: the assertion is in a
-	// position where an object/array literal is "passed" rather than assigned to
-	// a typeable binding (call / new / throw arguments, JSX expression
-	// containers, default values, tagged-template substitutions).
-	isAsParameter := func(node *ast.Node) bool {
-		p := skipParensUp(node)
-		if p == nil {
-			return false
+		parent := skipParensUp(node)
+		if literalOption == LiteralAssertionAllowAsParam && isParameterPosition(parent) {
+			return
 		}
-		switch p.Kind {
-		case ast.KindNewExpression, ast.KindCallExpression, ast.KindThrowStatement,
-			ast.KindJsxExpression, ast.KindParameter, ast.KindBindingElement,
-			ast.KindShorthandPropertyAssignment:
-			// Parameter / BindingElement / ShorthandPropertyAssignment cover the
-			// ESTree `AssignmentPattern` default-value cases; the assertion can
-			// only be the default/initializer in those nodes.
-			return true
-		case ast.KindTemplateSpan:
-			// Only tagged templates count: the substitution's TemplateExpression
-			// must itself be the argument of a TaggedTemplateExpression.
-			return p.Parent != nil && p.Parent.Parent != nil &&
-				p.Parent.Parent.Kind == ast.KindTaggedTemplateExpression
+		if !shouldReportLiteralType(typeNode) {
+			return
 		}
-		return false
-	}
 
-	// asPrecedence is the precedence of an `x as T` expression — the pivot the
-	// angle-bracket→as autofix uses to decide where wrapping parens are needed.
-	asPrecedence := ast.GetOperatorPrecedence(ast.KindAsExpression, ast.KindUnknown, ast.OperatorPrecedenceFlagsNone)
-
-	// getWrappedCode mirrors upstream's helper of the same name: wrap `text` in
-	// parens unless its precedence is strictly higher than the surrounding
-	// context's.
-	getWrappedCode := func(text string, nodePrec, parentPrec ast.OperatorPrecedence) string {
-		if nodePrec > parentPrec {
-			return text
+		annotationNode := annotationTarget(parent)
+		description := messages.satisfiesDescription
+		if annotationNode != nil {
+			description = messages.annotationOrSatisfiesDescription
 		}
-		return "(" + text + ")"
-	}
-
-	subst := func(tmpl, cast string) string {
-		return strings.ReplaceAll(tmpl, "{{cast}}", cast)
-	}
-
-	// textWithParentheses mirrors upstream `getTextWithParentheses`: the text of
-	// the (paren-stripped) expression, wrapped in a single pair of parens when
-	// it was parenthesized in source. ESTree exposes only the inner node, so the
-	// wrapping is always exactly one level regardless of nesting depth.
-	textWithParentheses := func(exprRaw *ast.Node) string {
-		inner := ast.SkipParentheses(exprRaw)
-		t := getText(inner)
-		if inner != exprRaw {
-			return "(" + t + ")"
-		}
-		return t
-	}
-
-	// buildSuggestions mirrors upstream `getSuggestions`: an annotation
-	// suggestion (only when the assertion initializes a variable with no type
-	// annotation) plus a `satisfies` suggestion (always). `exprRaw` is the raw
-	// expression (parens preserved) — upstream uses `getTextWithParentheses`.
-	buildSuggestions := func(node, exprRaw, typeNode *ast.Node, annID, annTmpl, satID, satTmpl string) []rule.RuleSuggestion {
-		typeText := getText(typeNode)
-		exprText := textWithParentheses(exprRaw)
-		suggestions := make([]rule.RuleSuggestion, 0, 2)
-		if eff := skipParensUp(node); eff != nil && eff.Kind == ast.KindVariableDeclaration {
-			if vd := eff.AsVariableDeclaration(); vd.Type == nil {
-				if name := vd.Name(); name != nil {
-					suggestions = append(suggestions, rule.RuleSuggestion{
-						Message: rule.RuleMessage{
-							Id:          annID,
-							Description: subst(annTmpl, typeText),
-							Data:        map[string]string{"cast": typeText},
-						},
-						FixesArr: []rule.RuleFix{
-							rule.RuleFixInsertAfter(name, ": "+typeText),
-							rule.RuleFixReplace(src, node, exprText),
-						},
-					})
-				}
-			}
-		}
-		suggestions = append(suggestions, rule.RuleSuggestion{
-			Message: rule.RuleMessage{
-				Id:          satID,
-				Description: subst(satTmpl, typeText),
-				Data:        map[string]string{"cast": typeText},
-			},
-			FixesArr: []rule.RuleFix{
-				rule.RuleFixReplace(src, node, exprText),
-				rule.RuleFixInsertAfter(node, " satisfies "+typeText),
-			},
+		ctx.ReportNodeWithDeferredSuggestions(node, rule.RuleMessage{
+			Id:          messages.diagnosticID,
+			Description: description,
+		}, func() []rule.RuleSuggestion {
+			return edits.literalSuggestions(node, expression, typeNode, annotationNode, messages)
 		})
-		return suggestions
-	}
-
-	// checkObject / checkArray mirror upstream's checkExpressionForObjectAssertion
-	// / checkExpressionForArrayAssertion. `exprRaw` is the assertion's raw
-	// expression; the literal check uses the paren-stripped form.
-	checkObject := func(node, exprRaw, typeNode *ast.Node) {
-		expr := ast.SkipParentheses(exprRaw)
-		if opts.AssertionStyle == AssertionStyleNever ||
-			opts.ObjectLiteralTypeAssertions == LiteralAssertionAllow ||
-			expr.Kind != ast.KindObjectLiteralExpression {
-			return
-		}
-		if opts.ObjectLiteralTypeAssertions == LiteralAssertionAllowAsParam && isAsParameter(node) {
-			return
-		}
-		if checkType(typeNode) {
-			ctx.ReportNodeWithSuggestions(node, rule.RuleMessage{
-				Id:          "unexpectedObjectTypeAssertion",
-				Description: "Always prefer const x: T = { ... }.",
-			}, buildSuggestions(node, exprRaw, typeNode,
-				"replaceObjectTypeAssertionWithAnnotation", "Use const x: {{cast}} = { ... } instead.",
-				"replaceObjectTypeAssertionWithSatisfies", "Use const x = { ... } satisfies {{cast}} instead.")...)
-		}
-	}
-
-	checkArray := func(node, exprRaw, typeNode *ast.Node) {
-		expr := ast.SkipParentheses(exprRaw)
-		if opts.AssertionStyle == AssertionStyleNever ||
-			opts.ArrayLiteralTypeAssertions == LiteralAssertionAllow ||
-			expr.Kind != ast.KindArrayLiteralExpression {
-			return
-		}
-		if opts.ArrayLiteralTypeAssertions == LiteralAssertionAllowAsParam && isAsParameter(node) {
-			return
-		}
-		if checkType(typeNode) {
-			ctx.ReportNodeWithSuggestions(node, rule.RuleMessage{
-				Id:          "unexpectedArrayTypeAssertion",
-				Description: "Always prefer const x: T[] = [ ... ].",
-			}, buildSuggestions(node, exprRaw, typeNode,
-				"replaceArrayTypeAssertionWithAnnotation", "Use const x: {{cast}} = [ ... ] instead.",
-				"replaceArrayTypeAssertionWithSatisfies", "Use const x = [ ... ] satisfies {{cast}} instead.")...)
-		}
-	}
-
-	// buildAngleToAsFix converts an angle-bracket assertion `<T>expr` into
-	// `expr as T`, wrapping the expression and/or the whole assertion in parens
-	// exactly where precedence requires. Mirrors upstream's `as` fixer.
-	buildAngleToAsFix := func(node, exprRaw, typeNode *ast.Node) rule.RuleFix {
-		skipExpr := ast.SkipParentheses(exprRaw)
-		exprText := getWrappedCode(getText(skipExpr), ast.GetExpressionPrecedence(skipExpr), asPrecedence)
-		text := exprText + " as " + getText(typeNode)
-
-		parent := node.Parent
-		if parent != nil && parent.Kind == ast.KindParenthesizedExpression {
-			// Already parenthesized in source — the existing parens suffice.
-			return rule.RuleFixReplace(src, node, text)
-		}
-
-		parentKind := ast.KindUnknown
-		operatorKind := ast.KindUnknown
-		flags := ast.OperatorPrecedenceFlagsNone
-		if parent != nil {
-			parentKind = parent.Kind
-			switch parent.Kind {
-			case ast.KindBinaryExpression:
-				if op := parent.AsBinaryExpression().OperatorToken; op != nil {
-					operatorKind = op.Kind
-				}
-			case ast.KindNewExpression:
-				ne := parent.AsNewExpression()
-				if ne.Arguments == nil || len(ne.Arguments.Nodes) == 0 {
-					flags = ast.OperatorPrecedenceFlagsNewWithoutArguments
-				}
-			}
-		}
-		parentPrec := ast.GetOperatorPrecedence(parentKind, operatorKind, flags)
-		return rule.RuleFixReplace(src, node, getWrappedCode(text, asPrecedence, parentPrec))
 	}
 
 	// reportIncorrectAssertionType handles the assertion-style mismatch reports
@@ -287,22 +347,24 @@ func run_consistent_type_assertions(ctx rule.RuleContext, _options []any) rule.R
 	reportIncorrectAssertionType := func(node, exprRaw, typeNode *ast.Node) {
 		style := opts.AssertionStyle
 		// `as const` / `<const>` is never reported under `never`.
-		if style == AssertionStyleNever && isConst(typeNode) {
+		if style == AssertionStyleNever && isConstType(typeNode) {
 			return
 		}
 		switch style {
 		case AssertionStyleAs:
-			cast := getText(typeNode)
-			ctx.ReportNodeWithFixes(node, rule.RuleMessage{
+			cast := edits.text(typeNode)
+			ctx.ReportNodeWithDeferredFixes(node, rule.RuleMessage{
 				Id:          "as",
-				Description: subst("Use 'as {{cast}}' instead of '<{{cast}}>'.", cast),
+				Description: substituteCast("Use 'as {{cast}}' instead of '<{{cast}}>'.", cast),
 				Data:        map[string]string{"cast": cast},
-			}, buildAngleToAsFix(node, exprRaw, typeNode))
+			}, func() []rule.RuleFix {
+				return edits.angleToAsFix(node, exprRaw, cast)
+			})
 		case AssertionStyleAngleBracket:
-			cast := getText(typeNode)
+			cast := edits.text(typeNode)
 			ctx.ReportNode(node, rule.RuleMessage{
 				Id:          "angle-bracket",
-				Description: subst("Use '<{{cast}}>' instead of 'as {{cast}}'.", cast),
+				Description: substituteCast("Use '<{{cast}}>' instead of 'as {{cast}}'.", cast),
 				Data:        map[string]string{"cast": cast},
 			})
 		case AssertionStyleNever:
@@ -323,8 +385,7 @@ func run_consistent_type_assertions(ctx rule.RuleContext, _options []any) rule.R
 				reportIncorrectAssertionType(node, asExpr.Expression, asExpr.Type)
 				return
 			}
-			checkObject(node, asExpr.Expression, asExpr.Type)
-			checkArray(node, asExpr.Expression, asExpr.Type)
+			checkLiteral(node, asExpr.Expression, asExpr.Type)
 		},
 		ast.KindTypeAssertionExpression: func(node *ast.Node) {
 			typeAssertion := node.AsTypeAssertion()
@@ -335,13 +396,22 @@ func run_consistent_type_assertions(ctx rule.RuleContext, _options []any) rule.R
 				reportIncorrectAssertionType(node, typeAssertion.Expression, typeAssertion.Type)
 				return
 			}
-			checkObject(node, typeAssertion.Expression, typeAssertion.Type)
-			checkArray(node, typeAssertion.Expression, typeAssertion.Type)
+			checkLiteral(node, typeAssertion.Expression, typeAssertion.Type)
 		},
 	}
 }
 
-func parseOptionsMap(optsMap map[string]interface{}, opts *ConsistentTypeAssertionsOptions) {
+func parseOptions_consistent_type_assertions(options []any) ConsistentTypeAssertionsOptions {
+	opts := ConsistentTypeAssertionsOptions{
+		AssertionStyle:              AssertionStyleAs,
+		ObjectLiteralTypeAssertions: LiteralAssertionAllow,
+		ArrayLiteralTypeAssertions:  LiteralAssertionAllow,
+	}
+	if len(options) == 0 {
+		return opts
+	}
+	optsMap, _ := options[0].(map[string]interface{})
+
 	if v, exists := optsMap["assertionStyle"]; exists {
 		if str, ok := v.(string); ok {
 			opts.AssertionStyle = AssertionStyle(str)
@@ -359,4 +429,6 @@ func parseOptionsMap(optsMap map[string]interface{}, opts *ConsistentTypeAsserti
 			opts.ArrayLiteralTypeAssertions = LiteralAssertion(str)
 		}
 	}
+
+	return opts
 }

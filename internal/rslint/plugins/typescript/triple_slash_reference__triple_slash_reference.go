@@ -1,132 +1,182 @@
 package typescript
 
 import (
+	_ "embed"
 	"regexp"
-	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
+	"github.com/i2y/ramune/internal/rslint/shim/scanner"
+	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed triple_slash_reference__triple_slash_reference.schema.json
+var schemaJSON_triple_slash_reference []byte
 
 type TripleSlashReferenceOptions struct {
 	Lib   string `json:"lib"`   // "always" | "never"
-	Path  string `json:"path"`  // "always" | "never" | "prefer-import"
+	Path  string `json:"path"`  // "always" | "never"
 	Types string `json:"types"` // "always" | "never" | "prefer-import"
 }
 
-var tripleSlashRegex = regexp.MustCompile(`^///\s*<reference\s+(path|types|lib)\s*=`)
+type pendingReference struct {
+	textRange core.TextRange
+	module    string
+}
 
-// TripleSlashReferenceRule implements the triple-slash-reference rule
-// Disallow certain triple slash directives
+// ECMAScript's \s includes WhiteSpace and LineTerminator code points. Keep the
+// set explicit: Go regexp's \s is ASCII-only and would not match the upstream
+// rule for comments containing non-ASCII whitespace.
+const ecmascriptWhitespace = `[\t\n\v\f\r \x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]`
+
+// This is the upstream regexp applied to ESLint's Comment.value. Comment.value
+// omits the leading "//", so a real triple-slash comment starts with "/".
+// Preserve its deliberately permissive details: no required whitespace before
+// the reference kind, "|" is accepted as a quote, and the module capture is
+// greedy and does not require a closing tag.
+var tripleSlashReferencePattern = regexp.MustCompile(
+	`^/` + ecmascriptWhitespace + `*<reference` +
+		ecmascriptWhitespace + `*(types|path|lib)` +
+		ecmascriptWhitespace + `*=` +
+		ecmascriptWhitespace + `*["|'](.*)["|']`,
+)
+
+// GetLeadingCommentRanges only calls NodeFactory.NewCommentRange, which is a
+// pure value constructor. Reuse one hook-free factory instead of allocating
+// the comparatively large NodeFactory once per linted file.
+var tripleSlashReferenceCommentFactory = ast.NewNodeFactory(ast.NodeFactoryHooks{})
+
+// TripleSlashReferenceRule implements the triple-slash-reference rule.
+// Disallow certain triple slash directives in favor of import declarations.
 var TripleSlashReferenceRule = rule.CreateRule(rule.Rule{
-	Name: "triple-slash-reference",
-	Run:  run_triple_slash_reference,
+	Name:   "triple-slash-reference",
+	Schema: rule.NewSchema(schemaJSON_triple_slash_reference),
+	Run:    run_triple_slash_reference,
 })
 
-func run_triple_slash_reference(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-	options := rule.LegacyUnwrapOptions(_options)
-	opts := TripleSlashReferenceOptions{
-		Lib:   "always",
-		Path:  "always",
-		Types: "prefer-import",
+func run_triple_slash_reference(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	opts := parseOptions_triple_slash_reference(options)
+	if opts.Lib == "always" && opts.Path == "always" && opts.Types == "always" {
+		return rule.RuleListeners{}
 	}
 
-	// Parse options
-	if options != nil {
-		var optsMap map[string]interface{}
-		var ok bool
-
-		// Handle array format: [{ option: value }]
-		if optArray, isArray := options.([]interface{}); isArray && len(optArray) > 0 {
-			optsMap, ok = optArray[0].(map[string]interface{})
-		} else {
-			// Handle direct object format: { option: value }
-			optsMap, ok = options.(map[string]interface{})
-		}
-
-		if ok {
-			if lib, ok := optsMap["lib"].(string); ok {
-				opts.Lib = lib
-			}
-			if path, ok := optsMap["path"].(string); ok {
-				opts.Path = path
-			}
-			if types, ok := optsMap["types"].(string); ok {
-				opts.Types = types
-			}
-		}
-	}
-
-	// Get the full text of the source file
 	text := ctx.SourceFile.Text()
+	references := make([]pendingReference, 0)
 
-	// Split into lines to check for triple-slash references
-	lines := strings.Split(text, "\n")
-
-	// Check if file has imports
-	hasImport := hasImportStatements(ctx.SourceFile)
-
-	for lineNum, line := range lines {
-		trimmed := strings.TrimSpace(line)
-
-		// Check if this is a triple-slash reference
-		if !tripleSlashRegex.MatchString(trimmed) {
+	// sourceCode.getCommentsBefore(Program) only exposes the comments in the
+	// file's leading trivia. Scanning that prefix also avoids materializing the
+	// linter's full-file token/comment cache for this rule.
+	for comment := range scanner.GetLeadingCommentRanges(tripleSlashReferenceCommentFactory, text, 0) {
+		if comment.Kind != ast.KindSingleLineCommentTrivia ||
+			comment.Pos() < 0 ||
+			comment.Pos()+2 > comment.End() ||
+			comment.End() > len(text) {
 			continue
 		}
 
-		// Determine the type of reference
-		var refType string
-		if strings.Contains(trimmed, `path=`) {
-			refType = "path"
-		} else if strings.Contains(trimmed, `types=`) {
-			refType = "types"
-		} else if strings.Contains(trimmed, `lib=`) {
-			refType = "lib"
+		commentValue := text[comment.Pos()+2 : comment.End()]
+		match := tripleSlashReferencePattern.FindStringSubmatchIndex(commentValue)
+		if match == nil {
+			continue
 		}
 
-		// Check if this reference should be reported
-		shouldReport := false
-		switch refType {
-		case "path":
-			shouldReport = opts.Path == "never"
-		case "types":
-			shouldReport = opts.Types == "never" || (opts.Types == "prefer-import" && hasImport)
+		referenceKind := commentValue[match[2]:match[3]]
+		module := commentValue[match[4]:match[5]]
+		textRange := core.NewTextRange(comment.Pos(), comment.End())
+
+		switch referenceKind {
 		case "lib":
-			shouldReport = opts.Lib == "never"
+			if opts.Lib == "never" {
+				reportReference(&ctx, textRange, module)
+			}
+		case "path":
+			if opts.Path == "never" {
+				reportReference(&ctx, textRange, module)
+			}
+		case "types":
+			switch opts.Types {
+			case "never":
+				reportReference(&ctx, textRange, module)
+			case "prefer-import":
+				references = append(references, pendingReference{
+					textRange: textRange,
+					module:    module,
+				})
+			}
 		}
+	}
 
-		if shouldReport {
-			// Calculate position (approximate - this is simplified)
-			pos := 0
-			for i := range lineNum {
-				pos += len(lines[i]) + 1 // +1 for newline
+	if len(references) == 0 {
+		return rule.RuleListeners{}
+	}
+
+	reportMatchingReferences := func(module string) {
+		for _, reference := range references {
+			if reference.module == module {
+				reportReference(&ctx, reference.textRange, reference.module)
+			}
+		}
+	}
+
+	return rule.RuleListeners{
+		ast.KindImportDeclaration: func(node *ast.Node) {
+			declaration := node.AsImportDeclaration()
+			module, ok := utils.GetStaticStringLiteralValue(declaration.ModuleSpecifier)
+			if ok {
+				reportMatchingReferences(module)
+			}
+		},
+		ast.KindImportEqualsDeclaration: func(node *ast.Node) {
+			declaration := node.AsImportEqualsDeclaration()
+			if declaration.ModuleReference == nil ||
+				declaration.ModuleReference.Kind != ast.KindExternalModuleReference {
+				return
 			}
 
-			ctx.ReportRange(
-				core.NewTextRange(pos, pos+len(line)),
-				rule.RuleMessage{
-					Id:          "tripleSlashReference",
-					Description: "Do not use a triple slash reference for " + refType + ", use `import` style instead.",
-				},
-			)
-		}
+			externalReference := declaration.ModuleReference.AsExternalModuleReference()
+			module, ok := utils.GetStaticStringLiteralValue(externalReference.Expression)
+			if ok {
+				reportMatchingReferences(module)
+			}
+		},
 	}
-
-	return rule.RuleListeners{}
 }
 
-// hasImportStatements checks if the source file contains any import statements
-func hasImportStatements(sourceFile *ast.SourceFile) bool {
-	if sourceFile.Statements == nil {
-		return false
+func parseOptions_triple_slash_reference(options []any) TripleSlashReferenceOptions {
+	opts := TripleSlashReferenceOptions{
+		Lib:   "always",
+		Path:  "never",
+		Types: "prefer-import",
 	}
 
-	for _, stmt := range sourceFile.Statements.Nodes {
-		switch stmt.Kind {
-		case ast.KindImportDeclaration, ast.KindImportEqualsDeclaration:
-			return true
-		}
+	if len(options) == 0 {
+		return opts
 	}
-	return false
+	optionsMap, _ := options[0].(map[string]interface{})
+
+	if lib, ok := optionsMap["lib"].(string); ok {
+		opts.Lib = lib
+	}
+	if path, ok := optionsMap["path"].(string); ok {
+		opts.Path = path
+	}
+	if types, ok := optionsMap["types"].(string); ok {
+		opts.Types = types
+	}
+
+	return opts
+}
+
+func reportReference(ctx *rule.RuleContext, textRange core.TextRange, module string) {
+	ctx.ReportRange(
+		textRange,
+		rule.RuleMessage{
+			Id:          "tripleSlashReference",
+			Description: "Do not use a triple slash reference for " + module + ", use `import` style instead.",
+			Data: map[string]string{
+				"module": module,
+			},
+		},
+	)
 }

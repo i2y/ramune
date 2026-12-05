@@ -1,12 +1,39 @@
 package typescript
 
 import (
-	"fmt"
+	"cmp"
+	_ "embed"
+	"slices"
 
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/scope"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
+
+//go:embed no_use_before_define__no_use_before_define.schema.json
+var schemaJSON_no_use_before_define []byte
+
+// https://typescript-eslint.io/rules/no-use-before-define
+//
+// Scope semantics come from the shared scope model in
+// `internal/utils/scope`, the same one the ESLint core `no-use-before-define`
+// rule uses. The two rules deliberately do NOT share a body: typescript-eslint
+// extends an older core rule and its decision logic differs in ways that are
+// observable, not incidental —
+//
+//   - it has no class-definition-evaluation handling at all, so `class C
+//     extends C {}` and `class C { [C](){} }` are not reported;
+//   - a class field initializer and a class static block are plain separate
+//     variable scopes, with none of core's "static initializers run during
+//     class definition" folding;
+//   - `ignoreTypeReferences` covers every type position, not just a bare type
+//     annotation;
+//   - a reference from a function/constructor type or call/construct/method
+//     signature is never reported;
+//   - the options are consulted as an ordered chain in which a function
+//     declaration short-circuits the rest.
 
 // options mirrors the typescript-eslint rule schema.
 // See https://typescript-eslint.io/rules/no-use-before-define/#options
@@ -20,7 +47,7 @@ type options_no_use_before_define struct {
 	allowNamedExports    bool
 }
 
-func parseOptions_no_use_before_define(rawOptions any) options_no_use_before_define {
+func parseOptions_no_use_before_define(rawOptions []any) options_no_use_before_define {
 	opts := options_no_use_before_define{
 		functions:            true,
 		classes:              true,
@@ -30,567 +57,247 @@ func parseOptions_no_use_before_define(rawOptions any) options_no_use_before_def
 		ignoreTypeReferences: true,
 		allowNamedExports:    false,
 	}
+	if len(rawOptions) == 0 {
+		return opts
+	}
 
 	// Handle "nofunc" string option.
-	if str, ok := rawOptions.(string); ok {
+	if str, ok := rawOptions[0].(string); ok {
 		if str == "nofunc" {
 			opts.functions = false
 		}
 		return opts
 	}
 
-	// Handle array format from JS tests: ["nofunc"] or [{...}]
-	if arr, ok := rawOptions.([]interface{}); ok && len(arr) > 0 {
-		if str, ok := arr[0].(string); ok {
-			if str == "nofunc" {
-				opts.functions = false
-			}
-			return opts
+	optsMap, _ := rawOptions[0].(map[string]interface{})
+	readBool := func(key string, target *bool) {
+		if v, ok := optsMap[key].(bool); ok {
+			*target = v
 		}
 	}
-
-	optsMap := utils.GetOptionsMap(rawOptions)
-	if optsMap == nil {
-		return opts
-	}
-
-	if v, ok := optsMap["functions"].(bool); ok {
-		opts.functions = v
-	}
-	if v, ok := optsMap["classes"].(bool); ok {
-		opts.classes = v
-	}
-	if v, ok := optsMap["variables"].(bool); ok {
-		opts.variables = v
-	}
-	if v, ok := optsMap["enums"].(bool); ok {
-		opts.enums = v
-	}
-	if v, ok := optsMap["typedefs"].(bool); ok {
-		opts.typedefs = v
-	}
-	if v, ok := optsMap["ignoreTypeReferences"].(bool); ok {
-		opts.ignoreTypeReferences = v
-	}
-	if v, ok := optsMap["allowNamedExports"].(bool); ok {
-		opts.allowNamedExports = v
-	}
+	readBool("functions", &opts.functions)
+	readBool("classes", &opts.classes)
+	readBool("variables", &opts.variables)
+	readBool("enums", &opts.enums)
+	readBool("typedefs", &opts.typedefs)
+	readBool("ignoreTypeReferences", &opts.ignoreTypeReferences)
+	readBool("allowNamedExports", &opts.allowNamedExports)
 
 	return opts
 }
 
-// definitionType categorizes a declaration for option-based filtering.
-// Maps to ESLint's scope-manager DefinitionType.
-type definitionType int
-
-const (
-	defUnknown definitionType = iota
-	defVariable
-	defFunctionName
-	defClassName
-	defTypeName      // interface or type alias
-	defEnumName      // enum declaration
-	defNamespaceName // module/namespace declaration
-	defImport
-	defCatchClause
-	defParameter
-)
-
-func getDefinitionType(decl *ast.Node) definitionType {
-	if decl == nil {
-		return defUnknown
-	}
-	switch decl.Kind {
-	case ast.KindVariableDeclaration, ast.KindBindingElement:
-		return defVariable
-	case ast.KindFunctionDeclaration:
-		return defFunctionName
-	case ast.KindClassDeclaration, ast.KindClassExpression:
-		return defClassName
-	case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration:
-		return defTypeName
-	case ast.KindEnumDeclaration:
-		return defEnumName
-	case ast.KindModuleDeclaration:
-		return defNamespaceName
-	case ast.KindImportSpecifier, ast.KindImportClause, ast.KindNamespaceImport, ast.KindImportEqualsDeclaration:
-		return defImport
-	case ast.KindCatchClause:
-		return defCatchClause
-	case ast.KindParameter:
-		return defParameter
-	}
-	return defUnknown
-}
-
-// isNamedExport checks if the identifier is the local name in an export specifier.
-// e.g. the `a` in `export { a }` or `export { a as b }`.
-func isNamedExport(node *ast.Node) bool {
-	if node.Parent == nil || node.Parent.Kind != ast.KindExportSpecifier {
-		return false
-	}
-	spec := node.Parent.AsExportSpecifier()
-	// For `export { a as b }`: PropertyName=a (local), Name()=b (exported).
-	if spec.PropertyName != nil {
-		return spec.PropertyName == node
-	}
-	return spec.Name() == node
-}
-
-// isExportedAliasName checks if the identifier is the non-local export alias.
-// e.g. the `b` in `export { a as b }` — not a real reference.
-func isExportedAliasName(node *ast.Node) bool {
-	if node.Parent == nil || node.Parent.Kind != ast.KindExportSpecifier {
-		return false
-	}
-	spec := node.Parent.AsExportSpecifier()
-	return spec.PropertyName != nil && spec.Name() == node
-}
-
-// isTypeReference reports whether the identifier sits in a type-only context.
-//
-// Composes tsgo helpers that mirror the TypeScript compiler:
-//   - IsPartOfTypeNode: covers TypeReference, QualifiedName chains in type
-//     nodes, and ExpressionWithTypeArguments in every heritage clause except
-//     a class's own `extends` (evaluated as a value at runtime).
-//   - IsPartOfTypeQuery: covers identifiers inside `typeof T`.
-//
-// IsPartOfTypeNode only walks up through the RIGHT side of property access
-// chains, so the leftmost identifier of a qualified heritage target (e.g. the
-// `ns` in `extends ns.B`) is not caught. The final block handles that by
-// walking up through PropertyAccessExpression to its enclosing
-// ExpressionWithTypeArguments and reusing
-// IsExpressionWithTypeArgumentsInClassExtendsClause to exclude class extends.
-func isTypeReference(node *ast.Node) bool {
-	if node == nil || node.Parent == nil {
-		return false
-	}
-	if ast.IsPartOfTypeNode(node) || ast.IsPartOfTypeQuery(node) {
-		return true
-	}
-	current := node.Parent
-	for current != nil && current.Kind == ast.KindPropertyAccessExpression {
-		current = current.Parent
-	}
-	return current != nil &&
-		ast.IsExpressionWithTypeArguments(current) &&
-		!ast.IsExpressionWithTypeArgumentsInClassExtendsClause(current)
-}
-
-// isInFunctionTypeScope checks if the identifier is inside a function type
-// annotation (e.g. `type F = (x: Foo) => void`). References there live in a
-// separate scope and should not be checked.
-func isInFunctionTypeScope(node *ast.Node) bool {
-	found := ast.FindAncestor(node.Parent, func(n *ast.Node) bool {
-		switch n.Kind {
-		case ast.KindFunctionType, ast.KindConstructorType:
-			return true
-		// Stop at real scope boundaries.
-		case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction,
-			ast.KindMethodDeclaration, ast.KindConstructor,
-			ast.KindClassDeclaration, ast.KindClassExpression,
-			ast.KindSourceFile:
-			return true
-		}
-		return false
-	})
-	if found == nil {
-		return false
-	}
-	return found.Kind == ast.KindFunctionType || found.Kind == ast.KindConstructorType
-}
-
-// getEnclosingFunctionScope returns the nearest enclosing function-like node
-// that creates a new variable scope, or nil for program-level code.
-//
-// This models ESLint's "variableScope" concept:
-//   - Static class field initializers and static blocks run synchronously during
-//     class evaluation, so they are part of the outer execution context (skipped).
-//   - Instance field initializers are conceptually separate execution contexts.
-func getEnclosingFunctionScope(node *ast.Node) *ast.Node {
-	current := node.Parent
-	for current != nil {
-		switch current.Kind {
-		case ast.KindFunctionDeclaration, ast.KindFunctionExpression, ast.KindArrowFunction,
-			ast.KindMethodDeclaration, ast.KindConstructor,
-			ast.KindGetAccessor, ast.KindSetAccessor:
-			return current
-		case ast.KindClassStaticBlockDeclaration:
-			// Static blocks run during class definition — same execution context.
-			current = current.Parent
-			continue
-		case ast.KindPropertyDeclaration:
-			// Static field initializers: same execution context as class definition.
-			// Instance field initializers: separate execution context.
-			if ast.HasStaticModifier(current) && current.AsPropertyDeclaration().Initializer != nil {
-				current = current.Parent
-				continue
-			}
-			return current
-		}
-		current = current.Parent
-	}
-	return nil
-}
-
-// isFromSeparateExecutionContext returns true when reference and declaration
-// live in different function-level scopes.
-func isFromSeparateExecutionContext(refNode *ast.Node, declNode *ast.Node) bool {
-	return getEnclosingFunctionScope(refNode) != getEnclosingFunctionScope(declNode)
-}
-
-// isInRange checks if a source position falls within [node.Pos(), node.End()].
-func isInRange(node *ast.Node, location int) bool {
-	return node != nil && node.Pos() <= location && location <= node.End()
-}
-
-// hasScopeBoundaryBetween returns true if there is a class or function scope
-// boundary between the reference node and the declaration node. This matches
-// the typescript-eslint `variable.scope !== reference.from` check.
-func hasScopeBoundaryBetween(refNode *ast.Node, declNode *ast.Node) bool {
-	current := refNode.Parent
-	for current != nil && current != declNode {
-		switch current.Kind {
-		case ast.KindClassDeclaration, ast.KindClassExpression:
-			return true
-		}
-		current = current.Parent
-	}
-	return false
-}
-
-// isInsideModuleAugmentation checks if a declaration is inside (or is)
-// a `declare module '...' { ... }` augmentation block.
-func isInsideModuleAugmentation(node *ast.Node) bool {
-	return ast.FindAncestor(node, ast.IsExternalModuleAugmentation) != nil
-}
-
-// isClassRefInClassDecorator returns true if the reference appears inside a
-// decorator of the class it refers to. Decorators are transpiled after the
-// class declaration, so such references are safe.
-func isClassRefInClassDecorator(decl *ast.Node, refNode *ast.Node) bool {
-	if decl.Kind != ast.KindClassDeclaration {
-		return false
-	}
-	decorators := decl.Decorators()
-	if len(decorators) == 0 {
-		return false
-	}
-	refStart := refNode.Pos()
-	refEnd := refNode.End()
-	for _, deco := range decorators {
-		if refStart >= deco.Pos() && refEnd <= deco.End() {
-			return true
-		}
-	}
-	return false
-}
-
-// isSentinelKind returns true for node kinds that form scope boundaries and
-// stop the isEvaluatedDuringInitialization walk (matching ESLint's SENTINEL_TYPE).
-func isSentinelKind(kind ast.Kind) bool {
-	switch kind {
-	case ast.KindFunctionDeclaration, ast.KindFunctionExpression,
-		ast.KindClassDeclaration, ast.KindClassExpression,
-		ast.KindArrowFunction, ast.KindCatchClause,
-		ast.KindImportDeclaration, ast.KindExportDeclaration,
-		// Method-like kinds create separate execution contexts and must stop
-		// the isEvaluatedDuringInitialization walk. Without this, parameters
-		// inside methods would incorrectly "escape" into enclosing variable
-		// initializers. ESLint doesn't need these because in its AST model
-		// methods are FunctionExpressions.
-		ast.KindMethodDeclaration, ast.KindConstructor,
-		ast.KindGetAccessor, ast.KindSetAccessor:
-		return true
-	}
-	return false
-}
-
-// isEvaluatedDuringInitialization returns true when the reference is evaluated
-// during the initialization of its own declaration. Examples:
-//
-//	var a = a         // self-referencing initializer
-//	var [a = a] = []  // destructuring default
-//	for (var a in a)  // for-in/for-of right-hand side
-//
-// NOTE: Unlike the ESLint core rule, the typescript-eslint version does NOT
-// check class body evaluation (extends clause, computed property keys, etc.).
-// It relies purely on source-position comparison for class declarations.
-// See: https://github.com/typescript-eslint/typescript-eslint/blob/main/packages/eslint-plugin/src/rules/no-use-before-define.ts
-func isEvaluatedDuringInitialization(refNode *ast.Node, decl *ast.Node) bool {
-	if isFromSeparateExecutionContext(refNode, decl) {
-		return false
-	}
-
-	// The typescript-eslint rule's isInInitializer checks
-	// `variable.scope !== reference.from` first. If the reference crosses a
-	// scope boundary (class, block, etc.) relative to the declaration, it is
-	// NOT considered "in the initializer" even when positionally inside the
-	// initializer's range. We approximate this by checking whether any
-	// class/function/block scope exists between the reference and the decl.
-	if hasScopeBoundaryBetween(refNode, decl) {
-		return false
-	}
-
-	location := refNode.End()
-
-	// Only check variable/binding-element initializers (not class bodies).
-	declName := utils.GetDeclarationIdentifier(decl)
-	if declName == nil {
-		return false
-	}
-	for node := declName.Parent; node != nil; node = node.Parent {
-		switch node.Kind {
-		case ast.KindVariableDeclaration:
-			varDecl := node.AsVariableDeclaration()
-			if varDecl.Initializer != nil && isInRange(varDecl.Initializer, location) {
-				return true
-			}
-			// Check for-in/for-of right-hand side.
-			if varDeclList := node.Parent; varDeclList != nil && varDeclList.Parent != nil {
-				forStmt := varDeclList.Parent
-				if forStmt.Kind == ast.KindForInStatement || forStmt.Kind == ast.KindForOfStatement {
-					if isInRange(forStmt.AsForInOrOfStatement().Expression, location) {
-						return true
-					}
-				}
-			}
-			return false
-		case ast.KindBindingElement:
-			if init := node.AsBindingElement().Initializer; init != nil && isInRange(init, location) {
-				return true
-			}
-		case ast.KindParameter:
-			if init := node.AsParameterDeclaration().Initializer; init != nil && isInRange(init, location) {
-				return true
-			}
-		default:
-			if isSentinelKind(node.Kind) {
-				return false
-			}
-		}
-	}
-	return false
-}
-
-// ---------------------------------------------------------------------------
-// Rule definition
-// ---------------------------------------------------------------------------
-
 var NoUseBeforeDefineRule = rule.CreateRule(rule.Rule{
-	Name:             "no-use-before-define",
-	RequiresTypeInfo: true,
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "no-use-before-define",
+	Schema: rule.NewSchema(schemaJSON_no_use_before_define),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_no_use_before_define(rawOptions)
-		return rule.RuleListeners{
-			ast.KindIdentifier: func(node *ast.Node) {
-				if !utils.IsDeclarationIdentifier(node) {
-					checkIdentifier(ctx, opts, node)
-				}
-			},
+		if ctx.SourceFile == nil {
+			return rule.RuleListeners{}
 		}
+
+		manager := scopeAnalysis.Get(ctx, scope.Options{CollectReferences: true})
+
+		// Scope traversal need not follow source order. Sort only diagnostics,
+		// avoiding a reference-list copy and sort when nothing is forbidden.
+		var forbidden []*ast.Node
+		for _, ref := range manager.References {
+			if shouldReport(opts, ref) {
+				if forbidden == nil {
+					forbidden = make([]*ast.Node, 0, len(manager.References))
+				}
+				forbidden = append(forbidden, ref.Identifier)
+			}
+		}
+		slices.SortStableFunc(forbidden, func(a, b *ast.Node) int {
+			return cmp.Compare(a.Pos(), b.Pos())
+		})
+
+		for _, identifier := range forbidden {
+			report(ctx, identifier, manager.PatternTargets[identifier])
+		}
+
+		return rule.RuleListeners{}
 	},
 })
 
-func checkIdentifier(ctx rule.RuleContext, opts options_no_use_before_define, node *ast.Node) {
-	if ctx.TypeChecker == nil {
-		return
+func shouldReport(opts options_no_use_before_define, ref *scope.Reference) bool {
+	declaration := ref.Resolved()
+	definitionIdentifier := ref.ResolvedIdentifier()
+
+	// Disallowed named exports bypass the ordinary option chain. Allowed
+	// exports still pass through it, including ignoreTypeReferences.
+	if !opts.allowNamedExports && isNamedExport(ref.Identifier) {
+		return declaration == nil || definitionIdentifier == nil ||
+			!isDefinedBeforeUse(declaration, definitionIdentifier, ref)
 	}
 
-	// The renamed export name in `export { a as b }` is not a reference.
-	if isExportedAliasName(node) {
-		return
+	// Definitions without identifiers — string-literal enum members, for
+	// example — still participate in resolution. Upstream skips the binding
+	// only when none of its merged definitions supplies an identifier.
+	if declaration == nil || definitionIdentifier == nil {
+		return false
 	}
-
-	sym := ctx.TypeChecker.GetSymbolAtLocation(node)
-	if sym == nil {
-		return
+	if isDefinedBeforeUse(declaration, definitionIdentifier, ref) {
+		return false
 	}
-
-	// For alias symbols (import/export specifiers), resolve through the alias
-	// to find the actual local declaration. Also include the alias's own
-	// declarations (import specifiers) so that imports serve as the "definition
-	// point" even when module augmentation adds later declarations.
-	declarations := sym.Declarations
-	if sym.Flags&ast.SymbolFlagsAlias != 0 {
-		if resolved := ctx.TypeChecker.SkipAlias(sym); resolved != nil && len(resolved.Declarations) > 0 {
-			declarations = append(append([]*ast.Node(nil), resolved.Declarations...), sym.Declarations...)
-		}
+	if !isForbidden(opts, declaration, ref) {
+		return false
 	}
-	if len(declarations) == 0 {
-		return
+	if isClassRefInClassDecorator(declaration, ref) {
+		return false
 	}
-
-	// Find the earliest declaration in this source file, skipping export
-	// specifiers (they are the reference site, not a definition) and module
-	// augmentation declarations (they appear after the real definition).
-	var firstDecl *ast.Node
-	for _, decl := range declarations {
-		if decl.Kind == ast.KindExportSpecifier {
-			continue
-		}
-		if isInsideModuleAugmentation(decl) {
-			continue
-		}
-		if ast.GetSourceFileOfNode(decl) == ctx.SourceFile {
-			if firstDecl == nil || decl.Pos() < firstDecl.Pos() {
-				firstDecl = decl
-			}
-		}
-	}
-	if firstDecl == nil {
-		return
-	}
-
-	defType := getDefinitionType(firstDecl)
-	declName := utils.GetDeclarationIdentifier(firstDecl)
-	if declName == nil {
-		return
-	}
-
-	// In a QualifiedName chain (A.B.C), only the leftmost name is a real reference.
-	if node.Parent != nil && node.Parent.Kind == ast.KindQualifiedName {
-		topQN := node.Parent
-		for topQN.Parent != nil && topQN.Parent.Kind == ast.KindQualifiedName {
-			topQN = topQN.Parent
-		}
-		leftmost := topQN.AsQualifiedName().Left
-		for leftmost.Kind == ast.KindQualifiedName {
-			leftmost = leftmost.AsQualifiedName().Left
-		}
-		if leftmost != node {
-			return
-		}
-		// QualifiedName inside import-equals is a namespace alias, not a use.
-		if topQN.Parent != nil && topQN.Parent.Kind == ast.KindImportEqualsDeclaration {
-			return
-		}
-	}
-
-	// Named exports: always check (ignoring other options) unless allowNamedExports.
-	// For `export { X }`, we need the earliest local binding of X (the import
-	// site or variable declaration), not a resolved alias target that might
-	// include module augmentation declarations appearing later in the file.
-	if isNamedExport(node) {
-		if opts.allowNamedExports {
-			return
-		}
-		localDeclName := findLocalBindingName(ctx, sym)
-		if localDeclName != nil && isDefinedBeforeUse(localDeclName, node) {
-			return
-		}
-		if localDeclName == nil && isDefinedBeforeUse(declName, node) {
-			return
-		}
-		reportNode(ctx, node)
-		return
-	}
-
-	// Defined before use — no violation, unless evaluated during its own initialization.
-	if isDefinedBeforeUse(declName, node) &&
-		(!isEvaluatedDuringInitialization(node, firstDecl) || node.Parent.Kind == ast.KindTypeReference) {
-		return
-	}
-
-	// Option-based filtering.
-	if !isForbidden(opts, defType, node, firstDecl) {
-		return
-	}
-
-	if isClassRefInClassDecorator(firstDecl, node) {
-		return
-	}
-
-	if isInFunctionTypeScope(node) {
-		return
-	}
-
-	reportNode(ctx, node)
-}
-
-// findLocalBindingName walks the alias chain from sym back through imports
-// to find the earliest local binding (import specifier / namespace import)
-// name node in the current file. Returns nil if no local binding is found.
-func findLocalBindingName(ctx rule.RuleContext, sym *ast.Symbol) *ast.Node {
-	// Walk through the alias chain to find import-site declarations.
-	current := sym
-	for current != nil && current.Flags&ast.SymbolFlagsAlias != 0 {
-		for _, d := range current.Declarations {
-			if ast.GetSourceFileOfNode(d) != ctx.SourceFile {
-				continue
-			}
-			switch d.Kind {
-			case ast.KindImportSpecifier, ast.KindNamespaceImport, ast.KindImportClause, ast.KindImportEqualsDeclaration:
-				return utils.GetDeclarationIdentifier(d)
-			}
-		}
-		resolved := ctx.TypeChecker.SkipAlias(current)
-		if resolved == current || resolved == nil {
-			break
-		}
-		current = resolved
-	}
-	// Fallback: find any local non-augmentation declaration.
-	for _, d := range sym.Declarations {
-		if d.Kind == ast.KindExportSpecifier {
-			continue
-		}
-		if ast.GetSourceFileOfNode(d) == ctx.SourceFile {
-			return utils.GetDeclarationIdentifier(d)
-		}
-	}
-	return nil
-}
-
-// isDefinedBeforeUse compares end positions (matching ESLint behavior).
-func isDefinedBeforeUse(declName *ast.Node, refNode *ast.Node) bool {
-	return declName.End() <= refNode.End()
-}
-
-// isForbidden decides whether a use-before-define should be reported based on
-// the rule options and the declaration type.
-//
-// For classes, variables and enums the option only suppresses cross-scope
-// references (different function scope). Same-scope TDZ violations are always
-// reported regardless of the option value.
-func isForbidden(opts options_no_use_before_define, defType definitionType, refNode *ast.Node, declNode *ast.Node) bool {
-	if opts.ignoreTypeReferences && isTypeReference(refNode) {
+	// A function type's parameter list has no runtime evaluation order, so a
+	// reference from inside one is never "before" anything.
+	if isFunctionTypeScope(ref.From) {
 		return false
 	}
 
-	switch defType {
-	case defFunctionName:
+	return true
+}
+
+// isDefinedBeforeUse reports whether the declaration is already in place when
+// the reference runs: it ends at or before the reference, and the reference is
+// not a value read from inside the declaration's own initializer.
+func isDefinedBeforeUse(declaration *scope.Variable, definitionIdentifier *ast.Node, ref *scope.Reference) bool {
+	if definitionIdentifier.End() > ref.Identifier.End() {
+		return false
+	}
+	// A value read from inside the declaration's own initializer runs before
+	// the binding is set up, even though it sits after the name.
+	return !ref.IsValueReference() || !isInInitializer(declaration, definitionIdentifier, ref)
+}
+
+// isInInitializer applies upstream's `variable.scope !== reference.from`
+// precondition before the positional walk: a reference that crosses a scope
+// boundary is never treated as part of the declaration's initialization, even
+// when it sits inside the initializer's source range.
+func isInInitializer(declaration *scope.Variable, definitionIdentifier *ast.Node, ref *scope.Reference) bool {
+	if declaration.Scope != ref.From {
+		return false
+	}
+	return scope.IsInsideOwnInitializer(definitionIdentifier, ref.Identifier.End())
+}
+
+// isForbidden decides whether a use-before-define should be reported, based on
+// the options and what kind of declaration was referenced.
+//
+// The chain is ordered and short-circuits, matching upstream: a function
+// declaration is decided by `functions` alone and never falls through to the
+// later arms. For classes, variables, and enums the option only suppresses a
+// reference from a different variable scope; a same-scope reference is a
+// temporal dead zone error and is always reported.
+func isForbidden(opts options_no_use_before_define, declaration *scope.Variable, ref *scope.Reference) bool {
+	if opts.ignoreTypeReferences && isTypeReference(ref) {
+		return false
+	}
+
+	switch {
+	case isFunctionNameDef(declaration):
 		return opts.functions
-	case defClassName:
-		if isFromSeparateExecutionContext(refNode, declNode) {
-			return opts.classes
-		}
-		return true // same scope — always report (TDZ)
-	case defVariable:
-		if isFromSeparateExecutionContext(refNode, declNode) {
-			return opts.variables
-		}
-		return true
-	case defEnumName:
-		if isFromSeparateExecutionContext(refNode, declNode) {
-			return opts.enums
-		}
-		return true
-	case defTypeName:
+	case isClassNameDef(declaration) && isFromOuterVariableScope(declaration, ref):
+		return opts.classes
+	case declaration.Kind == scope.DefVariable && isFromOuterVariableScope(declaration, ref):
+		return opts.variables
+	case declaration.Kind == scope.DefEnumName && isFromOuterVariableScope(declaration, ref):
+		return opts.enums
+	case declaration.Kind == scope.DefType || declaration.Kind == scope.DefTypeParameter:
 		return opts.typedefs
 	}
 
 	return true
 }
 
-func reportNode(ctx rule.RuleContext, node *ast.Node) {
-	name := ""
-	if ast.IsIdentifier(node) {
-		name = node.AsIdentifier().Text
+func isFunctionNameDef(v *scope.Variable) bool {
+	return v.Kind == scope.DefFunctionName || v.Kind == scope.DefFnExprName
+}
+
+func isClassNameDef(v *scope.Variable) bool {
+	return v.Kind == scope.DefClassName || v.Kind == scope.DefClassInnerName
+}
+
+// isFromOuterVariableScope reports whether the reference is evaluated in a
+// different variable scope than the one holding the declaration. Unlike the
+// ESLint core rule, class field initializers and static blocks count as
+// ordinary separate scopes here — upstream does no static-initializer folding.
+func isFromOuterVariableScope(declaration *scope.Variable, ref *scope.Reference) bool {
+	if declaration.Scope == nil || ref.From == nil {
+		return false
 	}
-	ctx.ReportNode(node, rule.RuleMessage{
+	return declaration.Scope.VariableScope() != ref.From.VariableScope()
+}
+
+// isNamedExport reports whether the identifier is the local name of an export
+// specifier — the `a` in `export { a }` or `export { a as b }`. The scope model
+// only ever creates a reference for that half of a specifier.
+func isNamedExport(node *ast.Node) bool {
+	return node.Parent != nil && node.Parent.Kind == ast.KindExportSpecifier
+}
+
+// isFunctionTypeScope reports whether a scope is one of scope-manager's
+// `functionType` scopes: a function/constructor type or call/construct/method
+// signature.
+func isFunctionTypeScope(s *scope.Scope) bool {
+	return s != nil && s.Kind == scope.KindFunctionType
+}
+
+// isTypeReference mirrors upstream's effective predicate. Most type-space
+// information comes directly from the shared Reference; a type query is the
+// one syntax form upstream additionally recognizes from the reference's AST.
+func isTypeReference(ref *scope.Reference) bool {
+	return ref != nil && (ref.IsTypeReference() || ast.IsPartOfTypeQuery(ref.Identifier))
+}
+
+// isClassRefInClassDecorator reports whether a reference to a class binding
+// appears in one of that class's own decorators. Decorators are applied after
+// the class is defined, so the binding is already initialized.
+func isClassRefInClassDecorator(declaration *scope.Variable, ref *scope.Reference) bool {
+	if !isClassNameDef(declaration) || declaration.DefNode == nil {
+		return false
+	}
+	for _, decorator := range declaration.DefNode.Decorators() {
+		if decorator == nil {
+			continue
+		}
+		if ref.Identifier.Pos() >= decorator.Pos() && ref.Identifier.End() <= decorator.End() {
+			return true
+		}
+	}
+	return false
+}
+
+func report(ctx rule.RuleContext, node *ast.Node, patternTarget *ast.Node) {
+	message := rule.RuleMessage{
 		Id:          "noUseBeforeDefine",
-		Description: fmt.Sprintf("'%s' was used before it was defined.", name),
-	})
+		Description: "'" + node.Text() + "' was used before it was defined.",
+	}
+	ctx.ReportNode(node, message)
+
+	// The shared scope model stores one reference per identifier. Upstream
+	// also records a write for every enclosing destructuring default, so
+	// `[a = 0] = values` reports a twice and `[{a = 0} = {}] = values`
+	// reports it three times. Declaration initialization writes stay skipped.
+	current := node
+	if patternTarget != nil {
+		current = patternTarget
+	}
+	for current.Parent != nil {
+		parent := current.Parent
+		if ast.IsOuterExpression(parent, ast.OEKParentheses|ast.OEKAssertions) && parent.Expression() == current {
+			current = parent
+			continue
+		}
+		target := ast.GetAssignmentTarget(current)
+		if target == nil {
+			return
+		}
+		if parent.Kind == ast.KindShorthandPropertyAssignment &&
+			parent.AsShorthandPropertyAssignment().ObjectAssignmentInitializer != nil {
+			ctx.ReportNode(node, message)
+		}
+		if !utils.IsDefaultValueInDestructuringAssignment(target) {
+			return
+		}
+		ctx.ReportNode(node, message)
+		current = target
+	}
 }

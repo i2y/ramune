@@ -73,6 +73,7 @@ jobs:
           go test -run "^TestHTTPCreateServer" -count=1 -timeout 60s .
           go test -run "^TestWorker" -count=1 -timeout 60s .
           go test -run "^Test[^DWHP]|^TestPool|^TestPerm|^TestProcess" -count=1 -timeout 120s .
+          go test -count=1 -timeout 300s ./cmd/ramune-toolchain
         env:
           CGO_ENABLED: "0"
 

@@ -3,21 +3,25 @@
 package react_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
 
+//go:embed jsx_no_undef__jsx_no_undef.schema.json
+var schemaJSON_jsx_no_undef []byte
+
 var JsxNoUndefRule = rule.Rule{
-	Name: "react/jsx-no-undef",
+	Name:   "react/jsx-no-undef",
+	Schema: rule.NewSchema(schemaJSON_jsx_no_undef),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		allowGlobals := false
-		optsMap := utils.GetOptionsMap(options)
-		if optsMap != nil {
-			if v, ok := optsMap["allowGlobals"].(bool); ok {
-				allowGlobals = v
-			}
+		if len(options) > 0 {
+			optsMap, _ := options[0].(map[string]interface{})
+			allowGlobals, _ = optsMap["allowGlobals"].(bool)
 		}
 		// Upstream only consults the outer global scope (config
 		// `languageOptions.globals` / `/* global */` comments) for script
@@ -60,7 +64,7 @@ var JsxNoUndefRule = rule.Rule{
 			if utils.IsShadowed(identNode, name) {
 				return
 			}
-			if checkGlobals && ctx.Globals[name] {
+			if checkGlobals && ctx.Globals.Access(name).IsDeclared() {
 				return
 			}
 			ctx.ReportNode(identNode, rule.RuleMessage{

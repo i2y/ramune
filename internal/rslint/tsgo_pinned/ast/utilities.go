@@ -769,18 +769,22 @@ func IsPrologueDirective(node *Node) bool {
 		node.Expression().Kind == KindStringLiteral
 }
 
-type OuterExpressionKinds int16
+type OuterExpressionKinds uint16
 
 const (
-	OEKParentheses                  OuterExpressionKinds = 1 << 0
-	OEKTypeAssertions               OuterExpressionKinds = 1 << 1
-	OEKNonNullAssertions            OuterExpressionKinds = 1 << 2
-	OEKPartiallyEmittedExpressions  OuterExpressionKinds = 1 << 3
-	OEKExpressionsWithTypeArguments OuterExpressionKinds = 1 << 4
-	OEKSatisfies                    OuterExpressionKinds = 1 << 5
-	OEKExcludeJSDocTypeAssertion                         = 1 << 6
-	OEKAssertions                                        = OEKTypeAssertions | OEKNonNullAssertions | OEKSatisfies
-	OEKAll                                               = OEKParentheses | OEKAssertions | OEKPartiallyEmittedExpressions | OEKExpressionsWithTypeArguments
+	OEKParentheses                                       OuterExpressionKinds = 1 << 0
+	OEKTypeAssertions                                    OuterExpressionKinds = 1 << 1
+	OEKNonNullAssertions                                 OuterExpressionKinds = 1 << 2
+	OEKPartiallyEmittedExpressions                       OuterExpressionKinds = 1 << 3
+	OEKExpressionsWithTypeArguments                      OuterExpressionKinds = 1 << 4
+	OEKSatisfies                                         OuterExpressionKinds = 1 << 5
+	OEKExcludeJSDocTypeAssertion                         OuterExpressionKinds = 1 << 6
+	OEKAssignments                                       OuterExpressionKinds = 1 << 7
+	OEKComma                                             OuterExpressionKinds = 1 << 8
+	OEKAssertions                                                             = OEKTypeAssertions | OEKNonNullAssertions | OEKSatisfies
+	OEKAll                                                                    = OEKParentheses | OEKAssertions | OEKPartiallyEmittedExpressions | OEKExpressionsWithTypeArguments
+	OEKAllExceptAssertionsOrExpressionsWithTypeArguments                      = OEKAll &^ OEKAssertions &^ OEKExpressionsWithTypeArguments
+	OEKExpressionTypePassthrough                                              = OEKParentheses | OEKAssignments | OEKComma
 )
 
 // Determines whether node is an "outer expression" of the provided kinds
@@ -798,6 +802,13 @@ func IsOuterExpression(node *Expression, kinds OuterExpressionKinds) bool {
 		return kinds&OEKNonNullAssertions != 0
 	case KindPartiallyEmittedExpression:
 		return kinds&OEKPartiallyEmittedExpressions != 0
+	case KindBinaryExpression:
+		switch node.AsBinaryExpression().OperatorToken.Kind {
+		case KindEqualsToken:
+			return kinds&OEKAssignments != 0
+		case KindCommaToken:
+			return kinds&OEKComma != 0
+		}
 	}
 	return false
 }
@@ -805,7 +816,11 @@ func IsOuterExpression(node *Expression, kinds OuterExpressionKinds) bool {
 // Descends into an expression, skipping past "outer expressions" of the provided kinds
 func SkipOuterExpressions(node *Expression, kinds OuterExpressionKinds) *Expression {
 	for IsOuterExpression(node, kinds) {
-		node = node.Expression()
+		if IsBinaryExpression(node) {
+			node = node.AsBinaryExpression().Right
+		} else {
+			node = node.Expression()
+		}
 	}
 	return node
 }
@@ -901,6 +916,25 @@ func FindAncestor(node *Node, callback func(*Node) bool) *Node {
 		node = node.Parent
 	}
 	return nil
+}
+
+func FindManyAncestors(node *Node, callbacks ...func(*Node) bool) []*Node {
+	ancestors := make([]*Node, len(callbacks))
+	found := 0
+	for node != nil {
+		for i, callback := range callbacks {
+			if ancestors[i] == nil && callback(node) {
+				ancestors[i] = node
+				found++
+				if found == len(callbacks) {
+					return ancestors
+				}
+				break
+			}
+		}
+		node = node.Parent
+	}
+	return ancestors
 }
 
 // Walks up the parents of a node to find the ancestor that matches the kind
@@ -1143,32 +1177,36 @@ func GetRootDeclaration(node *Node) *Node {
 	return node
 }
 
-func getCombinedFlags[T ~uint32](node *Node, getFlags func(*Node) T) T {
+func GetCombinedModifierFlags(node *Node) ModifierFlags {
 	node = GetRootDeclaration(node)
-	flags := getFlags(node)
+	flags := node.ModifierFlags()
 	if node.Kind == KindVariableDeclaration {
 		node = node.Parent
 	}
 	if node != nil && node.Kind == KindVariableDeclarationList {
-		flags |= getFlags(node)
+		flags |= node.ModifierFlags()
 		node = node.Parent
 	}
 	if node != nil && node.Kind == KindVariableStatement {
-		flags |= getFlags(node)
+		flags |= node.ModifierFlags()
 	}
 	return flags
 }
 
-func GetCombinedModifierFlags(node *Node) ModifierFlags {
-	return getCombinedFlags(node, (*Node).ModifierFlags)
-}
-
 func GetCombinedNodeFlags(node *Node) NodeFlags {
-	return getCombinedFlags(node, getNodeFlags)
-}
-
-func getNodeFlags(node *Node) NodeFlags {
-	return node.Flags
+	node = GetRootDeclaration(node)
+	flags := node.Flags
+	if node.Kind == KindVariableDeclaration {
+		node = node.Parent
+	}
+	if node != nil && node.Kind == KindVariableDeclarationList {
+		flags |= node.Flags
+		node = node.Parent
+	}
+	if node != nil && node.Kind == KindVariableStatement {
+		flags |= node.Flags
+	}
+	return flags
 }
 
 // Gets whether a bound `VariableDeclaration` or `VariableDeclarationList` is part of an `await using` declaration.
@@ -1394,18 +1432,20 @@ func IsExpressionWithTypeArgumentsInClassExtendsClause(node *Node) bool {
 }
 
 func TryGetClassExtendingExpressionWithTypeArguments(node *Node) *ClassLikeDeclaration {
-	cls, isImplements := TryGetClassImplementingOrExtendingExpressionWithTypeArguments(node)
+	if !IsExpressionWithTypeArguments(node) {
+		return nil
+	}
+	cls, isImplements := TryGetClassImplementingOrExtendingHeritageClauseElement(node)
 	if cls != nil && !isImplements {
 		return cls
 	}
 	return nil
 }
 
-func TryGetClassImplementingOrExtendingExpressionWithTypeArguments(node *Node) (class *ClassLikeDeclaration, isImplements bool) {
-	if IsExpressionWithTypeArguments(node) {
-		if IsHeritageClause(node.Parent) && IsClassLike(node.Parent.Parent) {
-			return node.Parent.Parent, node.Parent.AsHeritageClause().Token == KindImplementsKeyword
-		}
+func TryGetClassImplementingOrExtendingHeritageClauseElement(node *Node) (class *ClassLikeDeclaration, isImplements bool) {
+	if (IsExpressionWithTypeArguments(node) || IsTypeReferenceNode(node)) &&
+		IsHeritageClause(node.Parent) && IsClassLike(node.Parent.Parent) {
+		return node.Parent.Parent, node.Parent.AsHeritageClause().Token == KindImplementsKeyword
 	}
 	return nil, false
 }
@@ -1620,7 +1660,27 @@ func IsAmbientModule(node *Node) bool {
 }
 
 func IsAmbientModuleSymbolName(s string) bool {
-	return strings.HasPrefix(s, "\"") && strings.HasSuffix(s, "\"")
+	_, ok := TryGetAmbientModuleNameFromSymbolName(s)
+	return ok
+}
+
+// Ambient module symbols are either of the form `"modulename"` or `InternalSymbolNamePrefix + "\"modulename\"pattern@nodeId"`;
+// see `getDeclarationName`.
+func TryGetAmbientModuleNameFromSymbolName(s string) (string, bool) {
+	if strings.HasPrefix(s, "\"") && strings.HasSuffix(s, "\"") {
+		return s[1 : len(s)-1], true
+	}
+
+	patternPrefix := InternalSymbolNamePrefix + "\""
+	rest, ok := strings.CutPrefix(s, patternPrefix)
+	if !ok {
+		return "", false
+	}
+	markerIndex := strings.LastIndex(rest, "\"pattern@")
+	if markerIndex < 1 {
+		return "", false
+	}
+	return rest[:markerIndex], true
 }
 
 func IsExternalModule(file *SourceFile) bool {
@@ -1679,24 +1739,37 @@ func GetContainingClass(node *Node) *Node {
 	return FindAncestor(node.Parent, IsClassLike)
 }
 
-func GetExtendsHeritageClauseElement(node *Node) *ExpressionWithTypeArgumentsNode {
-	return core.FirstOrNil(GetExtendsHeritageClauseElements(node))
-}
-
-func GetExtendsHeritageClauseElements(node *Node) []*ExpressionWithTypeArgumentsNode {
+func GetExtendsHeritageClauseElements(node *Node) []*HeritageClauseElement {
 	return GetHeritageElements(node, KindExtendsKeyword)
 }
 
-func GetImplementsHeritageClauseElements(node *Node) []*ExpressionWithTypeArgumentsNode {
+func GetImplementsHeritageClauseElements(node *Node) []*HeritageClauseElement {
 	return GetHeritageElements(node, KindImplementsKeyword)
 }
 
-func GetHeritageElements(node *Node, kind Kind) []*Node {
+func GetHeritageElements(node *Node, kind Kind) []*HeritageClauseElement {
 	clause := GetHeritageClause(node, kind)
 	if clause != nil {
 		return clause.AsHeritageClause().Types.Nodes
 	}
 	return nil
+}
+
+// GetHeritageClauseElementName returns the expression or type name of a heritage clause element.
+func GetHeritageClauseElementName(node *HeritageClauseElement) *Node {
+	if IsTypeReferenceNode(node) {
+		return node.AsTypeReferenceNode().TypeName
+	}
+	return node.AsExpressionWithTypeArguments().Expression
+}
+
+func IsNameOfHeritageClauseTypeReference(node *Node) bool {
+	for IsQualifiedName(node.Parent) {
+		node = node.Parent
+	}
+	return IsTypeReferenceNode(node.Parent) &&
+		node.Parent.AsTypeReferenceNode().TypeName == node &&
+		IsHeritageClause(node.Parent.Parent)
 }
 
 func GetHeritageClause(node *Node, kind Kind) *Node {
@@ -1888,14 +1961,24 @@ func GetExternalModuleName(node *Node) *Expression {
 	panic("Unhandled case in getExternalModuleName")
 }
 
+func HasImportAttributes(node *Node) bool {
+	switch node.Kind {
+	case KindImportDeclaration, KindJSImportDeclaration, KindExportDeclaration, KindImportType:
+		return true
+	}
+	return false
+}
+
 func GetImportAttributes(node *Node) *Node {
 	switch node.Kind {
 	case KindImportDeclaration, KindJSImportDeclaration:
 		return node.AsImportDeclaration().Attributes
 	case KindExportDeclaration:
 		return node.AsExportDeclaration().Attributes
+	case KindImportType:
+		return node.AsImportTypeNode().Attributes
 	}
-	panic("Unhandled case in getImportAttributes")
+	panic("Unhandled case in getImportAttributes: " + node.Kind.String())
 }
 
 func getImportTypeNodeLiteral(node *Node) *Node {
@@ -3053,10 +3136,6 @@ func GetClassExtendsHeritageElement(node *Node) *ExpressionWithTypeArgumentsNode
 	return nil
 }
 
-func GetImplementsTypeNodes(node *Node) []*ExpressionWithTypeArgumentsNode {
-	return GetHeritageElements(node, KindImplementsKeyword)
-}
-
 func IsTypeKeywordToken(node *Node) bool {
 	return node.Kind == KindTypeKeyword
 }
@@ -3149,10 +3228,6 @@ func IsPartOfTypeOnlyImportOrExportDeclaration(node *Node) bool {
 	return FindAncestor(node, IsTypeOnlyImportOrExportDeclaration) != nil
 }
 
-func IsPartOfExclusivelyTypeOnlyImportOrExportDeclaration(node *Node) bool {
-	return FindAncestor(node, IsExclusivelyTypeOnlyImportOrExport) != nil
-}
-
 func IsEmittableImport(node *Node) bool {
 	switch node.Kind {
 	case KindImportDeclaration:
@@ -3190,7 +3265,7 @@ func HasResolutionModeOverride(node *Node) bool {
 		attributes = node.AsExportDeclaration().Attributes
 	}
 	if attributes != nil {
-		_, ok := attributes.GetResolutionModeOverride()
+		_, ok := attributes.GetResolutionModeOverride(nil)
 		return ok
 	}
 	return false
@@ -3472,6 +3547,7 @@ func ReplaceModifiers(factory *NodeFactory, node *Node, modifierArray *ModifierL
 			modifierArray,
 			node.AsModuleDeclaration().Keyword,
 			node.Name(),
+			node.Attributes(),
 			node.Body(),
 		)
 	case KindImportEqualsDeclaration:
@@ -4020,6 +4096,7 @@ func GetHostSignatureFromJSDoc(node *Node) *Node {
 
 // Finds the declaration that owns the JSDoc for a function-like node.
 // Keep these hosts aligned with JSDoc parameter reparsing so unmatched @param diagnostics use the same attachment rules.
+// Keep in sync with getNextJSDocCommentLocation in the API's src/ast/jsdoc.ts
 func GetNextJSDocCommentLocation(node *Node) *Node {
 	if parent := node.Parent; parent != nil {
 		switch parent.Kind {
@@ -4546,4 +4623,9 @@ func IsNamedEvaluationSource(node *Node) bool {
 // computed property names.
 func IsProtoSetter(node *Node) bool {
 	return (IsIdentifier(node) || IsStringLiteral(node)) && node.Text() == "__proto__"
+}
+
+func IsStringLiteralLikeType(node *Node) bool {
+	return node.Kind == KindLiteralType &&
+		IsStringLiteralLike(node.AsLiteralTypeNode().Literal)
 }

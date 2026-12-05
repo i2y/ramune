@@ -128,18 +128,17 @@ func hasTypeOrInterfaceInStatements(statements []*ast.Node, name string) bool {
 	return false
 }
 
-// IsClassImplementsOrInterfaceExtends reports whether the given
-// `ExpressionWithTypeArguments` sits in a heritage position the
-// typescript-eslint rules listen to as `TSClassImplements` or
+// IsClassImplementsOrInterfaceExtends reports whether the given node sits in a
+// heritage position typescript-eslint rules listen to as `TSClassImplements` or
 // `TSInterfaceHeritage`:
 //
 //   - `class X implements ...`
 //   - `interface X extends ...`
 //
 // `class X extends ...` is intentionally excluded: upstream does not register
-// a listener for it. Non-heritage uses of `ExpressionWithTypeArguments` (e.g.
-// JSDoc-style type contexts) are also rejected because upstream's listener
-// set never matches them.
+// a listener for it. The compiler represents a valid type heritage target as
+// TypeReference; malformed targets may remain ExpressionWithTypeArguments.
+// Ordinary type references, including heritage type arguments, are excluded.
 func IsClassImplementsOrInterfaceExtends(node *ast.Node) bool {
 	parent := node.Parent
 	if parent == nil || !ast.IsHeritageClause(parent) {
@@ -258,6 +257,64 @@ func IsWeakPrecedenceParent(node *ast.Node) bool {
 	}
 	if ast.IsTaggedTemplateExpression(parent) {
 		return parent.AsTaggedTemplateExpression().Tag == node
+	}
+	return false
+}
+
+// getBaseTypesForType returns the direct base types of a class or interface
+// type (unwrapping generic type references), and nil for any other type.
+func getBaseTypesForType(tc *checker.Checker, t *checker.Type) []*checker.Type {
+	if t == nil || !utils.IsObjectType(t) {
+		return nil
+	}
+	target := t
+	if utils.IsTypeReference(t) {
+		target = t.Target()
+	}
+	if checker.Type_objectFlags(target)&checker.ObjectFlagsClassOrInterface == 0 {
+		return nil
+	}
+	return checker.Checker_getBaseTypes(tc, target)
+}
+
+// MatchesTypeOrBaseType reports whether t or any of its transitive class or
+// interface base types satisfies match. It allocates a visited set only when
+// t has base types to traverse, and handles cyclic/diamond hierarchies safely.
+//
+// Mirrors typescript-eslint's `matchesTypeOrBaseType` helper shared by
+// no-base-to-string and restrict-template-expressions.
+func MatchesTypeOrBaseType(tc *checker.Checker, t *checker.Type, match func(*checker.Type) bool) bool {
+	if t == nil {
+		return false
+	}
+	if match(t) {
+		return true
+	}
+
+	baseTypes := getBaseTypesForType(tc, t)
+	if len(baseTypes) == 0 {
+		return false
+	}
+
+	seen := make(map[*checker.Type]struct{}, len(baseTypes)+1)
+	seen[t] = struct{}{}
+	return matchesAnyBaseType(tc, baseTypes, match, seen)
+}
+
+func matchesAnyBaseType(tc *checker.Checker, baseTypes []*checker.Type, match func(*checker.Type) bool, seen map[*checker.Type]struct{}) bool {
+	for _, base := range baseTypes {
+		if _, ok := seen[base]; ok {
+			continue
+		}
+		seen[base] = struct{}{}
+		if match(base) {
+			return true
+		}
+		if next := getBaseTypesForType(tc, base); len(next) > 0 {
+			if matchesAnyBaseType(tc, next, match, seen) {
+				return true
+			}
+		}
 	}
 	return false
 }

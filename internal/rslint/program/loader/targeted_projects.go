@@ -1,0 +1,793 @@
+package loader
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"sort"
+	"sync"
+
+	"github.com/i2y/ramune/internal/rslint/shim/compiler"
+	"github.com/i2y/ramune/internal/rslint/shim/tsoptions"
+	"github.com/i2y/ramune/internal/rslint/shim/tspath"
+	"github.com/i2y/ramune/internal/rslint/config/target"
+	lintprogram "github.com/i2y/ramune/internal/rslint/program"
+	"github.com/i2y/ramune/internal/rslint/utils"
+)
+
+type projectTargetBinding struct {
+	targets []target.File
+	owners  []int
+}
+
+func reclaimableTargetPaths(files []target.File) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	paths := make([]string, 0, len(files))
+	for _, f := range files {
+		if f.Path != "" {
+			paths = append(paths, f.Path)
+		}
+		if f.CanonicalPath != "" && f.CanonicalPath != f.Path {
+			paths = append(paths, f.CanonicalPath)
+		}
+	}
+	return paths
+}
+
+type targetedProjectSlot struct {
+	parseOnce sync.Once
+	config    *tsoptions.ParsedCommandLine
+	parseErr  error
+
+	rootFilesOnce sync.Once
+	rootFiles     *lintprogram.RootFileIndex
+
+	buildOnce sync.Once
+	program   *compiler.Program
+	buildErr  error
+
+	lookupOnce sync.Once
+	lookupMu   sync.Mutex
+	lookup     *utils.ProgramSourceLookup
+}
+
+type targetedProjectExecution struct {
+	session        *Session
+	plan           projectPlan
+	singleThreaded bool
+	oneShot        bool
+	slots          []targetedProjectSlot
+}
+
+type targetedProjectBuildQueue struct {
+	execution *targetedProjectExecution
+	parallel  bool
+	workersN  int
+	jobs      chan int
+	workers   sync.WaitGroup
+	mu        sync.Mutex
+	enqueued  []bool
+	errs      []error
+}
+
+func newTargetedProjectBuildQueue(execution *targetedProjectExecution) *targetedProjectBuildQueue {
+	queue := &targetedProjectBuildQueue{
+		execution: execution,
+		enqueued:  make([]bool, len(execution.plan.specs)),
+		errs:      make([]error, len(execution.plan.specs)),
+	}
+	workerCount := min(runtime.GOMAXPROCS(0), len(execution.plan.specs))
+	queue.parallel = !execution.singleThreaded && workerCount > 1
+	queue.workersN = workerCount
+	return queue
+}
+
+func (queue *targetedProjectBuildQueue) enqueue(index int) error {
+	queue.mu.Lock()
+	if queue.enqueued[index] {
+		queue.mu.Unlock()
+		return nil
+	}
+	queue.enqueued[index] = true
+	if queue.parallel && queue.jobs == nil {
+		queue.execution.session.context.enableConcurrentProgramQueries()
+		queue.jobs = make(chan int, len(queue.execution.plan.specs))
+		queue.workers.Add(queue.workersN)
+		for range queue.workersN {
+			go func() {
+				defer queue.workers.Done()
+				for index := range queue.jobs {
+					queue.errs[index] = queue.execution.build(index)
+				}
+			}()
+		}
+	}
+	jobs := queue.jobs
+	queue.mu.Unlock()
+	if !queue.parallel {
+		queue.errs[index] = queue.execution.build(index)
+		return nil
+	}
+	jobs <- index
+	return nil
+}
+
+func (queue *targetedProjectBuildQueue) wait() {
+	if queue.parallel && queue.jobs != nil {
+		close(queue.jobs)
+		queue.workers.Wait()
+	}
+}
+
+func newTargetedProjectExecution(
+	session *Session,
+	plan projectPlan,
+	singleThreaded bool,
+) *targetedProjectExecution {
+	return &targetedProjectExecution{
+		session:        session,
+		plan:           plan,
+		singleThreaded: singleThreaded,
+		slots:          make([]targetedProjectSlot, len(plan.specs)),
+	}
+}
+
+func (c *buildContext) createProjectProgramFromParsedConfig(
+	singleThreaded bool,
+	cwd string,
+	config *tsoptions.ParsedCommandLine,
+	sourceReferences bool,
+) (*compiler.Program, error) {
+	return c.createProjectProgramFromParsedConfigWithPool(
+		singleThreaded,
+		cwd,
+		config,
+		sourceReferences,
+		nil,
+	)
+}
+
+func (c *buildContext) createProjectProgramFromParsedConfigWithPool(
+	singleThreaded bool,
+	cwd string,
+	config *tsoptions.ParsedCommandLine,
+	sourceReferences bool,
+	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
+) (*compiler.Program, error) {
+	return utils.CreateProgramFromParsedConfigLenientWithCheckerPool(
+		singleThreaded,
+		config,
+		c.newCompilerHostWithCache(cwd),
+		sourceReferences,
+		createCheckerPool,
+	)
+}
+
+func (execution *targetedProjectExecution) parse(index int) (*targetedProjectSlot, error) {
+	slot := &execution.slots[index]
+	spec := execution.plan.specs[index]
+	slot.parseOnce.Do(func() {
+		slot.config = spec.parsed
+		if slot.config == nil {
+			slot.config, slot.parseErr = execution.session.context.parseConfig(
+				spec.programCwd,
+				spec.tsconfigPath,
+			)
+		}
+		if slot.parseErr == nil && slot.config == nil {
+			slot.parseErr = errors.New("no parsed config returned")
+		}
+	})
+	if slot.parseErr != nil {
+		return nil, fmt.Errorf("parse TypeScript config %q: %w", spec.tsconfigPath, slot.parseErr)
+	}
+	return slot, nil
+}
+
+// rootFileIndex constructs membership indexes only when queried. Config
+// validation and program construction do not need this derived lookup.
+func (execution *targetedProjectExecution) rootFileIndex(index int) (*lintprogram.RootFileIndex, error) {
+	slot, err := execution.parse(index)
+	if err != nil {
+		return nil, err
+	}
+	slot.rootFilesOnce.Do(func() {
+		slot.rootFiles = lintprogram.NewRootFileIndex(slot.config.FileNames(), execution.session.FS())
+	})
+	return slot.rootFiles, nil
+}
+
+func (execution *targetedProjectExecution) build(index int) error {
+	slot := &execution.slots[index]
+	spec := execution.plan.specs[index]
+	slot.buildOnce.Do(func() {
+		parsed, err := execution.parse(index)
+		if err != nil {
+			slot.buildErr = err
+			return
+		}
+		var poolFactory func(*compiler.Program) compiler.CheckerPool
+		if execution.oneShot {
+			poolFactory = lintprogram.NewReclaimableCheckerPoolFactory(0, nil)
+		}
+		slot.program, slot.buildErr = execution.session.context.createProjectProgramFromParsedConfigWithPool(
+			execution.singleThreaded,
+			spec.programCwd,
+			parsed.config,
+			spec.sourceReferences,
+			poolFactory,
+		)
+	})
+	if slot.buildErr != nil {
+		return fmt.Errorf("create TypeScript Program from %q: %w", spec.tsconfigPath, slot.buildErr)
+	}
+	return nil
+}
+
+func (execution *targetedProjectExecution) containsTarget(
+	index int,
+	target target.File,
+) bool {
+	slot := &execution.slots[index]
+	if slot.program == nil {
+		return false
+	}
+	slot.lookupOnce.Do(func() {
+		slot.lookup = utils.NewProgramSourceLookup(slot.program, execution.session.FS())
+	})
+	slot.lookupMu.Lock()
+	defer slot.lookupMu.Unlock()
+	return slot.lookup.SourceFileForTarget(target.Path, target.CanonicalPath) != nil
+}
+
+func (execution *targetedProjectExecution) parseConcurrent(indexes []int) {
+	if len(indexes) == 0 {
+		return
+	}
+	workerCount := min(runtime.GOMAXPROCS(0), len(indexes))
+	if execution.singleThreaded || workerCount <= 1 {
+		for _, index := range indexes {
+			_, _ = execution.parse(index)
+		}
+		return
+	}
+
+	execution.session.context.enableConcurrentProgramQueries()
+	jobs := make(chan int, workerCount)
+	var workers sync.WaitGroup
+	workers.Add(workerCount)
+	for range workerCount {
+		go func() {
+			defer workers.Done()
+			for index := range jobs {
+				// Speculation must not make an otherwise unreachable malformed
+				// config observable. The ordered consumer below reports an error
+				// only if ownership resolution actually reaches this slot.
+				_, _ = execution.parse(index)
+			}
+		}()
+	}
+	for _, index := range indexes {
+		jobs <- index
+	}
+	close(jobs)
+	workers.Wait()
+}
+
+func (execution *targetedProjectExecution) predictedProjectPosition(
+	orderedProjectIndexes []int,
+	target target.File,
+) int {
+	useCaseSensitive := true
+	if fsys := execution.session.FS(); fsys != nil {
+		useCaseSensitive = fsys.UseCaseSensitiveFileNames()
+	}
+	options := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: useCaseSensitive}
+	bestPosition := -1
+	bestDirectoryLength := -1
+	for position, projectIndex := range orderedProjectIndexes {
+		directory := execution.plan.specs[projectIndex].programCwd
+		if !tspath.ContainsPath(directory, target.Path, options) {
+			continue
+		}
+		if len(directory) > bestDirectoryLength {
+			bestPosition = position
+			bestDirectoryLength = len(directory)
+		}
+	}
+	return bestPosition
+}
+
+func runTargetProjectTasks(
+	groups []projectTargetGroup,
+	singleThreaded bool,
+	task func(group projectTargetGroup) error,
+) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	workerCount := min(runtime.GOMAXPROCS(0), len(groups))
+	if singleThreaded || workerCount <= 1 {
+		for _, group := range groups {
+			if err := task(group); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	errs := make([]error, len(groups))
+	jobs := make(chan int, workerCount)
+	var workers sync.WaitGroup
+	workers.Add(workerCount)
+	for range workerCount {
+		go func() {
+			defer workers.Done()
+			for index := range jobs {
+				errs[index] = task(groups[index])
+			}
+		}()
+	}
+	for index := range groups {
+		jobs <- index
+	}
+	close(jobs)
+	workers.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (execution *targetedProjectExecution) projectSet(
+	keep []bool,
+	directProjectByTarget []int,
+	targets []target.File,
+) ProjectSet {
+	binding := &projectTargetBinding{
+		targets: append([]target.File(nil), targets...),
+		owners:  make([]int, len(targets)),
+	}
+	set := ProjectSet{
+		targetBinding: binding,
+	}
+	for index := range binding.owners {
+		binding.owners[index] = -1
+	}
+	projectSetIndexByPlanIndex := make([]int, len(execution.plan.specs))
+	for index := range projectSetIndexByPlanIndex {
+		projectSetIndexByPlanIndex[index] = -1
+	}
+	for index := range execution.plan.specs {
+		if index >= len(keep) || !keep[index] {
+			continue
+		}
+		slot := &execution.slots[index]
+		if slot.program == nil {
+			continue
+		}
+		set.compilerPrograms = append(set.compilerPrograms, slot.program)
+		set.configOrders = append(set.configOrders, execution.plan.specs[index].configOrders)
+		projectSetIndexByPlanIndex[index] = len(set.compilerPrograms) - 1
+	}
+	set.programs = lintprogram.NewOwnedFromCompilers(set.compilerPrograms)
+	for targetIndex, projectIndex := range directProjectByTarget {
+		if projectIndex < 0 || targetIndex >= len(targets) {
+			continue
+		}
+		setIndex := projectSetIndexByPlanIndex[projectIndex]
+		if setIndex < 0 {
+			continue
+		}
+		binding.owners[targetIndex] = setIndex
+	}
+	if execution.plan.targetProjects != nil {
+		set.targetProjects = make(map[target.File][]int, len(execution.plan.targetProjects))
+		remapped := make(map[projectIndexListID][]int)
+		for file, candidates := range execution.plan.targetProjects {
+			key := projectIndexListIdentity(candidates)
+			indexes, exists := remapped[key]
+			if !exists {
+				for _, index := range candidates {
+					if retained := projectSetIndexByPlanIndex[index]; retained >= 0 {
+						indexes = append(indexes, retained)
+					}
+				}
+				remapped[key] = indexes
+			}
+			set.targetProjects[file] = indexes
+		}
+	}
+	return set
+}
+
+func orderedProjectIndexesForConfig(plan projectPlan, configDir string) []int {
+	configDirID := exactPathID(configDir)
+	indexes := make([]int, 0, len(plan.specs))
+	for index := range plan.specs {
+		if _, ok := plan.specs[index].configOrders[configDirID]; ok {
+			indexes = append(indexes, index)
+		}
+	}
+	sort.SliceStable(indexes, func(left, right int) bool {
+		leftOrder := plan.specs[indexes[left]].configOrders[configDirID]
+		rightOrder := plan.specs[indexes[right]].configOrders[configDirID]
+		if leftOrder != rightOrder {
+			return leftOrder < rightOrder
+		}
+		return indexes[left] < indexes[right]
+	})
+	return indexes
+}
+
+// executeTargetProjectPlan selects parsed roots over each target's ordered
+// candidates. Unmatched targets never construct projects to probe imports.
+// All contexts share one execution and one slot per declared tsconfig.
+func (s *Session) executeTargetProjectPlan(
+	plan projectPlan,
+	request ProjectBuildRequest,
+) (ProjectSet, error) {
+	return s.executeTargetProjectPlanWithFallback(plan, request, nil)
+}
+
+func (s *Session) executeTargetProjectPlanWithFallback(
+	plan projectPlan,
+	request ProjectBuildRequest,
+	fallback *plannedProjectFallback,
+) (ProjectSet, error) {
+	targetPlan := request.Targets
+	singleThreaded := request.SingleThreaded
+	var execution *targetedProjectExecution
+	var groups []projectTargetGroup
+	var directProjectByTarget []int
+	if fallback != nil && fallback.execution != nil {
+		execution = fallback.execution
+	} else {
+		execution = newTargetedProjectExecution(s, plan, singleThreaded)
+		if request.Scope == ActiveOwners {
+			if err := execution.validateActiveConfigs(); err != nil {
+				return ProjectSet{}, err
+			}
+		}
+		if plan.terminalErr != nil {
+			return ProjectSet{}, plan.terminalErr
+		}
+	}
+	if len(plan.specs) == 0 {
+		return ProjectSet{targetProjects: plan.targetProjects}, nil
+	}
+
+	oneShot := request.OneShot && request.Scope != AllDeclared
+	execution.oneShot = oneShot
+	hasCachedOwners := fallback != nil && fallback.execution != nil && fallback.hasOwners
+	if hasCachedOwners {
+		groups = fallback.groups
+		directProjectByTarget = fallback.rootOwners
+	} else {
+		groups = groupTargetsByProjects(targetPlan.Files, plan.targetProjects, func(owner string) []int {
+			return orderedProjectIndexesForConfig(plan, owner)
+		})
+	}
+
+	directBuilds := newTargetedProjectBuildQueue(execution)
+	enqueueDirect := directBuilds.enqueue
+
+	if hasCachedOwners {
+		for _, projectIndex := range directProjectByTarget {
+			if projectIndex >= 0 {
+				if err := enqueueDirect(projectIndex); err != nil {
+					directBuilds.wait()
+					return ProjectSet{}, err
+				}
+			}
+		}
+		directBuilds.wait()
+	} else {
+		var err error
+		directProjectByTarget, err = execution.selectRootOwners(targetPlan.Files, request.Scope, groups, enqueueDirect)
+		directBuilds.wait()
+		if err != nil {
+			return ProjectSet{}, err
+		}
+	}
+	validatedDirectBuilds := make(map[int]struct{})
+	for _, projectIndex := range directProjectByTarget {
+		if projectIndex < 0 {
+			continue
+		}
+		if _, validated := validatedDirectBuilds[projectIndex]; validated {
+			continue
+		}
+		if err := execution.build(projectIndex); err != nil {
+			return ProjectSet{}, err
+		}
+		validatedDirectBuilds[projectIndex] = struct{}{}
+	}
+
+	var rejectedRoots map[int]bool
+	for targetIndex, projectIndex := range directProjectByTarget {
+		if projectIndex >= 0 && !execution.containsTarget(projectIndex, targetPlan.Files[targetIndex]) {
+			if request.Scope == ActiveOwners && !plan.specs[projectIndex].sourceReferences {
+				// A listed root rejected by the compiler keeps the broad mode's
+				// compatibility fallback. Retain its root owner so binding can
+				// distinguish this case from a genuinely unmatched target.
+				if rejectedRoots == nil {
+					rejectedRoots = make(map[int]bool)
+				}
+				rejectedRoots[targetIndex] = true
+				continue
+			}
+			return ProjectSet{}, fmt.Errorf(
+				"project root %q from %q was absent from its TypeScript Program",
+				targetPlan.Files[targetIndex].Path,
+				plan.specs[projectIndex].tsconfigPath,
+			)
+		}
+	}
+	keep := make([]bool, len(plan.specs))
+	for _, projectIndex := range directProjectByTarget {
+		if projectIndex >= 0 {
+			keep[projectIndex] = true
+		}
+	}
+	if len(rejectedRoots) > 0 {
+		// Only matched-but-rejected roots retain ordered source compatibility.
+		// Unmatched targets do not expand this construction range.
+		fallbackBuilds := newTargetedProjectBuildQueue(execution)
+		for _, group := range groups {
+			for _, targetIndex := range group.targetIndexes {
+				if !rejectedRoots[targetIndex] {
+					continue
+				}
+				for _, projectIndex := range group.projectIndexes {
+					if err := fallbackBuilds.enqueue(projectIndex); err != nil {
+						fallbackBuilds.wait()
+						return ProjectSet{}, err
+					}
+				}
+				break
+			}
+		}
+		fallbackBuilds.wait()
+		for index := range execution.slots {
+			if err := execution.slots[index].buildErr; err != nil {
+				return ProjectSet{}, fmt.Errorf("create TypeScript Program from %q: %w", plan.specs[index].tsconfigPath, err)
+			}
+			keep[index] = execution.slots[index].program != nil
+		}
+	}
+
+	set := execution.projectSet(keep, directProjectByTarget, targetPlan.Files)
+	if oneShot && len(set.programs) > 0 {
+		execution.configureReclaimablePools(&set, groups, keep, directProjectByTarget, rejectedRoots, targetPlan.Files)
+	}
+	return set, nil
+}
+
+func (execution *targetedProjectExecution) configureReclaimablePools(
+	set *ProjectSet,
+	groups []projectTargetGroup,
+	keep []bool,
+	directProjectByTarget []int,
+	rejectedRoots map[int]bool,
+	targets []target.File,
+) {
+	boundByProject := make([][]target.File, len(execution.plan.specs))
+	for _, group := range groups {
+		for _, targetIndex := range group.targetIndexes {
+			if targetIndex < 0 || targetIndex >= len(targets) {
+				continue
+			}
+			file := targets[targetIndex]
+			assigned := -1
+			if owner := directProjectByTarget[targetIndex]; owner >= 0 && !rejectedRoots[targetIndex] {
+				if owner < len(keep) && keep[owner] {
+					assigned = owner
+				}
+			} else if rejectedRoots[targetIndex] {
+				for _, candidate := range group.projectIndexes {
+					if candidate >= 0 && candidate < len(keep) && keep[candidate] && execution.containsTarget(candidate, file) {
+						assigned = candidate
+						break
+					}
+				}
+			}
+			if assigned >= 0 {
+				boundByProject[assigned] = append(boundByProject[assigned], file)
+			}
+		}
+	}
+	setIndex := 0
+	for projectIndex := range execution.plan.specs {
+		if projectIndex >= len(keep) || !keep[projectIndex] || execution.slots[projectIndex].program == nil {
+			continue
+		}
+		if setIndex < len(set.programs) && set.programs[setIndex] != nil {
+			matched := boundByProject[projectIndex]
+			set.programs[setIndex].ConfigureReclaimableTargets(len(matched), reclaimableTargetPaths(matched))
+		}
+		setIndex++
+	}
+}
+
+// validateActiveConfigs preserves broad lint's declaration-order errors without
+// constructing sources. Focused requests deliberately keep their lazy prefix.
+func (execution *targetedProjectExecution) validateActiveConfigs() error {
+	indexes := make([]int, len(execution.plan.specs))
+	for index := range indexes {
+		indexes[index] = index
+	}
+	execution.parseConcurrent(indexes)
+	for index := range indexes {
+		if err := execution.slots[index].parseErr; err != nil {
+			return fmt.Errorf("create TypeScript Program from %q: %w", execution.plan.specs[index].tsconfigPath, err)
+		}
+	}
+	return nil
+}
+
+func (execution *targetedProjectExecution) activeRootOwners(files []target.File, groups []projectTargetGroup) ([]int, []int) {
+	roots := make([][]string, len(execution.slots))
+	for index := range roots {
+		roots[index] = execution.slots[index].config.FileNames()
+	}
+	// Ranking filters its groups, so retain the caller's complete projection.
+	rawOwners := directRootOwners(roots, files, execution.plan.targetProjects,
+		append([]projectTargetGroup(nil), groups...), execution.session.FS(), execution.singleThreaded)
+	owners := rawOwners
+	cloned := false
+	for _, group := range groups {
+		if len(group.projectIndexes) == 1 && execution.plan.specs[group.projectIndexes[0]].sourceReferences {
+			if !cloned {
+				owners = append([]int(nil), rawOwners...)
+				cloned = true
+			}
+			for _, index := range group.targetIndexes {
+				owners[index] = group.projectIndexes[0]
+			}
+		}
+	}
+	return owners, rawOwners
+}
+
+// selectRootOwners is the shared metadata authority for materialized and
+// deferred loading. An optional callback overlaps confirmed/speculative builds
+// with metadata discovery; it never changes ownership or error ordering.
+func (execution *targetedProjectExecution) selectRootOwners(
+	files []target.File, scope ProjectScope, groups []projectTargetGroup, onOwner func(int) error,
+) ([]int, error) {
+	enqueue := func(index int) error {
+		if onOwner != nil {
+			return onOwner(index)
+		}
+		return nil
+	}
+	directProjectByTarget := make([]int, len(files))
+	for index := range directProjectByTarget {
+		directProjectByTarget[index] = -1
+	}
+	if scope == ActiveOwners {
+		directProjectByTarget, _ = execution.activeRootOwners(files, groups)
+	}
+
+	err := runTargetProjectTasks(groups, execution.singleThreaded, func(group projectTargetGroup) error {
+		// Service discovery already selected one owner from parsed roots.
+		// Reuse that result in every construction scope instead of making a
+		// second ownership decision with the ordinary batch identity policy.
+		if len(group.projectIndexes) == 1 && execution.plan.specs[group.projectIndexes[0]].sourceReferences {
+			projectIndex := group.projectIndexes[0]
+			for _, targetIndex := range group.targetIndexes {
+				directProjectByTarget[targetIndex] = projectIndex
+			}
+			return enqueue(projectIndex)
+		}
+		if scope == ActiveOwners {
+			for _, targetIndex := range group.targetIndexes {
+				if index := directProjectByTarget[targetIndex]; index >= 0 {
+					if err := enqueue(index); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		targetIndexes := group.targetIndexes
+		unresolved := len(targetIndexes)
+		orderedProjectIndexes := group.projectIndexes
+		scanProject := func(projectIndex int) error {
+			rootFiles, err := execution.rootFileIndex(projectIndex)
+			if err != nil {
+				return err
+			}
+			selected := false
+			for _, targetIndex := range targetIndexes {
+				if directProjectByTarget[targetIndex] >= 0 {
+					continue
+				}
+				target := files[targetIndex]
+				if rootFiles.Contains(target.Path, target.CanonicalPath) {
+					directProjectByTarget[targetIndex] = projectIndex
+					unresolved--
+					selected = true
+				}
+			}
+			if selected {
+				if err := enqueue(projectIndex); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+
+		nextPosition := 0
+		if !execution.singleThreaded {
+			predictedTargetsByProject := make(map[int][]int)
+			maxPredictedPosition := -1
+			for _, targetIndex := range targetIndexes {
+				position := execution.predictedProjectPosition(
+					orderedProjectIndexes,
+					files[targetIndex],
+				)
+				if position < 0 {
+					continue
+				}
+				projectIndex := orderedProjectIndexes[position]
+				predictedTargetsByProject[projectIndex] = append(
+					predictedTargetsByProject[projectIndex],
+					targetIndex,
+				)
+				maxPredictedPosition = max(maxPredictedPosition, position)
+			}
+
+			if maxPredictedPosition >= 0 {
+				predictedProjects := make([]int, 0, len(predictedTargetsByProject))
+				for _, projectIndex := range orderedProjectIndexes[:maxPredictedPosition+1] {
+					if _, predicted := predictedTargetsByProject[projectIndex]; predicted {
+						predictedProjects = append(predictedProjects, projectIndex)
+					}
+				}
+				execution.parseConcurrent(predictedProjects)
+				for _, projectIndex := range predictedProjects {
+					rootFiles, parseErr := execution.rootFileIndex(projectIndex)
+					if parseErr != nil {
+						continue
+					}
+					for _, targetIndex := range predictedTargetsByProject[projectIndex] {
+						target := files[targetIndex]
+						if rootFiles.Contains(target.Path, target.CanonicalPath) {
+							if err := enqueue(projectIndex); err != nil {
+								return err
+							}
+							break
+						}
+					}
+				}
+
+				// The nearest containing tsconfig is only a latency hint. Parsing
+				// its declaration-order prefix concurrently proves whether an
+				// earlier config owns the target; results are still committed in
+				// order and no speculative Program can win by finishing first.
+				execution.parseConcurrent(orderedProjectIndexes[:maxPredictedPosition+1])
+				for nextPosition <= maxPredictedPosition && unresolved > 0 {
+					if err := scanProject(orderedProjectIndexes[nextPosition]); err != nil {
+						return err
+					}
+					nextPosition++
+				}
+			}
+		}
+
+		for nextPosition < len(orderedProjectIndexes) && unresolved > 0 {
+			if err := scanProject(orderedProjectIndexes[nextPosition]); err != nil {
+				return err
+			}
+			nextPosition++
+		}
+		return nil
+	})
+	return directProjectByTarget, err
+}

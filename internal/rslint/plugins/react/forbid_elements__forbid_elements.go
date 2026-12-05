@@ -1,6 +1,7 @@
 package react_plugin
 
 import (
+	_ "embed"
 	"regexp"
 	"strings"
 
@@ -9,7 +10,11 @@ import (
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
+
+//go:embed forbid_elements__forbid_elements.schema.json
+var schemaJSON_forbid_elements []byte
 
 // identifierStartRegex mirrors upstream's `/^[A-Z_]/` test against a bare
 // `Identifier` argument: only PascalCase or `_`-prefixed identifiers are
@@ -35,12 +40,12 @@ type forbidEntry_forbid_elements struct {
 	message string
 }
 
-func parseOptions_forbid_elements(options any) map[string]forbidEntry_forbid_elements {
+func parseOptions_forbid_elements(options []any) map[string]forbidEntry_forbid_elements {
 	indexed := map[string]forbidEntry_forbid_elements{}
-	optsMap := utils.GetOptionsMap(options)
-	if optsMap == nil {
+	if len(options) == 0 {
 		return indexed
 	}
+	optsMap, _ := options[0].(map[string]interface{})
 	raw, ok := optsMap["forbid"].([]interface{})
 	if !ok {
 		return indexed
@@ -63,9 +68,7 @@ func parseOptions_forbid_elements(options any) map[string]forbidEntry_forbid_ele
 				continue
 			}
 			entry := forbidEntry_forbid_elements{element: elem}
-			if msg, ok := v["message"].(string); ok {
-				entry.message = msg
-			}
+			entry.message, _ = v["message"].(string)
 			indexed[elem] = entry
 		}
 	}
@@ -111,7 +114,7 @@ func reportIfForbidden(ctx rule.RuleContext, indexed map[string]forbidEntry_forb
 //     with a syntax-only fallback when the TypeChecker is nil)
 //
 // The Checker is optional — only used to refine the bare-callee branch.
-func isCreateElementCall(callee *ast.Node, pragma string, tc *checker.Checker) bool {
+func isCreateElementCall_forbid_elements(callee *ast.Node, pragma string, tc *checker.Checker, scopes scopeAnalysis.Provider) bool {
 	if callee == nil {
 		return false
 	}
@@ -129,7 +132,7 @@ func isCreateElementCall(callee *ast.Node, pragma string, tc *checker.Checker) b
 		if callee.AsIdentifier().Text != "createElement" {
 			return false
 		}
-		return reactutil.IsDestructuredFromPragmaImport(callee, pragma, tc)
+		return reactutil.IsDestructuredFromPragmaImport(callee, pragma, tc, scopes)
 	}
 
 	// Member-access callee: `<pragma>.createElement(arg)` or
@@ -154,9 +157,9 @@ func isCreateElementCall(callee *ast.Node, pragma string, tc *checker.Checker) b
 }
 
 var ForbidElementsRule = rule.Rule{
-	Name: "react/forbid-elements",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "react/forbid-elements",
+	Schema: rule.NewSchema(schemaJSON_forbid_elements),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		indexed := parseOptions_forbid_elements(options)
 		if len(indexed) == 0 {
 			return rule.RuleListeners{}
@@ -178,6 +181,7 @@ var ForbidElementsRule = rule.Rule{
 		}
 
 		pragma := reactutil.GetReactPragma(ctx.Settings)
+		scopes := scopeAnalysis.For(ctx)
 
 		return rule.RuleListeners{
 			ast.KindJsxOpeningElement:     checkJsxTag,
@@ -192,7 +196,7 @@ var ForbidElementsRule = rule.Rule{
 				// not by upstream `forbid-elements`, which inspects
 				// `callee.property.name` / `callee.object.name` directly —
 				// neither sensitive to optionality).
-				if !isCreateElementCall(call.Expression, pragma, ctx.TypeChecker) {
+				if !isCreateElementCall_forbid_elements(call.Expression, pragma, ctx.TypeChecker, scopes) {
 					return
 				}
 				if call.Arguments == nil || len(call.Arguments.Nodes) == 0 {

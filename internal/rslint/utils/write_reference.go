@@ -106,7 +106,7 @@ func IsWriteReference(node *ast.Node) bool {
 	case ast.KindParenthesizedExpression:
 		return IsWriteReference(parent)
 
-	case ast.KindAsExpression, ast.KindTypeAssertionExpression:
+	case ast.KindAsExpression, ast.KindTypeAssertionExpression, ast.KindSatisfiesExpression:
 		return IsWriteReference(parent)
 
 	case ast.KindNonNullExpression:
@@ -114,6 +114,24 @@ func IsWriteReference(node *ast.Node) bool {
 	}
 
 	return false
+}
+
+// IsReadReference reports whether a reference-position identifier represents
+// a genuine runtime read of the value it resolves to. It excludes:
+//   - non-reference positions (property keys, declaration names, labels,
+//     etc. — see IsNonReferenceIdentifier);
+//   - type-only positions (`typeof x` in a type query, or any other spot
+//     inside a type node), which never touch the value at runtime even
+//     though a symbol-based reference index (e.g. ctx.Refs) still resolves
+//     them to the same value symbol.
+func IsReadReference(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	if ast.IsPartOfTypeNode(node) || ast.IsPartOfTypeQuery(node) {
+		return false
+	}
+	return !IsNonReferenceIdentifier(node)
 }
 
 // IsBindingPatternInAssignment checks if a binding pattern is the left side of an assignment.
@@ -148,47 +166,58 @@ func IsBindingPatternInAssignment(node *ast.Node) bool {
 }
 
 // IsInDestructuringAssignment checks if a node is part of a destructuring assignment pattern.
-// Walks up from the node through nested array/object literals to find a top-level
-// destructuring assignment (e.g. [{a}] = [...] or {x: [a]} = {...}).
+// Walks up from the node strictly through assignment-pattern edges (nested
+// array/object literals, property/spread/default targets, parentheses, and
+// JavaScript JSDoc cast wrappers) to find an enclosing destructuring assignment
+// or for-in/for-of loop target (e.g. [{a}] = [...] or {x: [a]} = {...}).
 func IsInDestructuringAssignment(node *ast.Node) bool {
-	current := node
-	for current != nil {
-		if current.Kind == ast.KindObjectLiteralExpression || current.Kind == ast.KindArrayLiteralExpression {
-			parent := current.Parent
-
-			for parent != nil && parent.Kind == ast.KindParenthesizedExpression {
-				parent = parent.Parent
-			}
-
-			if parent != nil && parent.Kind == ast.KindBinaryExpression {
-				binary := parent.AsBinaryExpression()
-				if binary != nil && binary.OperatorToken != nil && binary.OperatorToken.Kind == ast.KindEqualsToken {
-					leftNode := binary.Left
-					for leftNode != nil && leftNode.Kind == ast.KindParenthesizedExpression {
-						parenExpr := leftNode.AsParenthesizedExpression()
-						if parenExpr != nil {
-							leftNode = parenExpr.Expression
-						} else {
-							break
-						}
-					}
-					if leftNode == current {
-						return true
-					}
-				}
-			}
-			// Check if this is a destructuring target in for-in/for-of
-			if parent != nil && (parent.Kind == ast.KindForInStatement || parent.Kind == ast.KindForOfStatement) {
-				stmt := parent.AsForInOrOfStatement()
-				if stmt != nil && stmt.Initializer == current {
-					return true
-				}
-			}
-
-			// Continue walking up — this array/object might be nested inside
-			// another destructuring pattern (e.g. [{a}] = [...]).
+	sawContainer := false
+	for current := node; current != nil; {
+		if current.Kind == ast.KindArrayLiteralExpression || current.Kind == ast.KindObjectLiteralExpression {
+			sawContainer = true
 		}
-		current = current.Parent
+		parent := current.Parent
+		if parent == nil {
+			return false
+		}
+		switch parent.Kind {
+		case ast.KindParenthesizedExpression:
+			current = parent
+		case ast.KindAsExpression, ast.KindSatisfiesExpression:
+			if !IsJSDocTypeCastWrapper(parent) {
+				return false
+			}
+			current = parent
+		case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression,
+			ast.KindSpreadElement, ast.KindSpreadAssignment:
+			current = parent
+		case ast.KindPropertyAssignment:
+			pa := parent.AsPropertyAssignment()
+			if pa == nil || pa.Initializer != current {
+				return false
+			}
+			current = parent
+		case ast.KindShorthandPropertyAssignment:
+			spa := parent.AsShorthandPropertyAssignment()
+			if spa == nil || spa.Name() != current {
+				return false
+			}
+			current = parent
+		case ast.KindBinaryExpression:
+			bin := parent.AsBinaryExpression()
+			if bin == nil || bin.OperatorToken == nil || bin.OperatorToken.Kind != ast.KindEqualsToken || bin.Left != current {
+				return false
+			}
+			if sawContainer {
+				return true
+			}
+			current = parent
+		case ast.KindForInStatement, ast.KindForOfStatement:
+			stmt := parent.AsForInOrOfStatement()
+			return sawContainer && stmt != nil && stmt.Initializer == current
+		default:
+			return false
+		}
 	}
 	return false
 }
@@ -205,24 +234,40 @@ func IsDefaultValueInDestructuringAssignment(node *ast.Node) bool {
 	if binary == nil || binary.OperatorToken == nil || binary.OperatorToken.Kind != ast.KindEqualsToken {
 		return false
 	}
-	parent := node.Parent
-	if parent == nil {
+	// GetAssignmentTarget follows only assignment-target edges. In particular,
+	// it crosses nested array/object patterns and rest elements, but stops at a
+	// computed key or at the right-hand side of another default. That is the
+	// same boundary ESTree uses when deciding whether this `=` is represented
+	// as an AssignmentPattern rather than an AssignmentExpression.
+	if node.Parent == nil {
 		return false
 	}
-	switch parent.Kind {
-	case ast.KindArrayLiteralExpression:
-		return isArrayOrObjectDestructuringAssignmentPattern(parent)
-	case ast.KindPropertyAssignment:
-		assignment := parent.AsPropertyAssignment()
-		return assignment != nil &&
-			assignment.Initializer == node &&
-			isArrayOrObjectDestructuringAssignmentPattern(parent.Parent)
-	case ast.KindSpreadElement:
-		return isArrayOrObjectDestructuringAssignmentPattern(parent.Parent)
+	assignmentTargetNode := node
+transparentWrappers:
+	for parent := assignmentTargetNode.Parent; parent != nil; parent = assignmentTargetNode.Parent {
+		switch parent.Kind {
+		case ast.KindParenthesizedExpression:
+			assignmentTargetNode = parent
+		default:
+			break transparentWrappers
+		}
 	}
-	return false
-}
 
-func isArrayOrObjectDestructuringAssignmentPattern(node *ast.Node) bool {
-	return node != nil && ast.IsArrayLiteralOrObjectLiteralDestructuringPattern(node)
+	target := ast.GetAssignmentTarget(assignmentTargetNode)
+	if target == nil {
+		return false
+	}
+	if ast.IsDestructuringAssignment(target) {
+		return true
+	}
+	if !ast.IsForInOrOfStatement(target) {
+		return false
+	}
+	statement := target.AsForInOrOfStatement()
+	if statement == nil || statement.Initializer == nil {
+		return false
+	}
+	initializer := ast.SkipParentheses(statement.Initializer)
+	return initializer != nil &&
+		(initializer.Kind == ast.KindArrayLiteralExpression || initializer.Kind == ast.KindObjectLiteralExpression)
 }

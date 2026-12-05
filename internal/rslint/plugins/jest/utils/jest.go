@@ -2,36 +2,34 @@ package utils
 
 import (
 	"encoding/json"
-	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/shim/compiler"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
-	"github.com/i2y/ramune/internal/rslint/shim/tspath"
 	"github.com/i2y/ramune/internal/rslint/rule"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
+	"github.com/i2y/ramune/internal/rslint/utils/packagejson"
+	testFramework "github.com/i2y/ramune/internal/rslint/utils/test_framework"
 )
 
-type JestFnType string
+type JestFnType = testFramework.FnKind
 
-type JestImportMode string
+type JestImportMode = testFramework.ReferenceMode
 
 const (
-	JEST_GLOBAL_MODE JestImportMode = "global"
-	JEST_IMPORT_MODE JestImportMode = "import"
+	JEST_GLOBAL_MODE = testFramework.ReferenceModeGlobal
+	JEST_IMPORT_MODE = testFramework.ReferenceModeImport
 )
 
 const (
 	JestFnTypeExpect   JestFnType = "expect"
-	JestFnTypeDescribe JestFnType = "describe"
-	JestFnTypeHook     JestFnType = "hook"
+	JestFnTypeDescribe            = testFramework.FnKindDescribe
+	JestFnTypeHook                = testFramework.FnKindHook
 	JestFnTypeJest     JestFnType = "jest"
-	JestFnTypeTest     JestFnType = "test"
-	JestFnTypeUnknown  JestFnType = "unknown"
+	JestFnTypeTest                = testFramework.FnKindTest
+	JestFnTypeUnknown             = testFramework.FnKindUnknown
 )
-
-var JEST_HOOKS_ORDER = []string{"beforeAll", "beforeEach", "afterEach", "afterAll"}
 
 var JEST_METHOD_NAMES = map[string]bool{
 	"afterAll":   true,
@@ -56,115 +54,102 @@ var EQUALITY_METHOD_NAMES = map[string]bool{
 	"toStrictEqual": true,
 }
 
+var INLINE_SNAPSHOT_MATCHERS = map[string]bool{
+	"toMatchInlineSnapshot":              true,
+	"toThrowErrorMatchingInlineSnapshot": true,
+}
+
 var EXPECT_MODIFIER_NAMES = map[string]bool{
 	"not":      true,
 	"rejects":  true,
 	"resolves": true,
 }
 
+// VALID_JEST_FN_CALL_CHAINS mirrors ValidJestFnCallChains in eslint-plugin-jest
+// v29.16.6 src/rules/utils/parseJestFnCall.ts.
 var VALID_JEST_FN_CALL_CHAINS = map[string]bool{
-	"afterAll":                  true,
-	"afterEach":                 true,
-	"beforeAll":                 true,
-	"beforeEach":                true,
-	"describe":                  true,
-	"describe.each":             true,
-	"describe.only":             true,
-	"describe.only.each":        true,
-	"describe.skip":             true,
-	"describe.skip.each":        true,
-	"fdescribe":                 true,
-	"fdescribe.each":            true,
-	"fit":                       true,
-	"fit.concurrent":            true,
-	"fit.each":                  true,
-	"fit.failing":               true,
-	"fit.fails":                 true,
-	"it":                        true,
-	"it.concurrent":             true,
-	"it.concurrent.each":        true,
-	"it.concurrent.only.each":   true,
-	"it.concurrent.skip.each":   true,
-	"it.each":                   true,
-	"it.failing":                true,
-	"it.failing.each":           true,
-	"it.fails":                  true,
-	"it.only":                   true,
-	"it.only.each":              true,
-	"it.only.failing":           true,
-	"it.only.fails":             true,
-	"it.skip":                   true,
-	"it.skip.each":              true,
-	"it.skip.failing":           true,
-	"it.skip.fails":             true,
-	"it.todo":                   true,
-	"test":                      true,
-	"test.concurrent":           true,
-	"test.concurrent.each":      true,
-	"test.concurrent.only.each": true,
-	"test.concurrent.skip.each": true,
-	"test.each":                 true,
-	"test.failing":              true,
-	"test.fails":                true,
-	"test.only":                 true,
-	"test.only.each":            true,
-	"test.only.failing":         true,
-	"test.only.fails":           true,
-	"test.skip":                 true,
-	"test.skip.each":            true,
-	"test.skip.failing":         true,
-	"test.skip.fails":           true,
-	"test.todo":                 true,
-	"xdescribe":                 true,
-	"xdescribe.each":            true,
-	"xit":                       true,
-	"xit.concurrent":            true,
-	"xit.each":                  true,
-	"xit.failing":               true,
-	"xit.fails":                 true,
-	"xtest":                     true,
-	"xtest.each":                true,
-	"xtest.failing":             true,
-	"xtest.fails":               true,
+	"afterAll":                          true,
+	"afterEach":                         true,
+	"beforeAll":                         true,
+	"beforeEach":                        true,
+	"describe":                          true,
+	"describe.each":                     true,
+	"describe.only":                     true,
+	"describe.only.each":                true,
+	"describe.skip":                     true,
+	"describe.skip.each":                true,
+	"fdescribe":                         true,
+	"fdescribe.each":                    true,
+	"xdescribe":                         true,
+	"xdescribe.each":                    true,
+	"it":                                true,
+	"it.concurrent":                     true,
+	"it.concurrent.failing":             true,
+	"it.concurrent.each":                true,
+	"it.concurrent.failing.each":        true,
+	"it.concurrent.failing.only.each":   true,
+	"it.concurrent.failing.skip.each":   true,
+	"it.concurrent.only.each":           true,
+	"it.concurrent.skip.each":           true,
+	"it.each":                           true,
+	"it.failing":                        true,
+	"it.failing.each":                   true,
+	"it.only":                           true,
+	"it.only.each":                      true,
+	"it.only.failing":                   true,
+	"it.only.failing.each":              true,
+	"it.skip":                           true,
+	"it.skip.each":                      true,
+	"it.skip.failing":                   true,
+	"it.skip.failing.each":              true,
+	"it.todo":                           true,
+	"fit":                               true,
+	"fit.each":                          true,
+	"fit.failing":                       true,
+	"fit.failing.each":                  true,
+	"xit":                               true,
+	"xit.each":                          true,
+	"xit.failing":                       true,
+	"xit.failing.each":                  true,
+	"test":                              true,
+	"test.concurrent":                   true,
+	"test.concurrent.failing":           true,
+	"test.concurrent.each":              true,
+	"test.concurrent.failing.each":      true,
+	"test.concurrent.failing.only.each": true,
+	"test.concurrent.failing.skip.each": true,
+	"test.concurrent.only.each":         true,
+	"test.concurrent.skip.each":         true,
+	"test.each":                         true,
+	"test.failing":                      true,
+	"test.failing.each":                 true,
+	"test.only":                         true,
+	"test.only.each":                    true,
+	"test.only.failing":                 true,
+	"test.only.failing.each":            true,
+	"test.skip":                         true,
+	"test.skip.each":                    true,
+	"test.skip.failing":                 true,
+	"test.skip.failing.each":            true,
+	"test.todo":                         true,
+	"xtest":                             true,
+	"xtest.each":                        true,
+	"xtest.failing":                     true,
+	"xtest.failing.each":                true,
 }
 
-type ParsedJestFnMemberEntry struct {
-	Name string
-	Node *ast.Node
-	Call *ast.Node
-}
+// ParsedJestFnMemberEntry is the Jest-facing name for a shared member-chain
+// entry.
+type ParsedJestFnMemberEntry = testFramework.MemberEntry
 
 func JoinJestFnMemberEntries(entries []ParsedJestFnMemberEntry) string {
-	if len(entries) == 0 {
-		return ""
-	}
-
-	parts := make([]string, len(entries))
-	for i, e := range entries {
-		parts[i] = e.Name
-	}
-
-	return strings.Join(parts, ".")
+	return testFramework.JoinMemberEntries(entries)
 }
 
 // JestFnMemberEntriesRange returns the source range spanning the first through
 // last member entry nodes in a parsed jest/expect call chain.
-func JestFnMemberEntriesRange(entries []ParsedJestFnMemberEntry) (core.TextRange, bool) {
-	if len(entries) == 0 || entries[0].Node == nil || entries[len(entries)-1].Node == nil {
-		return core.TextRange{}, false
-	}
-
-	return core.NewTextRange(entries[0].Node.Pos(), entries[len(entries)-1].Node.End()), true
-}
-
-func getPropertyName(node *ast.Node) string {
-	switch node.Kind {
-	case ast.KindIdentifier:
-		return node.AsIdentifier().Text
-	case ast.KindPrivateIdentifier:
-		return node.AsPrivateIdentifier().Text
-	}
-	return ""
+func JestFnMemberEntriesRange(sourceFile *ast.SourceFile, entries []ParsedJestFnMemberEntry) (core.TextRange, bool) {
+	return testFramework.MemberEntriesRange(sourceFile, entries)
 }
 
 func GetJestKind(name string) JestFnType {
@@ -178,159 +163,15 @@ func GetJestKind(name string) JestFnType {
 	case "expect":
 		return JestFnTypeExpect
 	default:
-		if slices.Contains(JEST_HOOKS_ORDER, name) {
+		if testFramework.IsHookName(name) {
 			return JestFnTypeHook
 		}
 		return JestFnTypeUnknown
 	}
 }
 
-// JestHookOrderIndex returns the expected declaration order index for a Jest hook name, or -1 if unknown.
-func JestHookOrderIndex(name string) int {
-	return slices.Index(JEST_HOOKS_ORDER, name)
-}
-
 func GetJestFnMemberEntries(node *ast.Node) []ParsedJestFnMemberEntry {
-	if node == nil {
-		return nil
-	}
-	node = ast.SkipParentheses(node)
-	if node == nil {
-		return nil
-	}
-
-	switch node.Kind {
-	case ast.KindIdentifier:
-		return []ParsedJestFnMemberEntry{{
-			Name: node.AsIdentifier().Text,
-			Node: node,
-		}}
-	case ast.KindPropertyAccessExpression:
-		property := node.AsPropertyAccessExpression()
-		left := GetJestFnMemberEntries(property.Expression)
-		nameNode := property.Name()
-		if name := getPropertyName(nameNode); name != "" {
-			return append(left, ParsedJestFnMemberEntry{
-				Name: name,
-				Node: nameNode,
-			})
-		}
-		return left
-	case ast.KindElementAccessExpression:
-		element := node.AsElementAccessExpression()
-		left := GetJestFnMemberEntries(element.Expression)
-		nameNode := ast.SkipParentheses(element.ArgumentExpression)
-		if name := getElementAccessName(nameNode); name != "" {
-			return append(left, ParsedJestFnMemberEntry{
-				Name: name,
-				Node: nameNode,
-			})
-		}
-		return nil
-	case ast.KindCallExpression:
-		entries := GetJestFnMemberEntries(node.AsCallExpression().Expression)
-		if len(entries) > 0 {
-			entries[len(entries)-1].Call = node
-		}
-		return entries
-	case ast.KindTaggedTemplateExpression:
-		return GetJestFnMemberEntries(node.AsTaggedTemplateExpression().Tag)
-	default:
-		return nil
-	}
-}
-
-func getElementAccessName(node *ast.Node) string {
-	if node == nil {
-		return ""
-	}
-
-	node = ast.SkipParentheses(node)
-	if node == nil {
-		return ""
-	}
-
-	switch node.Kind {
-	case ast.KindIdentifier:
-		return node.AsIdentifier().Text
-	case ast.KindStringLiteral:
-		return node.AsStringLiteral().Text
-	case ast.KindNoSubstitutionTemplateLiteral:
-		return node.AsNoSubstitutionTemplateLiteral().Text
-	default:
-		return ""
-	}
-}
-
-// CalleeChainName returns a dotted name for a call callee expression, mirroring
-// eslint-plugin-jest getNodeName for CallExpression callees (used by expect-expect
-// assertFunctionNames matching).
-//
-// It differs from GetJestFnMemberEntries / getElementAccessName: bracket notation
-// contributes a segment only when the index matches eslint-plugin-jest's
-// supported accessor names (identifier, string literal, or no-substitution
-// template). Unsupported keys break the chain entirely. NewExpression is peeled
-// so e.g. new (require('x')).y becomes a chain.
-func CalleeChainName(expr *ast.Node) string {
-	expr = ast.SkipParentheses(expr)
-	if expr == nil {
-		return ""
-	}
-
-	switch expr.Kind {
-	case ast.KindIdentifier:
-		return expr.AsIdentifier().Text
-	case ast.KindPropertyAccessExpression:
-		pa := expr.AsPropertyAccessExpression()
-		left := CalleeChainName(pa.Expression)
-		prop := pa.Name()
-		if prop == nil {
-			return left
-		}
-		pn := getPropertyName(prop)
-		if left == "" || pn == "" {
-			return left
-		}
-		return left + "." + pn
-	case ast.KindElementAccessExpression:
-		ea := expr.AsElementAccessExpression()
-		left := CalleeChainName(ea.Expression)
-		key := calleeChainLiteralElementKey(ast.SkipParentheses(ea.ArgumentExpression))
-		if left == "" || key == "" {
-			return ""
-		}
-		return left + "." + key
-	case ast.KindCallExpression:
-		return CalleeChainName(expr.AsCallExpression().Expression)
-	case ast.KindNewExpression:
-		ne := expr.AsNewExpression()
-		if ne == nil {
-			return ""
-		}
-		return CalleeChainName(ne.Expression)
-	case ast.KindTaggedTemplateExpression:
-		return CalleeChainName(expr.AsTaggedTemplateExpression().Tag)
-	default:
-		return ""
-	}
-}
-
-// calleeChainLiteralElementKey matches eslint-plugin-jest segments for
-// MemberExpression computed with a supported accessor name only.
-func calleeChainLiteralElementKey(n *ast.Node) string {
-	if n == nil {
-		return ""
-	}
-	switch n.Kind {
-	case ast.KindIdentifier:
-		return n.AsIdentifier().Text
-	case ast.KindStringLiteral:
-		return n.AsStringLiteral().Text
-	case ast.KindNoSubstitutionTemplateLiteral:
-		return n.AsNoSubstitutionTemplateLiteral().Text
-	default:
-		return ""
-	}
+	return testFramework.GetMemberEntries(node)
 }
 
 // DefaultJestVersion is used when the Jest version cannot be resolved from settings or package.json.
@@ -340,11 +181,11 @@ const DefaultJestVersion = "29.0.0"
 // It returns 29 when the version cannot be parsed, matching the historical default of Jest 29.
 func JestVersionMajor(v string) int {
 	const fallback = 29
-	s := strings.TrimSpace(v)
+	s := ecmascript.StringTrim(v)
 	if s == "" {
 		return fallback
 	}
-	low := strings.ToLower(s)
+	low := ecmascript.StringToLowerCase(s)
 	if strings.HasPrefix(low, "workspace:") || strings.HasPrefix(low, "file:") || strings.HasPrefix(low, "link:") {
 		return fallback
 	}
@@ -353,7 +194,7 @@ func JestVersionMajor(v string) int {
 	}
 	if strings.HasPrefix(low, "npm:") {
 		if at := strings.LastIndexByte(s, '@'); at >= 0 && at+1 < len(s) {
-			s = strings.TrimSpace(s[at+1:])
+			s = ecmascript.StringTrim(s[at+1:])
 		} else {
 			return fallback
 		}
@@ -362,16 +203,16 @@ func JestVersionMajor(v string) int {
 	for {
 		changed := false
 		if strings.HasPrefix(s, ">=") {
-			s = strings.TrimSpace(s[2:])
+			s = ecmascript.StringTrim(s[2:])
 			changed = true
 		} else if strings.HasPrefix(s, "<=") {
-			s = strings.TrimSpace(s[2:])
+			s = ecmascript.StringTrim(s[2:])
 			changed = true
 		} else if strings.HasPrefix(s, ">") || strings.HasPrefix(s, "<") {
-			s = strings.TrimSpace(s[1:])
+			s = ecmascript.StringTrim(s[1:])
 			changed = true
 		} else if strings.HasPrefix(s, "^") || strings.HasPrefix(s, "~") {
-			s = strings.TrimSpace(s[1:])
+			s = ecmascript.StringTrim(s[1:])
 			changed = true
 		}
 		if !changed {
@@ -399,25 +240,10 @@ func JestVersionMajor(v string) int {
 // ApplyGlobalJestAlias maps settings.jest.globalAliases so that e.g. `context` is treated as
 // `describe`, matching eslint-plugin-jest.
 func ApplyGlobalJestAlias(name string, settings map[string]interface{}) string {
-	if name == "" || settings == nil {
+	if name == "" {
 		return name
 	}
-	raw, ok := settings["jest"]
-	if !ok {
-		return name
-	}
-	jm, ok := raw.(map[string]interface{})
-	if !ok {
-		return name
-	}
-	rawGA, ok := jm["globalAliases"]
-	if !ok {
-		return name
-	}
-	ga, ok := rawGA.(map[string]interface{})
-	if !ok {
-		return name
-	}
+	ga := globalJestAliases(settings)
 	for canonStr, aliasesVal := range ga {
 		if !JEST_METHOD_NAMES[canonStr] {
 			continue
@@ -434,6 +260,38 @@ func ApplyGlobalJestAlias(name string, settings map[string]interface{}) string {
 		}
 	}
 	return name
+}
+
+// globalJestAliases returns settings.jest.globalAliases, or nil when it is
+// absent or malformed.
+func globalJestAliases(settings map[string]interface{}) map[string]interface{} {
+	if settings == nil {
+		return nil
+	}
+	jm, ok := settings["jest"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	ga, _ := jm["globalAliases"].(map[string]interface{})
+	return ga
+}
+
+// hookGlobalAliases returns the names settings.jest.globalAliases maps to a
+// lifecycle hook.
+func hookGlobalAliases(settings map[string]interface{}) []string {
+	var aliases []string
+	for canonical, aliasesVal := range globalJestAliases(settings) {
+		if !testFramework.IsHookName(canonical) {
+			continue
+		}
+		list, _ := aliasesVal.([]interface{})
+		for _, a := range list {
+			if alias, ok := a.(string); ok && alias != "" {
+				aliases = append(aliases, alias)
+			}
+		}
+	}
+	return aliases
 }
 
 // jestVersionFromSettings returns the Jest version from rslint settings (ESLint style settings.jest.version).
@@ -463,7 +321,7 @@ func jestVersionFromSettings(settings map[string]interface{}) (string, bool) {
 	default:
 		return "", false
 	}
-	ver = strings.TrimSpace(ver)
+	ver = ecmascript.StringTrim(ver)
 	if ver == "" {
 		return "", false
 	}
@@ -506,25 +364,19 @@ func jestVersionFromPackageJSONText(data string) string {
 }
 
 // readJestVersionFromPackageJson resolves the jest version from the nearest package.json (same package
-// as the current source file) using the TypeScript program's host filesystem.
-func readJestVersionFromPackageJson(program *compiler.Program, sourceFile *ast.SourceFile) string {
-	if program == nil || sourceFile == nil {
+// as the current source file) using the effective Program's filesystem.
+func readJestVersionFromPackageJson(ctx rule.RuleContext) string {
+	if ctx.SourceFile == nil {
 		return ""
 	}
-	dir := tspath.GetDirectoryPath(sourceFile.FileName())
-	pkgDir := program.GetNearestAncestorDirectoryWithPackageJson(dir)
-	if pkgDir == "" {
+	if !ctx.Program().IsValid() {
 		return ""
 	}
-	pkgPath := tspath.CombinePaths(pkgDir, "package.json")
-	if !program.FileExists(pkgPath) {
+	pkg := packagejson.FindNearest(ctx.Program(), ctx.SourceFile.FileName())
+	if pkg == nil {
 		return ""
 	}
-	text, ok := program.Host().FS().ReadFile(pkgPath)
-	if !ok {
-		return ""
-	}
-	return jestVersionFromPackageJSONText(text)
+	return jestVersionFromPackageJSONText(pkg.Text())
 }
 
 // GetJestVersion returns the effective Jest version: explicit settings, then the nearest package.json,
@@ -533,7 +385,7 @@ func GetJestVersion(ctx rule.RuleContext) string {
 	if s, ok := jestVersionFromSettings(ctx.Settings); ok {
 		return s
 	}
-	if v := readJestVersionFromPackageJson(ctx.Program, ctx.SourceFile); v != "" {
+	if v := readJestVersionFromPackageJson(ctx); v != "" {
 		return v
 	}
 
@@ -555,15 +407,6 @@ func IsBooleanLiteral(node *ast.Node) (value bool, ok bool) {
 	default:
 		return false, false
 	}
-}
-
-func IsFunction(node *ast.Node) bool {
-	return ast.IsFunctionDeclaration(node) ||
-		ast.IsFunctionExpressionOrArrowFunction(node) ||
-		node.Kind == ast.KindMethodDeclaration ||
-		node.Kind == ast.KindConstructor ||
-		node.Kind == ast.KindGetAccessor ||
-		node.Kind == ast.KindSetAccessor
 }
 
 func IsMemberAccessNode(node *ast.Node) bool {

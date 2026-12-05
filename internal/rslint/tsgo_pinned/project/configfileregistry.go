@@ -3,7 +3,9 @@ package project
 import (
 	"iter"
 	"maps"
+	"slices"
 
+	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/collections"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/core"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/lsp/lsproto"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/tsoptions"
@@ -19,7 +21,41 @@ type ConfigFileRegistry struct {
 	configFileNames map[tspath.Path]*configFileNames
 	// customConfigFileName is the custom config file name preference that was
 	// used when building this registry's configFileNames cache.
-	customConfigFileName string
+	customConfigFileName        string
+	allConfiguredContentMappers *configuredContentMappers
+}
+
+type configuredContentMappers struct {
+	extensions []string
+}
+
+func collectConfiguredContentMappers(commandLines []*tsoptions.ParsedCommandLine) *configuredContentMappers {
+	var seenExtensions collections.Set[string]
+	var extensions []string
+	for _, commandLine := range commandLines {
+		for _, mapper := range commandLine.ContentMappers() {
+			for _, extension := range mapper.Definition.Extensions {
+				if seenExtensions.AddIfAbsent(extension) {
+					extensions = append(extensions, extension)
+				}
+			}
+		}
+	}
+	slices.Sort(extensions)
+	return &configuredContentMappers{extensions: extensions}
+}
+
+func (c *ConfigFileRegistry) contentMappers() *configuredContentMappers {
+	if c.allConfiguredContentMappers != nil {
+		return c.allConfiguredContentMappers
+	}
+	var commandLines []*tsoptions.ParsedCommandLine
+	for _, entry := range c.configs {
+		if entry.commandLine != nil {
+			commandLines = append(commandLines, entry.commandLine)
+		}
+	}
+	return collectConfiguredContentMappers(commandLines)
 }
 
 type configFileEntry struct {
@@ -91,6 +127,11 @@ func (c *ConfigFileRegistry) GetConfig(path tspath.Path) *tsoptions.ParsedComman
 	return nil
 }
 
+func (c *ConfigFileRegistry) isTracked(path tspath.Path) bool {
+	_, ok := c.configs[path]
+	return ok
+}
+
 func (c *ConfigFileRegistry) GetConfigFileName(path tspath.Path) string {
 	if entry, ok := c.configFileNames[path]; ok {
 		return entry.nearestConfigFileName
@@ -108,9 +149,10 @@ func (c *ConfigFileRegistry) GetAncestorConfigFileName(path tspath.Path, higherT
 // clone creates a shallow copy of the configFileRegistry.
 func (c *ConfigFileRegistry) clone() *ConfigFileRegistry {
 	return &ConfigFileRegistry{
-		configs:              maps.Clone(c.configs),
-		configFileNames:      maps.Clone(c.configFileNames),
-		customConfigFileName: c.customConfigFileName,
+		configs:                     maps.Clone(c.configs),
+		configFileNames:             maps.Clone(c.configFileNames),
+		customConfigFileName:        c.customConfigFileName,
+		allConfiguredContentMappers: c.allConfiguredContentMappers,
 	}
 }
 

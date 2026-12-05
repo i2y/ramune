@@ -1,6 +1,7 @@
 package typescript
 
 import (
+	_ "embed"
 	"fmt"
 
 	"github.com/i2y/ramune/internal/rslint/rule"
@@ -8,14 +9,18 @@ import (
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
 
+//go:embed max_params__max_params.schema.json
+var schemaJSON_max_params []byte
+
 // MaxParamsRule enforces a maximum number of parameters in function
 // definitions. Mirrors @typescript-eslint/max-params, which extends ESLint
 // core's max-params with the `countVoidThis` option.
 //
 // https://typescript-eslint.io/rules/max-params
 var MaxParamsRule = rule.CreateRule(rule.Rule{
-	Name: "max-params",
-	Run:  run_max_params,
+	Name:   "max-params",
+	Schema: rule.NewSchema(schemaJSON_max_params),
+	Run:    run_max_params,
 })
 
 const defaultMax = 3
@@ -25,14 +30,13 @@ type ruleOptions_max_params struct {
 	countVoidThis bool
 }
 
-func run_max_params(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-	options := rule.LegacyUnwrapOptions(_options)
+func run_max_params(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	opts := parseOptions_max_params(options)
 
 	check := func(node *ast.Node) {
-		params := node.Parameters()
+		params := utils.ESTreeParameters(node)
 		effective := len(params)
-		if !opts.countVoidThis && utils.IsThisVoidParameter(ast.GetThisParameter(node)) {
+		if !opts.countVoidThis && len(params) > 0 && utils.IsThisVoidParameter(params[0]) {
 			effective--
 		}
 		if effective <= opts.max {
@@ -68,22 +72,19 @@ func run_max_params(ctx rule.RuleContext, _options []any) rule.RuleListeners {
 }
 
 // parseOptions mirrors @typescript-eslint/max-params' schema: a single
-// optional object with `max`, `maximum`, and `countVoidThis`. Other shapes
-// (bare integer, integer-in-array) fall through to defaults — upstream
-// rejects them at schema validation, and rslint has no schema layer to
-// reproduce that, so we treat them as "no option" rather than guess.
+// optional object with `max`, `maximum`, and `countVoidThis`.
 //
 // `option.maximum || option.max` follows JS truthy coercion: a present-but-
 // zero `maximum` falls through to `max`; a present-but-falsy value with no
 // fallback leaves `numParams = undefined` upstream, which makes every
 // `count > undefined` comparison false. The shared legacy max helper models
 // that disabled state with MaxInt.
-func parseOptions_max_params(o any) ruleOptions_max_params {
+func parseOptions_max_params(options []any) ruleOptions_max_params {
 	out := ruleOptions_max_params{max: defaultMax}
-	m := utils.GetOptionsMap(o)
-	if m == nil {
+	if len(options) == 0 {
 		return out
 	}
+	m, _ := options[0].(map[string]interface{})
 	out.max = utils.ResolveLegacyMaxOption(m, defaultMax)
 	if v, ok := m["countVoidThis"]; ok {
 		if b, ok := v.(bool); ok {

@@ -18,39 +18,38 @@
 package react_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 )
 
+//go:embed jsx_equals_spacing__jsx_equals_spacing.schema.json
+var schemaJSON_jsx_equals_spacing []byte
+
 // JsxEqualsSpacingRule is the eslint-plugin-react variant.
 var JsxEqualsSpacingRule = BuildRule_jsx_equals_spacing("react/jsx-equals-spacing")
 
 const defaultConfig = "never"
 
-var messages = map[string]string{
+var messages_jsx_equals_spacing = map[string]string{
 	"noSpaceBefore":   "There should be no space before '='",
 	"noSpaceAfter":    "There should be no space after '='",
 	"needSpaceBefore": "A space is required before '='",
 	"needSpaceAfter":  "A space is required after '='",
 }
 
-// parseOption accepts every shape rslint's loader can deliver for upstream's
-// single-string schema (`enum: ['always', 'never']`, default `never`): nil, a
-// bare string (single-option CLI form), or a single-element array (rule-tester
-// form). Any value outside the enum falls back to the default — upstream's
-// JSON schema rejects those before the rule runs, so that branch is only
-// reachable through hand-written rslint configs.
-func parseOption(options any) string {
-	raw := options
-	if arr, ok := options.([]interface{}); ok {
-		if len(arr) == 0 {
-			return defaultConfig
-		}
-		raw = arr[0]
+// parseOption reads upstream's single-string option (`enum: ['always',
+// 'never']`, default `never`). Any value outside the enum falls back to the
+// default — the schema rejects those before the rule runs, so that branch is
+// only reachable from callers that bypass validation.
+func parseOption(options []any) string {
+	if len(options) == 0 {
+		return defaultConfig
 	}
-	if s, ok := raw.(string); ok && (s == "always" || s == "never") {
+	if s, ok := options[0].(string); ok && (s == "always" || s == "never") {
 		return s
 	}
 	return defaultConfig
@@ -125,9 +124,9 @@ func analyzeEquals(s *scanner.Scanner, nameEnd int) (equalsInfo, bool) {
 // BuildRule constructs the jsx-equals-spacing rule registered under `name`.
 func BuildRule_jsx_equals_spacing(name string) rule.Rule {
 	return rule.Rule{
-		Name: name,
-		Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-			options := rule.LegacyUnwrapOptions(_options)
+		Name:   name,
+		Schema: rule.NewSchema(schemaJSON_jsx_equals_spacing),
+		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			config := parseOption(options)
 			sf := ctx.SourceFile
 			if sf == nil {
@@ -187,7 +186,7 @@ func BuildRule_jsx_equals_spacing(name string) rule.Rule {
 						if info.spacedBefore {
 							ctx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
 								Id:          "noSpaceBefore",
-								Description: messages["noSpaceBefore"],
+								Description: messages_jsx_equals_spacing["noSpaceBefore"],
 							}, rule.RuleFix{
 								Text:  "",
 								Range: core.NewTextRange(nameEnd, info.eqPos),
@@ -196,7 +195,7 @@ func BuildRule_jsx_equals_spacing(name string) rule.Rule {
 						if info.spacedAfter {
 							ctx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
 								Id:          "noSpaceAfter",
-								Description: messages["noSpaceAfter"],
+								Description: messages_jsx_equals_spacing["noSpaceAfter"],
 							}, rule.RuleFix{
 								Text:  "",
 								Range: core.NewTextRange(info.eqEnd, info.valueStart),
@@ -206,7 +205,7 @@ func BuildRule_jsx_equals_spacing(name string) rule.Rule {
 						if !info.spacedBefore {
 							ctx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
 								Id:          "needSpaceBefore",
-								Description: messages["needSpaceBefore"],
+								Description: messages_jsx_equals_spacing["needSpaceBefore"],
 							}, rule.RuleFix{
 								Text:  " ",
 								Range: core.NewTextRange(info.eqPos, info.eqPos),
@@ -215,7 +214,7 @@ func BuildRule_jsx_equals_spacing(name string) rule.Rule {
 						if !info.spacedAfter {
 							ctx.ReportRangeWithFixes(reportRange, rule.RuleMessage{
 								Id:          "needSpaceAfter",
-								Description: messages["needSpaceAfter"],
+								Description: messages_jsx_equals_spacing["needSpaceAfter"],
 							}, rule.RuleFix{
 								Text:  " ",
 								Range: core.NewTextRange(info.eqEnd, info.eqEnd),

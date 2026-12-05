@@ -32,14 +32,17 @@
 package jsx_a11y_plugin
 
 import (
-	"strings"
+	_ "embed"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
+
+//go:embed no_redundant_roles__no_redundant_roles.schema.json
+var schemaJSON_no_redundant_roles []byte
 
 // Implicit-role lookup (`getImplicitRole`, `getExplicitRole`, and the
 // per-element `implicitRoleFor*` helpers) lives in
@@ -79,8 +82,11 @@ func errorMessage_no_redundant_roles(element, implicitRole string) string {
 // and `options = [{}]` both yield an empty allowedRedundantRoles
 // object, and `hasOwn({}, 'nav')` is `false`, so DEFAULT_ROLE_EXCEPTIONS
 // is consulted in both cases.
-func parseOptions_no_redundant_roles(raw any) map[string][]string {
-	m := utils.GetOptionsMap(raw)
+func parseOptions_no_redundant_roles(raw []any) map[string][]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	m, _ := raw[0].(map[string]interface{})
 	if m == nil {
 		return nil
 	}
@@ -92,9 +98,9 @@ func parseOptions_no_redundant_roles(raw any) map[string][]string {
 }
 
 var NoRedundantRolesRule = rule.Rule{
-	Name: "jsx-a11y/no-redundant-roles",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/no-redundant-roles",
+	Schema: rule.NewSchema(schemaJSON_no_redundant_roles),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_no_redundant_roles(rawOptions)
 
 		check := func(node *ast.Node) {
@@ -140,7 +146,7 @@ var NoRedundantRolesRule = rule.Rule{
 
 			ctx.ReportNode(node, rule.RuleMessage{
 				Id:          "noRedundantRoles",
-				Description: errorMessage_no_redundant_roles(elementType, strings.ToLower(implicitRole)),
+				Description: errorMessage_no_redundant_roles(elementType, ecmascript.StringToLowerCase(implicitRole)),
 			})
 		}
 

@@ -13,6 +13,7 @@
 package jsx_a11y_plugin
 
 import (
+	_ "embed"
 	"fmt"
 	"regexp"
 	"strings"
@@ -22,8 +23,11 @@ import (
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	jsxtx "github.com/i2y/ramune/internal/rslint/shim/transformers/jsxtransforms"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
+
+//go:embed anchor_ambiguous_text__anchor_ambiguous_text.schema.json
+var schemaJSON_anchor_ambiguous_text []byte
 
 // defaultAmbiguousWords mirrors upstream's `DEFAULT_AMBIGUOUS_WORDS`. Order
 // matters because it surfaces in the user-facing diagnostic via
@@ -73,10 +77,10 @@ var (
 // top-level traversal) so that punctuation removal and whitespace collapse
 // compose across nested elements, not just at the leaves.
 func standardizeSpaceAndCase(input string) string {
-	s := strings.TrimSpace(input)
+	s := ecmascript.StringTrim(input)
 	s = punctuationRE.ReplaceAllString(s, "")
 	s = multiSpaceRE.ReplaceAllString(s, " ")
-	return strings.ToLower(s)
+	return ecmascript.StringToLowerCase(s)
 }
 
 // getAccessibleChildText mirrors upstream's recursive
@@ -242,12 +246,12 @@ type options_anchor_ambiguous_text struct {
 	words []string
 }
 
-func parseOptions_anchor_ambiguous_text(raw any) options_anchor_ambiguous_text {
+func parseOptions_anchor_ambiguous_text(raw []any) options_anchor_ambiguous_text {
 	opts := options_anchor_ambiguous_text{words: defaultAmbiguousWords}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
+	m, _ := raw[0].(map[string]interface{})
 	// Upstream: `const { words = DEFAULT_AMBIGUOUS_WORDS } = options;`. The
 	// destructuring default only kicks in when `words` is `undefined`. An
 	// explicit `[]` REPLACES the defaults and disables the rule for that run
@@ -263,9 +267,9 @@ func parseOptions_anchor_ambiguous_text(raw any) options_anchor_ambiguous_text {
 }
 
 var AnchorAmbiguousTextRule = rule.Rule{
-	Name: "jsx-a11y/anchor-ambiguous-text",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/anchor-ambiguous-text",
+	Schema: rule.NewSchema(schemaJSON_anchor_ambiguous_text),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_anchor_ambiguous_text(rawOptions)
 
 		// Pre-build the lookup set so each check is O(1) on the wordlist.

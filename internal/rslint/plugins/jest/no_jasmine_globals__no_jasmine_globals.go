@@ -8,6 +8,7 @@ import (
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	rslintutils "github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/scope"
 )
 
 // Message builders
@@ -74,9 +75,9 @@ func jasmineRootCallChain(callee *ast.Node) (chain string, jasmineObj *ast.Node,
 		return "", nil, "", 0, false
 	}
 
-	// GetJestFnMemberEntries silently drops unsupported bracket accessors (e.g.
-	// numeric indices). Confirm the parsed chain depth matches the AST so
-	// jasmine[1].any() does not collapse to jasmine.any.
+	// GetJestFnMemberEntries unwraps intermediate calls, tagged templates, and
+	// parenthesized links. Confirm the parsed chain depth matches the direct
+	// access chain so forms like jasmine.foo().any() do not match.
 	expected := len(entries)
 	actual := 1
 	for n := callee; ; {
@@ -170,7 +171,8 @@ func reportJasmineAssignedProperty(node *ast.Node, ctx rule.RuleContext) {
 }
 
 var NoJasmineGlobalsRule = rule.Rule{
-	Name: "jest/no-jasmine-globals",
+	Name:   "jest/no-jasmine-globals",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -239,7 +241,8 @@ var NoJasmineGlobalsRule = rule.Rule{
 				reportJasmineAssignedProperty(node, ctx)
 			},
 			ast.KindIdentifier: func(node *ast.Node) {
-				if node.AsIdentifier().Text != "jasmine" || isBindingResolved(node, ctx) {
+				if node.AsIdentifier().Text != "jasmine" || scope.InTypePosition(node) ||
+					ast.IsPartOfTypeQuery(node) || isBindingResolved(node, ctx) {
 					return
 				}
 

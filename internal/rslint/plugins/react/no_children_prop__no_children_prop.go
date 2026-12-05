@@ -1,11 +1,16 @@
 package react_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
+
+//go:embed no_children_prop__no_children_prop.schema.json
+var schemaJSON_no_children_prop []byte
 
 const (
 	msgNestChildren       = "Do not pass children as props. Instead, nest children between the opening and closing tags."
@@ -15,14 +20,13 @@ const (
 )
 
 var NoChildrenPropRule = rule.Rule{
-	Name: "react/no-children-prop",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "react/no-children-prop",
+	Schema: rule.NewSchema(schemaJSON_no_children_prop),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		allowFunctions := false
-		if optsMap := utils.GetOptionsMap(options); optsMap != nil {
-			if v, ok := optsMap["allowFunctions"].(bool); ok {
-				allowFunctions = v
-			}
+		if len(options) > 0 {
+			optsMap, _ := options[0].(map[string]interface{})
+			allowFunctions, _ = optsMap["allowFunctions"].(bool)
 		}
 
 		// Mirrors upstream `isFunction`: the value must be an arrow / non-arrow
@@ -37,6 +41,7 @@ var NoChildrenPropRule = rule.Rule{
 		}
 
 		pragma := reactutil.GetReactPragma(ctx.Settings)
+		scopes := scopeAnalysis.For(ctx)
 
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {
@@ -60,7 +65,7 @@ var NoChildrenPropRule = rule.Rule{
 			},
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
-				if !reactutil.IsCreateElementCall(call.Expression, pragma) {
+				if !reactutil.IsCreateElementCall(call.Expression, pragma, scopes) {
 					return
 				}
 				if call.Arguments == nil || len(call.Arguments.Nodes) < 2 {

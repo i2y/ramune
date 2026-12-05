@@ -1,57 +1,15 @@
 package utils
 
 import (
+	"slices"
+
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
-	"github.com/i2y/ramune/internal/rslint/shim/compiler"
-	"github.com/i2y/ramune/internal/rslint/shim/tsoptions"
-	"github.com/i2y/ramune/internal/rslint/shim/tspath"
+	"github.com/i2y/ramune/internal/rslint/program"
 )
 
-func ComparePaths(a string, b string, program *compiler.Program) int {
-	return tspath.ComparePaths(a, b, tspath.ComparePathsOptions{
-		CurrentDirectory:          program.Host().GetCurrentDirectory(),
-		UseCaseSensitiveFileNames: program.Host().FS().UseCaseSensitiveFileNames(),
-	})
-}
-
-func IsSourceFileDefaultLibrary(program *compiler.Program, file *ast.SourceFile) bool {
-	if !file.IsDeclarationFile {
-		return false
-	}
-
-	if program.IsSourceFileDefaultLibrary(file.Path()) {
-		return true
-	}
-
-	options := program.Options()
-
-	if options.NoLib.IsTrue() {
-		return false
-	}
-
-	// copied from program.go
-	var libs []string
-	if options.Lib == nil {
-		name := tsoptions.GetDefaultLibFileName(options)
-		libs = append(libs, tspath.CombinePaths(program.Host().DefaultLibraryPath(), name))
-	} else {
-		for _, lib := range options.Lib {
-			name, ok := tsoptions.GetLibFileName(lib)
-			if ok {
-				libs = append(libs, tspath.CombinePaths(program.Host().DefaultLibraryPath(), name))
-			}
-			// !!! error on unknown name
-		}
-	}
-
-	return Some(libs, func(lib string) bool {
-		return ComparePaths(file.FileName(), lib, program) == 0
-	})
-}
-
 func IsSymbolFromDefaultLibrary(
-	program *compiler.Program,
+	program *program.Program,
 	symbol *ast.Symbol,
 ) bool {
 	if symbol == nil {
@@ -60,7 +18,7 @@ func IsSymbolFromDefaultLibrary(
 
 	for _, declaration := range symbol.Declarations {
 		sourceFile := ast.GetSourceFileOfNode(declaration)
-		if IsSourceFileDefaultLibrary(program, sourceFile) {
+		if program.IsSourceFileDefaultLibrary(sourceFile) {
 			return true
 		}
 	}
@@ -72,16 +30,26 @@ func IsSymbolFromDefaultLibrary(
 // TypeScript default libraries to dst. Symbols are collected from a default-lib
 // source location so a same-named declaration in the linted module cannot hide
 // the global from GetSymbolsInScope.
-func AddDefaultLibraryGlobals(dst map[string]bool, program *compiler.Program, typeChecker *checker.Checker) {
+func AddDefaultLibraryGlobals(dst map[string]bool, program *program.Program, typeChecker *checker.Checker) {
+	addDefaultLibraryGlobalNames(dst, program, typeChecker, ast.SymbolFlagsValue)
+}
+
+// AddDefaultLibraryTypeGlobalNames adds the type-space subset of active
+// TypeScript default-library global names to dst.
+func AddDefaultLibraryTypeGlobalNames(dst map[string]bool, program *program.Program, typeChecker *checker.Checker) {
+	addDefaultLibraryGlobalNames(dst, program, typeChecker, ast.SymbolFlagsType)
+}
+
+func addDefaultLibraryGlobalNames(dst map[string]bool, program *program.Program, typeChecker *checker.Checker, flags ast.SymbolFlags) {
 	if dst == nil || program == nil || typeChecker == nil {
 		return
 	}
 
-	for _, sourceFile := range program.GetSourceFiles() {
-		if !IsSourceFileDefaultLibrary(program, sourceFile) {
+	for _, sourceFile := range program.SourceFiles() {
+		if !program.IsSourceFileDefaultLibrary(sourceFile) {
 			continue
 		}
-		for _, symbol := range typeChecker.GetSymbolsInScope(sourceFile.AsNode(), ast.SymbolFlagsValue) {
+		for _, symbol := range typeChecker.GetSymbolsInScope(sourceFile.AsNode(), flags) {
 			if symbol != nil && symbol.Name != "" && IsSymbolFromDefaultLibrary(program, symbol) {
 				dst[symbol.Name] = true
 			}
@@ -92,19 +60,17 @@ func AddDefaultLibraryGlobals(dst map[string]bool, program *compiler.Program, ty
 	}
 }
 
-/**
- * @example
- * ```ts
- * class DerivedClass extends Promise<number> {}
- * DerivedClass.reject
- * // ^ PromiseLike
- * ```
- */
+// IsPromiseLike recognizes Promise instances, not their constructors.
 func IsPromiseLike(
-	program *compiler.Program,
+	program *program.Program,
 	typeChecker *checker.Checker,
 	t *checker.Type) bool {
-	return IsBuiltinSymbolLike(program, typeChecker, t, "Promise")
+	return IsBuiltinSymbolLikeRecurser(program, typeChecker, t, func(part *checker.Type) builtinPredicateMatches {
+		if !isClassConstructorType(part) && IsBuiltinSymbolLike(program, typeChecker, part, "Promise") {
+			return builtinPredicateMatches_True
+		}
+		return builtinPredicateMatches_False
+	})
 }
 
 /**
@@ -116,11 +82,23 @@ func IsPromiseLike(
  * ```
  */
 func IsPromiseConstructorLike(
-	program *compiler.Program,
+	program *program.Program,
 	typeChecker *checker.Checker,
 	t *checker.Type,
 ) bool {
-	return IsBuiltinSymbolLike(program, typeChecker, t, "PromiseConstructor")
+	return IsBuiltinSymbolLikeRecurser(program, typeChecker, t, func(part *checker.Type) builtinPredicateMatches {
+		if IsBuiltinSymbolLike(program, typeChecker, part, "PromiseConstructor") ||
+			(isClassConstructorType(part) && IsBuiltinSymbolLike(program, typeChecker, part, "Promise")) {
+			return builtinPredicateMatches_True
+		}
+		return builtinPredicateMatches_False
+	})
+}
+
+func isClassConstructorType(t *checker.Type) bool {
+	symbol := checker.Type_symbol(t)
+	return IsObjectType(t) && checker.Type_objectFlags(t)&checker.ObjectFlagsAnonymous != 0 &&
+		symbol != nil && symbol.Flags&ast.SymbolFlagsClass != 0
 }
 
 /**
@@ -132,7 +110,7 @@ func IsPromiseConstructorLike(
  * ```
  */
 func IsErrorLike(
-	program *compiler.Program,
+	program *program.Program,
 	typeChecker *checker.Checker,
 	t *checker.Type) bool {
 	return IsBuiltinSymbolLike(program, typeChecker, t, "Error")
@@ -146,7 +124,7 @@ func IsErrorLike(
  * ```
  */
 func IsReadonlyErrorLike(
-	program *compiler.Program,
+	program *program.Program,
 	typeChecker *checker.Checker,
 	t *checker.Type,
 ) bool {
@@ -166,7 +144,7 @@ func IsReadonlyErrorLike(
  * ```
  */
 func IsReadonlyTypeLike(
-	program *compiler.Program,
+	program *program.Program,
 	typeChecker *checker.Checker,
 	t *checker.Type,
 	predicate func(subType *checker.Type) bool,
@@ -185,7 +163,7 @@ const (
 )
 
 func IsBuiltinTypeAliasLike(
-	program *compiler.Program,
+	program *program.Program,
 	typeChecker *checker.Checker,
 	t *checker.Type,
 	predicate func(subType *checker.Type) bool,
@@ -205,7 +183,7 @@ func IsBuiltinTypeAliasLike(
 }
 
 func IsBuiltinSymbolLike(
-	program *compiler.Program,
+	program *program.Program,
 	typeChecker *checker.Checker,
 	t *checker.Type,
 	symbolNames ...string,
@@ -216,9 +194,7 @@ func IsBuiltinSymbolLike(
 			return builtinPredicateMatches_False
 		}
 
-		actualSymbolName := symbol.Name
-
-		if Some(symbolNames, func(name string) bool { return actualSymbolName == name }) && IsSymbolFromDefaultLibrary(program, symbol) {
+		if slices.Contains(symbolNames, symbol.Name) && IsSymbolFromDefaultLibrary(program, symbol) {
 			return builtinPredicateMatches_True
 		}
 
@@ -227,7 +203,7 @@ func IsBuiltinSymbolLike(
 }
 
 func IsAnyBuiltinSymbolLike(
-	program *compiler.Program,
+	program *program.Program,
 	typeChecker *checker.Checker,
 	t *checker.Type,
 ) bool {
@@ -246,29 +222,40 @@ func IsAnyBuiltinSymbolLike(
 }
 
 func IsBuiltinSymbolLikeRecurser(
-	program *compiler.Program,
+	program *program.Program,
 	typeChecker *checker.Checker,
 	t *checker.Type,
 	predicate func(subType *checker.Type) builtinPredicateMatches,
 ) bool {
-	if IsIntersectionType(t) {
-		return Some(IntersectionTypeParts(t), func(t *checker.Type) bool {
-			return IsBuiltinSymbolLikeRecurser(program, typeChecker, t, predicate)
-		})
-	}
-	if IsUnionType(t) {
-		return Every(UnionTypeParts(t), func(t *checker.Type) bool {
-			return IsBuiltinSymbolLikeRecurser(program, typeChecker, t, predicate)
-		})
-	}
-	if IsTypeParameter(t) {
-		constraint := checker.Checker_getBaseConstraintOfType(typeChecker, t)
-
-		if constraint != nil {
-			return IsBuiltinSymbolLikeRecurser(program, typeChecker, constraint, predicate)
-		}
-
+	if t == nil {
 		return false
+	}
+
+	flags := checker.Type_flags(t)
+	if flags&(checker.TypeFlagsIntersection|checker.TypeFlagsUnion|checker.TypeFlagsTypeParameter) != 0 {
+		if flags&checker.TypeFlagsIntersection != 0 {
+			for _, part := range t.Types() {
+				if IsBuiltinSymbolLikeRecurser(program, typeChecker, part, predicate) {
+					return true
+				}
+			}
+			return false
+		}
+		if flags&checker.TypeFlagsUnion != 0 {
+			for _, part := range t.Types() {
+				if !IsBuiltinSymbolLikeRecurser(program, typeChecker, part, predicate) {
+					return false
+				}
+			}
+			return true
+		}
+		if flags&checker.TypeFlagsTypeParameter != 0 {
+			constraint := checker.Checker_getBaseConstraintOfType(typeChecker, t)
+			if constraint != nil {
+				return IsBuiltinSymbolLikeRecurser(program, typeChecker, constraint, predicate)
+			}
+			return false
+		}
 	}
 
 	predicateResult := predicate(t)

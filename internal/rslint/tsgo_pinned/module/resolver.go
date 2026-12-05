@@ -5,7 +5,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/collections"
@@ -18,11 +17,12 @@ import (
 )
 
 type resolved struct {
-	path                     string
-	extension                string
-	packageId                PackageId
-	originalPath             string
-	resolvedUsingTsExtension bool
+	path                         string
+	extension                    string
+	packageId                    PackageId
+	originalPath                 string
+	resolvedUsingTsExtension     bool
+	resolvedUsingExtraExtensions bool
 }
 
 func (r *resolved) shouldContinueSearching() bool {
@@ -88,12 +88,6 @@ type resolutionState struct {
 	candidateEndingIsFromConfig bool
 	resolvedPackageDirectory    bool
 	diagnostics                 []*ast.Diagnostic
-
-	// Similar to whats on resolver but only done if compilerOptions are for project reference redirect
-	// Cached representation for `core.CompilerOptions.paths`.
-	// Doesn't handle other path patterns like in `typesVersions`.
-	parsedPatternsForPathsOnce sync.Once
-	parsedPatternsForPaths     *ParsedPatterns
 }
 
 func newResolutionState(
@@ -158,6 +152,7 @@ type Resolver struct {
 	compilerOptions *core.CompilerOptions
 	typingsLocation string
 	projectName     string
+	extraExtensions []string
 	// reportDiagnostic: DiagnosticReporter
 }
 
@@ -170,6 +165,7 @@ func NewResolver(
 	options *core.CompilerOptions,
 	typingsLocation string,
 	projectName string,
+	extraExtensions []string,
 ) *Resolver {
 	return &Resolver{
 		host:            host,
@@ -177,6 +173,7 @@ func NewResolver(
 		compilerOptions: options,
 		typingsLocation: typingsLocation,
 		projectName:     projectName,
+		extraExtensions: extraExtensions,
 	}
 }
 
@@ -210,6 +207,10 @@ func (r *Resolver) newTraceBuilder() *tracer {
 
 func (r *Resolver) GetPackageScopeForPath(directory string) *packagejson.InfoCacheEntry {
 	return (&resolutionState{compilerOptions: r.compilerOptions, resolver: r}).getPackageScopeForPath(directory)
+}
+
+func (r *Resolver) PackageJsonCacheEntries(f func(key tspath.Path, value *packagejson.InfoCacheEntry) bool) {
+	r.caches.packageJsonInfoCache.Range(f)
 }
 
 func (r *tracer) traceResolutionUsingProjectReference(redirectedReference ResolvedProjectReference) {
@@ -1058,7 +1059,7 @@ func (r *resolutionState) loadModuleFromSpecificNodeModulesDirectory(ext extensi
 	// inserts, an entry whose `PackageDirectory` doesn't match `candidate`,
 	// causing `loadNodeModuleFromDirectoryWorker`'s `ComparePaths(candidate, ...)`
 	// check to fail and skip loading the package's `main`/`types` entry.
-	// https://github.com/microsoft/typescript-go/issues/3526
+	// https://github.com/microsoft/TypeScript/tsc/issues/3526
 	candidate := tspath.RemoveTrailingDirectorySeparator(tspath.NormalizePath(tspath.CombinePaths(nodeModulesDirectory, moduleName)))
 	packageName, rest := ParsePackageName(moduleName)
 	packageDirectory := tspath.CombinePaths(nodeModulesDirectory, packageName)
@@ -1174,6 +1175,7 @@ func (r *resolutionState) createResolvedModule(resolved *resolved, isExternalLib
 		resolvedModule.OriginalPath = resolved.originalPath
 		resolvedModule.IsExternalLibraryImport = isExternalLibraryImport
 		resolvedModule.ResolvedUsingTsExtension = resolved.resolvedUsingTsExtension
+		resolvedModule.ResolvedUsingExtraExtensions = resolved.resolvedUsingExtraExtensions
 		resolvedModule.Extension = resolved.extension
 		resolvedModule.PackageId = resolved.packageId
 	}
@@ -1232,13 +1234,7 @@ func (r *resolutionState) tryLoadModuleUsingOptionalResolutionSettings() *resolv
 }
 
 func (r *resolutionState) getParsedPatternsForPaths() *ParsedPatterns {
-	if r.compilerOptions == r.resolver.compilerOptions {
-		return r.resolver.getParsedPatternsForPaths()
-	}
-	r.parsedPatternsForPathsOnce.Do(func() {
-		r.parsedPatternsForPaths = TryParsePatterns(r.compilerOptions.Paths)
-	})
-	return r.parsedPatternsForPaths
+	return r.resolver.getParsedPatternsForPaths(r.compilerOptions)
 }
 
 func (r *resolutionState) tryLoadModuleUsingPathsIfEligible() *resolved {
@@ -1436,7 +1432,11 @@ func (r *resolutionState) loadModuleFromFileNoImplicitExtensions(extensions exte
 	extensionless := tspath.RemoveFileExtension(candidate)
 	if extensionless == candidate {
 		// Once TS native extensions are handled, handle arbitrary extensions for declaration file mapping
-		extensionless = candidate[:strings.LastIndex(candidate, ".")]
+		extension := tspath.GetLongestExtensionFromPath(candidate, r.resolver.extraExtensions, false)
+		if extension == "" {
+			extension = candidate[strings.LastIndex(candidate, "."):]
+		}
+		extensionless = tspath.RemoveExtension(candidate, extension)
 	}
 
 	extension := candidate[len(extensionless):]
@@ -1554,6 +1554,13 @@ func (r *resolutionState) tryAddingExtensions(extensionless string, extensions e
 		}
 		return continueSearching()
 	default:
+		if slices.Contains(r.resolver.extraExtensions, originalExtension) {
+			// A fully specified import of an extraExtension resolves directly to the file.
+			if resolved := r.tryExtension(originalExtension, extensionless, false); !resolved.shouldContinueSearching() {
+				resolved.resolvedUsingExtraExtensions = true
+				return resolved
+			}
+		}
 		if extensions&extensionsDeclaration != 0 && !tspath.IsDeclarationFileName(extensionless+originalExtension) {
 			if resolved := r.tryExtension(".d"+originalExtension+".ts", extensionless, false); !resolved.shouldContinueSearching() {
 				return resolved
@@ -1842,7 +1849,7 @@ func (r *resolutionState) readPackageJsonPeerDependencies(packageJsonInfo *packa
 	builder := strings.Builder{}
 	for _, name := range names {
 		peerPackageJson := r.getPackageJsonInfo(nodeModules + name)
-		if peerPackageJson != nil {
+		if peerPackageJson.Exists() {
 			version := peerPackageJson.Contents.Version.Value
 			builder.WriteString("+")
 			builder.WriteString(name)
@@ -1963,7 +1970,10 @@ func getNodeResolutionFeatures(options *core.CompilerOptions) NodeResolutionFeat
 
 func moveToNextDirectorySeparatorIfAvailable(path string, prevSeparatorIndex int, isFolder bool) int {
 	offset := prevSeparatorIndex + 1
-	nextSeparatorIndex := strings.Index(path[offset:], "/")
+	nextSeparatorIndex := -1
+	if offset <= len(path) {
+		nextSeparatorIndex = strings.Index(path[offset:], "/")
+	}
 	if nextSeparatorIndex == -1 {
 		if isFolder {
 			return len(path)
@@ -1978,23 +1988,24 @@ type ParsedPatterns struct {
 	patterns           []core.Pattern
 }
 
-func (r *Resolver) getParsedPatternsForPaths() *ParsedPatterns {
-	r.parsedPatternsForPathsOnce.Do(func() {
-		r.parsedPatternsForPaths = TryParsePatterns(r.compilerOptions.Paths)
-	})
-	return r.parsedPatternsForPaths
+func (r *Resolver) getParsedPatternsForPaths(compilerOptions *core.CompilerOptions) *ParsedPatterns {
+	return r.parsedPatternsForPaths.Get(compilerOptions.Paths)
 }
 
 func TryParsePatterns(pathMappings *collections.OrderedMap[string, []string]) *ParsedPatterns {
 	paths := pathMappings.Keys()
 
 	numPatterns := 0
+	numMatchables := 0
 	for path := range paths {
-		if pattern := core.TryParsePattern(path); pattern.IsValid() && pattern.StarIndex == -1 {
-			numPatterns++
+		if pattern := core.TryParsePattern(path); pattern.IsValid() {
+			if pattern.StarIndex == -1 {
+				numMatchables++
+			} else {
+				numPatterns++
+			}
 		}
 	}
-	numMatchables := pathMappings.Size() - numPatterns
 
 	var patterns []core.Pattern
 	var matchableStringSet collections.Set[string]
@@ -2068,7 +2079,7 @@ func extensionIsOk(extensions extensions, extension string) bool {
 }
 
 func ResolveConfig(moduleName string, containingFile string, host ResolutionHost) *ResolvedModule {
-	resolver := NewResolver(host, &core.CompilerOptions{ModuleResolution: core.ModuleResolutionKindNodeNext}, "", "")
+	resolver := NewResolver(host, &core.CompilerOptions{ModuleResolution: core.ModuleResolutionKindNodeNext}, "", "", nil)
 	return resolver.resolveConfig(moduleName, containingFile)
 }
 

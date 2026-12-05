@@ -1,12 +1,16 @@
 package jsx_a11y_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed alt_text__alt_text.schema.json
+var schemaJSON_alt_text []byte
 
 // Default DOM elements alt-text validates. Mirrors upstream's `DEFAULT_ELEMENTS`.
 // The order is preserved because option-driven custom-component lookup falls
@@ -53,12 +57,12 @@ type options_alt_text struct {
 	customComponents map[string][]string // keyed by DOM element name (e.g. "img" / `input[type="image"]`)
 }
 
-func parseOptions_alt_text(raw any) options_alt_text {
+func parseOptions_alt_text(raw []any) options_alt_text {
 	opts := options_alt_text{elements: defaultElements_alt_text}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
+	m, _ := raw[0].(map[string]interface{})
 
 	if rawElements, ok := m["elements"]; ok {
 		// Upstream falls through to DEFAULT_ELEMENTS via `||` only when
@@ -82,9 +86,9 @@ func parseOptions_alt_text(raw any) options_alt_text {
 }
 
 var AltTextRule = rule.Rule{
-	Name: "jsx-a11y/alt-text",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/alt-text",
+	Schema: rule.NewSchema(schemaJSON_alt_text),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_alt_text(rawOptions)
 
 		// Precompute the set of nodeType strings that should trigger a check.

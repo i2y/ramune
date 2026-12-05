@@ -22,12 +22,13 @@ func isTypeContextDeclaration(decl *ast.Node) bool {
 	return ast.IsTypeAliasDeclaration(decl) || ast.IsInterfaceDeclaration(decl)
 }
 
-func isInTypeContext_no_unnecessary_type_arguments(node *ast.Node) bool {
+func isInTypeContext(node *ast.Node) bool {
 	return ast.IsTypeReferenceNode(node) || ast.IsInterfaceDeclaration(node.Parent) || ast.IsTypeReferenceNode(node.Parent) || (ast.IsHeritageClause(node.Parent) && node.Parent.AsHeritageClause().Token == ast.KindImplementsKeyword)
 }
 
 var NoUnnecessaryTypeArgumentsRule = rule.CreateRule(rule.Rule{
 	Name:             "no-unnecessary-type-arguments",
+	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		getTypeParametersFromType := func(node *ast.Node, nodeName *ast.Node) []*ast.Node {
@@ -50,7 +51,7 @@ var NoUnnecessaryTypeArgumentsRule = rule.CreateRule(rule.Rule{
 
 			declarations := slices.Clone(symbol.Declarations)
 
-			nodeInTypeContext := isInTypeContext_no_unnecessary_type_arguments(node)
+			nodeInTypeContext := isInTypeContext(node)
 			slices.SortFunc(declarations, func(a *ast.Node, b *ast.Node) int {
 				if !nodeInTypeContext {
 					a, b = b, a
@@ -122,6 +123,9 @@ var NoUnnecessaryTypeArgumentsRule = rule.CreateRule(rule.Rule{
 				return
 			}
 			arg := arguments.Nodes[i]
+			if utils.IsJSDocSyntaxNode(arg) {
+				return
+			}
 			param := parameters[i]
 
 			defaultType := param.AsTypeParameterDeclaration().DefaultType

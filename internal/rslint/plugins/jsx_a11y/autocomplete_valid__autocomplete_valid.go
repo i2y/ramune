@@ -3,6 +3,7 @@
 package jsx_a11y_plugin
 
 import (
+	_ "embed"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
@@ -10,7 +11,11 @@ import (
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
+
+//go:embed autocomplete_valid__autocomplete_valid.schema.json
+var schemaJSON_autocomplete_valid []byte
 
 // failMessage is the message axe-core's `autocomplete-valid` check emits when
 // the autocomplete attribute fails validation. The upstream ESLint rule reads
@@ -163,20 +168,20 @@ type options_autocomplete_valid struct {
 	inputComponents []string
 }
 
-func parseOptions_autocomplete_valid(raw any) options_autocomplete_valid {
+func parseOptions_autocomplete_valid(raw []any) options_autocomplete_valid {
 	opts := options_autocomplete_valid{}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
+	m, _ := raw[0].(map[string]interface{})
 	opts.inputComponents = utils.ToStringSlice(m["inputComponents"])
 	return opts
 }
 
 var AutocompleteValidRule = rule.Rule{
-	Name: "jsx-a11y/autocomplete-valid",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/autocomplete-valid",
+	Schema: rule.NewSchema(schemaJSON_autocomplete_valid),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_autocomplete_valid(rawOptions)
 
 		// inputTypes is the union of `["input"]` and the user-provided
@@ -227,7 +232,7 @@ var AutocompleteValidRule = rule.Rule{
 			// `virtualNode.props.type`.
 			if typeAttr := jsxa11yutil.FindAttributeByName(attrs, "type"); typeAttr != nil {
 				if typeValue, ok := jsxa11yutil.LiteralPropStringValue(typeAttr); ok {
-					if _, excluded := excludedInputTypes[strings.ToLower(typeValue)]; excluded {
+					if _, excluded := excludedInputTypes[ecmascript.StringToLowerCase(typeValue)]; excluded {
 						return
 					}
 				}
@@ -267,7 +272,7 @@ var AutocompleteValidRule = rule.Rule{
 //
 // Returns false for any value that doesn't fit the grammar.
 func isValidAutocomplete(value string) bool {
-	value = strings.TrimSpace(strings.ToLower(value))
+	value = ecmascript.StringTrim(ecmascript.StringToLowerCase(value))
 	if _, ok := stateTerms[value]; ok {
 		return true
 	}

@@ -383,7 +383,20 @@ ramune lint --fix .              # lint with auto-fix
 
 The formatter uses typescript-go's built-in formatter. The linter uses [rslint](https://github.com/web-infra-dev/rslint) (Go-based, 20-40x faster than ESLint). Both are built into Ramune — no external tools required.
 
-If `rslint.json` or `rslint.jsonc` exists, `ramune lint` uses that configuration. Otherwise, all recommended rules are enabled by default.
+`ramune lint` reads rslint's flat config, `rslint.config.ts` (or `.js`, `.mjs`, `.mts`), as the `rslint` CLI does, and evaluates it in Ramune's own runtime. `@rslint/core` (`defineConfig`, `globalIgnores`, `globals` and the presets such as `js`, `ts` and `reactPlugin`) is built in, matching the bundled rslint, so nothing needs to be installed; add `@rslint/core` as a dev dependency only if your editor or `ramune check` should type-check the config. Without a config, the recommended JavaScript and TypeScript presets apply.
+
+```ts
+// rslint.config.ts
+import { defineConfig, js, ts } from '@rslint/core';
+
+export default defineConfig([
+  js.configs.recommended,
+  ts.configs.recommended,
+  { rules: { 'no-console': 'warn' } },
+]);
+```
+
+`ramune lint --init` writes a starter config like this one (JavaScript-only when there is no `tsconfig.json`), or converts an existing `rslint.json`, which is no longer read. As in rslint, only errors fail the run. ESLint plugins (object-form `plugins`) are not supported.
 
 > **Note:** TypeScript transpilation (`ramune run app.ts`) uses [typescript-go](https://github.com/microsoft/typescript-go), TypeScript 7.0 — the same compiler that backs `ramune check` and `ramune fmt`. Bundling (`ramune build`, `Ramune.build`) uses [esbuild](https://esbuild.github.io/). Both are built into Ramune.
 

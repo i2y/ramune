@@ -1,11 +1,16 @@
 package react_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed jsx_indent_props__jsx_indent_props.schema.json
+var schemaJSON_jsx_indent_props []byte
 
 // JsxIndentPropsRule is the eslint-plugin-react variant of jsx-indent-props.
 var JsxIndentPropsRule = BuildRule_jsx_indent_props("react/jsx-indent-props")
@@ -38,9 +43,9 @@ var JsxIndentPropsRule = BuildRule_jsx_indent_props("react/jsx-indent-props")
 // set so the bump carries to the following props.
 func BuildRule_jsx_indent_props(name string) rule.Rule {
 	return rule.Rule{
-		Name: name,
-		Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-			options := rule.LegacyUnwrapOptions(_options)
+		Name:   name,
+		Schema: rule.NewSchema(schemaJSON_jsx_indent_props),
+		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			indentType, indentSize, indentChar, indentIsFirst, ignoreTernaryOperator := parseOptions_jsx_indent_props(options)
 
 			text := ctx.SourceFile.Text()
@@ -191,32 +196,20 @@ func BuildRule_jsx_indent_props(name string) rule.Rule {
 //     above, plus optional ignoreTernaryOperator boolean
 //
 // Default: 4-space indent, ignoreTernaryOperator off.
-func parseOptions_jsx_indent_props(options any) (indentType string, indentSize int, indentChar byte, indentIsFirst bool, ignoreTernaryOperator bool) {
+func parseOptions_jsx_indent_props(options []any) (indentType string, indentSize int, indentChar byte, indentIsFirst bool, ignoreTernaryOperator bool) {
 	indentType = "space"
 	indentSize = 4
 	indentChar = ' '
 
-	var first any
-	if options == nil {
+	if len(options) == 0 || options[0] == nil {
 		return indentType, indentSize, indentChar, indentIsFirst, ignoreTernaryOperator
 	}
-	if arr, ok := options.([]interface{}); ok {
-		if len(arr) > 0 {
-			first = arr[0]
-		}
-	} else {
-		first = options
-	}
-	if first == nil {
-		return indentType, indentSize, indentChar, indentIsFirst, ignoreTernaryOperator
-	}
+	first := options[0]
 
 	var indentMode any
 	if m, ok := first.(map[string]interface{}); ok {
 		indentMode = m["indentMode"]
-		if v, ok := m["ignoreTernaryOperator"].(bool); ok {
-			ignoreTernaryOperator = v
-		}
+		ignoreTernaryOperator, _ = m["ignoreTernaryOperator"].(bool)
 	} else {
 		indentMode = first
 	}

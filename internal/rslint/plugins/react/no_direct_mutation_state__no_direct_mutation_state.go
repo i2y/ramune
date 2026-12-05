@@ -4,6 +4,7 @@ import (
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
 
 // inConstructorExemption mirrors eslint-plugin-react's
@@ -81,11 +82,13 @@ func isThisStateMember_no_direct_mutation_state(node *ast.Node) bool {
 }
 
 var NoDirectMutationStateRule = rule.Rule{
-	Name: "react/no-direct-mutation-state",
+	Name:   "react/no-direct-mutation-state",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		pragma := reactutil.GetReactPragma(ctx.Settings)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
 		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+		scopes := scopeAnalysis.For(ctx)
 
 		report := func(node *ast.Node) {
 			ctx.ReportNode(node, rule.RuleMessage{
@@ -126,7 +129,7 @@ var NoDirectMutationStateRule = rule.Rule{
 			// detection returns null, the listener early-returns via
 			// `shouldIgnoreComponent`. Mirror with the scope-based
 			// helper.
-			component := reactutil.GetParentReactComponentScopeBasedOrStateless(node, pragma, createClass, wrappers)
+			component := reactutil.GetParentReactComponentScopeBasedOrStateless(node, pragma, createClass, wrappers, scopes)
 			if component == nil {
 				return
 			}

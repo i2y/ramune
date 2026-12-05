@@ -9,15 +9,18 @@
 package jsx_a11y_plugin
 
 import (
+	_ "embed"
 	"slices"
-	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
+
+//go:embed media_has_caption__media_has_caption.schema.json
+var schemaJSON_media_has_caption []byte
 
 const errorMessage_media_has_caption = "Media elements such as <audio> and <video> must have a <track> for captions."
 
@@ -37,12 +40,12 @@ type options_media_has_caption struct {
 	track []string
 }
 
-func parseOptions_media_has_caption(raw any) options_media_has_caption {
+func parseOptions_media_has_caption(raw []any) options_media_has_caption {
 	opts := options_media_has_caption{}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
+	m, _ := raw[0].(map[string]interface{})
 	opts.audio = jsxa11yutil.StringSliceOption(m["audio"])
 	opts.video = jsxa11yutil.StringSliceOption(m["video"])
 	opts.track = jsxa11yutil.StringSliceOption(m["track"])
@@ -50,9 +53,9 @@ func parseOptions_media_has_caption(raw any) options_media_has_caption {
 }
 
 var MediaHasCaptionRule = rule.Rule{
-	Name: "jsx-a11y/media-has-caption",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/media-has-caption",
+	Schema: rule.NewSchema(schemaJSON_media_has_caption),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_media_has_caption(rawOptions)
 
 		// Mirrors upstream's `isMediaType`:
@@ -156,7 +159,7 @@ var MediaHasCaptionRule = rule.Rule{
 				trackAttrs := reactutil.GetJsxElementAttributes(trackOpening)
 				kindProp := jsxa11yutil.FindAttributeByName(trackAttrs, "kind")
 				if kind, ok := jsxa11yutil.LiteralPropStringValue(kindProp); ok {
-					if strings.EqualFold(kind, "captions") {
+					if ecmascript.EqualsWhenLowercased(kind, "captions") {
 						hasCaption = true
 						break
 					}

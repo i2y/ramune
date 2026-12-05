@@ -1,12 +1,9 @@
 package unicorn_plugin
 
 import (
-	"strings"
-
 	"github.com/i2y/ramune/internal/rslint/plugins/unicorn/unicornutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
@@ -48,55 +45,22 @@ func hasNoDepthOrRawDepthOne(sf *ast.SourceFile, call *ast.Node) bool {
 }
 
 func isIgnoredMapObject(node *ast.Node) bool {
-	return nodeMatchesPath(node, "Children") || nodeMatchesPath(node, "React.Children")
-}
-
-// nodeMatchesPath mirrors unicorn's isNodeMatches for the React.Children
-// exception: parentheses are transparent, while computed and optional members
-// are not. That keeps React["Children"].map(...).flat() reportable.
-func nodeMatchesPath(node *ast.Node, path string) bool {
-	parts := strings.Split(path, ".")
-	return nodeMatchesPathParts(ast.SkipParentheses(node), parts)
-}
-
-func nodeMatchesPathParts(node *ast.Node, parts []string) bool {
-	if node == nil || len(parts) == 0 {
-		return false
-	}
-	if len(parts) == 1 {
-		return ast.IsIdentifier(node) && node.AsIdentifier().Text == parts[0]
-	}
-	if !ast.IsPropertyAccessExpression(node) {
-		return false
-	}
-
-	propAccess := node.AsPropertyAccessExpression()
-	if propAccess.QuestionDotToken != nil {
-		return false
-	}
-	name := propAccess.Name()
-	if name == nil || !ast.IsIdentifier(name) || name.AsIdentifier().Text != parts[len(parts)-1] {
-		return false
-	}
-	return nodeMatchesPathParts(ast.SkipParentheses(propAccess.Expression), parts[:len(parts)-1])
+	return unicornutil.NodeMatchesPath(node, "Children") ||
+		unicornutil.NodeMatchesPath(node, "React.Children")
 }
 
 func buildFixes_prefer_array_flat_map(sf *ast.SourceFile, flatCall dotMethodCall, mapCall dotMethodCall) []rule.RuleFix {
 	mapPropertyRange := utils.TrimNodeTextRange(sf, mapCall.Property)
-	// Remove the .flat member and the following call separately, preserving any
-	// parentheses around the callee: (foo.map(cb).flat)() -> (foo.flatMap(cb)).
-	removeFlatPropertyRange := core.NewTextRange(flatCall.Object.End(), flatCall.Callee.End())
-	removeFlatArgumentsRange := core.NewTextRange(flatCall.RawCallee.End(), flatCall.Call.End())
-	return []rule.RuleFix{
+	fixes := []rule.RuleFix{
 		rule.RuleFixReplaceRange(mapPropertyRange, "flatMap"),
-		rule.RuleFixRemoveRange(removeFlatPropertyRange),
-		rule.RuleFixRemoveRange(removeFlatArgumentsRange),
 	}
+	return append(fixes, unicornutil.RemoveMethodCallFixes(flatCall)...)
 }
 
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v64.0.0/docs/rules/prefer-array-flat-map.md
 var PreferArrayFlatMapRule = rule.Rule{
-	Name: "unicorn/prefer-array-flat-map",
+	Name:   "unicorn/prefer-array-flat-map",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {

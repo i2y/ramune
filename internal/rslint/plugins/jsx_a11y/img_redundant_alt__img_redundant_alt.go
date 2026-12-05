@@ -1,14 +1,18 @@
 package jsx_a11y_plugin
 
 import (
+	_ "embed"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
+
+//go:embed img_redundant_alt__img_redundant_alt.schema.json
+var schemaJSON_img_redundant_alt []byte
 
 // errorMessage mirrors upstream's `errorMessage` constant verbatim — including
 // the curly-quote in `don’t` and the trailing comma after `photo,` inside
@@ -23,37 +27,21 @@ type options_img_redundant_alt struct {
 	words      []string
 }
 
-func parseOptions_img_redundant_alt(raw any) options_img_redundant_alt {
+func parseOptions_img_redundant_alt(raw []any) options_img_redundant_alt {
 	opts := options_img_redundant_alt{}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
-	if rawComponents, ok := m["components"]; ok {
-		if arr, ok := rawComponents.([]interface{}); ok {
-			for _, v := range arr {
-				if s, ok := v.(string); ok {
-					opts.components = append(opts.components, s)
-				}
-			}
-		}
-	}
-	if rawWords, ok := m["words"]; ok {
-		if arr, ok := rawWords.([]interface{}); ok {
-			for _, v := range arr {
-				if s, ok := v.(string); ok {
-					opts.words = append(opts.words, s)
-				}
-			}
-		}
-	}
+	m, _ := raw[0].(map[string]interface{})
+	opts.components = jsxa11yutil.StringSliceOption(m["components"])
+	opts.words = jsxa11yutil.StringSliceOption(m["words"])
 	return opts
 }
 
 var ImgRedundantAltRule = rule.Rule{
-	Name: "jsx-a11y/img-redundant-alt",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/img-redundant-alt",
+	Schema: rule.NewSchema(schemaJSON_img_redundant_alt),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_img_redundant_alt(rawOptions)
 
 		// Upstream: `typesToValidate = ['img'].concat(componentOptions)`.
@@ -70,7 +58,7 @@ var ImgRedundantAltRule = rule.Rule{
 		redundantWords = append(redundantWords, defaultRedundantWords...)
 		redundantWords = append(redundantWords, opts.words...)
 		for i := range redundantWords {
-			redundantWords[i] = strings.ToLower(redundantWords[i])
+			redundantWords[i] = ecmascript.StringToLowerCase(redundantWords[i])
 		}
 
 		elementType := func(node *ast.Node) string {
@@ -215,7 +203,7 @@ func splitOnJSWhitespace(value string) []string {
 func containsRedundantWord(value string, redundantWords []string) bool {
 	if containsAnyASCIIPrintable(value) {
 		for _, token := range splitOnJSWhitespace(value) {
-			lower := strings.ToLower(token)
+			lower := ecmascript.StringToLowerCase(token)
 			for _, w := range redundantWords {
 				if lower == w {
 					return true
@@ -224,7 +212,7 @@ func containsRedundantWord(value string, redundantWords []string) bool {
 		}
 		return false
 	}
-	lowerValue := strings.ToLower(value)
+	lowerValue := ecmascript.StringToLowerCase(value)
 	for _, w := range redundantWords {
 		if strings.Contains(lowerValue, w) {
 			return true

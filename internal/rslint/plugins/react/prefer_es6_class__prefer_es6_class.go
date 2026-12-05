@@ -1,6 +1,8 @@
 package react_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
@@ -8,21 +10,17 @@ import (
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 )
 
+//go:embed prefer_es6_class__prefer_es6_class.schema.json
+var schemaJSON_prefer_es6_class []byte
+
 // parseMode reads the first option, accepting "always" (default) or "never".
 // Any other shape falls back to "always" — matches eslint-plugin-react's
 // `context.options[0] || 'always'`.
-func parseMode_prefer_es6_class(options any) string {
+func parseMode_prefer_es6_class(options []any) string {
 	mode := "always"
-	switch opts := options.(type) {
-	case []interface{}:
-		if len(opts) > 0 {
-			if s, ok := opts[0].(string); ok && s != "" {
-				mode = s
-			}
-		}
-	case string:
-		if opts != "" {
-			mode = opts
+	if len(options) > 0 {
+		if s, ok := options[0].(string); ok && s != "" {
+			mode = s
 		}
 	}
 	if mode != "always" && mode != "never" {
@@ -117,9 +115,9 @@ func containsArg(args *ast.NodeList, target *ast.Node) bool {
 }
 
 var PreferEs6ClassRule = rule.Rule{
-	Name: "react/prefer-es6-class",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "react/prefer-es6-class",
+	Schema: rule.NewSchema(schemaJSON_prefer_es6_class),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		mode := parseMode_prefer_es6_class(options)
 		pragma := reactutil.GetReactPragma(ctx.Settings)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)

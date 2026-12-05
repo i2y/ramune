@@ -1,16 +1,21 @@
 package jest
 
 import (
+	_ "embed"
 	"fmt"
-	"slices"
-	"strconv"
-
 	"github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	internalUtils "github.com/i2y/ramune/internal/rslint/utils"
+	testFramework "github.com/i2y/ramune/internal/rslint/utils/test_framework"
+	sharedValidExpect "github.com/i2y/ramune/internal/rslint/utils/test_framework/rules"
+	"slices"
+	"strconv"
 )
+
+//go:embed valid_expect__valid_expect.schema.json
+var schemaJSON_valid_expect []byte
 
 type validExpectOptions struct {
 	AlwaysAwait   bool
@@ -23,8 +28,6 @@ type asyncDescriptor struct {
 	node           *ast.Node
 	promiseWrapped bool
 }
-
-const expectParseReasonMatcherNotCalled = "matcher-not-called"
 
 func pluralSuffix(amount int) string {
 	if amount == 1 {
@@ -113,7 +116,7 @@ func buildAsyncDescriptorMessage(descriptor asyncDescriptor, alwaysAwait bool) r
 	return buildErrorAsyncMustBeAwaitedMessage(alwaysAwait)
 }
 
-func parseOptions_valid_expect(options any) validExpectOptions {
+func parseOptions_valid_expect(options []any) validExpectOptions {
 	out := validExpectOptions{
 		AlwaysAwait:   false,
 		AsyncMatchers: []string{"toReject", "toResolve"},
@@ -121,10 +124,10 @@ func parseOptions_valid_expect(options any) validExpectOptions {
 		MaxArgs:       1,
 	}
 
-	m := internalUtils.GetOptionsMap(options)
-	if m == nil {
+	if len(options) == 0 {
 		return out
 	}
+	m, _ := options[0].(map[string]interface{})
 
 	if raw, ok := m["alwaysAwait"].(bool); ok {
 		out.AlwaysAwait = raw
@@ -163,47 +166,6 @@ func readIntOption(options map[string]interface{}, key string, defaultValue int)
 	}
 }
 
-func resolveExpectName(node *ast.Node, localName string, ctx rule.RuleContext) string {
-	name, _, _ := utils.ResolveJestFunctionReference(node, localName, nil, ctx)
-	if name == "" {
-		return ""
-	}
-	return utils.ApplyGlobalJestAlias(name, ctx.Settings)
-}
-
-func parseExpectCallWithReason(node *ast.Node, ctx rule.RuleContext) (*utils.ParsedJestFnCall, string) {
-	parsed := utils.ParseJestFnCall(node, ctx)
-	if parsed != nil {
-		if parsed.Kind == utils.JestFnTypeExpect {
-			return parsed, utils.ExpectParseReasonNone
-		}
-		return nil, utils.ExpectParseReasonNone
-	}
-
-	if node == nil || node.Kind != ast.KindCallExpression {
-		return nil, utils.ExpectParseReasonNone
-	}
-
-	entries := utils.GetJestFnMemberEntries(node)
-	if len(entries) == 0 {
-		return nil, utils.ExpectParseReasonNone
-	}
-
-	if resolveExpectName(node, entries[0].Name, ctx) != "expect" {
-		return nil, utils.ExpectParseReasonNone
-	}
-
-	_, _, reason := utils.FindExpectModifiersAndMatcher(entries[1:])
-	if reason == utils.ExpectParseReasonMatcherNotFound && utils.IsMemberAccessNode(node.Parent) {
-		reason = expectParseReasonMatcherNotCalled
-	}
-	if reason != utils.ExpectParseReasonNone && utils.FindTopMostCallExpression(node) != node {
-		return nil, utils.ExpectParseReasonNone
-	}
-
-	return nil, reason
-}
-
 func shouldBeAwaited(parsed *utils.ParsedJestFnCall, asyncMatchers []string) bool {
 	for _, modifier := range parsed.Modifiers {
 		if modifier != "not" {
@@ -211,92 +173,6 @@ func shouldBeAwaited(parsed *utils.ParsedJestFnCall, asyncMatchers []string) boo
 		}
 	}
 	return slices.Contains(asyncMatchers, parsed.Matcher)
-}
-
-func isPromiseMethodCall(node *ast.Node) bool {
-	if node == nil || node.Kind != ast.KindCallExpression {
-		return false
-	}
-
-	callee := ast.SkipParentheses(node.AsCallExpression().Expression)
-	if !utils.IsMemberAccessNode(callee) {
-		return false
-	}
-
-	return utils.CalleeChainName(internalUtils.AccessExpressionObject(callee)) == "Promise"
-}
-
-func getPromiseCallExpressionNode(node *ast.Node) *ast.Node {
-	if node == nil {
-		return nil
-	}
-
-	if node.Kind == ast.KindArrayLiteralExpression && node.Parent != nil && node.Parent.Kind == ast.KindCallExpression {
-		node = node.Parent
-	}
-
-	if isPromiseMethodCall(node) {
-		return node
-	}
-
-	return nil
-}
-
-func findPromiseCallExpressionNode(node *ast.Node) *ast.Node {
-	if node == nil || node.Parent == nil || node.Parent.Parent == nil {
-		return nil
-	}
-	if node.Parent.Kind != ast.KindCallExpression && node.Parent.Kind != ast.KindArrayLiteralExpression {
-		return nil
-	}
-	return getPromiseCallExpressionNode(node.Parent)
-}
-
-func getParentIfPromiseChained(node *ast.Node) *ast.Node {
-	if node == nil || node.Parent == nil || node.Parent.Parent == nil {
-		return node
-	}
-
-	grandParent := node.Parent.Parent
-	if grandParent.Kind != ast.KindCallExpression || !utils.IsMemberAccessNode(grandParent.AsCallExpression().Expression) {
-		return node
-	}
-
-	member := grandParent.AsCallExpression().Expression
-	entries := utils.GetJestFnMemberEntries(member)
-	if len(entries) == 0 {
-		return node
-	}
-
-	last := entries[len(entries)-1].Name
-	if last == "then" || last == "catch" {
-		return getParentIfPromiseChained(grandParent)
-	}
-
-	return node
-}
-
-func isAcceptableReturnNode(node *ast.Node, allowReturn bool) bool {
-	if node == nil {
-		return false
-	}
-
-	if allowReturn && node.Kind == ast.KindReturnStatement {
-		return true
-	}
-	if node.Kind == ast.KindConditionalExpression {
-		return isAcceptableReturnNode(node.Parent, allowReturn)
-	}
-
-	return node.Kind == ast.KindArrowFunction || node.Kind == ast.KindAwaitExpression
-}
-
-func promiseArrayExceptionKey(sourceFile *ast.SourceFile, node *ast.Node) string {
-	if sourceFile == nil || node == nil {
-		return ""
-	}
-	r := internalUtils.TrimNodeTextRange(sourceFile, node)
-	return fmt.Sprintf("%d:%d", r.Pos(), r.End())
 }
 
 func expectOpenParenRange(sourceFile *ast.SourceFile, call *ast.Node) core.TextRange {
@@ -325,76 +201,37 @@ func tooManyArgsRange(sourceFile *ast.SourceFile, args []*ast.Node, maxArgs int)
 	return core.NewTextRange(start, end)
 }
 
-func asyncInsertFix(sourceFile *ast.SourceFile, fn *ast.Node) rule.RuleFix {
-	switch fn.Kind {
-	case ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor:
-		head := internalUtils.GetFunctionHeadLoc(sourceFile, fn)
-		return rule.RuleFixReplaceRange(core.NewTextRange(head.Pos(), head.Pos()), "async ")
-	default:
-		return rule.RuleFixInsertBefore(sourceFile, fn, "async ")
-	}
-}
-
-func awaitFix(sourceFile *ast.SourceFile, node *ast.Node, alwaysAwait bool) rule.RuleFix {
-	if alwaysAwait && node.Parent != nil && node.Parent.Kind == ast.KindReturnStatement {
-		ret := node.Parent
-		retRange := internalUtils.TrimNodeTextRange(sourceFile, ret)
-		nodeRange := internalUtils.TrimNodeTextRange(sourceFile, node)
-		return rule.RuleFixReplaceRange(core.NewTextRange(retRange.Pos(), nodeRange.Pos()), "await ")
-	}
-	return rule.RuleFixInsertBefore(sourceFile, node, "await ")
-}
-
+// resolveAsyncAssertionReportNode locates the assertion expression a matcher
+// belongs to — jest matchers are always called, so it is the call wrapping the
+// matcher's member access — and hands it to the shared resolver.
 func resolveAsyncAssertionReportNode(
+	resolver *sharedValidExpect.AsyncAssertionResolver,
 	matcherEntry *utils.ParsedJestFnMemberEntry,
 	alwaysAwait bool,
 ) (reportNode *ast.Node, promiseWrapped bool, insideAssertionArray bool, shouldReport bool) {
-	if matcherEntry == nil || matcherEntry.Node == nil || matcherEntry.Node.Parent == nil {
+	if matcherEntry == nil {
+		return nil, false, false, false
+	}
+	assertionExpr := testFramework.DirectMemberCall(matcherEntry)
+	if assertionExpr == nil {
+		assertionExpr = matcherEntry.Call
+	}
+	if assertionExpr == nil {
 		return nil, false, false, false
 	}
 
-	matcherMemberNode := matcherEntry.Node.Parent
-	if matcherMemberNode.Parent == nil {
-		return nil, false, false, false
-	}
-
-	promiseChainedAssertionNode := getParentIfPromiseChained(matcherMemberNode.Parent)
-	insideAssertionArray = promiseChainedAssertionNode.Parent != nil && promiseChainedAssertionNode.Parent.Kind == ast.KindArrayLiteralExpression
-	reportNode = promiseChainedAssertionNode
-	if promiseCallNode := findPromiseCallExpressionNode(promiseChainedAssertionNode); promiseCallNode != nil {
-		reportNode = promiseCallNode
-		promiseWrapped = true
-	}
-
-	if reportNode.Parent == nil || isAcceptableReturnNode(reportNode.Parent, !alwaysAwait) {
-		return reportNode, promiseWrapped, insideAssertionArray, false
-	}
-
-	return reportNode, promiseWrapped, insideAssertionArray, true
+	return resolver.ResolveAsyncAssertionReportNode(assertionExpr, alwaysAwait)
 }
 
 func reportAsyncDescriptor(
 	ctx rule.RuleContext,
+	resolver *sharedValidExpect.AsyncAssertionResolver,
 	descriptor asyncDescriptor,
 	alwaysAwait bool,
-	asyncInserted map[*ast.Node]bool,
+	fnFixable map[*ast.Node]bool,
 ) {
 	msg := buildAsyncDescriptorMessage(descriptor, alwaysAwait)
-
-	var fixes []rule.RuleFix
-	if fn := ast.GetContainingFunction(descriptor.node); fn != nil {
-		if !ast.IsAsyncFunction(fn) && !asyncInserted[fn] {
-			fixes = append(fixes, asyncInsertFix(ctx.SourceFile, fn))
-			asyncInserted[fn] = true
-		}
-		fixes = append(fixes, awaitFix(ctx.SourceFile, descriptor.node, alwaysAwait))
-	}
-
-	if len(fixes) > 0 {
-		ctx.ReportNodeWithFixes(descriptor.node, msg, fixes...)
-		return
-	}
-	ctx.ReportNode(descriptor.node, msg)
+	resolver.ReportAsyncDescriptor(ctx, descriptor.node, msg, alwaysAwait, fnFixable)
 }
 
 func findTopLevelMemberAccess(node *ast.Node) *ast.Node {
@@ -406,17 +243,19 @@ func findTopLevelMemberAccess(node *ast.Node) *ast.Node {
 }
 
 var ValidExpectRule = rule.Rule{
-	Name: "jest/valid-expect",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "jest/valid-expect",
+	Schema: rule.NewSchema(schemaJSON_valid_expect),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_valid_expect(options)
+		analysis := utils.GetJestCallAnalysis(ctx)
+		asyncResolver := sharedValidExpect.NewAsyncAssertionResolver(ctx)
 		arrayExceptions := map[string]bool{}
-		asyncInserted := map[*ast.Node]bool{}
+		fnFixable := map[*ast.Node]bool{}
 		var descriptors []asyncDescriptor
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				parsed, reason := parseExpectCallWithReason(node, ctx)
+				parsed, reason := analysis.ParseExpectCallWithReason(node)
 				if parsed == nil {
 					if reason == "" {
 						return
@@ -433,24 +272,27 @@ var ValidExpectRule = rule.Rule{
 					switch reason {
 					case utils.ExpectParseReasonMatcherNotFound:
 						ctx.ReportNode(reportNode, buildErrorMatcherNotFoundMessage())
-					case expectParseReasonMatcherNotCalled:
-						entries := utils.GetJestFnMemberEntries(reportNode)
-						last := entries[len(entries)-1]
-						if utils.EXPECT_MODIFIER_NAMES[last.Name] {
-							ctx.ReportNode(last.Node, buildErrorMatcherNotFoundMessage())
+					case utils.ExpectParseReasonMatcherNotCalled:
+						propNode, propName := testFramework.AccessorPropertyAndName(reportNode)
+						if propNode == nil {
+							ctx.ReportNode(reportNode, buildErrorMatcherNotCalledMessage())
 							return
 						}
-						ctx.ReportNode(last.Node, buildErrorMatcherNotCalledMessage())
+						if propName != "" && !testFramework.IsComputedIdentifierAccessor(propNode) && utils.EXPECT_MODIFIER_NAMES[propName] {
+							ctx.ReportNode(propNode, buildErrorMatcherNotFoundMessage())
+							return
+						}
+						ctx.ReportNode(propNode, buildErrorMatcherNotCalledMessage())
 					case utils.ExpectParseReasonModifierUnknown:
 						ctx.ReportNode(reportNode, buildErrorModifierUnknownMessage())
 					}
 					return
 				}
-				if parsed.Kind != utils.JestFnTypeExpect {
+				if parsed.Kind != utils.JestFnTypeExpect || parsed.Head.Local.Node == nil {
 					return
 				}
 
-				expectCall := parsed.Head.Local.Node.Parent
+				expectCall := ast.WalkUpParenthesizedExpressions(parsed.Head.Local.Node.Parent)
 				if expectCall == nil || expectCall.Kind != ast.KindCallExpression {
 					return
 				}
@@ -474,6 +316,7 @@ var ValidExpectRule = rule.Rule{
 				}
 
 				reportNode, promiseWrapped, insideAssertionArray, shouldReport := resolveAsyncAssertionReportNode(
+					asyncResolver,
 					parsed.MatcherEntry,
 					opts.AlwaysAwait,
 				)
@@ -481,8 +324,9 @@ var ValidExpectRule = rule.Rule{
 					return
 				}
 
-				reportNodeKey := promiseArrayExceptionKey(ctx.SourceFile, reportNode)
+				reportNodeKey := sharedValidExpect.PromiseArrayExceptionKey(ctx.SourceFile, reportNode)
 				if shouldReport && !arrayExceptions[reportNodeKey] {
+					arrayExceptions[reportNodeKey] = true
 					descriptors = append(descriptors, asyncDescriptor{
 						node:           reportNode,
 						promiseWrapped: promiseWrapped,
@@ -496,7 +340,7 @@ var ValidExpectRule = rule.Rule{
 			rule.ListenerOnExit(ast.KindEndOfFile): func(node *ast.Node) {
 				_ = node
 				for _, descriptor := range descriptors {
-					reportAsyncDescriptor(ctx, descriptor, opts.AlwaysAwait, asyncInserted)
+					reportAsyncDescriptor(ctx, asyncResolver, descriptor, opts.AlwaysAwait, fnFixable)
 				}
 			},
 		}

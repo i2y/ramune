@@ -1,13 +1,20 @@
 package react_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/shim/scanner"
+	"github.com/i2y/ramune/internal/rslint/utils/minimatch3"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
+
+//go:embed no_unstable_nested_components__no_unstable_nested_components.schema.json
+var schemaJSON_no_unstable_nested_components []byte
 
 // Message text mirrors eslint-plugin-react v7.37.x byte-for-byte, including
 // the typographic apostrophe (U+2019) in "subtree's" and the typographic
@@ -42,20 +49,18 @@ const (
 // both upstream and us, so we accept and discard it.
 type options_no_unstable_nested_components struct {
 	allowAsProps    bool
-	propNamePattern string
+	propNamePattern *minimatch3.Matcher
 }
 
-func parseOptions_no_unstable_nested_components(raw any) options_no_unstable_nested_components {
-	opts := options_no_unstable_nested_components{propNamePattern: "render*"}
-	optsMap := utils.GetOptionsMap(raw)
-	if optsMap == nil {
+func parseOptions_no_unstable_nested_components(raw []any) options_no_unstable_nested_components {
+	opts := options_no_unstable_nested_components{propNamePattern: minimatch3.New("render*", minimatch3.Options{})}
+	if len(raw) == 0 {
 		return opts
 	}
-	if v, ok := optsMap["allowAsProps"].(bool); ok {
-		opts.allowAsProps = v
-	}
+	optsMap, _ := raw[0].(map[string]interface{})
+	opts.allowAsProps, _ = optsMap["allowAsProps"].(bool)
 	if v, ok := optsMap["propNamePattern"].(string); ok && v != "" {
-		opts.propNamePattern = v
+		opts.propNamePattern = minimatch3.New(v, minimatch3.Options{})
 	}
 	return opts
 }
@@ -72,29 +77,48 @@ func unwrap_no_unstable_nested_components(node *ast.Node) *ast.Node {
 // Threading a single struct keeps signatures readable and avoids drift when
 // new fields (TypeChecker, settings derivatives) are added later.
 type componentEnv struct {
-	pragma      string
-	createClass string
-	wrappers    []reactutil.ComponentWrapperEntry
-	tc          *checker.Checker
+	pragma         string
+	createClass    string
+	wrappers       []reactutil.ComponentWrapperEntry
+	tc             *checker.Checker
+	scopes         scopeAnalysis.Provider
+	componentStack []*ast.Node
 }
 
 // isDetectedComponent is a thin env-aware adapter over
 // reactutil.IsDetectedComponent — see that function's doc for the canonical
 // component-classification semantics.
-func isDetectedComponent(node *ast.Node, env componentEnv) bool {
-	return reactutil.IsDetectedComponent(node, env.pragma, env.createClass, env.wrappers, env.tc)
+func isDetectedComponent(node *ast.Node, env *componentEnv) bool {
+	return reactutil.IsDetectedComponent(node, env.pragma, env.createClass, env.wrappers, env.tc, env.scopes)
+}
+
+// functionReturnsJSX keeps the checker-aware strict-return query behind the
+// same environment adapter as component detection.
+func functionReturnsJSX_no_unstable_nested_components(node *ast.Node, env *componentEnv) bool {
+	return reactutil.FunctionReturnsJSXWithChecker(node, env.pragma, env.tc, env.scopes)
 }
 
 // isInsideWrapperCall reports whether `node` is the FunctionLike argument of
 // a wrapper call (memo / forwardRef / configured wrapper). When true, the
 // outer CallExpression listener handles reporting at the wrapper's Pos —
 // this listener should skip to avoid double-reporting at a different column.
-func isInsideWrapperCall(node *ast.Node, env componentEnv) bool {
+func isInsideWrapperCall(node *ast.Node, env *componentEnv) bool {
 	parent := reactutil.SkipExpressionWrappersUp(node)
 	if parent == nil || parent.Kind != ast.KindCallExpression {
 		return false
 	}
-	return reactutil.MatchesAnyComponentWrapperWithChecker(parent, node, env.wrappers, env.pragma, env.tc)
+	call := parent.AsCallExpression()
+	if call.Arguments == nil || len(call.Arguments.Nodes) == 0 ||
+		reactutil.SkipExpressionWrappers(call.Arguments.Nodes[0]) != node {
+		return false
+	}
+	// CallExpression listeners run before their arguments. A parent call at the
+	// top of the active component stack is necessarily a matching component
+	// wrapper, so reuse that result instead of resolving the binding again.
+	if len(env.componentStack) > 0 && env.componentStack[len(env.componentStack)-1] == parent {
+		return true
+	}
+	return reactutil.MatchesAnyComponentWrapperWithChecker(parent, node, env.wrappers, env.pragma, env.tc, env.scopes)
 }
 
 // isValueOfObjectProperty mirrors upstream's
@@ -157,8 +181,8 @@ func objectPropertyKey(node *ast.Node) *ast.Node {
 // ObjectLiteralExpression must be the call's second argument — deeper
 // nesting (object inside an object inside the props object) does NOT match,
 // matching upstream's strict-equality check.
-func isComponentInsideCreateElementProp(node *ast.Node, env componentEnv) bool {
-	if !isDetectedComponent(node, env) {
+func isComponentInsideCreateElementProp(node *ast.Node, env *componentEnv, isComponent bool) bool {
+	if !isComponent {
 		return false
 	}
 	// Start the ancestor walks from the wrapper-skipped parent so paren /
@@ -176,7 +200,7 @@ func isComponentInsideCreateElementProp(node *ast.Node, env componentEnv) bool {
 	}
 	createEl := ast.FindAncestor(start, func(n *ast.Node) bool {
 		return n.Kind == ast.KindCallExpression &&
-			reactutil.IsCreateElementCallWithChecker(n.AsCallExpression().Expression, env.pragma, env.tc)
+			reactutil.IsCreateElementCallWithChecker(n.AsCallExpression().Expression, env.pragma, env.tc, env.scopes)
 	})
 	if createEl == nil {
 		return false
@@ -194,9 +218,9 @@ func isComponentInsideCreateElementProp(node *ast.Node, env componentEnv) bool {
 // strictly returns JSX. Matches upstream's `utils.isReturningJSX` which
 // passes `ignoreNull=true` — functions that only return `null` do NOT
 // qualify here (Components.js isReturningJSX wrapper).
-func isComponentInProp(node *ast.Node, env componentEnv) bool {
+func isComponentInProp(node *ast.Node, env *componentEnv, isComponent bool) bool {
 	if isValueOfObjectProperty(node) {
-		return reactutil.FunctionReturnsJSXWithChecker(node, env.pragma, env.tc)
+		return functionReturnsJSX_no_unstable_nested_components(node, env)
 	}
 	// Walk up to a JsxAttribute whose value is a JsxExpression — the tsgo
 	// equivalent of ESTree's "JSXAttribute with JSXExpressionContainer
@@ -204,9 +228,9 @@ func isComponentInProp(node *ast.Node, env componentEnv) bool {
 	// count because upstream's `getClosestMatchingParent` walks past
 	// non-matching ancestors.
 	if hasAncestorJsxAttributeWithExpression(node) {
-		return reactutil.FunctionReturnsJSXWithChecker(node, env.pragma, env.tc)
+		return functionReturnsJSX_no_unstable_nested_components(node, env)
 	}
-	return isComponentInsideCreateElementProp(node, env)
+	return isComponentInsideCreateElementProp(node, env, isComponent)
 }
 
 // hasAncestorJsxAttributeWithExpression walks up from the node's semantic
@@ -231,11 +255,11 @@ func hasAncestorJsxAttributeWithExpression(node *ast.Node) bool {
 // expression, or a JSX attribute whose name matches the glob / equals
 // `children`. Wrapper-transparent at every parent-walk site so paren / TS
 // wrappers (which ESTree flattens but tsgo preserves) don't break alignment.
-func isComponentInRenderProp(node *ast.Node, propNamePattern string) bool {
+func isComponentInRenderProp(node *ast.Node, propNamePattern *minimatch3.Matcher) bool {
 	// Direct value of a PropertyAssignment / shorthand method whose key
 	// matches the pattern.
 	if key := objectPropertyKey(node); key != nil {
-		if reactutil.MatchGlob(key.AsIdentifier().Text, propNamePattern) {
+		if propNamePattern.Match(key.AsIdentifier().Text) {
 			return true
 		}
 	}
@@ -264,7 +288,7 @@ func isComponentInRenderProp(node *ast.Node, propNamePattern string) bool {
 		return false
 	}
 	propName := nameNode.AsIdentifier().Text
-	if reactutil.MatchGlob(propName, propNamePattern) {
+	if propNamePattern.Match(propName) {
 		return true
 	}
 	return propName == "children"
@@ -333,7 +357,7 @@ func isReturnStatementOfHook(node *ast.Node) bool {
 // `{ render: ((props) => <Row/>) }` has arrow.Parent = ParenExpr in tsgo
 // but arrow.parent = PropertyAssignment in ESTree. Walk up through
 // wrappers so the skip behavior aligns with upstream byte-for-byte.
-func isDirectValueOfRenderProperty(node *ast.Node, propNamePattern string) bool {
+func isDirectValueOfRenderProperty(node *ast.Node, propNamePattern *minimatch3.Matcher) bool {
 	parent := reactutil.SkipExpressionWrappersUp(node)
 	if parent == nil || parent.Kind != ast.KindPropertyAssignment {
 		return false
@@ -342,7 +366,7 @@ func isDirectValueOfRenderProperty(node *ast.Node, propNamePattern string) bool 
 	if name == nil || name.Kind != ast.KindIdentifier {
 		return false
 	}
-	return reactutil.MatchGlob(name.AsIdentifier().Text, propNamePattern)
+	return propNamePattern.Match(name.AsIdentifier().Text)
 }
 
 // isStatelessComponentReturningNull mirrors upstream's sibling check: the
@@ -351,16 +375,26 @@ func isDirectValueOfRenderProperty(node *ast.Node, propNamePattern string) bool 
 // are excluded because they cannot render as React components. Upstream's
 // `utils.isReturningJSX` negated — ignoreNull=true — is our
 // `FunctionReturnsJSX`.
-func isStatelessComponentReturningNull(node *ast.Node, env componentEnv) bool {
+func isStatelessComponentReturningNull(node *ast.Node, env *componentEnv, isComponent bool) bool {
+	if !reactutil.IsFunctionLikeForComponent(node) {
+		return false
+	}
+	// Every detected FunctionLike came through the stateless-component path
+	// (or its equivalent wrapper fallback), so detection already proves the
+	// first half of this predicate. Avoid repeating the full component body
+	// scan merely to establish it again.
+	if isComponent {
+		return !functionReturnsJSX_no_unstable_nested_components(node, env)
+	}
 	// Use the wrappers-aware classification so user wrappers (myMemo /
 	// MyLib.observer / ...) correctly participate in stateless detection.
 	// Without this, `myMemo(() => null)` would not classify as a
 	// stateless component → this skip wouldn't fire → we'd over-report
 	// where upstream skips.
-	if !reactutil.IsStatelessReactComponentWithWrappers(node, env.pragma, env.tc, env.wrappers) {
+	if !reactutil.IsStatelessReactComponentWithWrappers(node, env.pragma, env.tc, env.wrappers, env.scopes) {
 		return false
 	}
-	return !reactutil.FunctionReturnsJSXWithChecker(node, env.pragma, env.tc)
+	return !functionReturnsJSX_no_unstable_nested_components(node, env)
 }
 
 // isFunctionComponentInsideClassComponent mirrors upstream's safety net of
@@ -380,7 +414,7 @@ func isStatelessComponentReturningNull(node *ast.Node, env componentEnv) bool {
 // lowercase-named helper inside a class render method's nested function
 // as a "function component inside class component" purely on the basis
 // of returning JSX.
-func isFunctionComponentInsideClassComponent(node *ast.Node, env componentEnv) bool {
+func isFunctionComponentInsideClassComponent(node *ast.Node, env *componentEnv) bool {
 	if !reactutil.IsFunctionLikeForComponent(node) {
 		return false
 	}
@@ -401,10 +435,10 @@ func isFunctionComponentInsideClassComponent(node *ast.Node, env componentEnv) b
 	// classify as a stateless component for this safety net to fire.
 	// Use the wrappers-aware variant for user-configured wrappers
 	// participating in stateless detection.
-	if !reactutil.IsStatelessReactComponentWithWrappers(enclosingFn, env.pragma, env.tc, env.wrappers) {
+	if !reactutil.IsStatelessReactComponentWithWrappers(enclosingFn, env.pragma, env.tc, env.wrappers, env.scopes) {
 		return false
 	}
-	return reactutil.FunctionReturnsJSXWithChecker(node, env.pragma, env.tc)
+	return functionReturnsJSX_no_unstable_nested_components(node, env)
 }
 
 // getClosestParentComponent walks up from `node.Parent` and returns the
@@ -414,14 +448,31 @@ func isFunctionComponentInsideClassComponent(node *ast.Node, env componentEnv) b
 // Starts the walk from the wrapper-skipped parent so paren / TS wrappers
 // between the node and its semantic ESTree ancestor don't change the
 // closest-component result. Matches upstream's flattened tree.
-func getClosestParentComponent(node *ast.Node, env componentEnv) *ast.Node {
+func getClosestParentComponent(node *ast.Node, env *componentEnv) *ast.Node {
 	start := reactutil.SkipExpressionWrappersUp(node)
-	if start == nil {
-		return nil
+	var stackedComponent *ast.Node
+	if len(env.componentStack) > 0 {
+		stackedComponent = env.componentStack[len(env.componentStack)-1]
 	}
-	return ast.FindAncestor(start, func(n *ast.Node) bool {
-		return isDetectedComponent(n, env)
-	})
+	for current := start; current != nil; current = current.Parent {
+		if current == stackedComponent {
+			return current
+		}
+		// ClassExpression and createReactClass's ObjectLiteralExpression are
+		// parent-component shapes but intentionally have no reporting listener.
+		// Check only those uncommon gaps while the active stack handles every
+		// ordinary FunctionLike, ClassDeclaration, and wrapper call in O(1).
+		if (current.Kind == ast.KindClassExpression || current.Kind == ast.KindObjectLiteralExpression) &&
+			isDetectedComponent(current, env) {
+			return current
+		}
+	}
+	return nil
+}
+
+type messageCacheKey struct {
+	parentName string
+	asProps    bool
 }
 
 // resolveComponentName returns the display name of a detected component
@@ -508,30 +559,36 @@ func generateErrorMessageWithParentName(parentName string) string {
 }
 
 var NoUnstableNestedComponentsRule = rule.Rule{
-	Name: "react/no-unstable-nested-components",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
-		opts := parseOptions_no_unstable_nested_components(rawOptions)
+	Name:   "react/no-unstable-nested-components",
+	Schema: rule.NewSchema(schemaJSON_no_unstable_nested_components),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_no_unstable_nested_components(options)
 		// componentEnv bundles every per-invocation derivative the helpers
 		// below need. Building it once at rule entry avoids both repeated
 		// `ctx.Settings` lookups and the risk of helpers drifting on
 		// pragma / createClass / wrapper / TypeChecker reads.
-		env := componentEnv{
+		env := &componentEnv{
 			pragma:      reactutil.GetReactPragma(ctx.Settings),
 			createClass: reactutil.GetReactCreateClass(ctx.Settings),
 			tc:          ctx.TypeChecker,
+			scopes:      scopeAnalysis.For(ctx),
 		}
 		// `settings.componentWrapperFunctions` decides which CallExpression
 		// wrappers count as "creating a component" — defaults to memo +
 		// forwardRef (pragma-qualified and bare), users may add more.
 		env.wrappers = reactutil.GetComponentWrapperFunctions(ctx.Settings, env.pragma)
 
-		// reported tracks node positions we've already reported on, so
-		// the FunctionLike + CallExpression listeners can both fire for a
-		// React.memo-wrapped arrow without double-counting.
-		reported := map[int]struct{}{}
+		// The only possible duplicate is a wrapper CallExpression followed
+		// immediately by its FunctionLike argument at the same position. AST
+		// nodes are visited once in source order, so retaining the previous
+		// report position is sufficient and avoids a per-file position map.
+		lastReportedPos := -1
+		var lastMessageKey messageCacheKey
+		var lastRuleMessage rule.RuleMessage
+		hasLastMessage := false
+		sourceText := ctx.SourceFile.Text()
 
-		validate := func(node *ast.Node) {
+		validate := func(node *ast.Node, isComponent bool) {
 			if node == nil || node.Parent == nil {
 				return
 			}
@@ -557,8 +614,7 @@ var NoUnstableNestedComponentsRule = rule.Rule{
 				return
 			}
 
-			isDeclaredInsideProps := isComponentInProp(node, env)
-			isComponent := isDetectedComponent(node, env)
+			isDeclaredInsideProps := isComponentInProp(node, env, isComponent)
 			isFnInClass := !isComponent && !isDeclaredInsideProps && isFunctionComponentInsideClassComponent(node, env)
 
 			if !isComponent && !isDeclaredInsideProps && !isFnInClass {
@@ -585,7 +641,7 @@ var NoUnstableNestedComponentsRule = rule.Rule{
 			if isDirectValueOfRenderProperty(node, opts.propNamePattern) {
 				return
 			}
-			if isStatelessComponentReturningNull(node, env) {
+			if isStatelessComponentReturningNull(node, env, isComponent) {
 				return
 			}
 
@@ -638,14 +694,25 @@ var NoUnstableNestedComponentsRule = rule.Rule{
 			}
 
 			pos := node.Pos()
-			if _, seen := reported[pos]; seen {
+			if pos == lastReportedPos {
 				return
 			}
-			reported[pos] = struct{}{}
+			lastReportedPos = pos
 
-			msg := generateErrorMessageWithParentName(parentName)
-			if isDeclaredInsideProps && !opts.allowAsProps {
-				msg += asPropsInfo
+			messageKey := messageCacheKey{
+				parentName: parentName,
+				asProps:    isDeclaredInsideProps && !opts.allowAsProps,
+			}
+			ruleMsg := lastRuleMessage
+			if !hasLastMessage || messageKey != lastMessageKey {
+				msg := generateErrorMessageWithParentName(parentName)
+				if messageKey.asProps {
+					msg += asPropsInfo
+				}
+				ruleMsg = rule.RuleMessage{Id: "", Description: msg}
+				lastMessageKey = messageKey
+				lastRuleMessage = ruleMsg
+				hasLastMessage = true
 			}
 			// MessageId is intentionally empty: upstream's
 			// eslint-plugin-react reports this rule's diagnostic with
@@ -653,7 +720,6 @@ var NoUnstableNestedComponentsRule = rule.Rule{
 			// `report(context, message, null, …)`. We mirror that with an
 			// empty Id; tests matching by `message` text work in both
 			// runners.
-			ruleMsg := rule.RuleMessage{Id: "", Description: msg}
 			// Object-literal shorthand methods (`{ Foo() {} }`,
 			// `{ get Foo() {} }`, `{ async Foo() {} }`) are one
 			// `MethodDeclaration` / `GetAccessor` / `SetAccessor` node in
@@ -670,7 +736,11 @@ var NoUnstableNestedComponentsRule = rule.Rule{
 					return
 				}
 			}
-			ctx.ReportNode(node, ruleMsg)
+			// ReportNode obtains the same trivia-trimmed start by allocating a
+			// scanner for every diagnostic. These component node kinds only need
+			// the first non-trivia byte, so SkipTrivia preserves the range while
+			// keeping this hot path allocation-free.
+			ctx.ReportRange(core.NewTextRange(scanner.SkipTrivia(sourceText, node.Pos()), node.End()), ruleMsg)
 		}
 
 		// Listener set mirrors upstream's exact list:
@@ -684,15 +754,39 @@ var NoUnstableNestedComponentsRule = rule.Rule{
 		// to here so we cover object-literal shorthand methods (`{ Foo() {
 		// return <div/>; } }`); class-body methods are filtered out by the
 		// `parent.Kind != ObjectLiteralExpression` guard inside `validate`.
+		enter := func(node *ast.Node) {
+			// Listener entry order follows source order. Drop components whose
+			// source ranges ended before this candidate, leaving exactly the
+			// active detected ancestors without registering exit listeners for
+			// every candidate kind.
+			for len(env.componentStack) > 0 {
+				parent := env.componentStack[len(env.componentStack)-1]
+				if parent.Pos() <= node.Pos() && node.End() <= parent.End() {
+					break
+				}
+				env.componentStack = env.componentStack[:len(env.componentStack)-1]
+			}
+			switch node.Kind {
+			case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
+				if node.Parent == nil || node.Parent.Kind != ast.KindObjectLiteralExpression {
+					return
+				}
+			}
+			isComponent := isDetectedComponent(node, env)
+			validate(node, isComponent)
+			if isComponent {
+				env.componentStack = append(env.componentStack, node)
+			}
+		}
 		return rule.RuleListeners{
-			ast.KindFunctionDeclaration: validate,
-			ast.KindFunctionExpression:  validate,
-			ast.KindArrowFunction:       validate,
-			ast.KindMethodDeclaration:   validate,
-			ast.KindGetAccessor:         validate,
-			ast.KindSetAccessor:         validate,
-			ast.KindClassDeclaration:    validate,
-			ast.KindCallExpression:      validate,
+			ast.KindFunctionDeclaration: enter,
+			ast.KindFunctionExpression:  enter,
+			ast.KindArrowFunction:       enter,
+			ast.KindMethodDeclaration:   enter,
+			ast.KindGetAccessor:         enter,
+			ast.KindSetAccessor:         enter,
+			ast.KindClassDeclaration:    enter,
+			ast.KindCallExpression:      enter,
 		}
 	},
 }

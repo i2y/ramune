@@ -4,6 +4,7 @@ import (
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
 
 // NoSetStateRule mirrors eslint-plugin-react's `no-set-state`: report any
@@ -25,11 +26,13 @@ import (
 //     enclosing-walk we do here — no later observation can flip a
 //     component into "not a component", so there's no need to defer.
 var NoSetStateRule = rule.Rule{
-	Name: "react/no-set-state",
+	Name:   "react/no-set-state",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		pragma := reactutil.GetReactPragma(ctx.Settings)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
 		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+		scopes := scopeAnalysis.For(ctx)
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -63,7 +66,7 @@ var NoSetStateRule = rule.Rule{
 				// Upstream: `components.get(utils.getParentComponent(node))`.
 				// The result is non-null only when the enclosing scope is a
 				// detected component.
-				if reactutil.GetEnclosingReactComponentOrStateless(node, pragma, createClass, wrappers) == nil {
+				if reactutil.GetEnclosingReactComponentOrStateless(node, pragma, createClass, wrappers, scopes) == nil {
 					return
 				}
 

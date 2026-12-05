@@ -2,68 +2,15 @@ package linter
 
 import (
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/shim/compiler"
+	"github.com/i2y/ramune/internal/rslint/program"
 	"github.com/i2y/ramune/internal/rslint/rule"
 )
 
-type ConfiguredRule struct {
-	Name     string
-	Settings map[string]interface{}
-	// Globals is the config-declared `languageOptions.globals` for this file
-	// (name → declared). The linter merges this with inline `/* global */`
-	// comments (parsed once per file, same as DisableManager) before exposing
-	// the combined result to rules as ctx.Globals — rules never parse either
-	// source themselves. Nil when the config declares none.
-	Globals          map[string]bool
-	Severity         rule.DiagnosticSeverity
-	RequiresTypeInfo bool
-	// IsEslintPluginRule marks a rule that executes in the Node plugin-lint
-	// worker (mounted via the config's object-form `plugins`) rather than natively
-	// in Go. The linter splits these out and dispatches them; its Run is a
-	// no-op placeholder.
-	IsEslintPluginRule bool
-	// Options is the raw user-configured rule options (ESLint's
-	// post-severity args). Consumed when dispatching plugin rules to the
-	// Node worker; native rules read options through Run's closure instead.
-	Options []any
-	Run     func(ctx rule.RuleContext) rule.RuleListeners
-}
-
-func FilterNonTypeAwareRules(rules []ConfiguredRule) []ConfiguredRule {
-	filtered := make([]ConfiguredRule, 0, len(rules))
-	for _, r := range rules {
-		if !r.RequiresTypeInfo {
-			filtered = append(filtered, r)
-		}
-	}
-	return filtered
-}
-
-type RuleHandler = func(sourceFile *ast.SourceFile) []ConfiguredRule
+// RuleHandler returns immutable configured rules. The returned slice and its
+// entries must remain read-only while a prepared plan can still be consumed;
+// planning may share derived rule views across files with the same input slice.
+type RuleHandler = func(sourceFile *ast.SourceFile) []rule.ConfiguredRule
 type DiagnosticHandler = func(diagnostic rule.RuleDiagnostic)
-
-// FileScope describes user-supplied "lint targets" (CLI args).
-//
-// Both fields are independently nullable:
-//   - nil slice  → that dimension does not constrain (e.g. Files=nil
-//     means "no per-file restriction").
-//   - empty slice (len 0, non-nil) → that dimension matches NOTHING.
-//     This is how the CLI distinguishes "no files arg supplied" from
-//     "files arg supplied but empty".
-//   - both nil → all program files pass scope.
-//   - both empty → no program files pass scope (lint phase is silent).
-//
-// FileScope only restricts the lint-rule phase. Type-check (Phase 2 of
-// RunLinter) ignores FileScope and reports diagnostics for every file
-// the TypeScript program loaded — see RunLinterOptions for details.
-type FileScope struct {
-	Files []string
-	Dirs  []string
-}
-
-// FileFilter is a generic "should this file be processed" predicate.
-// nil means "everything passes".
-type FileFilter func(absPath string) bool
 
 // LintResult holds the outcome of a RunLinter invocation.
 type LintResult struct {
@@ -71,70 +18,89 @@ type LintResult struct {
 	ExecutedRules   map[string]struct{}
 }
 
-// RunLinterOptions configures a multi-program lint (and optional type-check) pass.
+// PrepareLintPlanOptions configures exact lint-plan construction for an ordered
+// Program sequence. TargetsByProgram must have one entry per Program; an empty
+// entry means that Program has no lint targets. Planning never scans a Program
+// to infer targets.
+//
+// GetRulesForFile is called once for every selected file without syntax errors.
+// It may be called concurrently unless SingleThreaded is set.
+type PrepareLintPlanOptions struct {
+	Programs                 []*program.Program
+	TargetsByProgram         [][]string
+	SingleThreaded           bool
+	GetRulesForFile          RuleHandler
+	collectSkippedErrorRules bool
+}
+
+// RunLinterOptions configures execution of a prepared lint plan and an optional
+// program-wide type-check pass.
 //
 // Zero-value semantics:
-//   - SingleThreaded=false                → use the default parallel work group
-//   - Scope.{Files,Dirs}=nil              → process all program files
-//   - ExcludePaths=nil                    → fall back to the linter default
-//     (substring match against utils.ExcludePaths). Pass an explicit empty
-//     slice to disable the default.
-//   - PerProgramFilter=nil                → no per-program ad-hoc filter
-//     (for example config global ignores). Entries within the slice
-//     may be nil individually.
-//   - GetRulesForFile=nil                 → no lint rules executed
-//   - SyntaxErrorFiles=nil                → RunLinter checks each lint target
-//     for syntax errors before resolving or running rules. A non-nil set means
-//     the caller already performed that check and names the invalid files.
-//   - TypeInfoFiles=nil                   → no gap-file distinction. A non-nil
-//     set filters RequiresTypeInfo rules and withholds the TypeChecker for files
-//     outside it. This field never restricts program-wide type-check.
-//   - TypeCheck=false                     → skip the type-check phase
-//   - SkipTypeCheckPrograms=nil           → every program participates in
-//     type-check. When non-nil, must be parallel to Programs; entries set
-//     to true mark the corresponding program to be skipped (typically the
-//     non-project fallback Program with synthesized CompilerOptions).
-//   - OnDiagnostic=nil                    → diagnostics are dropped
+//   - SingleThreaded=false     → use the default parallel work group
+//   - LintPlan=nil             → skip the lint-rule phase
+//   - TypeCheckOnlyPrograms    → used only when LintPlan is nil and
+//     TypeCheck is true; entries must be non-nil Programs created by
+//     internal/program
+//   - Syntax/type capabilities → derived from each Program. Syntax
+//     errors suppress rules for that file; source-only Programs filter rules
+//     requiring type information and never participate in type-check.
+//   - TypeCheck=false          → skip the type-check phase
+//   - Consumer=zero            → diagnostics are dropped and no
+//     optional native edit artifacts are materialized
+//   - Timing=nil               → per-rule timing collection is off
+//     and the lint hot path pays no instrumentation cost. When non-nil, every
+//     rule Run call and listener invocation is timed and accumulated into the
+//     collector, keyed by rule name. Callers may share one collector across
+//     multiple RunLinter invocations (e.g. --fix re-lint passes) to aggregate.
 //
-// Thread-safety: OnDiagnostic is invoked from multiple goroutines
-// concurrently — Phase 1 fans out per program AND per file shard within
-// each program (one worker per pool checker), Phase 2 (type-check) fans
-// out per program. Callers MUST make their handler safe for concurrent
-// calls (channel send, mutex-guarded slice append, sync.Map, etc.).
+// Thread-safety: Consumer.Report is invoked from multiple goroutines
+// concurrently during native lint — linting fans out per program AND per file
+// shard within each program (one worker per pool checker). Type-check
+// diagnostics are collected concurrently and published serially after native
+// reports. Callers MUST make their handler safe for concurrent calls (channel
+// send, mutex-guarded slice append, sync.Map, etc.).
 type RunLinterOptions struct {
-	Programs       []*compiler.Program
 	SingleThreaded bool
+	// Cwd is the working directory of the linting run, forwarded verbatim to
+	// every RuleContext. See RuleContext.ProcessCurrentDirectory for what rules
+	// may assume of it.
+	Cwd string
 
-	Scope            FileScope
-	ExcludePaths     []string
-	PerProgramFilter []FileFilter
-	// TargetFiles, when non-nil, enables an exact per-Program lint target plan.
-	// Entries are parallel to Programs; a missing, nil, or empty entry means
-	// that Program has no lint-rule targets. CLI/API use this after resolving
-	// lint targets from config `files`/ignores independently from TypeScript
-	// Program membership. nil preserves the legacy Program scan.
-	TargetFiles [][]string
+	// LintPlan owns the ordered Program sequence and its complete immutable
+	// file/rule projection for native execution and optional third-party plugin
+	// dispatch.
+	LintPlan *LintPlan
+	// TypeCheckOnlyPrograms supplies the complete Program sequence only for a
+	// planless type-check-only pass. A non-nil LintPlan already owns the Program
+	// sequence used by both lint and optional type-check phases, so providing
+	// TypeCheckOnlyPrograms with a plan is invalid.
+	TypeCheckOnlyPrograms []*program.Program
+	// Consumer owns diagnostic delivery and the optional edit artifacts needed
+	// by native Go consumers. It does not alter the separate eslint-plugin
+	// reverse-dispatch request.
+	Consumer rule.DiagnosticConsumer
 
-	GetRulesForFile  RuleHandler
-	TypeInfoFiles    map[string]struct{}
-	SyntaxErrorFiles map[string]struct{}
+	TypeCheck bool
 
-	TypeCheck             bool
-	SkipTypeCheckPrograms []bool
-
-	OnDiagnostic DiagnosticHandler
+	Timing *TimingCollector
 }
 
 // LintSingleFileOptions configures a single-file, single-program rule pass.
 // The caller must handle syntactic diagnostics before invoking it.
 type LintSingleFileOptions struct {
-	Program *compiler.Program
+	// Program is the exact rslint source generation containing File.
+	Program *program.Program
 	// File is the exact source-file name exposed by Program.
 	File string
 	// HasTypeInfo controls whether rules marked RequiresTypeInfo are eligible.
 	// Non-type-aware rules may still use the Program's checker for local analysis.
-	HasTypeInfo     bool
+	HasTypeInfo bool
+	// GetRulesForFile resolves the selected file's configured rules. nil keeps
+	// the historical no-op behavior and does not validate Program or File.
 	GetRulesForFile RuleHandler
-	ExcludePaths    []string
-	OnDiagnostic    DiagnosticHandler
+	// Cwd has the same meaning as RunLinterOptions.Cwd.
+	Cwd string
+	// Consumer has the same native-only semantics as RunLinterOptions.Consumer.
+	Consumer rule.DiagnosticConsumer
 }

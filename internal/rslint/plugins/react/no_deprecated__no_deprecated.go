@@ -1,13 +1,12 @@
 package react_plugin
 
 import (
-	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/utils"
 )
 
 // deprecationInfo holds the triple upstream's `deprecated[method]` returns:
@@ -114,56 +113,65 @@ func buildDeprecated(pragma string) map[string]deprecationInfo {
 	return m
 }
 
-// jsxPragmaRe matches a `@jsx Foo` directive anywhere in source text. The
-// comment form (block vs. line) isn't constrained — upstream's pragmaUtil
-// accepts the pragma from any comment, so we scan the raw source.
-var jsxPragmaRe = regexp.MustCompile(`@jsx\s+([A-Za-z_$][\w$.]*)`)
-
-// detectJsxPragma returns the identifier following the first `@jsx` directive
-// in the source, or "" when no directive is present.
-func detectJsxPragma(sourceText string) string {
-	m := jsxPragmaRe.FindStringSubmatch(sourceText)
-	if m == nil {
-		return ""
-	}
-	return m[1]
-}
-
 // parseVersion parses a leading "major[.minor[.patch]]" numeric triple and
 // returns (M, m, p). Unparseable components become 0. Prerelease / build
 // metadata tails are ignored — matches the lenient comparison used by
 // eslint-plugin-react's version util for simple `>= X` checks.
 func parseVersion(s string) (int, int, int) {
 	var parts [3]int
-	i := 0
-	for _, seg := range strings.Split(s, ".") {
-		if i >= 3 {
-			break
+	segmentStart := 0
+	for part := 0; part < len(parts) && segmentStart <= len(s); part++ {
+		segmentEnd := len(s)
+		hasNext := false
+		if dot := strings.IndexByte(s[segmentStart:], '.'); dot >= 0 {
+			segmentEnd = segmentStart + dot
+			hasNext = true
 		}
-		// Strip a trailing non-digit tail (e.g. "-rc.1", "+build").
-		cut := len(seg)
-		for j, c := range seg {
-			if c < '0' || c > '9' {
-				cut = j
-				break
+
+		// Strip a trailing non-digit tail (e.g. "-rc" or "+build") and
+		// parse the numeric prefix without allocating a split slice.
+		digitEnd := segmentStart
+		for digitEnd < segmentEnd && s[digitEnd] >= '0' && s[digitEnd] <= '9' {
+			digitEnd++
+		}
+		if digitEnd > segmentStart {
+			value := 0
+			overflow := false
+			maxInt := int(^uint(0) >> 1)
+			for i := segmentStart; i < digitEnd; i++ {
+				digit := int(s[i] - '0')
+				if value > (maxInt-digit)/10 {
+					overflow = true
+					break
+				}
+				value = value*10 + digit
+			}
+			if !overflow {
+				parts[part] = value
 			}
 		}
-		n, err := strconv.Atoi(seg[:cut])
-		if err == nil {
-			parts[i] = n
+
+		if !hasNext {
+			break
 		}
-		i++
+		segmentStart = segmentEnd + 1
 	}
 	return parts[0], parts[1], parts[2]
 }
 
-// versionActive reports whether the configured React version is greater-or-
-// equal to `deprecVersion` — i.e. whether the deprecation is "in effect" for
-// this project. An absent `settings.react.version` defaults to 999.999.999
-// (matching upstream's "latest"), so every deprecation fires by default.
-func versionActive(settings map[string]interface{}, deprecVersion string) bool {
-	major, minor, patch := parseVersion(deprecVersion)
-	return !reactutil.ReactVersionLessThan(settings, major, minor, patch)
+// versionAtLeast compares a React version parsed once per file with one of
+// the fixed deprecation versions. Keeping the settings lookup and regexp-based
+// version parsing out of each diagnostic is especially important for files
+// that import or destructure several deprecated APIs.
+func versionAtLeast(major, minor, patch int, deprecVersion string) bool {
+	wantMajor, wantMinor, wantPatch := parseVersion(deprecVersion)
+	if major != wantMajor {
+		return major > wantMajor
+	}
+	if minor != wantMinor {
+		return minor > wantMinor
+	}
+	return patch >= wantPatch
 }
 
 // buildDottedPath walks down the Expression chain of a PropertyAccessExpression
@@ -179,20 +187,23 @@ func versionActive(settings map[string]interface{}, deprecVersion string) bool {
 // We flag it — a more permissive, rule-catches-more-cases divergence that
 // we lock in via a dedicated test. See the rule's `.md` for details.
 func buildDottedPath(node *ast.Node) string {
-	var segs []string
+	// Deprecation keys are at most three members deep. Back the slice with a
+	// small local array so all matching paths avoid a separate slice allocation;
+	// append still preserves behavior for arbitrarily deep non-matching chains.
+	var segmentBuffer [4]string
+	segs := segmentBuffer[:0]
 	cur := node
 	for {
 		cur = ast.SkipParentheses(cur)
-		if cur.Kind != ast.KindPropertyAccessExpression {
+		if cur.Kind != ast.KindPropertyAccessExpression && !utils.IsHeritageQualifiedName(cur) {
 			break
 		}
-		pa := cur.AsPropertyAccessExpression()
-		nameNode := pa.Name()
+		object, nameNode := utils.MemberExpressionParts(cur)
 		if nameNode == nil || nameNode.Kind != ast.KindIdentifier {
 			return ""
 		}
 		segs = append(segs, nameNode.AsIdentifier().Text)
-		cur = pa.Expression
+		cur = object
 	}
 	cur = ast.SkipParentheses(cur)
 	var base string
@@ -213,6 +224,42 @@ func buildDottedPath(node *ast.Node) string {
 		b.WriteString(segs[i])
 	}
 	return b.String()
+}
+
+// canBeDeprecatedPropertyName is a cheap allocation-free gate for the
+// PropertyAccessExpression listener. Only these terminal names occur in the
+// deprecation table; checking them first keeps dotted-path construction off
+// unrelated property accesses such as response.data or props.children.
+func canBeDeprecatedPropertyName(name string) bool {
+	switch name {
+	case "renderComponent",
+		"renderComponentToString",
+		"renderComponentToStaticMarkup",
+		"isValidComponent",
+		"component",
+		"renderable",
+		"isValidClass",
+		"transferPropsTo",
+		"classSet",
+		"cloneWithProps",
+		"render",
+		"unmountComponentAtNode",
+		"findDOMNode",
+		"renderToString",
+		"renderToStaticMarkup",
+		"LinkedStateMixin",
+		"printDOM",
+		"getMeasurementsSummaryMap",
+		"createClass",
+		"TestUtils",
+		"PropTypes",
+		"DOM",
+		"hydrate",
+		"renderToNodeStream":
+		return true
+	default:
+		return false
+	}
 }
 
 // formatMessage builds the deprecation diagnostic string. Mirrors upstream's
@@ -239,22 +286,48 @@ func formatMessage_no_deprecated(methodName string, d deprecationInfo) string {
 	return b.String()
 }
 
+// The default pragma is used by virtually every file. Its lookup table and
+// messages are immutable, so construct them once instead of rebuilding the
+// same map and strings for every Rule.Run invocation. Custom pragmas still
+// get a per-file table because their keys and replacement text are dynamic.
+var defaultDeprecated = buildDeprecated(reactutil.DefaultReactPragma)
+
+var defaultDeprecatedMessages = func() map[string]string {
+	messages := make(map[string]string, len(defaultDeprecated))
+	for methodName, d := range defaultDeprecated {
+		messages[methodName] = formatMessage_no_deprecated(methodName, d)
+	}
+	return messages
+}()
+
 var NoDeprecatedRule = rule.Rule{
-	Name: "react/no-deprecated",
+	Name:   "react/no-deprecated",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		// Determine pragma: `@jsx` directive in source wins over
-		// `settings.react.pragma`, matching upstream's `pragmaUtil.getFromContext`.
-		pragma := detectJsxPragma(ctx.SourceFile.Text())
-		if pragma == "" {
-			pragma = reactutil.GetReactPragma(ctx.Settings)
-		}
+		// A `@jsx` annotation in the source wins over
+		// `settings.react.pragma`, matching upstream's
+		// `pragmaUtil.getFromContext`.
+		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
-		deprecated := buildDeprecated(pragma)
+		usesDefaultPragma := pragma == reactutil.DefaultReactPragma
+		deprecated := defaultDeprecated
+		if !usesDefaultPragma {
+			deprecated = buildDeprecated(pragma)
+		}
+		reactMajor, reactMinor, reactPatch := 0, 0, 0
+		reactVersionParsed := false
 
 		report := func(node *ast.Node, methodName string, d deprecationInfo) {
+			description := ""
+			if usesDefaultPragma {
+				description = defaultDeprecatedMessages[methodName]
+			}
+			if description == "" {
+				description = formatMessage_no_deprecated(methodName, d)
+			}
 			ctx.ReportNode(node, rule.RuleMessage{
 				Id:          "deprecated",
-				Description: formatMessage_no_deprecated(methodName, d),
+				Description: description,
 			})
 		}
 
@@ -265,7 +338,11 @@ var NoDeprecatedRule = rule.Rule{
 			if !ok {
 				return
 			}
-			if !versionActive(ctx.Settings, d.version) {
+			if !reactVersionParsed {
+				reactMajor, reactMinor, reactPatch = reactutil.ParseReactVersion(ctx.Settings)
+				reactVersionParsed = true
+			}
+			if !versionAtLeast(reactMajor, reactMinor, reactPatch, d.version) {
 				return
 			}
 			report(node, methodName, d)
@@ -292,18 +369,24 @@ var NoDeprecatedRule = rule.Rule{
 			}
 		}
 
+		checkMember := func(node *ast.Node) {
+			_, name := utils.MemberExpressionParts(node)
+			if name == nil || name.Kind != ast.KindIdentifier || !canBeDeprecatedPropertyName(name.AsIdentifier().Text) {
+				return
+			}
+			path := buildDottedPath(node)
+			if path != "" {
+				check(node, path)
+			}
+		}
+
 		return rule.RuleListeners{
 			// `React.createClass`, `React.addons.TestUtils`,
 			// `this.transferPropsTo`, `ReactDOM.render`, … Each
 			// PropertyAccessExpression level is checked independently;
 			// `React.DOM.div` ⇒ inner `React.DOM` matches, outer doesn't.
-			ast.KindPropertyAccessExpression: func(node *ast.Node) {
-				path := buildDottedPath(node)
-				if path == "" {
-					return
-				}
-				check(node, path)
-			},
+			ast.KindPropertyAccessExpression: checkMember,
+			ast.KindQualifiedName:            checkMember,
 
 			// `import { createClass, PropTypes } from 'react'` → check each
 			// named specifier as `<canonical>.<imported-name>`.

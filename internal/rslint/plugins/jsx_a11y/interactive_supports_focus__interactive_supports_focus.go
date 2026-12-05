@@ -42,6 +42,7 @@
 package jsx_a11y_plugin
 
 import (
+	_ "embed"
 	"fmt"
 	"slices"
 
@@ -49,8 +50,10 @@ import (
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed interactive_supports_focus__interactive_supports_focus.schema.json
+var schemaJSON_interactive_supports_focus []byte
 
 const (
 	// suggestionInsertTabIndexZeroDesc mirrors upstream's `tabIndex=0`
@@ -68,20 +71,20 @@ type options_interactive_supports_focus struct {
 	Tabbable []string
 }
 
-func parseOptions_interactive_supports_focus(raw any) options_interactive_supports_focus {
+func parseOptions_interactive_supports_focus(raw []any) options_interactive_supports_focus {
 	opts := options_interactive_supports_focus{}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
+	m, _ := raw[0].(map[string]interface{})
 	opts.Tabbable = jsxa11yutil.StringSliceOption(m["tabbable"])
 	return opts
 }
 
 var InteractiveSupportsFocusRule = rule.Rule{
-	Name: "jsx-a11y/interactive-supports-focus",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/interactive-supports-focus",
+	Schema: rule.NewSchema(schemaJSON_interactive_supports_focus),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_interactive_supports_focus(rawOptions)
 		sourceText := ctx.SourceFile.Text()
 

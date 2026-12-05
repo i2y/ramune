@@ -37,14 +37,18 @@
 package jsx_a11y_plugin
 
 import (
+	_ "embed"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
+
+//go:embed aria_role__aria_role.schema.json
+var schemaJSON_aria_role []byte
 
 // errorMessage mirrors upstream's exact string. Reproduced verbatim so a
 // future audit can diff against `src/rules/aria-role.js` byte-for-byte.
@@ -55,21 +59,19 @@ type options_aria_role struct {
 	allowedInvalidRoles map[string]struct{}
 }
 
-func parseOptions_aria_role(raw any) options_aria_role {
+func parseOptions_aria_role(raw []any) options_aria_role {
 	opts := options_aria_role{}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
+	m, _ := raw[0].(map[string]interface{})
 	if v, ok := m["ignoreNonDOM"].(bool); ok {
 		opts.ignoreNonDOM = v
 	}
-	if arr, ok := m["allowedInvalidRoles"].([]interface{}); ok && len(arr) > 0 {
-		opts.allowedInvalidRoles = make(map[string]struct{}, len(arr))
-		for _, v := range arr {
-			if s, ok := v.(string); ok {
-				opts.allowedInvalidRoles[s] = struct{}{}
-			}
+	if roles := jsxa11yutil.StringSliceOption(m["allowedInvalidRoles"]); len(roles) > 0 {
+		opts.allowedInvalidRoles = make(map[string]struct{}, len(roles))
+		for _, s := range roles {
+			opts.allowedInvalidRoles[s] = struct{}{}
 		}
 	}
 	return opts
@@ -98,9 +100,9 @@ func reportIfInvalid(ctx rule.RuleContext, attr *ast.Node, str string, allowed m
 }
 
 var AriaRoleRule = rule.Rule{
-	Name: "jsx-a11y/aria-role",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/aria-role",
+	Schema: rule.NewSchema(schemaJSON_aria_role),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_aria_role(rawOptions)
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
@@ -123,7 +125,7 @@ var AriaRoleRule = rule.Rule{
 				// Upstream uses a case-INSENSITIVE compare here even though
 				// JSX is case-sensitive at runtime — `<div ROLE="datepicker">`
 				// still triggers the rule.
-				if !strings.EqualFold(reactutil.GetJsxPropName(attr), "role") {
+				if !ecmascript.EqualsWhenUppercased(reactutil.GetJsxPropName(attr), "role") {
 					return
 				}
 

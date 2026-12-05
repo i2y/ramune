@@ -12,6 +12,7 @@ import (
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/diagnostics"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/jsnum"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/scanner"
+	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/stringutil"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath"
 )
 
@@ -81,7 +82,7 @@ func (c *Checker) checkGrammarRegularExpressionLiteral(node *ast.RegularExpressi
 				lastError.AddRelatedInfo(err)
 			} else if lastError == nil || start != lastError.Pos() {
 				lastError = ast.NewDiagnostic(sourceFile, core.NewTextRange(start, start+length), message, args...)
-				c.addDiagnostic(lastError)
+				lastError = c.addDiagnostic(lastError)
 			}
 		})
 		c.regExpScanner.SetText(sourceFile.Text())
@@ -787,9 +788,9 @@ func (c *Checker) checkGrammarArrowFunction(node *ast.Node, file *ast.SourceFile
 	}
 
 	equalsGreaterThanToken := arrowFunc.EqualsGreaterThanToken
-	startLine := scanner.GetECMALineOfPosition(file, equalsGreaterThanToken.Pos())
-	endLine := scanner.GetECMALineOfPosition(file, equalsGreaterThanToken.End())
-	return startLine != endLine && c.grammarErrorOnNode(equalsGreaterThanToken, diagnostics.Line_terminator_not_permitted_before_arrow)
+	arrowFullText := file.Text()[equalsGreaterThanToken.Pos():equalsGreaterThanToken.End()]
+	return strings.ContainsFunc(arrowFullText, stringutil.IsLineBreak) &&
+		c.grammarErrorOnNode(equalsGreaterThanToken, diagnostics.Line_terminator_not_permitted_before_arrow)
 }
 
 func (c *Checker) checkGrammarIndexSignatureParameters(node *ast.IndexSignatureDeclaration) bool {
@@ -911,24 +912,6 @@ func (c *Checker) checkGrammarClassDeclarationHeritageClauses(node *ast.ClassLik
 					return c.grammarErrorOnFirstToken(typeNodes[1], diagnostics.Classes_can_only_extend_a_single_class)
 				}
 
-				if len(typeNodes) > 0 {
-					for _, j := range node.EagerJSDoc(file) {
-						if j.AsJSDoc().Tags == nil {
-							continue
-						}
-						for _, tag := range j.AsJSDoc().Tags.Nodes {
-							if tag.Kind == ast.KindJSDocAugmentsTag {
-								target := typeNodes[0].AsExpressionWithTypeArguments()
-								source := tag.ClassName().AsExpressionWithTypeArguments()
-								targetName := getIdentifierFromEntityNameExpression(target.Expression)
-								sourceName := getIdentifierFromEntityNameExpression(source.Expression)
-								if targetName != nil && sourceName != nil && targetName.Text() != sourceName.Text() {
-									return c.grammarErrorOnNode(sourceName, diagnostics.JSDoc_0_1_does_not_match_the_extends_2_clause, tag.TagName().Text(), sourceName.Text(), targetName.Text())
-								}
-							}
-						}
-					}
-				}
 				seenExtendsClause = true
 			} else {
 				if heritageClause.Token != ast.KindImplementsKeyword {
@@ -2137,6 +2120,19 @@ func (c *Checker) checkGrammarImportClause(node *ast.ImportClause) bool {
 	return false
 }
 
+func (c *Checker) checkGrammarImportAttributeValues(node *ast.ImportAttributes) bool {
+	hasError := false
+	for _, attribute := range node.Attributes.Nodes {
+		value := attribute.AsImportAttribute().Value
+		if ast.IsStringLiteral(value) {
+			continue
+		}
+		hasError = true
+		c.error(value, diagnostics.Import_attribute_values_must_be_string_literal_expressions)
+	}
+	return hasError
+}
+
 func (c *Checker) checkGrammarTypeOnlyNamedImportsOrExports(namedBindings *ast.Node) bool {
 	nodeList := namedBindings.ElementList()
 	for _, specifier := range nodeList.Nodes {
@@ -2197,6 +2193,38 @@ func (c *Checker) checkGrammarImportCallExpression(node *ast.Node) bool {
 	spreadElement := core.Find(argumentNodes, ast.IsSpreadElement)
 	if spreadElement != nil {
 		return c.grammarErrorOnNode(spreadElement, diagnostics.Argument_of_dynamic_import_cannot_be_spread_element)
+	}
+	return false
+}
+
+func (c *Checker) checkGrammarImportAttributesType(attributes *ast.TypeLiteralNode) bool {
+	members := attributes.Members
+	if members == nil {
+		return false
+	}
+	for _, member := range members.Nodes {
+		if member.Kind != ast.KindPropertySignature {
+			return c.grammarErrorOnNode(member, diagnostics.An_import_attributes_type_may_only_contain_property_signatures)
+		}
+		propertySignature := member.AsPropertySignatureDeclaration()
+		if propertySignature.Type == nil {
+			return c.grammarErrorOnNode(member, diagnostics.An_import_attributes_property_must_have_a_type_annotation)
+		}
+		if propertySignature.QuestionToken() != nil {
+			return c.grammarErrorOnNode(member, diagnostics.An_import_attributes_property_cannot_be_optional)
+		}
+		name := propertySignature.Name()
+		if !(ast.IsStringLiteralLike(name) || ast.IsIdentifier(name)) {
+			return c.grammarErrorOnNode(name, diagnostics.An_import_attributes_property_must_have_a_string_literal_or_identifier_name)
+		}
+		if name.Text() == "resolution-mode" {
+			return c.grammarErrorOnNode(name, diagnostics.X_0_is_not_a_valid_key_for_an_import_attributes_type, name.Text())
+		}
+
+		typeNode := propertySignature.Type
+		if !ast.IsStringLiteralLikeType(typeNode) {
+			return c.grammarErrorOnNode(typeNode, diagnostics.An_import_attributes_property_must_have_a_string_literal_type_annotation)
+		}
 	}
 	return false
 }

@@ -1,13 +1,20 @@
 package typescript
 
 import (
+	_ "embed"
+	"sort"
+
+	"github.com/i2y/ramune/internal/rslint/plugins/typescript/typescriptutil"
+	"github.com/i2y/ramune/internal/rslint/program"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
-	"github.com/i2y/ramune/internal/rslint/shim/compiler"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed no_misused_spread__no_misused_spread.schema.json
+var schemaJSON_no_misused_spread []byte
 
 func buildAddAwaitMessage() rule.RuleMessage {
 	return rule.RuleMessage{
@@ -60,10 +67,10 @@ func buildNoPromiseSpreadInObjectMessage() rule.RuleMessage {
 func buildNoStringSpreadMessage() rule.RuleMessage {
 	return rule.RuleMessage{
 		Id: "noStringSpread",
-		Description: "Using the spread operator on a string can mishandle special characters, as can `.split(\"\")`.\n'" +
-			"- `...` produces Unicode code points, which will decompose complex emojis into individual emojis" +
-			"- .split(\"\") produces UTF-16 code units, which breaks rich characters in many languages" +
-			"Consider using `Intl.Segmenter` for locale-aware string decomposition." +
+		Description: "Using the spread operator on a string can mishandle special characters, as can `.split(\"\")`.\n" +
+			"- `...` produces Unicode code points, which will decompose complex emojis into individual emojis\n" +
+			"- .split(\"\") produces UTF-16 code units, which breaks rich characters in many languages\n" +
+			"Consider using `Intl.Segmenter` for locale-aware string decomposition.\n" +
 			"Otherwise, if you don't need to preserve emojis or other non-Ascii characters, disable this lint rule on this line or configure the 'allow' rule option.",
 	}
 }
@@ -75,8 +82,21 @@ func buildReplaceMapSpreadInObjectMessage() rule.RuleMessage {
 }
 
 type NoMisusedSpreadOptions struct {
-	Allow       []utils.TypeOrValueSpecifier
-	AllowInline []string
+	Allow []utils.TypeOrValueSpecifier
+}
+
+func parseOptions_no_misused_spread(options []any) NoMisusedSpreadOptions {
+	opts := NoMisusedSpreadOptions{
+		Allow: []utils.TypeOrValueSpecifier{},
+	}
+	if len(options) == 0 {
+		return opts
+	}
+	optsMap, _ := options[0].(map[string]any)
+	if specifiers := utils.ParseTypeOrValueSpecifiers(optsMap["allow"]); specifiers != nil {
+		opts.Allow = specifiers
+	}
+	return opts
 }
 
 func isString(t *checker.Type) bool {
@@ -85,7 +105,7 @@ func isString(t *checker.Type) bool {
 	})
 }
 
-func isPromise(program *compiler.Program, typeChecker *checker.Checker, t *checker.Type) bool {
+func isPromise(program *program.Program, typeChecker *checker.Checker, t *checker.Type) bool {
 	return utils.TypeRecurser(t, func(t *checker.Type) bool {
 		return utils.IsPromiseLike(program, typeChecker, t)
 	})
@@ -97,7 +117,7 @@ func isFunctionWithoutProps(typeChecker *checker.Checker, t *checker.Type) bool 
 	})
 }
 
-func isMap(program *compiler.Program, typeChecker *checker.Checker, t *checker.Type) bool {
+func isMap(program *program.Program, typeChecker *checker.Checker, t *checker.Type) bool {
 	return utils.TypeRecurser(t, func(t *checker.Type) bool {
 		return utils.IsBuiltinSymbolLike(program, typeChecker, t, "Map", "ReadonlyMap", "WeakMap")
 	})
@@ -150,25 +170,51 @@ func isClassDeclaration(t *checker.Type) bool {
 	})
 }
 
+// Rebuilding a sole-spread object from only its inner expression would drop
+// comments in the braces, spread trivia, or parentheses stripped from the argument.
+func mapSpreadNeedsCommentPreservation(ctx *rule.RuleContext, object, inner *ast.Node) bool {
+	objectRange := utils.TrimNodeTextRange(ctx.SourceFile, object)
+	innerRange := utils.TrimNodeTextRange(ctx.SourceFile, inner)
+	comments := ctx.Comments.All()
+	start := sort.Search(len(comments), func(i int) bool { return comments[i].End() > objectRange.Pos() })
+	for _, comment := range comments[start:] {
+		if comment.Pos() >= objectRange.End() {
+			break
+		}
+		if comment.Pos() < innerRange.Pos() || comment.End() > innerRange.End() {
+			return true
+		}
+	}
+	return false
+}
+
+func mapSpreadFixesPreservingComments(ctx *rule.RuleContext, spread, argument *ast.Node) []rule.RuleFix {
+	object := spread.Parent
+	// Keep every comment and newline in place. Parentheses replace the braces
+	// so a leading line comment cannot introduce ASI after return/throw/yield.
+	fixes := []rule.RuleFix{
+		rule.RuleFixReplaceRange(scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, object.Pos()), "("),
+		rule.RuleFixReplaceRange(scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, spread.Pos()), "Object.fromEntries("),
+		rule.RuleFixInsertAfter(argument, ")"),
+		rule.RuleFixReplaceRange(object.Loc.WithPos(object.End()-1), ")"),
+	}
+	if token, ok := utils.TokenAtOrAfter(ctx.SourceFile, argument.End()); ok && token.Kind == ast.KindCommaToken {
+		// A trailing object comma must not become a comma expression inside ().
+		fixes = append(fixes, rule.RuleFixRemoveRange(token.Range()))
+	}
+	return fixes
+}
+
 var NoMisusedSpreadRule = rule.CreateRule(rule.Rule{
 	Name:             "no-misused-spread",
+	Schema:           rule.NewSchema(schemaJSON_no_misused_spread),
 	RequiresTypeInfo: true,
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
-		opts, ok := options.(NoMisusedSpreadOptions)
-		if !ok {
-			opts = NoMisusedSpreadOptions{}
-		}
-		if opts.Allow == nil {
-			opts.Allow = []utils.TypeOrValueSpecifier{}
-		}
-		if opts.AllowInline == nil {
-			opts.AllowInline = []string{}
-		}
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_no_misused_spread(options)
 
 		checkArrayOrCallSpread := func(node *ast.Node) {
 			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, node.AsSpreadElement().Expression)
-			if !utils.TypeMatchesSomeSpecifier(t, opts.Allow, opts.AllowInline, ctx.Program) && isString(t) {
+			if !utils.TypeMatchesSomeSpecifier(t, opts.Allow, nil, ctx.Program()) && isString(t) {
 				ctx.ReportNode(node, buildNoStringSpreadMessage())
 			}
 		}
@@ -188,47 +234,52 @@ var NoMisusedSpreadRule = rule.CreateRule(rule.Rule{
 		getMapSpreadSuggestions := func(node *ast.Node, argument *ast.Node, t *checker.Type) []rule.RuleSuggestion {
 			// TODO(port): do we need this loop?
 			for _, t := range utils.UnionTypeParts(t) {
-				if !isMap(ctx.Program, ctx.TypeChecker, t) {
+				if !isMap(ctx.Program(), ctx.TypeChecker, t) {
 					return []rule.RuleSuggestion{}
 				}
 			}
 
-			if ast.IsObjectLiteralExpression(node.Parent) {
-				properties := node.Parent.AsObjectLiteralExpression().Properties
-				if len(properties.Nodes) == 1 {
-					return []rule.RuleSuggestion{
-						{
-							Message: buildReplaceMapSpreadInObjectMessage(),
-							FixesArr: []rule.RuleFix{
-								rule.RuleFixRemoveRange(scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, node.Parent.Pos())),                  // {
-								rule.RuleFixReplaceRange(scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, node.Pos()), "Object.fromEntries("), // ...
-								rule.RuleFixReplaceRange(properties.Loc.WithPos(argument.End()), ")"),
-								rule.RuleFixRemoveRange(node.Parent.Loc.WithPos(node.Parent.End() - 1)), // }
-							},
-						},
-					}
+			// ESTree omits parentheses. Replace the complete target instead of
+			// inserting around tsgo nodes, whose ranges include leading trivia.
+			inner := ast.SkipParentheses(argument)
+			text := utils.TrimNodeTextRange(ctx.SourceFile, inner)
+			code := ctx.SourceFile.Text()[text.Pos():text.End()]
+			if !utils.IsStrongPrecedenceNode(inner) {
+				code = "(" + code + ")"
+			}
+			target := inner
+			if ast.IsObjectLiteralExpression(node.Parent) && len(node.Parent.AsObjectLiteralExpression().Properties.Nodes) == 1 {
+				target = node.Parent
+				if mapSpreadNeedsCommentPreservation(&ctx, target, inner) {
+					return []rule.RuleSuggestion{{
+						Message:  buildReplaceMapSpreadInObjectMessage(),
+						FixesArr: mapSpreadFixesPreservingComments(&ctx, node, argument),
+					}}
 				}
 			}
-
-			return []rule.RuleSuggestion{
-				{
-					Message: buildReplaceMapSpreadInObjectMessage(),
-					FixesArr: []rule.RuleFix{
-						rule.RuleFixInsertBefore(ctx.SourceFile, argument, "Object.fromEntries("),
-						rule.RuleFixInsertAfter(argument, ")"),
-					},
-				},
+			code = "Object.fromEntries(" + code + ")"
+			if typescriptutil.IsWeakPrecedenceParent(target) {
+				code = "(" + code + ")"
 			}
+			if target == node.Parent {
+				// The replacement starts with an identifier where the object used
+				// to start with `{`, as in `return{ ...map }`.
+				code = utils.SafeReplacementText(ctx.SourceFile, target, code)
+			}
+			return []rule.RuleSuggestion{{
+				Message:  buildReplaceMapSpreadInObjectMessage(),
+				FixesArr: []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, target, code)},
+			}}
 		}
 
 		checkObjectSpread := func(node *ast.Node, argument *ast.Node) {
 			t := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, argument)
 
-			if utils.TypeMatchesSomeSpecifier(t, opts.Allow, opts.AllowInline, ctx.Program) {
+			if utils.TypeMatchesSomeSpecifier(t, opts.Allow, nil, ctx.Program()) {
 				return
 			}
 
-			if isPromise(ctx.Program, ctx.TypeChecker, t) {
+			if isPromise(ctx.Program(), ctx.TypeChecker, t) {
 				ctx.ReportNodeWithSuggestions(node, buildNoPromiseSpreadInObjectMessage(), rule.RuleSuggestion{
 					Message:  buildAddAwaitMessage(),
 					FixesArr: insertAwaitFix(ast.SkipParentheses(argument)),
@@ -243,7 +294,7 @@ var NoMisusedSpreadRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			if isMap(ctx.Program, ctx.TypeChecker, t) {
+			if isMap(ctx.Program(), ctx.TypeChecker, t) {
 				ctx.ReportNodeWithSuggestions(node, buildNoMapSpreadInObjectMessage(), getMapSpreadSuggestions(node, argument, t)...)
 
 				return

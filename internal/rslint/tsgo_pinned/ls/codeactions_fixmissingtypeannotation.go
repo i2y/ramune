@@ -26,7 +26,7 @@ var isolatedDeclarationsFixErrorCodes = []int32{
 	diagnostics.Parameter_must_have_an_explicit_type_annotation_with_isolatedDeclarations.Code(),
 	diagnostics.Property_must_have_an_explicit_type_annotation_with_isolatedDeclarations.Code(),
 	diagnostics.Expression_type_can_t_be_inferred_with_isolatedDeclarations.Code(),
-	diagnostics.Binding_elements_can_t_be_exported_directly_with_isolatedDeclarations.Code(),
+	diagnostics.Binding_elements_with_initializers_can_t_be_exported_directly_with_isolatedDeclarations.Code(),
 	diagnostics.Computed_property_names_on_class_or_object_literals_cannot_be_inferred_with_isolatedDeclarations.Code(),
 	diagnostics.Computed_properties_must_be_number_or_string_literals_variables_or_dotted_expressions_with_isolatedDeclarations.Code(),
 	diagnostics.Enum_member_initializers_must_be_computable_without_references_to_external_symbols_with_isolatedDeclarations.Code(),
@@ -143,7 +143,7 @@ func getAllIsolatedDeclarationsCodeActions(ctx context.Context, fixContext *Code
 
 	allDiags := getAllDiagnostics(ctx, fixContext.Program, fixContext.SourceFile)
 	for _, diag := range allDiags {
-		if containsErrorCode(isolatedDeclarationsFixErrorCodes, diag.Code()) {
+		if isFixableDiagnostic(diag, isolatedDeclarationsFixErrorCodes) {
 			span := core.NewTextRange(diag.Loc().Pos(), diag.Loc().End())
 			fixer.addTypeAnnotation(span)
 		}
@@ -153,8 +153,8 @@ func getAllIsolatedDeclarationsCodeActions(ctx context.Context, fixContext *Code
 		fixer.addSymbolToExistingImport(sym)
 	}
 
-	changes := changeTracker.GetChanges()
-	fileChanges := changes[fixContext.SourceFile.FileName()]
+	changes, _ := changeTracker.GetChanges()
+	fileChanges := changes[fixContext.SourceFile.OriginalFileName()]
 	if len(fileChanges) == 0 {
 		return nil, nil
 	}
@@ -192,8 +192,8 @@ func tryCodeAction(ctx context.Context, fixContext *CodeFixContext, ch *checker.
 		fixer.addSymbolToExistingImport(sym)
 	}
 
-	changes := changeTracker.GetChanges()
-	fileChanges := changes[fixContext.SourceFile.FileName()]
+	changes, _ := changeTracker.GetChanges()
+	fileChanges := changes[fixContext.SourceFile.OriginalFileName()]
 
 	// Add import edits if import adder has fixes
 	if importAdder != nil && importAdder.HasFixes() {
@@ -295,6 +295,7 @@ func (f *isolatedDeclarationsFixer) createNamespaceForExpandoProperties(expandoF
 		factory.NewModifierList(modifiers),
 		ast.KindNamespaceKeyword,
 		factory.NewIdentifier(funcDecl.Name().Text()),
+		nil, /*attributes*/
 		factory.NewModuleBlock(factory.NewNodeList(newProperties)),
 	)
 	// Set the flags for namespace

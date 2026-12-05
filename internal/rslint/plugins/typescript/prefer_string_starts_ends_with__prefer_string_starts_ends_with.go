@@ -1,6 +1,7 @@
 package typescript
 
 import (
+	_ "embed"
 	"fmt"
 	"strconv"
 	"strings"
@@ -9,6 +10,9 @@ import (
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed prefer_string_starts_ends_with__prefer_string_starts_ends_with.schema.json
+var schemaJSON_prefer_string_starts_ends_with []byte
 
 func buildPreferStartsWithMessage() rule.RuleMessage {
 	return rule.RuleMessage{
@@ -25,11 +29,21 @@ func buildPreferEndsWithMessage() rule.RuleMessage {
 }
 
 type Options_prefer_string_starts_ends_with struct {
-	AllowSingleElementEquality *string `json:"allowSingleElementEquality"`
+	AllowSingleElementEquality string
 }
 
-var defaultOpts = Options_prefer_string_starts_ends_with{
-	AllowSingleElementEquality: utils.Ref("never"),
+func parseOptions_prefer_string_starts_ends_with(options []any) Options_prefer_string_starts_ends_with {
+	opts := Options_prefer_string_starts_ends_with{
+		AllowSingleElementEquality: "never",
+	}
+	if len(options) == 0 {
+		return opts
+	}
+	optsMap, _ := options[0].(map[string]any)
+	if value, ok := optsMap["allowSingleElementEquality"].(string); ok {
+		opts.AllowSingleElementEquality = value
+	}
+	return opts
 }
 
 // callInfo holds parsed call expression info
@@ -410,31 +424,14 @@ func needsParentheses_prefer_string_starts_ends_with(node *ast.Node) bool {
 
 var PreferStringStartsEndsWithRule = rule.CreateRule(rule.Rule{
 	Name:             "prefer-string-starts-ends-with",
+	Schema:           rule.NewSchema(schemaJSON_prefer_string_starts_ends_with),
 	RequiresTypeInfo: true,
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
-		opts := defaultOpts
-
-		if options != nil {
-			var optsMap map[string]interface{}
-			var ok bool
-
-			if optArray, isArray := options.([]interface{}); isArray && len(optArray) > 0 {
-				optsMap, ok = optArray[0].(map[string]interface{})
-			} else {
-				optsMap, ok = options.(map[string]interface{})
-			}
-
-			if ok {
-				if allowSingleElementEquality, ok := optsMap["allowSingleElementEquality"].(string); ok {
-					opts.AllowSingleElementEquality = utils.Ref(allowSingleElementEquality)
-				}
-			}
-		}
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_prefer_string_starts_ends_with(options)
 
 		h := &ruleHelper{
 			ctx:                        ctx,
-			allowSingleElementEquality: opts.AllowSingleElementEquality != nil && *opts.AllowSingleElementEquality == "always",
+			allowSingleElementEquality: opts.AllowSingleElementEquality == "always",
 		}
 
 		return rule.RuleListeners{

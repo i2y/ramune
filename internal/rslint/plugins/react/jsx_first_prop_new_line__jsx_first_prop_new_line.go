@@ -18,6 +18,8 @@
 package react_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
@@ -25,29 +27,26 @@ import (
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
 
+//go:embed jsx_first_prop_new_line__jsx_first_prop_new_line.schema.json
+var schemaJSON_jsx_first_prop_new_line []byte
+
 // JsxFirstPropNewLineRule is the eslint-plugin-react variant.
 var JsxFirstPropNewLineRule = BuildRule_jsx_first_prop_new_line("react/jsx-first-prop-new-line")
 
 // BuildRule constructs the jsx-first-prop-new-line rule registered under name.
 func BuildRule_jsx_first_prop_new_line(name string) rule.Rule {
 	return rule.Rule{
-		Name: name,
-		Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-			options := rule.LegacyUnwrapOptions(_options)
+		Name:   name,
+		Schema: rule.NewSchema(schemaJSON_jsx_first_prop_new_line),
+		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			// Default option
 			option := "multiline-multiprop"
 
-			// Parse options. The schema is a single string enum
-			// ('always' | 'never' | 'multiline' | 'multiline-multiprop' |
-			// 'multiprop'), delivered either bare (single-option CLI form) or as
-			// a one-element array (rule-tester form). There is no object form, so
-			// no map handling is needed.
-			if options != nil {
-				if optArray, ok := options.([]interface{}); ok && len(optArray) > 0 {
-					if s, ok := optArray[0].(string); ok {
-						option = s
-					}
-				} else if s, ok := options.(string); ok {
+			// The schema is a single string enum ('always' | 'never' |
+			// 'multiline' | 'multiline-multiprop' | 'multiprop'). There is no
+			// object form, so no map handling is needed.
+			if len(options) > 0 {
+				if s, ok := options[0].(string); ok {
 					option = s
 				}
 			}

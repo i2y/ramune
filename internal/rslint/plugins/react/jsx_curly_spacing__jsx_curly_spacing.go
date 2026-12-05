@@ -1,6 +1,7 @@
 package react_plugin
 
 import (
+	_ "embed"
 	"regexp"
 	"unicode/utf8"
 
@@ -8,7 +9,11 @@ import (
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
+
+//go:embed jsx_curly_spacing__jsx_curly_spacing.schema.json
+var schemaJSON_jsx_curly_spacing []byte
 
 const (
 	spacingNever  = "never"
@@ -91,15 +96,15 @@ func normalizeConfig(configOrTrue interface{}, d defaults, lastPass bool) sideCo
 
 // parseOptions reproduces upstream's option-shape juggling. Inputs that flow
 // in here:
-//   - nil / [] → all defaults
-//   - "never" / "always" → equivalent to [{ when: "<value>" }]
+//   - [] → all defaults
+//   - ["never"] / ["always"] → equivalent to [{ when: "<value>" }]
 //   - ["never", { allowMultiline?, spacing? }] → merge secondary into the
 //     wrapped { when, ... } object
-//   - [ { ... } ] / { ... } → use as-is
+//   - [{ ... }] → use as-is
 //
 // `attributes` defaults to true (i.e. always check attributes); `children`
 // defaults to false (i.e. don't check children unless explicitly enabled).
-func parseOptions_jsx_curly_spacing(options any) (attrs *sideConfig, children *sideConfig) {
+func parseOptions_jsx_curly_spacing(options []any) (attrs *sideConfig, children *sideConfig) {
 	const (
 		defaultWhen           = spacingNever
 		defaultAllowMultiline = true
@@ -107,24 +112,14 @@ func parseOptions_jsx_curly_spacing(options any) (attrs *sideConfig, children *s
 		defaultChildren       = false
 	)
 
-	var arr []interface{}
-	switch v := options.(type) {
-	case []interface{}:
-		arr = v
-	case map[string]interface{}:
-		arr = []interface{}{v}
-	case string:
-		arr = []interface{}{v}
-	}
-
 	originalConfig := map[string]interface{}{}
-	if len(arr) > 0 {
-		switch first := arr[0].(type) {
+	if len(options) > 0 {
+		switch first := options[0].(type) {
 		case string:
 			if first == spacingAlways || first == spacingNever {
 				originalConfig["when"] = first
-				if len(arr) > 1 {
-					if secondary, ok := arr[1].(map[string]interface{}); ok {
+				if len(options) > 1 {
+					if secondary, ok := options[1].(map[string]interface{}); ok {
 						for k, val := range secondary {
 							originalConfig[k] = val
 						}
@@ -249,10 +244,10 @@ func scanBraceBody(text string, low, high int) bodyScan {
 	}
 
 	// secondPos: skip leading whitespace only.
-	res.secondPos = utils.SkipLeadingWhitespace(text, low, high)
+	res.secondPos = ecmascript.SkipLeadingWhitespace(text, low, high)
 
 	// penultimateEnd: skip trailing whitespace only.
-	res.penultimateEnd = utils.SkipTrailingWhitespace(text, low, high)
+	res.penultimateEnd = ecmascript.SkipTrailingWhitespace(text, low, high)
 
 	// nextRealStart: skip whitespace + leading-edge comments. The leading
 	// edge cannot contain string/template literals (those would BE the
@@ -260,13 +255,13 @@ func scanBraceBody(text string, low, high int) bodyScan {
 	p := low
 	for p < high {
 		if text[p] < 0x80 {
-			if utils.IsTriviaWhitespaceByte(text[p]) {
+			if ecmascript.IsTriviaWhitespaceByte(text[p]) {
 				p++
 				continue
 			}
 		} else {
 			r, size := utf8.DecodeRuneInString(text[p:])
-			if size > 0 && r != utf8.RuneError && utils.IsTriviaWhitespaceRune(r) {
+			if size > 0 && r != utf8.RuneError && ecmascript.IsTriviaWhitespaceRune(r) {
 				p += size
 				continue
 			}
@@ -303,13 +298,13 @@ func scanBraceBody(text string, low, high int) bodyScan {
 	p = high
 	for p > low {
 		if text[p-1] < 0x80 {
-			if utils.IsTriviaWhitespaceByte(text[p-1]) {
+			if ecmascript.IsTriviaWhitespaceByte(text[p-1]) {
 				p--
 				continue
 			}
 		} else {
 			r, size := utf8.DecodeLastRuneInString(text[:p])
-			if size > 0 && r != utf8.RuneError && utils.IsTriviaWhitespaceRune(r) {
+			if size > 0 && r != utf8.RuneError && ecmascript.IsTriviaWhitespaceRune(r) {
 				p -= size
 				continue
 			}
@@ -372,9 +367,9 @@ var JsxCurlySpacingRule = BuildRule_jsx_curly_spacing("react/jsx-curly-spacing")
 // and `JsxSpreadAttribute` (attribute spread).
 func BuildRule_jsx_curly_spacing(name string) rule.Rule {
 	return rule.Rule{
-		Name: name,
-		Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-			options := rule.LegacyUnwrapOptions(_options)
+		Name:   name,
+		Schema: rule.NewSchema(schemaJSON_jsx_curly_spacing),
+		Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			attrsConfig, childrenConfig := parseOptions_jsx_curly_spacing(options)
 
 			text := ctx.SourceFile.Text()
@@ -446,8 +441,8 @@ func BuildRule_jsx_curly_spacing(name string) rule.Rule {
 
 				hasSpaceAfterOpen := scan.secondPos > innerLow
 				hasSpaceBeforeClose := scan.penultimateEnd < innerHigh
-				multilineAfterOpen := utils.ContainsLineTerminator(text, innerLow, scan.secondPos)
-				multilineBeforeClose := utils.ContainsLineTerminator(text, scan.penultimateEnd, innerHigh)
+				multilineAfterOpen := ecmascript.ContainsLineTerminator(text, innerLow, scan.secondPos)
+				multilineBeforeClose := ecmascript.ContainsLineTerminator(text, scan.penultimateEnd, innerHigh)
 
 				reportNoBeginningSpace := func() {
 					toLoc := scan.nextRealStart

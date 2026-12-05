@@ -1,32 +1,47 @@
 package utils
 
 import (
-	"regexp"
+	"iter"
+	"maps"
+	"slices"
 
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/shim/core"
+	"github.com/i2y/ramune/internal/rslint/program"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	rslint_utils "github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/modules"
 )
 
 const defaultExportName = "default"
 
 type ExportMeta struct {
 	Namespace *ExportMap
+	doc       *exportDocSource
+	// unresolved distinguishes a declared re-export from one whose value is
+	// available. Names must retain missing re-exports for import/export.
+	unresolved bool
 }
 
 // ExportMap records the statically visible exports of an ES module. It does
-// not synthesize default exports from compiler interop settings; HasExport
-// keeps that looser existence check for rules that need it.
+// not enumerate synthetic defaults from CommonJS interop; HasDefault
+// includes them when checking whether a default import has a value.
+//
+// A map handed to a rule is read-only and can share its underlying data with
+// other importers, which may be linted concurrently. That is why
+// nothing here that writes is exported — only the builder in this package, which
+// owns a map until it publishes it, may fill one in.
 type ExportMap struct {
-	exports    map[string]*ExportMeta
-	hasUnknown bool
+	exports         map[string]*ExportMeta
+	names           []string
+	hasUnknown      bool
+	reexports       map[string]string
+	implicitDefault bool
+	docFile         *ast.SourceFile
+	defaultDoc      *exportDocSource
 }
 
-func NewExportMap() *ExportMap {
-	return &ExportMap{
-		exports: make(map[string]*ExportMeta),
-	}
+func newExportMap() *ExportMap {
+	return &ExportMap{}
 }
 
 func (m *ExportMap) Size() int {
@@ -57,682 +72,333 @@ func (m *ExportMap) Get(name string) *ExportMeta {
 	return m.exports[name]
 }
 
-func (m *ExportMap) Set(name string, meta *ExportMeta) {
-	if m == nil || name == "" {
+// HasDefault checks that the default export resolves to a value, including
+// TypeScript interop defaults. Merely declaring a missing re-export does not
+// count, unlike Has, which keeps those names for export validation.
+func (m *ExportMap) HasDefault() bool {
+	if m == nil {
+		return false
+	}
+	meta := m.Get(defaultExportName)
+	return m.implicitDefault || (meta != nil && !meta.unresolved)
+}
+
+// ReexportSource returns the resolved file of an explicit `export { … } from`.
+// Star exports and local exports have no direct re-export source.
+func (m *ExportMap) ReexportSource(name string) string {
+	if m == nil {
+		return ""
+	}
+	return m.reexports[name]
+}
+
+// Names enumerates statically known export names, without exposing mutable
+// metadata or inventing names for unresolved star exports. Names retain their
+// discovery order so diagnostics from re-exports are deterministic.
+func (m *ExportMap) Names() iter.Seq[string] {
+	if m == nil {
+		return slices.Values([]string(nil))
+	}
+	return slices.Values(m.names)
+}
+
+func (m *ExportMap) set(name string, meta *ExportMeta) {
+	if m == nil {
 		return
 	}
 	if meta == nil {
 		meta = &ExportMeta{}
 	}
+	if m.exports == nil {
+		m.exports = make(map[string]*ExportMeta)
+	}
+	if _, exists := m.exports[name]; !exists {
+		m.names = append(m.names, name)
+	}
 	m.exports[name] = meta
 }
 
-func (m *ExportMap) AddUnknown() {
+func (m *ExportMap) addUnknown() {
 	if m != nil {
 		m.hasUnknown = true
 	}
 }
 
-func (m *ExportMap) MergeFrom(other *ExportMap, includeDefault bool) {
+func (m *ExportMap) mergeFrom(other *ExportMap, includeDefault bool) {
 	if m == nil || other == nil {
 		return
 	}
-	for name, meta := range other.exports {
+	if len(other.names) > 0 {
+		added := 0
+		for _, name := range other.names {
+			if !includeDefault && name == defaultExportName {
+				continue
+			}
+			if _, exists := m.exports[name]; !exists {
+				added++
+			}
+		}
+		if added > 0 {
+			if m.exports == nil {
+				m.exports = make(map[string]*ExportMeta, added)
+			} else if added > max(len(m.exports), cap(m.names)-len(m.exports)) {
+				grown := make(map[string]*ExportMeta, len(m.exports)+added)
+				maps.Copy(grown, m.exports)
+				m.exports = grown
+			}
+			m.names = slices.Grow(m.names, added)
+		}
+	}
+	for _, name := range other.names {
 		if !includeDefault && name == defaultExportName {
 			continue
 		}
-		m.Set(name, meta)
+		m.set(name, other.exports[name])
 	}
 	if other.hasUnknown {
-		m.AddUnknown()
+		m.addUnknown()
 	}
 }
 
 // GetExportMap resolves moduleSpecifier from ctx.SourceFile and returns a
 // recursive export map. The second result is false when no export map is
 // available, matching eslint-plugin-import's "imports == null" branch.
-func GetExportMap(ctx rule.RuleContext, moduleSpecifier *ast.Node) (*ExportMap, bool) {
-	if ctx.SourceFile == nil {
+//
+// The map is read-only and may be shared with every other file of the run that
+// imports the same module; so may any ExportMeta.Namespace reached through it.
+// GetExportMap returns the effective export view of one authored
+// module request, including loader semantics selected by import attributes.
+func GetExportMap(ctx rule.RuleContext, source modules.Source) (*ExportMap, bool) {
+	if !ctx.Program().IsValid() || ctx.SourceFile == nil {
 		return nil, false
 	}
-	return getExportMap(ctx, ctx.SourceFile, moduleSpecifier, make(map[string]*ExportMap))
+	return getExportMap(ctx.SourceFile, source, newExportBuilder(IndexFor(ctx), ctx.Program()))
 }
 
-// HasDefaultExport resolves moduleSpecifier from ctx.SourceFile and reports
-// whether the resolved module has a statically visible default export. The
-// second result is false when no export map is available, matching
-// eslint-plugin-import's "imports == null" branch.
-func HasDefaultExport(ctx rule.RuleContext, moduleSpecifier *ast.Node) (bool, bool) {
-	return HasExport(ctx, moduleSpecifier, defaultExportName)
+// exportBuilder carries one query's traversal state over the per-file export
+// structures the index holds. building maps a file to the map being filled
+// for it, so a module that re-exports its way back to itself sees the partial
+// map rather than recursing forever; seen does the same for the name lookup.
+//
+// It also decides which of the maps it builds outlive the query. A map is
+// only a property of its file when nothing in the file's re-export closure
+// forms a cycle: inside a cycle, what a module ends up exporting depends on
+// which module the query entered from, so those maps stay private to the
+// query that built them.
+type exportBuilder struct {
+	index *ModuleIndex
+	// sourceProgram is the source environment every file this builder reaches
+	// belongs to. It is
+	// held here, on a value that lasts one query, rather than on the index,
+	// which can last as long as the Program cache entry and must not keep a
+	// Program alive.
+	sourceProgram *program.Program
+	building      map[*ast.SourceFile]*ExportMap
+	seen          map[exportKey]bool
+	// defaultImport selects eslint-plugin-import/default's text filtering and
+	// explicit interop behavior without changing the authored export index.
+	defaultImport bool
+	// onStack holds the files whose maps are still being filled, so that
+	// reaching one again is recognized as a cycle rather than as reuse.
+	onStack map[*ast.SourceFile]bool
+	// unstable holds the files this query finished but found to be in or
+	// below a cycle, so that reusing one keeps its dependents unstable too.
+	unstable map[*ast.SourceFile]bool
+	// sawCycle reports whether the file currently being built has reached a
+	// cycle so far. It is saved and restored around each nested build.
+	sawCycle bool
 }
 
-// HasExport resolves moduleSpecifier from ctx.SourceFile and reports whether
-// the resolved module statically exports exportName. The second result is false
-// when the target is unresolved or is not an ES module.
-func HasExport(ctx rule.RuleContext, moduleSpecifier *ast.Node, exportName string) (bool, bool) {
-	if ctx.Program == nil || ctx.SourceFile == nil || moduleSpecifier == nil || !ast.IsStringLiteralLike(moduleSpecifier) {
-		return false, false
+func newExportBuilder(index *ModuleIndex, sourceProgram *program.Program) *exportBuilder {
+	return &exportBuilder{
+		index:         index,
+		sourceProgram: sourceProgram,
 	}
-	return hasExport(ctx, ctx.SourceFile, moduleSpecifier, exportName, make(map[exportKey]bool))
 }
 
-type exportKey struct {
-	fileName string
-	name     string
-}
-
-func hasExport(ctx rule.RuleContext, origin *ast.SourceFile, moduleSpecifier *ast.Node, exportName string, seen map[exportKey]bool) (bool, bool) {
-	_, sourceFile, ok := ResolveModuleReferenceFromSourceFile(ctx, origin, moduleSpecifier)
-	if !ok {
-		return false, false
+func (builder *exportBuilder) program() *program.Program {
+	if builder == nil {
+		return nil
 	}
-	if IsImportPathIgnored(ctx.Settings, sourceFile.FileName()) {
-		return false, false
-	}
-
-	return sourceFileHasExport(ctx, sourceFile, exportName, seen)
+	return builder.sourceProgram
 }
 
-func getExportMap(ctx rule.RuleContext, origin *ast.SourceFile, moduleSpecifier *ast.Node, seen map[string]*ExportMap) (*ExportMap, bool) {
-	if ctx.Program == nil || origin == nil || moduleSpecifier == nil || !ast.IsStringLiteralLike(moduleSpecifier) {
+func getExportMap(origin *ast.SourceFile, source modules.Source, builder *exportBuilder) (*ExportMap, bool) {
+	sourceProgram := builder.program()
+	if !sourceProgram.IsValid() || origin == nil || source.Specifier() == nil || !ast.IsStringLiteralLike(source.Specifier()) {
 		return nil, false
 	}
 
-	_, sourceFile, ok := ResolveModuleReferenceFromSourceFile(ctx, origin, moduleSpecifier)
-	if !ok {
+	link := resolveExportLink(sourceProgram, origin, builder.index.settings, source)
+	if !link.Resolved {
 		return nil, false
 	}
-	if IsImportPathIgnored(ctx.Settings, sourceFile.FileName()) {
-		return nil, false
+	if link.View == moduleViewDefaultOnly {
+		return defaultOnlyExportMap(), true
 	}
-	if !ast.IsExternalModule(sourceFile) {
-		return nil, false
+	exports := builder.exportMapOf(link.Target)
+	if link.NodeDefault && !exports.implicitDefault {
+		// The cached map describes the module. This edge's default must not
+		// leak into a CommonJS consumer querying the same module later.
+		view := *exports
+		view.implicitDefault = true
+		return &view, true
 	}
-
-	return sourceFileExportMap(ctx, sourceFile, seen), true
+	return exports, true
 }
 
-func sourceFileExportMap(ctx rule.RuleContext, sourceFile *ast.SourceFile, seen map[string]*ExportMap) *ExportMap {
+// exportMapOf applies a file's export steps in source order. The map is
+// registered before the steps run, so a dependency that re-exports its way
+// back here merges whatever is complete at that point — which is what
+// re-walking the statements would also produce.
+//
+// A file whose closure turned out to be free of cycles is handed to the index
+// afterwards, because its map cannot depend on where the query started: a
+// dependency can only be half-built when it is also waiting on this file,
+// which is exactly the case a cycle-free closure rules out.
+func (builder *exportBuilder) exportMapOf(sourceFile *ast.SourceFile) *ExportMap {
 	if sourceFile == nil {
-		return NewExportMap()
+		return newExportMap()
 	}
-	if existing := seen[sourceFile.FileName()]; existing != nil {
+	if existing := builder.building[sourceFile]; existing != nil {
+		if builder.onStack[sourceFile] || builder.unstable[sourceFile] {
+			builder.sawCycle = true
+		}
 		return existing
 	}
-
-	exports := NewExportMap()
-	seen[sourceFile.FileName()] = exports
-
-	if sourceFile.Statements == nil {
-		return exports
+	if cached := builder.index.cachedExportMap(sourceFile); cached != nil {
+		return cached
+	}
+	// Cached queries need no traversal state.
+	if builder.building == nil {
+		builder.building = make(map[*ast.SourceFile]*ExportMap)
+		builder.onStack = make(map[*ast.SourceFile]bool)
+		builder.unstable = make(map[*ast.SourceFile]bool)
 	}
 
-	for _, stmt := range sourceFile.Statements.Nodes {
-		addStatementExports(ctx, exports, sourceFile, stmt, seen, false)
+	exports := newExportMap()
+	builder.building[sourceFile] = exports
+	builder.onStack[sourceFile] = true
+	enclosing := builder.sawCycle
+	builder.sawCycle = false
+
+	local := builder.index.localExportsOf(builder.program(), sourceFile)
+	exports.implicitDefault = local.ImplicitDefault
+	exports.docFile = sourceFile
+	exports.defaultDoc = local.DefaultDoc
+	localHint := 0
+	for _, step := range local.Steps {
+		localHint += len(step.Names) + len(step.Specs)
+	}
+	if localHint > 8 {
+		exports.exports = make(map[string]*ExportMeta, localHint)
+		exports.names = make([]string, 0, localHint)
+	}
+	for _, step := range local.Steps {
+		builder.applyStep(exports, local, step)
 	}
 
+	delete(builder.onStack, sourceFile)
+	if builder.sawCycle {
+		builder.unstable[sourceFile] = true
+	} else {
+		builder.index.storeExportMap(sourceFile, exports)
+	}
+	builder.sawCycle = enclosing || builder.sawCycle
 	return exports
 }
 
-func addStatementExports(ctx rule.RuleContext, exports *ExportMap, sourceFile *ast.SourceFile, stmt *ast.Node, seen map[string]*ExportMap, ambientNamespace bool) {
-	if stmt == nil {
-		return
-	}
+func (builder *exportBuilder) applyStep(exports *ExportMap, local *localExports, step exportStep) {
+	switch step.Kind {
+	case exportStepNames:
+		for _, name := range step.Names {
+			exports.set(name, &ExportMeta{doc: step.Docs[name]})
+		}
 
-	if exportedDeclarationHasNameForMap(stmt, ambientNamespace) {
-		addExportedDeclaration(ctx, exports, stmt, ambientNamespace)
-		return
-	}
+	case exportStepLocalDefault:
+		if meta, ok := builder.namespaceImportMeta(local, step.Local); ok {
+			defaultMeta := *meta
+			defaultMeta.doc = step.Docs[defaultExportName]
+			exports.set(defaultExportName, &defaultMeta)
+		} else {
+			exports.set(defaultExportName, &ExportMeta{doc: step.Docs[defaultExportName]})
+		}
 
-	switch stmt.Kind {
-	case ast.KindExportAssignment:
-		if !stmt.AsExportAssignment().IsExportEquals {
-			if meta, ok := localNamespaceImportMeta(ctx, sourceFile, stmt.AsExportAssignment().Expression, seen); ok {
-				exports.Set(defaultExportName, meta)
-			} else {
-				exports.Set(defaultExportName, nil)
+	case exportStepStar:
+		if !step.Link.Resolved {
+			exports.addUnknown()
+			return
+		}
+		exports.mergeFrom(builder.exportMapForLink(step.Link), false)
+
+	case exportStepNamed:
+		var dependency *ExportMap
+		if step.FromModule && step.Link.Resolved {
+			dependency = builder.exportMapForLink(step.Link)
+		}
+		for _, spec := range step.Specs {
+			if !step.FromModule {
+				if meta, ok := builder.namespaceImportMeta(local, spec.LocalIdent); ok {
+					exports.set(spec.Exported, meta)
+				} else {
+					exports.set(spec.Exported, nil)
+				}
+				continue
 			}
-		}
-	case ast.KindNamespaceExportDeclaration:
-		if name := stmt.Name(); name != nil {
-			exports.Set(name.Text(), nil)
-		}
-	case ast.KindExportDeclaration:
-		addExportDeclarationExports(ctx, exports, sourceFile, stmt.AsExportDeclaration(), seen)
-	}
-}
-
-func exportedDeclarationHasNameForMap(stmt *ast.Node, ambientNamespace bool) bool {
-	if stmt == nil {
-		return false
-	}
-	switch stmt.Kind {
-	case ast.KindVariableStatement,
-		ast.KindFunctionDeclaration,
-		ast.KindClassDeclaration,
-		ast.KindInterfaceDeclaration,
-		ast.KindTypeAliasDeclaration,
-		ast.KindEnumDeclaration,
-		ast.KindModuleDeclaration:
-		return ambientNamespace || ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport)
-	}
-	return false
-}
-
-func addExportedDeclaration(ctx rule.RuleContext, exports *ExportMap, stmt *ast.Node, ambientNamespace bool) {
-	if ast.HasSyntacticModifier(stmt, ast.ModifierFlagsDefault) {
-		exports.Set(defaultExportName, nil)
-		return
-	}
-
-	switch stmt.Kind {
-	case ast.KindVariableStatement:
-		collectVariableStatementNames(stmt, func(name string) {
-			exports.Set(name, nil)
-		})
-	case ast.KindFunctionDeclaration,
-		ast.KindClassDeclaration,
-		ast.KindInterfaceDeclaration,
-		ast.KindTypeAliasDeclaration,
-		ast.KindEnumDeclaration:
-		if name := stmt.Name(); name != nil {
-			exports.Set(name.Text(), nil)
-		}
-	case ast.KindModuleDeclaration:
-		if name := stmt.Name(); name != nil {
-			exports.Set(name.Text(), nil)
-		}
-	}
-}
-
-func collectVariableStatementNames(stmt *ast.Node, visit func(name string)) {
-	if stmt == nil || visit == nil {
-		return
-	}
-	declList := stmt.AsVariableStatement().DeclarationList
-	if declList == nil || !ast.IsVariableDeclarationList(declList) {
-		return
-	}
-	for _, decl := range declList.AsVariableDeclarationList().Declarations.Nodes {
-		if decl == nil || !ast.IsVariableDeclaration(decl) {
-			continue
-		}
-		rslint_utils.CollectBindingNames(decl.AsVariableDeclaration().Name(), func(_ *ast.Node, bindingName string) {
-			visit(bindingName)
-		})
-	}
-}
-
-func addExportDeclarationExports(ctx rule.RuleContext, exports *ExportMap, sourceFile *ast.SourceFile, exportDecl *ast.ExportDeclaration, seen map[string]*ExportMap) {
-	if exportDecl == nil {
-		return
-	}
-
-	if exportDecl.ExportClause == nil {
-		if exportDecl.ModuleSpecifier == nil {
-			return
-		}
-		dependency, ok := getExportMap(ctx, sourceFile, exportDecl.ModuleSpecifier, seen)
-		if !ok {
-			exports.AddUnknown()
-			return
-		}
-		exports.MergeFrom(dependency, false)
-		return
-	}
-
-	switch exportDecl.ExportClause.Kind {
-	case ast.KindNamedExports:
-		addNamedExportDeclarationExports(ctx, exports, sourceFile, exportDecl, seen)
-	case ast.KindNamespaceExport:
-		namespaceExport := exportDecl.ExportClause.AsNamespaceExport()
-		if namespaceExport == nil || namespaceExport.Name() == nil {
-			return
-		}
-		name, ok := moduleExportName(namespaceExport.Name())
-		if !ok {
-			return
-		}
-		exports.Set(name, nil)
-	}
-}
-
-func addNamedExportDeclarationExports(ctx rule.RuleContext, exports *ExportMap, sourceFile *ast.SourceFile, exportDecl *ast.ExportDeclaration, seen map[string]*ExportMap) {
-	namedExports := exportDecl.ExportClause.AsNamedExports()
-	if namedExports == nil || namedExports.Elements == nil {
-		return
-	}
-
-	var dependency *ExportMap
-	dependencyResolved := false
-	if exportDecl.ModuleSpecifier != nil {
-		dependency, dependencyResolved = getExportMap(ctx, sourceFile, exportDecl.ModuleSpecifier, seen)
-	}
-
-	for _, spec := range namedExports.Elements.Nodes {
-		if spec == nil || spec.Kind != ast.KindExportSpecifier {
-			continue
-		}
-		exportSpec := spec.AsExportSpecifier()
-		exportedName, ok := moduleExportName(exportSpec.Name())
-		if !ok {
-			continue
-		}
-
-		sourceName := exportSpec.PropertyName
-		if sourceName == nil {
-			sourceName = exportSpec.Name()
-		}
-
-		if exportDecl.ModuleSpecifier == nil {
-			if meta, ok := localNamespaceImportMeta(ctx, sourceFile, sourceName, seen); ok {
-				exports.Set(exportedName, meta)
-			} else {
-				exports.Set(exportedName, nil)
+			if !spec.LocalOK {
+				continue
 			}
-			continue
+			if dependency == nil {
+				exports.set(spec.Exported, &ExportMeta{unresolved: true})
+				continue
+			}
+			if exports.reexports == nil {
+				exports.reexports = make(map[string]string)
+			}
+			exports.reexports[spec.Exported] = step.Link.Path
+			// An explicit re-export declares its public name even when its
+			// target is missing. Resolving the target only supplies metadata.
+			meta := dependency.Get(spec.Local)
+			if spec.Local == defaultExportName && (dependency.implicitDefault || step.Link.NodeDefault) && (meta == nil || meta.unresolved) {
+				meta = &ExportMeta{doc: dependency.defaultDoc}
+			}
+			if meta == nil {
+				meta = &ExportMeta{unresolved: true}
+				if spec.Local == defaultExportName {
+					meta.doc = dependency.defaultDoc
+				}
+			}
+			exports.set(spec.Exported, meta)
 		}
-
-		localName, ok := moduleExportName(sourceName)
-		if !ok {
-			continue
-		}
-
-		if !dependencyResolved {
-			exports.Set(exportedName, nil)
-			continue
-		}
-		if !dependency.Has(localName) {
-			continue
-		}
-		exports.Set(exportedName, dependency.Get(localName))
 	}
 }
 
-func localNamespaceImportMeta(ctx rule.RuleContext, sourceFile *ast.SourceFile, exported *ast.Node, seen map[string]*ExportMap) (*ExportMeta, bool) {
-	exported = ast.SkipParentheses(exported)
-	if sourceFile == nil || sourceFile.Statements == nil || exported == nil || exported.Kind != ast.KindIdentifier {
+// namespaceImportMeta finds the `import * as localName` the file re-exports
+// under some other name. Every import declaration before the matching one has
+// its export map built along the way, so by the time a match is returned the
+// maps of all earlier imports exist and stay visible to the rest of this
+// query.
+func (builder *exportBuilder) namespaceImportMeta(local *localExports, localName string) (*ExportMeta, bool) {
+	if localName == "" {
 		return nil, false
 	}
-
-	localName := exported.AsIdentifier().Text
-	for _, stmt := range sourceFile.Statements.Nodes {
-		if stmt == nil || stmt.Kind != ast.KindImportDeclaration {
+	for _, binding := range local.Imports {
+		if !binding.Link.Resolved {
 			continue
 		}
-		importDecl := stmt.AsImportDeclaration()
-		if importDecl == nil || importDecl.ImportClause == nil {
-			continue
-		}
-
-		imports, ok := getExportMap(ctx, sourceFile, importDecl.ModuleSpecifier, seen)
-		if !ok {
-			continue
-		}
-
-		importClause := importDecl.ImportClause.AsImportClause()
-		if importClause == nil {
-			continue
-		}
-		if importClause.NamedBindings == nil {
-			continue
-		}
-		if importClause.NamedBindings.Kind == ast.KindNamespaceImport {
-			namespaceImport := importClause.NamedBindings.AsNamespaceImport()
-			if namespaceImport != nil && namespaceImport.Name() != nil && namespaceImport.Name().Text() == localName {
-				return &ExportMeta{Namespace: imports}, true
-			}
+		imports := builder.exportMapForLink(binding.Link)
+		if binding.NamespaceName == localName {
+			return &ExportMeta{Namespace: imports}, true
 		}
 	}
-
 	return nil, false
 }
 
-// IsImportPathIgnored matches eslint-plugin-import's shared `import/ignore`
-// setting for resolved import target paths.
-func IsImportPathIgnored(settings map[string]interface{}, fileName string) bool {
-	if settings == nil {
-		return false
+func (builder *exportBuilder) exportMapForLink(link exportLink) *ExportMap {
+	if link.View == moduleViewDefaultOnly {
+		return defaultOnlyExportMap()
 	}
-
-	rawPatterns, ok := settings["import/ignore"]
-	if !ok {
-		return false
-	}
-
-	var patterns []string
-	switch typed := rawPatterns.(type) {
-	case []string:
-		patterns = typed
-	case []interface{}:
-		for _, item := range typed {
-			if pattern, ok := item.(string); ok {
-				patterns = append(patterns, pattern)
-			}
-		}
-	}
-
-	for _, pattern := range patterns {
-		re, err := regexp.Compile(pattern)
-		if err == nil && re.MatchString(fileName) {
-			return true
-		}
-	}
-	return false
-}
-
-func sourceFileHasExport(ctx rule.RuleContext, sourceFile *ast.SourceFile, exportName string, seen map[exportKey]bool) (bool, bool) {
-	if sourceFile == nil || !ast.IsExternalModule(sourceFile) {
-		return false, false
-	}
-
-	key := exportKey{fileName: sourceFile.FileName(), name: exportName}
-	if seen[key] {
-		return false, true
-	}
-	seen[key] = true
-	defer delete(seen, key)
-
-	statements := sourceFile.Statements
-	if statements == nil {
-		return false, true
-	}
-
-	for _, stmt := range statements.Nodes {
-		if stmt == nil {
-			continue
-		}
-
-		if exportedDeclarationHasName(stmt, exportName) {
-			return true, true
-		}
-
-		switch stmt.Kind {
-		case ast.KindExportAssignment:
-			if exportName == defaultExportName && exportAssignmentHasDefault(ctx, sourceFile, stmt.AsExportAssignment()) {
-				return true, true
-			}
-		case ast.KindNamespaceExportDeclaration:
-			if exportName == defaultExportName && compilerOptionsESModuleInterop(ctx) {
-				return true, true
-			}
-		case ast.KindExportDeclaration:
-			found, done := exportDeclarationHasName(ctx, sourceFile, stmt.AsExportDeclaration(), exportName, seen)
-			if done {
-				return found, true
-			}
-		}
-	}
-
-	if exportName == defaultExportName && compilerOptionsESModuleInterop(ctx) && sourceFileHasDirectNamespaceExport(sourceFile) {
-		return true, true
-	}
-
-	return false, true
-}
-
-func exportedDeclarationHasName(stmt *ast.Node, exportName string) bool {
-	if !ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) {
-		return false
-	}
-
-	if ast.HasSyntacticModifier(stmt, ast.ModifierFlagsDefault) {
-		return exportName == defaultExportName
-	}
-
-	switch stmt.Kind {
-	case ast.KindVariableStatement:
-		return variableStatementDeclaresName(stmt, exportName)
-	case ast.KindFunctionDeclaration,
-		ast.KindClassDeclaration,
-		ast.KindInterfaceDeclaration,
-		ast.KindTypeAliasDeclaration,
-		ast.KindEnumDeclaration,
-		ast.KindModuleDeclaration:
-		name := stmt.Name()
-		return name != nil && moduleExportNameMatches(name, exportName)
-	}
-
-	return false
-}
-
-func exportAssignmentHasDefault(ctx rule.RuleContext, sourceFile *ast.SourceFile, exportAssignment *ast.ExportAssignment) bool {
-	if exportAssignment == nil {
-		return false
-	}
-	if !exportAssignment.IsExportEquals {
-		return true
-	}
-
-	// Match eslint-plugin-import's TypeScript export-assignment visitor:
-	// `export = namespace` gets a synthetic default only under esModuleInterop,
-	// while non-namespace local declarations and re-export-like expressions do.
-	name, ok := exportAssignmentReferencedName(exportAssignment.Expression)
-	if !ok {
-		return true
-	}
-	kind, ok := sourceFileExportAssignmentLocalDeclarationKind(sourceFile, name)
-	if !ok {
-		return true
-	}
-	if kind != exportAssignmentLocalDeclarationModule {
-		return true
-	}
-	return compilerOptionsESModuleInterop(ctx)
-}
-
-// The tsgo shim exposes CompilerOptions fields but not GetESModuleInterop.
-//
-//nolint:staticcheck // esModuleInterop still needs to be inspected for import/export compatibility.
-func compilerOptionsESModuleInterop(ctx rule.RuleContext) bool {
-	if ctx.Program == nil || ctx.Program.Options() == nil {
-		return false
-	}
-	options := ctx.Program.Options()
-	if options.ESModuleInterop != core.TSUnknown {
-		return options.ESModuleInterop == core.TSTrue
-	}
-	switch options.Module {
-	case core.ModuleKindNode16, core.ModuleKindNodeNext, core.ModuleKindPreserve:
-		return true
-	default:
-		return false
-	}
-}
-
-func exportAssignmentReferencedName(expr *ast.Node) (string, bool) {
-	expr = ast.SkipParentheses(expr)
-	if expr == nil {
-		return "", false
-	}
-	switch expr.Kind {
-	case ast.KindIdentifier:
-		return expr.AsIdentifier().Text, true
-	case ast.KindFunctionExpression, ast.KindClassExpression:
-		name := expr.Name()
-		if name != nil {
-			return name.Text(), true
-		}
-	}
-	return "", false
-}
-
-type exportAssignmentLocalDeclarationKind int
-
-const (
-	exportAssignmentLocalDeclarationOther exportAssignmentLocalDeclarationKind = iota
-	exportAssignmentLocalDeclarationModule
-)
-
-func sourceFileExportAssignmentLocalDeclarationKind(sourceFile *ast.SourceFile, name string) (exportAssignmentLocalDeclarationKind, bool) {
-	if sourceFile == nil || sourceFile.Statements == nil {
-		return exportAssignmentLocalDeclarationOther, false
-	}
-	for _, stmt := range sourceFile.Statements.Nodes {
-		if stmt == nil {
-			continue
-		}
-
-		switch stmt.Kind {
-		case ast.KindVariableStatement:
-			if variableStatementDeclaresName(stmt, name) {
-				return exportAssignmentLocalDeclarationOther, true
-			}
-		case ast.KindFunctionDeclaration:
-			if ast.HasSyntacticModifier(stmt, ast.ModifierFlagsAmbient) && declarationHasName(stmt, name) {
-				return exportAssignmentLocalDeclarationOther, true
-			}
-		case ast.KindClassDeclaration,
-			ast.KindInterfaceDeclaration,
-			ast.KindTypeAliasDeclaration,
-			ast.KindEnumDeclaration:
-			if declarationHasName(stmt, name) {
-				return exportAssignmentLocalDeclarationOther, true
-			}
-		case ast.KindModuleDeclaration:
-			if declarationHasName(stmt, name) {
-				return exportAssignmentLocalDeclarationModule, true
-			}
-		}
-	}
-	return exportAssignmentLocalDeclarationOther, false
-}
-
-func declarationHasName(stmt *ast.Node, name string) bool {
-	declName := stmt.Name()
-	return declName != nil && moduleExportNameMatches(declName, name)
-}
-
-func variableStatementDeclaresName(stmt *ast.Node, name string) bool {
-	declList := stmt.AsVariableStatement().DeclarationList
-	if declList == nil || !ast.IsVariableDeclarationList(declList) {
-		return false
-	}
-	for _, decl := range declList.AsVariableDeclarationList().Declarations.Nodes {
-		if decl == nil || !ast.IsVariableDeclaration(decl) {
-			continue
-		}
-		matched := false
-		rslint_utils.CollectBindingNames(decl.AsVariableDeclaration().Name(), func(_ *ast.Node, bindingName string) {
-			if bindingName == name {
-				matched = true
-			}
-		})
-		if matched {
-			return true
-		}
-	}
-	return false
-}
-
-func sourceFileHasDirectNamespaceExport(sourceFile *ast.SourceFile) bool {
-	if sourceFile == nil || sourceFile.Statements == nil {
-		return false
-	}
-	for _, stmt := range sourceFile.Statements.Nodes {
-		if stmt == nil {
-			continue
-		}
-		if exportedDeclarationAddsNamespaceExport(stmt) {
-			return true
-		}
-		if stmt.Kind == ast.KindExportDeclaration && exportDeclarationAddsNamespaceExport(stmt.AsExportDeclaration()) {
-			return true
-		}
-	}
-	return false
-}
-
-func exportedDeclarationAddsNamespaceExport(stmt *ast.Node) bool {
-	if !ast.HasSyntacticModifier(stmt, ast.ModifierFlagsExport) {
-		return false
-	}
-	switch stmt.Kind {
-	case ast.KindVariableStatement,
-		ast.KindFunctionDeclaration,
-		ast.KindClassDeclaration,
-		ast.KindInterfaceDeclaration,
-		ast.KindTypeAliasDeclaration,
-		ast.KindEnumDeclaration,
-		ast.KindModuleDeclaration:
-		return true
-	}
-	return false
-}
-
-func exportDeclarationAddsNamespaceExport(exportDecl *ast.ExportDeclaration) bool {
-	if exportDecl == nil || exportDecl.ModuleSpecifier != nil || exportDecl.ExportClause == nil {
-		return false
-	}
-	switch exportDecl.ExportClause.Kind {
-	case ast.KindNamedExports:
-		namedExports := exportDecl.ExportClause.AsNamedExports()
-		return namedExports.Elements != nil && len(namedExports.Elements.Nodes) > 0
-	case ast.KindNamespaceExport:
-		return true
-	}
-	return false
-}
-
-func exportDeclarationHasName(ctx rule.RuleContext, sourceFile *ast.SourceFile, exportDecl *ast.ExportDeclaration, exportName string, seen map[exportKey]bool) (bool, bool) {
-	if exportDecl == nil {
-		return false, false
-	}
-
-	if exportDecl.ExportClause == nil {
-		if exportDecl.ModuleSpecifier == nil || exportName == defaultExportName {
-			return false, false
-		}
-		found, ok := hasExport(ctx, sourceFile, exportDecl.ModuleSpecifier, exportName, seen)
-		if !ok {
-			return true, true
-		}
-		return found, found
-	}
-
-	switch exportDecl.ExportClause.Kind {
-	case ast.KindNamedExports:
-		namedExports := exportDecl.ExportClause.AsNamedExports()
-		if namedExports.Elements == nil {
-			return false, false
-		}
-		for _, spec := range namedExports.Elements.Nodes {
-			if spec == nil || spec.Kind != ast.KindExportSpecifier {
-				continue
-			}
-
-			exportSpec := spec.AsExportSpecifier()
-			if !moduleExportNameMatches(exportSpec.Name(), exportName) {
-				continue
-			}
-
-			if exportDecl.ModuleSpecifier == nil {
-				return true, true
-			}
-
-			sourceName := exportSpec.PropertyName
-			if sourceName == nil {
-				sourceName = exportSpec.Name()
-			}
-
-			localName, ok := moduleExportName(sourceName)
-			if !ok {
-				return false, true
-			}
-
-			hasName, ok := hasExport(ctx, sourceFile, exportDecl.ModuleSpecifier, localName, seen)
-			if !ok {
-				return true, true
-			}
-			return hasName, hasName
-		}
-	case ast.KindNamespaceExport:
-		namespaceExport := exportDecl.ExportClause.AsNamespaceExport()
-		matched := moduleExportNameMatches(namespaceExport.Name(), exportName)
-		return matched, matched
-	}
-
-	return false, false
+	return builder.exportMapOf(link.Target)
 }
 
 func moduleExportName(node *ast.Node) (string, bool) {
@@ -740,15 +406,4 @@ func moduleExportName(node *ast.Node) (string, bool) {
 		return "", false
 	}
 	return rslint_utils.GetStaticPropertyName(node)
-}
-
-func moduleExportNameMatches(node *ast.Node, exportName string) bool {
-	if node == nil {
-		return false
-	}
-	if exportName == defaultExportName {
-		return ast.ModuleExportNameIsDefault(node)
-	}
-	name, ok := moduleExportName(node)
-	return ok && name == exportName
 }

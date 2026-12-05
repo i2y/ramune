@@ -1,17 +1,24 @@
 package import_plugin
 
 import (
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
 
 	import_utils "github.com/i2y/ramune/internal/rslint/plugins/import/utils"
+	"github.com/i2y/ramune/internal/rslint/program"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/shim/scanner"
-	rslint_utils "github.com/i2y/ramune/internal/rslint/utils"
 )
+
+// The dependency graph this rule reads, and every question asked of it, live
+// in graph.go. What is left here is the rule itself: its options, the per-file
+// entry point, and the message it reports.
+
+//go:embed no_cycle__no_cycle.schema.json
+var schemaJSON_no_cycle []byte
 
 const unlimitedDepth = int(^uint(0) >> 1)
 
@@ -19,61 +26,54 @@ type ruleOptions_no_cycle struct {
 	maxDepth                           int
 	ignoreExternal                     bool
 	allowUnsafeDynamicCyclicDependency bool
-	moduleReferences                   import_utils.ModuleReferenceOptions
-}
-
-type routeStep struct {
-	value string
-	line  int
-}
-
-type queuedModule struct {
-	sourceFile *ast.SourceFile
-	route      []routeStep
+	referenceKinds                     program.ModuleReferenceKinds
 }
 
 // NoCycleRule forbids dependency paths that resolve back to the linted module.
 //
 // See: https://github.com/import-js/eslint-plugin-import/blob/main/src/rules/no-cycle.js
 var NoCycleRule = rule.Rule{
-	Name: "import/no-cycle",
-	Run: func(ctx rule.RuleContext, newOptions []any) rule.RuleListeners {
-		opts := parseOptions_no_cycle(rule.LegacyUnwrapOptions(newOptions))
-		checkSourceFile(ctx, opts)
+	Name:                 "import/no-cycle",
+	RequiresCrossFileAST: true,
+	Schema:               rule.NewSchema(schemaJSON_no_cycle),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_no_cycle(options)
+		if opts.maxDepth == 1 {
+			checkDirectCycles(ctx, opts)
+		} else {
+			checkSourceFile(ctx, opts)
+		}
 		return rule.RuleListeners{}
 	},
 }
 
-func parseOptions_no_cycle(options any) ruleOptions_no_cycle {
+func parseOptions_no_cycle(options []any) ruleOptions_no_cycle {
 	opts := ruleOptions_no_cycle{
-		maxDepth: unlimitedDepth,
-		moduleReferences: import_utils.ModuleReferenceOptions{
-			ESModule: true,
-		},
+		maxDepth:       unlimitedDepth,
+		referenceKinds: program.ESModuleReferences,
 	}
-
-	optsMap := rslint_utils.GetOptionsMap(options)
-	if optsMap == nil {
+	if len(options) == 0 {
 		return opts
 	}
+	optsMap, _ := options[0].(map[string]interface{})
 
 	if maxDepth, ok := parseMaxDepth(optsMap["maxDepth"]); ok {
 		opts.maxDepth = maxDepth
 	}
-	if ignoreExternal, ok := optsMap["ignoreExternal"].(bool); ok {
-		opts.ignoreExternal = ignoreExternal
+	opts.ignoreExternal, _ = optsMap["ignoreExternal"].(bool)
+	opts.allowUnsafeDynamicCyclicDependency, _ = optsMap["allowUnsafeDynamicCyclicDependency"].(bool)
+	if commonJS, _ := optsMap["commonjs"].(bool); commonJS {
+		opts.referenceKinds |= program.CommonJSReferences
 	}
-	if allow, ok := optsMap["allowUnsafeDynamicCyclicDependency"].(bool); ok {
-		opts.allowUnsafeDynamicCyclicDependency = allow
-	}
-	if commonJS, ok := optsMap["commonjs"].(bool); ok {
-		opts.moduleReferences.CommonJS = commonJS
-	}
-	if amd, ok := optsMap["amd"].(bool); ok {
-		opts.moduleReferences.AMD = amd
+	if amd, _ := optsMap["amd"].(bool); amd {
+		opts.referenceKinds |= program.AMDReferences
 	}
 	if esmodule, ok := optsMap["esmodule"].(bool); ok {
-		opts.moduleReferences.ESModule = esmodule
+		if esmodule {
+			opts.referenceKinds |= program.ESModuleReferences
+		} else {
+			opts.referenceKinds &^= program.ESModuleReferences
+		}
 	}
 
 	return opts
@@ -126,7 +126,7 @@ func normalizeDepth(depth int) (int, bool) {
 }
 
 func checkSourceFile(ctx rule.RuleContext, opts ruleOptions_no_cycle) {
-	if ctx.SourceFile == nil || ctx.Program == nil {
+	if ctx.SourceFile == nil || !ctx.Program().IsValid() {
 		return
 	}
 
@@ -135,118 +135,112 @@ func checkSourceFile(ctx rule.RuleContext, opts ruleOptions_no_cycle) {
 		return
 	}
 
-	traversed := make(map[string]bool)
-	for _, ref := range import_utils.CollectModuleReferences(ctx, ctx.SourceFile, opts.moduleReferences) {
-		checkReference(ctx, opts, myPath, traversed, ref)
+	// Every report sits on a reference this file wrote, so a file that wrote
+	// none has no answer to look up. Asking that of the file alone, before the
+	// graph, is what keeps an import-free or type-only file off the build: the
+	// graph spans the effective source set, and the editor discards it on every
+	// keystroke, so there is no run to amortize it over on that path.
+	sourceGraph := ctx.Program().ModuleGraph()
+	refs := sourceGraph.References(ctx.SourceFile, opts.referenceKinds)
+	if !hasPotentialCycleRef(ctx.SourceFile, refs, opts) {
+		return
 	}
-}
-
-func checkReference(ctx rule.RuleContext, opts ruleOptions_no_cycle, myPath string, traversed map[string]bool, ref import_utils.ModuleReference) {
-	if ref.OnlyTypes || ref.Target == nil || shouldIgnoreExternal(ctx, opts, ref) {
+	settings := import_utils.SettingsFor(ctx)
+	if fileIsExcluded(settings, opts, ctx.SourceFile) {
 		return
 	}
 
-	if opts.allowUnsafeDynamicCyclicDependency && ref.Dynamic {
+	graph := moduleGraphFor(ctx, sourceGraph, settings, opts)
+	if graph == nil {
 		return
 	}
-
-	if moduleReferencePath(ref) == myPath {
-		return
-	}
-
-	route, ok := detectCycle(ctx, opts, myPath, traversed, ref.Target)
+	self, ok := graph.index[ctx.SourceFile]
 	if !ok {
 		return
 	}
+	graph.ensureExplored(sourceGraph, self)
 
-	reportNode := ref.Importer
-	if reportNode == nil {
-		reportNode = ref.Source
-	}
-	ctx.ReportNode(reportNode, messageCycle(route))
-}
-
-func detectCycle(ctx rule.RuleContext, opts ruleOptions_no_cycle, myPath string, traversed map[string]bool, start *ast.SourceFile) ([]routeStep, bool) {
-	queue := []queuedModule{{sourceFile: start}}
-	if traversed == nil {
-		traversed = make(map[string]bool)
+	// A reference is only reportable when its target reaches this file again,
+	// which puts the two in one strongly connected group. Files holding no
+	// such reference — nearly all of them in a healthy project — are answered
+	// from the group numbers alone, without walking the graph.
+	if !graph.hasCyclicCandidate(opts, self) {
+		return
 	}
 
-	for len(queue) > 0 {
-		next := queue[0]
-		queue = queue[1:]
-		if next.sourceFile == nil {
+	node := &graph.nodes[self]
+	traversed := make(map[int32]bool)
+	for r := range node.refs {
+		if !graph.isReportCandidate(opts, self, r) {
+			continue
+		}
+		route, found := graph.detectCycle(opts, self, traversed, node.edge[r])
+		if !found {
 			continue
 		}
 
-		sourcePath := next.sourceFile.FileName()
-		if traversed[sourcePath] {
+		reportNode := node.refs[r].Declaration
+		if reportNode == nil {
+			reportNode = node.refs[r].Specifier
+		}
+		ctx.ReportNode(reportNode, messageCycle(route))
+	}
+}
+
+func hasPotentialCycleRef(self *ast.SourceFile, refs []program.ModuleReference, opts ruleOptions_no_cycle) bool {
+	for i := range refs {
+		ref := &refs[i]
+		if ref.TypeOnly || ref.Target == nil || ref.Target == self {
 			continue
 		}
-		traversed[sourcePath] = true
-
-		for _, ref := range referencesToTraverse(ctx, opts, import_utils.CollectModuleReferences(ctx, next.sourceFile, opts.moduleReferences)) {
-			targetPath := moduleReferencePath(ref)
-			if targetPath == "" || traversed[targetPath] {
-				continue
-			}
-			if targetPath == myPath {
-				return next.route, true
-			}
-			if ref.Target != nil && len(next.route)+1 < opts.maxDepth {
-				queue = append(queue, queuedModule{
-					sourceFile: ref.Target,
-					route:      appendRoute(next.route, ref),
-				})
-			}
-		}
-	}
-
-	return nil, false
-}
-
-func referencesToTraverse(ctx rule.RuleContext, opts ruleOptions_no_cycle, refs []import_utils.ModuleReference) []import_utils.ModuleReference {
-	filtered := make([]import_utils.ModuleReference, 0, len(refs))
-	dynamicPaths := make(map[string]bool)
-	for _, ref := range refs {
-		if ref.OnlyTypes || ref.Target == nil || shouldIgnoreExternal(ctx, opts, ref) {
+		if opts.allowUnsafeDynamicCyclicDependency && ref.Dynamic() {
 			continue
 		}
-		if opts.allowUnsafeDynamicCyclicDependency && ref.Dynamic {
-			dynamicPaths[moduleReferencePath(ref)] = true
+		if !import_utils.HasAuthoredModuleView(ref.Source()) {
+			continue
 		}
-		filtered = append(filtered, ref)
+		return true
 	}
-
-	if len(dynamicPaths) == 0 {
-		return filtered
-	}
-
-	traversable := filtered[:0]
-	for _, ref := range filtered {
-		if !dynamicPaths[moduleReferencePath(ref)] {
-			traversable = append(traversable, ref)
-		}
-	}
-	return traversable
+	return false
 }
 
-func appendRoute(route []routeStep, ref import_utils.ModuleReference) []routeStep {
-	next := make([]routeStep, 0, len(route)+1)
-	next = append(next, route...)
-	next = append(next, routeStep{
-		value: ref.Specifier,
-		line:  sourceLine(ref),
-	})
-	return next
-}
-
-func sourceLine(ref import_utils.ModuleReference) int {
-	if ref.SourceFile == nil || ref.Source == nil {
-		return 1
+func checkDirectCycles(ctx rule.RuleContext, opts ruleOptions_no_cycle) {
+	if ctx.SourceFile == nil || !ctx.Program().IsValid() {
+		return
 	}
-	line, _ := scanner.GetECMALineAndUTF16CharacterOfPosition(ref.SourceFile, ref.Source.Pos())
-	return line + 1
+	myPath := ctx.SourceFile.FileName()
+	if myPath == "" || myPath == "<text>" {
+		return
+	}
+	sourceGraph := ctx.Program().ModuleGraph()
+	refs := sourceGraph.References(ctx.SourceFile, opts.referenceKinds)
+	if !hasPotentialCycleRef(ctx.SourceFile, refs, opts) {
+		return
+	}
+	settings := import_utils.SettingsFor(ctx)
+	cycles := directCyclesFor(ctx, sourceGraph, settings, opts, refs)
+	if len(cycles) == 0 {
+		return
+	}
+	seen := make(map[*ast.SourceFile]bool)
+	for _, cycle := range cycles {
+		ref := cycle.reference
+		if opts.allowUnsafeDynamicCyclicDependency && (ref.Dynamic() || cycle.dynamicBack) {
+			continue
+		}
+		if seen[ref.Target] {
+			continue
+		}
+		// The general search marks a target only when it is visited, after
+		// filtering the initial reference. A skipped dynamic import must not
+		// suppress a later static import of the same file.
+		seen[ref.Target] = true
+		reportNode := ref.Declaration
+		if reportNode == nil {
+			reportNode = ref.Specifier
+		}
+		ctx.ReportNode(reportNode, messageCycle(nil))
+	}
 }
 
 func messageCycle(route []routeStep) rule.RuleMessage {
@@ -262,18 +256,4 @@ func messageCycle(route []routeStep) rule.RuleMessage {
 		Id:          "cycle",
 		Description: description,
 	}
-}
-
-func moduleReferencePath(ref import_utils.ModuleReference) string {
-	if ref.Target != nil {
-		return ref.Target.FileName()
-	}
-	return ref.ResolvedPath
-}
-
-func shouldIgnoreExternal(ctx rule.RuleContext, opts ruleOptions_no_cycle, ref import_utils.ModuleReference) bool {
-	if !opts.ignoreExternal {
-		return false
-	}
-	return import_utils.IsExternalModulePath(ctx.Settings, ref.Specifier, moduleReferencePath(ref))
 }

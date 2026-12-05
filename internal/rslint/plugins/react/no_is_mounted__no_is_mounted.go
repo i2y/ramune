@@ -12,7 +12,10 @@ import (
 // Property nor MethodDefinition in ESTree.
 func isPropertyOrMethodDefinition(node *ast.Node) bool {
 	if ast.IsMethodOrAccessor(node) {
-		return true
+		// @typescript-eslint/parser exposes abstract class members as
+		// TSAbstractMethodDefinition rather than MethodDefinition, so they do
+		// not satisfy upstream's ancestor check.
+		return !ast.HasSyntacticModifier(node, ast.ModifierFlagsAbstract)
 	}
 	switch node.Kind {
 	case ast.KindPropertyAssignment,
@@ -24,7 +27,8 @@ func isPropertyOrMethodDefinition(node *ast.Node) bool {
 }
 
 var NoIsMountedRule = rule.Rule{
-	Name: "react/no-is-mounted",
+	Name:   "react/no-is-mounted",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {

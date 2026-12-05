@@ -1,6 +1,7 @@
 package react_hooks
 
 import (
+	_ "embed"
 	"fmt"
 	"regexp"
 	"strings"
@@ -8,11 +9,20 @@ import (
 	"github.com/i2y/ramune/internal/rslint/plugins/react_hooks/react_hooksutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/shim/checker"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/cfg"
+	esregexp "github.com/i2y/ramune/internal/rslint/utils/ecmascript/regexp"
 )
+
+// The schema declares `additionalHooks` exactly as upstream does. Since
+// facebook/react#37085 upstream's create() reads it: the rule-level option
+// takes precedence, `settings['react-hooks'].additionalEffectHooks` is the
+// fallback.
+//
+//go:embed rules_of_hooks__rules_of_hooks.schema.json
+var schemaJSON_rules_of_hooks []byte
 
 // flowSuppressionRegex matches `$FlowFixMe[react-rule-hook]` comments. Used to
 // gate `hasFlowSuppression`, which mirrors upstream's same-named helper —
@@ -29,15 +39,14 @@ var (
 )
 
 // All AST predicates above (stripReactNamespace, isFunctionLikeContainer,
-// findEnclosingFunction, getFunctionBody, hasAsyncModifier, ...) live in
+// findEnclosingFunction, hasAsyncModifier, ...) live in
 // `react_hooksutil`. The aliases below keep the call sites unchanged
 // while removing the second copy.
 var (
-	stripReactNamespace_rules_of_hooks     = react_hooksutil.StripReactNamespace
-	isFunctionLikeContainer_rules_of_hooks = react_hooksutil.IsFunctionLikeContainer
-	findEnclosingFunction_rules_of_hooks   = react_hooksutil.FindEnclosingFunction
-	getFunctionBody                        = react_hooksutil.GetFunctionBody
-	hasAsyncModifier_rules_of_hooks        = react_hooksutil.HasAsyncModifier
+	stripReactNamespace     = react_hooksutil.StripReactNamespace
+	isFunctionLikeContainer = react_hooksutil.IsFunctionLikeContainer
+	findEnclosingFunction   = react_hooksutil.FindEnclosingFunction
+	hasAsyncModifier        = react_hooksutil.HasAsyncModifier
 )
 
 // isEffectCalleeName reports whether `node` (post-namespace-strip) names one
@@ -45,8 +54,8 @@ var (
 // `useInsertionEffect`) or matches the user-configured `additionalEffectHooks`
 // regex from settings. Specific to rules-of-hooks (the additional-effect-hooks
 // gate is exclusive to this rule), so it's not promoted to the shared util.
-func isEffectCalleeName(node *ast.Node, additional *regexp.Regexp) bool {
-	n := stripReactNamespace_rules_of_hooks(node)
+func isEffectCalleeName(node *ast.Node, additional *esregexp.RegExp) bool {
+	n := stripReactNamespace(node)
 	if n == nil || n.Kind != ast.KindIdentifier {
 		return false
 	}
@@ -56,7 +65,7 @@ func isEffectCalleeName(node *ast.Node, additional *regexp.Regexp) bool {
 		return true
 	}
 	if additional != nil {
-		return additional.MatchString(name)
+		return additional.Test(name)
 	}
 	return false
 }
@@ -79,53 +88,10 @@ func isInsideTryCatchOfFunction(node *ast.Node, fn *ast.Node) bool {
 		case ast.KindTryStatement, ast.KindCatchClause:
 			return true
 		}
-		if isFunctionLikeContainer_rules_of_hooks(cur) {
+		if isFunctionLikeContainer(cur) {
 			return false
 		}
 		cur = cur.Parent
-	}
-	return false
-}
-
-// isInsideLoopOfFunction reports whether `node` is inside any loop construct
-// (while / for / for-in / for-of / do/while) within `fn`. Approximates
-// upstream's CFG `cycled` set: any segment reachable through a back-edge.
-//
-// Position-aware for the C-style and for-in/of variants:
-//   - `for (init; cond; incr) body`: `init` runs once BEFORE the loop and
-//     is NOT cycled; the condition / incrementor / body all are.
-//   - `for (var of expr) body`: `expr` is evaluated once before iteration
-//     starts (per ECMA-262) and is NOT cycled; `var`'s binding pattern
-//     re-binds per iteration and the body is cycled.
-//
-// Without the position split, hooks placed in `for (let x = useFoo(); ...; )`
-// or `for (const x of useArr()) {}` would be misclassified as cycled and
-// emit a spurious loopError.
-func isInsideLoopOfFunction(node *ast.Node, fn *ast.Node) bool {
-	if node == nil {
-		return false
-	}
-	cur := node
-	for cur != nil && cur.Parent != nil && cur.Parent != fn {
-		parent := cur.Parent
-		switch parent.Kind {
-		case ast.KindDoStatement, ast.KindWhileStatement:
-			return true
-		case ast.KindForStatement:
-			fs := parent.AsForStatement()
-			if cur != fs.Initializer {
-				return true
-			}
-		case ast.KindForInStatement, ast.KindForOfStatement:
-			fos := parent.AsForInOrOfStatement()
-			if cur != fos.Expression {
-				return true
-			}
-		}
-		if isFunctionLikeContainer_rules_of_hooks(parent) {
-			return false
-		}
-		cur = parent
 	}
 	return false
 }
@@ -140,323 +106,6 @@ var (
 	isClassMember           = react_hooksutil.IsClassMember
 )
 
-// isConditionalAncestor reports whether the position of `child` within `parent`
-// places it on a conditional execution path (only entered on certain
-// runtime branches). Used by `isConditional` during the parent-walk.
-//
-// NOTE: TryStatement is handled by `isInsideTryBlockWithPriorStmt` instead
-// — being inside a try block is only conditional if a prior sibling could
-// throw before the hook is reached.
-func isConditionalAncestor(parent *ast.Node, child *ast.Node) bool {
-	switch parent.Kind {
-	case ast.KindIfStatement:
-		is := parent.AsIfStatement()
-		// `if (cond) then else` — `then` and `else` are conditional; the
-		// condition expression itself is unconditional and is intentionally
-		// not flagged.
-		return child == is.ThenStatement || child == is.ElseStatement
-	case ast.KindConditionalExpression:
-		ce := parent.AsConditionalExpression()
-		return child == ce.WhenTrue || child == ce.WhenFalse
-	case ast.KindBinaryExpression:
-		be := parent.AsBinaryExpression()
-		if be.OperatorToken == nil {
-			return false
-		}
-		switch be.OperatorToken.Kind {
-		case ast.KindAmpersandAmpersandToken, ast.KindBarBarToken, ast.KindQuestionQuestionToken:
-			// Right operand of `&&` / `||` / `??` is conditional; the left
-			// is always evaluated.
-			return child == be.Right
-		}
-		return false
-	case ast.KindWhileStatement:
-		// The condition is always evaluated at least once, so we don't flag
-		// `while (useFoo()) {}` here — but the body is conditional. The
-		// "in-loop" detection separately reports it as a loop violation,
-		// which takes precedence.
-		return child == parent.AsWhileStatement().Statement
-	case ast.KindForStatement:
-		fs := parent.AsForStatement()
-		// init runs once before the loop and is unconditional. The body
-		// is conditional (and the in-loop detection takes precedence).
-		// Condition / incrementor: also conditional in the sense that they
-		// re-execute per iteration — but the in-loop detection covers them.
-		return child == fs.Statement
-	case ast.KindForInStatement, ast.KindForOfStatement:
-		fos := parent.AsForInOrOfStatement()
-		// `for (const x of expr) body` — `expr` is evaluated once before
-		// iteration starts (ECMA-262 step 1 of ForIn/OfBodyEvaluation),
-		// so it's NOT conditional. The body / binding pattern run per
-		// iteration and are loop-conditional (handled by in-loop detection).
-		return child != fos.Expression
-	case ast.KindCaseClause, ast.KindDefaultClause:
-		// Any descendant of a switch case body is conditional.
-		return true
-	case ast.KindCatchClause:
-		// Catch body only executes on an exception.
-		return true
-	}
-	return false
-}
-
-// isInsideTryBlockWithPriorStmt reports whether `node` sits inside a try
-// block AND has at least one preceding sibling statement in that block.
-// Mirrors upstream's CFG behavior: every statement in a try block has a
-// "could throw" exit, so a hook reached only after a prior throwable
-// statement is conditionally executed. A hook that is the very first
-// statement in a try block (no prior statement) is unconditional in
-// upstream's path counting and is NOT flagged here.
-func isInsideTryBlockWithPriorStmt(node *ast.Node, fn *ast.Node) bool {
-	if node == nil {
-		return false
-	}
-	cur := node
-	for cur != nil && cur.Parent != nil && cur.Parent != fn {
-		parent := cur.Parent
-		if parent.Kind == ast.KindBlock {
-			grand := parent.Parent
-			if grand != nil && grand.Kind == ast.KindTryStatement {
-				ts := grand.AsTryStatement()
-				if ts.TryBlock != nil && ts.TryBlock.AsNode() == parent {
-					block := parent.AsBlock()
-					if block.Statements != nil {
-						for _, stmt := range block.Statements.Nodes {
-							if stmt == cur {
-								return false
-							}
-							if stmt.Pos() >= cur.Pos() {
-								return false
-							}
-							return true
-						}
-					}
-					return false
-				}
-			}
-		}
-		if isFunctionLikeContainer_rules_of_hooks(parent) {
-			return false
-		}
-		cur = parent
-	}
-	return false
-}
-
-// isConditional walks the parent chain from `node` up to (but not crossing)
-// `fn`. Returns true once any conditional placement is observed.
-// Approximation of upstream's `pathsFromStartToEnd !== allPathsFromStartToEnd`
-// signal for the structural cases; sibling-based early return / labeled break
-// detection lives in `hasEarlyReturnBefore` and `hasLabeledBreakBefore`.
-func isConditional(node *ast.Node, fn *ast.Node) bool {
-	cur := node
-	for cur != nil && cur.Parent != nil && cur != fn {
-		if isConditionalAncestor(cur.Parent, cur) {
-			return true
-		}
-		cur = cur.Parent
-	}
-	return false
-}
-
-// containsEarlyReturn reports whether `node` (recursively, but never crossing
-// a nested function-like) contains a ReturnStatement. ThrowStatement is
-// intentionally excluded: upstream's CFG models thrown segments as
-// `thrownSegments`, which are excluded from path counting — so a hook
-// reached only when an exception did NOT throw is treated as unconditional.
-// Mirroring that, throw-inside-if does not trigger the "early return" suffix
-// here.
-func containsEarlyReturn(node *ast.Node) bool {
-	if node == nil {
-		return false
-	}
-	found := false
-	var visit func(n *ast.Node) bool
-	visit = func(n *ast.Node) bool {
-		if found {
-			return true
-		}
-		if n.Kind == ast.KindReturnStatement {
-			found = true
-			return true
-		}
-		if isFunctionLikeContainer_rules_of_hooks(n) {
-			return false
-		}
-		n.ForEachChild(visit)
-		return false
-	}
-	visit(node)
-	return found
-}
-
-// isPrecededByDirectTerminator reports whether `hookNode` lies after an
-// unconditional `return` or `throw` statement in the same enclosing block
-// (recursively walking up to the function body). Such a hook is unreachable
-// in upstream's CFG (`!segment.reachable`) and the rule loop `continue`s
-// without checking — we model that by short-circuiting all reports here.
-func isPrecededByDirectTerminator(hookNode *ast.Node, fn *ast.Node) bool {
-	if hookNode == nil {
-		return false
-	}
-	cur := hookNode
-	for cur != nil && cur.Parent != nil && cur.Parent != fn {
-		parent := cur.Parent
-		if parent.Kind == ast.KindBlock {
-			block := parent.AsBlock()
-			if block.Statements != nil {
-				for _, stmt := range block.Statements.Nodes {
-					if stmt == cur {
-						break
-					}
-					if stmt.Pos() >= cur.Pos() {
-						break
-					}
-					switch stmt.Kind {
-					case ast.KindReturnStatement, ast.KindThrowStatement:
-						return true
-					}
-				}
-			}
-		}
-		if isFunctionLikeContainer_rules_of_hooks(parent) {
-			break
-		}
-		cur = parent
-	}
-	return false
-}
-
-// hasEarlyReturnBefore walks up from `hookNode` through enclosing Block
-// ancestors (stopping at the function body) and, at each level, checks
-// preceding siblings for early-return markers (return inside any
-// non-function-like child). Triggers the "early return" suffix on
-// `conditionalError`.
-func hasEarlyReturnBefore(hookNode *ast.Node, fn *ast.Node) bool {
-	if hookNode == nil || fn == nil {
-		return false
-	}
-	body := getFunctionBody(fn)
-	cur := hookNode
-	for cur != nil && cur.Parent != nil && cur.Parent != fn {
-		parent := cur.Parent
-		if parent.Kind == ast.KindBlock {
-			block := parent.AsBlock()
-			if block.Statements != nil {
-				for _, stmt := range block.Statements.Nodes {
-					if stmt == cur {
-						break
-					}
-					if stmt.Pos() >= cur.Pos() {
-						break
-					}
-					if containsEarlyReturn(stmt) {
-						return true
-					}
-				}
-			}
-		}
-		if parent == body {
-			break
-		}
-		cur = parent
-	}
-	return false
-}
-
-// collectEnclosingLabels walks up from `node` and returns a set of
-// LabeledStatement labels enclosing `node` within `fn`. Used by
-// `hasLabeledBreakBefore` to recognize `break <label>` references.
-func collectEnclosingLabels(node *ast.Node, fn *ast.Node) map[string]bool {
-	labels := map[string]bool{}
-	p := node.Parent
-	for p != nil && p != fn {
-		if p.Kind == ast.KindLabeledStatement {
-			ls := p.AsLabeledStatement()
-			if ls.Label != nil && ls.Label.Kind == ast.KindIdentifier {
-				labels[ls.Label.AsIdentifier().Text] = true
-			}
-		}
-		if isFunctionLikeContainer_rules_of_hooks(p) {
-			break
-		}
-		p = p.Parent
-	}
-	return labels
-}
-
-// containsLabeledBreak recursively looks for a BreakStatement whose label
-// matches one of `labels`, without descending into nested function-likes
-// (where the break would refer to its own enclosing label scope).
-func containsLabeledBreak(node *ast.Node, labels map[string]bool) bool {
-	if node == nil || len(labels) == 0 {
-		return false
-	}
-	found := false
-	var visit func(n *ast.Node) bool
-	visit = func(n *ast.Node) bool {
-		if found {
-			return true
-		}
-		if n.Kind == ast.KindBreakStatement {
-			bs := n.AsBreakStatement()
-			if bs.Label != nil && bs.Label.Kind == ast.KindIdentifier {
-				if labels[bs.Label.AsIdentifier().Text] {
-					found = true
-					return true
-				}
-			}
-		}
-		if isFunctionLikeContainer_rules_of_hooks(n) {
-			return false
-		}
-		n.ForEachChild(visit)
-		return false
-	}
-	visit(node)
-	return found
-}
-
-// hasLabeledBreakBefore reports whether `hookNode` lies after a `break <label>`
-// targeting an enclosing LabeledStatement. Used to catch the
-// `label: { if (cond) break label; useFoo(); }` family of conditional patterns
-// that upstream detects via CFG cycle / segment analysis but are otherwise
-// invisible to the parent-walk version of `isConditional`.
-func hasLabeledBreakBefore(hookNode *ast.Node, fn *ast.Node) bool {
-	if hookNode == nil || fn == nil {
-		return false
-	}
-	labels := collectEnclosingLabels(hookNode, fn)
-	if len(labels) == 0 {
-		return false
-	}
-	cur := hookNode
-	for cur != nil && cur.Parent != nil && cur.Parent != fn {
-		parent := cur.Parent
-		if parent.Kind == ast.KindBlock {
-			block := parent.AsBlock()
-			if block.Statements != nil {
-				for _, stmt := range block.Statements.Nodes {
-					if stmt == cur {
-						break
-					}
-					if stmt.Pos() >= cur.Pos() {
-						break
-					}
-					if containsLabeledBreak(stmt, labels) {
-						return true
-					}
-				}
-			}
-		}
-		if isFunctionLikeContainer_rules_of_hooks(parent) {
-			break
-		}
-		cur = parent
-	}
-	return false
-}
-
 // nameText returns the source text for a function-name node, or "" when nil.
 // Used to format `functionError` messages with the enclosing function's name.
 func nameText(node *ast.Node, sf *ast.SourceFile) string {
@@ -464,7 +113,8 @@ func nameText(node *ast.Node, sf *ast.SourceFile) string {
 		return ""
 	}
 	if node.Kind == ast.KindIdentifier {
-		return node.AsIdentifier().Text
+		textRange := utils.GetESTreeBindingIdentifierRange(sf, node)
+		return sf.Text()[textRange.Pos():textRange.End()]
 	}
 	return utils.TrimmedNodeText(sf, node)
 }
@@ -473,7 +123,7 @@ func nameText(node *ast.Node, sf *ast.SourceFile) string {
 // as a value reference (as opposed to a declaration name, property key, JSX
 // attribute name, etc). Used by the useEffectEvent tracker to ignore the
 // declaration site and member-name positions.
-func isReferenceIdentifier_rules_of_hooks(id *ast.Node) bool {
+func isReferenceIdentifier(id *ast.Node) bool {
 	p := id.Parent
 	if p == nil {
 		return true
@@ -525,7 +175,7 @@ func isReferenceIdentifier_rules_of_hooks(id *ast.Node) bool {
 // `useEffectEvent` binding is allowed inside `useEffect(...)` /
 // `useLayoutEffect(...)` / `useInsertionEffect(...)` / configured effect
 // hooks / nested `useEffectEvent(...)` callbacks.
-func isInsideEffectArgument(idNode *ast.Node, additional *regexp.Regexp) bool {
+func isInsideEffectArgument(idNode *ast.Node, additional *esregexp.RegExp) bool {
 	cur := idNode
 	for cur != nil && cur.Parent != nil {
 		p := cur.Parent
@@ -544,73 +194,196 @@ func isInsideEffectArgument(idNode *ast.Node, additional *regexp.Regexp) bool {
 }
 
 // getAdditionalEffectHooks delegates to the shared settings reader.
-func getAdditionalEffectHooks(settings map[string]interface{}) *regexp.Regexp {
+func getAdditionalEffectHooks(settings map[string]interface{}) *esregexp.RegExp {
 	return react_hooksutil.AdditionalHooksFromSettings(settings, "additionalEffectHooks")
 }
 
+// parseAdditionalHooks resolves the additional-effect-hooks regex: the
+// rule-level `additionalHooks` option takes precedence, with
+// `settings['react-hooks'].additionalEffectHooks` as the fallback —
+// mirroring upstream's create() since facebook/react#37085.
+func parseAdditionalHooks(options []any, settings map[string]interface{}) *esregexp.RegExp {
+	re := getAdditionalEffectHooks(settings)
+	if len(options) == 0 {
+		return re
+	}
+	optsMap, _ := options[0].(map[string]interface{})
+	// Mirrors upstream's `rawOptions.additionalHooks` truthiness check: a
+	// non-empty rule-level pattern replaces the settings fallback even when
+	// it fails to compile; absent or empty keeps the settings-derived value.
+	if raw, _ := optsMap["additionalHooks"].(string); raw != "" {
+		re = nil
+		if compiled, err := esregexp.Compile(raw, ""); err == nil {
+			re = compiled
+		}
+	}
+	return re
+}
+
+func sourceMayUseHooks(sourceFile *ast.SourceFile) bool {
+	// Hook names have an open-ended prefix, so the compiler's exact-name
+	// HasIdentifier lookup cannot answer this gate. Stop at the first matching
+	// identifier, including normalized escapes and property-access names.
+	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
+		return true
+	}
+	var visit func(*ast.Node) bool
+	visit = func(node *ast.Node) bool {
+		if node.Kind == ast.KindIdentifier && hasHookNameShape(node.Text()) {
+			return true
+		}
+		if ast.IsElementAccessExpression(node) {
+			key := ast.SkipParentheses(node.AsElementAccessExpression().ArgumentExpression)
+			if key != nil && ast.IsStringLiteralLike(key) && hasHookNameShape(key.Text()) {
+				return true
+			}
+		}
+		return node.ForEachChild(visit)
+	}
+	return visit(sourceFile.AsNode())
+}
+
+func hasHookNameShape(name string) bool {
+	if name == "use" {
+		return true
+	}
+	if len(name) < 4 || name[0] != 'u' || name[1] != 's' || name[2] != 'e' {
+		return false
+	}
+	next := name[3]
+	return next >= 'A' && next <= 'Z' || next >= '0' && next <= '9'
+}
+
+func mayBeHookCallee(node *ast.Node) bool {
+	node = ast.SkipParentheses(node)
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindIdentifier:
+		return hasHookNameShape(node.AsIdentifier().Text)
+	case ast.KindPropertyAccessExpression:
+		name := node.AsPropertyAccessExpression().Name()
+		return name != nil && name.Kind == ast.KindIdentifier && hasHookNameShape(name.AsIdentifier().Text)
+	}
+	return false
+}
+
+func sourceMayUseEffectEvent(sourceFile *ast.SourceFile) bool {
+	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
+		return true
+	}
+	ok := sourceFile.HasIdentifier("useEffectEvent")
+	return ok
+}
+
 // eeRegistry tracks `const X = useEffectEvent(...)` declarations per enclosing
-// function-like, used as the fallback when TypeChecker symbol resolution is
-// unavailable. The TypeChecker path takes precedence whenever
-// `ctx.TypeChecker != nil`, since it correctly handles shadowing and aliased
-// references that the name-based lookup cannot.
+// function-like. Its name set filters the Identifier listener before reference
+// resolution; its binding list supports parser-only callers without Refs or a
+// TypeChecker.
 type eeRegistry struct {
-	bindings map[*ast.Node]map[string]bool
+	bindings []eeBinding
+	names    map[string]struct{}
+}
+
+type eeBinding struct {
+	container *ast.Node
+	name      string
 }
 
 func (r *eeRegistry) record(container *ast.Node, name string) {
 	if container == nil || name == "" {
 		return
 	}
-	m, ok := r.bindings[container]
-	if !ok {
-		m = make(map[string]bool)
-		r.bindings[container] = m
+	if r.names == nil {
+		r.names = make(map[string]struct{})
 	}
-	m[name] = true
+	r.bindings = append(r.bindings, eeBinding{container: container, name: name})
+	r.names[name] = struct{}{}
+}
+
+func (r *eeRegistry) hasName(name string) bool {
+	if r == nil {
+		return false
+	}
+	_, ok := r.names[name]
+	return ok
 }
 
 // resolveContainer returns the closest container with a tracked binding for
-// `name` walking up via `findEnclosingFunction`. Used as the fallback when
-// `ctx.TypeChecker` is nil — see also `resolveBindingViaSymbol`.
+// `name` walking up via `findEnclosingFunction`. It is only used when neither
+// RefStore nor the TypeChecker can resolve an identifier.
 func (r *eeRegistry) resolveContainer(idNode *ast.Node, name string) *ast.Node {
-	cur := findEnclosingFunction_rules_of_hooks(idNode)
+	if r == nil {
+		return nil
+	}
+	cur := findEnclosingFunction(idNode)
 	for cur != nil {
-		if m, ok := r.bindings[cur]; ok && m[name] {
-			return cur
+		for _, binding := range r.bindings {
+			if binding.container == cur && binding.name == name {
+				return cur
+			}
 		}
-		cur = findEnclosingFunction_rules_of_hooks(cur)
+		cur = findEnclosingFunction(cur)
 	}
 	return nil
 }
 
-// collectEffectEventBindings walks the source file and records every
-// `useEffectEvent(...)` variable binding it finds. Tracks bindings in any
-// enclosing function-like (mirrors upstream's
+// collectEffectEventBindings records every `useEffectEvent(...)` variable
+// binding in any enclosing function-like (mirrors upstream's
 // `recordAllUseEffectEventFunctions` which fires for every
-// FunctionDeclaration / ArrowFunctionExpression). Used by the fallback
-// resolver when `ctx.TypeChecker` is unavailable.
+// FunctionDeclaration / ArrowFunctionExpression). Bound source files use their
+// locals-container chain; parser-only callers fall back to an AST walk.
 func collectEffectEventBindings(sf *ast.SourceFile) *eeRegistry {
-	reg := &eeRegistry{bindings: map[*ast.Node]map[string]bool{}}
+	if sf.IsBound() {
+		reg := &eeRegistry{}
+		complete := true
+		for container := sf.AsNode(); container != nil; {
+			data := container.LocalsContainerData()
+			if data == nil {
+				complete = false
+				break
+			}
+			for _, symbol := range data.Locals {
+				for _, declaration := range symbol.Declarations {
+					recordEffectEventBinding(reg, declaration)
+				}
+			}
+			container = data.NextContainer
+		}
+		if complete {
+			if len(reg.bindings) == 0 {
+				return nil
+			}
+			return reg
+		}
+	}
+
+	// Direct parser-only callers do not have binder symbol tables. Preserve a
+	// syntax-only fallback for them; normal linter execution takes the cheaper
+	// locals-container path above.
+	reg := &eeRegistry{}
 	var visit func(n *ast.Node) bool
 	visit = func(n *ast.Node) bool {
-		if isEffectEventVariableDeclaration(n) {
-			vd := n.AsVariableDeclaration()
-			if name := vd.Name(); name != nil && name.Kind == ast.KindIdentifier {
-				container := findEnclosingFunction_rules_of_hooks(n)
-				reg.record(container, name.AsIdentifier().Text)
-			}
-		} else if isEffectEventBindingElement(n) {
-			be := n.AsBindingElement()
-			if name := be.Name(); name != nil && name.Kind == ast.KindIdentifier {
-				container := findEnclosingFunction_rules_of_hooks(n)
-				reg.record(container, name.AsIdentifier().Text)
-			}
-		}
+		recordEffectEventBinding(reg, n)
 		n.ForEachChild(visit)
 		return false
 	}
 	sf.AsNode().ForEachChild(visit)
+	if len(reg.bindings) == 0 {
+		return nil
+	}
 	return reg
+}
+
+func recordEffectEventBinding(reg *eeRegistry, node *ast.Node) {
+	if !isEffectEventVariableDeclaration(node) && !isEffectEventBindingElement(node) {
+		return
+	}
+	name := node.Name()
+	if name != nil && name.Kind == ast.KindIdentifier {
+		reg.record(findEnclosingFunction(node), name.AsIdentifier().Text)
+	}
 }
 
 // isEffectEventVariableDeclaration reports whether `n` is a VariableDeclaration
@@ -645,9 +418,7 @@ func isEventInitializer(expr *ast.Node) bool {
 }
 
 // isUseEffectEventBindingDeclaration reports whether `decl` is a declaration
-// node whose initializer is `useEffectEvent(...)` — used by the
-// TypeChecker-path resolver to decide whether a resolved symbol is one of
-// our tracked bindings.
+// node whose initializer is `useEffectEvent(...)`.
 func isUseEffectEventBindingDeclaration(decl *ast.Node) bool {
 	if decl == nil {
 		return false
@@ -663,28 +434,31 @@ func isUseEffectEventBindingDeclaration(decl *ast.Node) bool {
 	return false
 }
 
-// resolveBindingViaSymbol uses the TypeChecker to resolve `idNode` to its
-// declaration, then checks whether any declaration is a tracked
-// `useEffectEvent` binding. Returns the enclosing function-like of the
-// declaration when matched, or nil otherwise.
-//
-// This is the preferred resolution path: it correctly handles parameter /
-// variable shadowing across nested closures, and matches references that
-// alias through `import { onClick } from './x'` etc.
-func resolveBindingViaSymbol(tc *checker.Checker, idNode *ast.Node) *ast.Node {
-	if tc == nil || idNode == nil {
-		return nil
+// resolveBinding uses the shared RefStore first and the TypeChecker only as a
+// compatibility fallback. The boolean distinguishes an unresolved identifier
+// from one conclusively resolved to a non-Effect-Event shadowing declaration.
+func resolveBinding(ctx rule.RuleContext, idNode *ast.Node) (*ast.Node, bool) {
+	if idNode == nil {
+		return nil, false
 	}
-	sym := tc.GetSymbolAtLocation(idNode)
+	var sym *ast.Symbol
+	if ctx.Refs != nil {
+		sym = ctx.Refs.Resolve(idNode)
+	}
+	if sym == nil && ctx.TypeChecker != nil {
+		sym = ctx.TypeChecker.GetSymbolAtLocation(idNode)
+	}
 	if sym == nil {
-		return nil
+		return nil, false
 	}
 	for _, decl := range sym.Declarations {
 		if isUseEffectEventBindingDeclaration(decl) {
-			return findEnclosingFunction_rules_of_hooks(decl)
+			return findEnclosingFunction(decl), true
 		}
 	}
-	return nil
+	// A resolved non-Effect-Event symbol proves this occurrence is shadowed.
+	// Only unresolved identifiers should use the name-based fallback.
+	return nil, true
 }
 
 // hasFlowSuppression reports whether the line immediately preceding
@@ -738,7 +512,7 @@ func hasFlowSuppression(sf *ast.SourceFile, hookNode *ast.Node) bool {
 				return true
 			}
 		}
-		if isFunctionLikeContainer_rules_of_hooks(cur) {
+		if isFunctionLikeContainer(cur) {
 			break
 		}
 		cur = cur.Parent
@@ -785,55 +559,80 @@ func useEffectEventErrorMessage(fnName string, called bool) string {
 	if !called {
 		suffix = " It cannot be assigned to a variable or passed down."
 	}
-	return fmt.Sprintf("`%s` is a function created with React Hook \"useEffectEvent\", and can only be called from Effects and Effect Events in the same component.%s", fnName, suffix)
+	return "`" + fnName + "` is a function created with React Hook \"useEffectEvent\", and can only be called from Effects and Effect Events in the same component." + suffix
 }
 
-// silenceUnused keeps the helper imports referenced even when their usage
-// drifts during rule iteration. The runtime cost is zero; the lint hygiene
-// benefit is non-zero.
-var _ = strings.HasPrefix
-var _ core.TextRange
+func reportRange(sourceText string, node *ast.Node) core.TextRange {
+	// RuleContext.ReportNode tokenizes from node.Pos() to trim leading trivia.
+	// SkipTrivia computes the same start without allocating a scanner, while
+	// node.End() remains the report end for every node shape used by this rule.
+	return node.Loc.WithPos(scanner.SkipTrivia(sourceText, node.Pos()))
+}
 
 // RulesOfHooksRule is the rslint port of upstream `react-hooks/rules-of-hooks`.
 //
-// Departure from upstream: rslint has no CodePathAnalyzer, so the conditional /
-// loop / early-return / cycled-segment detections are AST-shape based rather
-// than CFG-based. The implementation matches upstream observably for every
-// test in upstream's `valid` and `invalid` suites that doesn't rely on
-// BigInt-precise path counting (and we add a `hasLabeledBreakBefore` walk
-// for the `label: { if (cond) break label; useFoo(); }` case).
+// Conditional, loop, early-return, and cycled-segment decisions are derived
+// from internal/utils/cfg. Its path analysis exposes the same observable
+// questions this rule asks of ESLint's CodePathAnalyzer while remaining shared
+// with the other rules that need control flow.
 //
-// Identifier resolution for `useEffectEvent` references uses the TypeChecker
-// when available (correct under shadowing / aliasing); falls back to a
-// per-container name registry when `ctx.TypeChecker` is nil.
+// Identifier resolution for `useEffectEvent` references uses the shared Refs
+// index first (correct under shadowing), then the TypeChecker compatibility
+// path, and finally the per-container registry for parser-only callers.
 //
 // `$FlowFixMe[react-rule-hook]` suppression on the preceding line is
 // honored, mirroring upstream's `hasFlowSuppression` byte-for-byte.
 var RulesOfHooksRule = rule.Rule{
-	Name: "react-hooks/rules-of-hooks",
+	Name:   "react-hooks/rules-of-hooks",
+	Schema: rule.NewSchema(schemaJSON_rules_of_hooks),
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		additionalRe := getAdditionalEffectHooks(ctx.Settings)
 		sf := ctx.SourceFile
-		registry := collectEffectEventBindings(sf)
-		tc := ctx.TypeChecker
-
-		// reportedIdentifiers tracks identifier positions we've already
-		// reported on, so a single Identifier that matches both the
-		// useEffectEvent reference path and another check (rare) doesn't
-		// double-fire.
-		reportedIdentifiers := map[int]bool{}
-
-		report := func(node *ast.Node, msg string) {
-			if hasFlowSuppression(sf, node) {
-				return
+		if !sourceMayUseHooks(sf) {
+			return nil
+		}
+		additionalRe := parseAdditionalHooks(options, ctx.Settings)
+		var registry *eeRegistry
+		if sourceMayUseEffectEvent(sf) {
+			registry = collectEffectEventBindings(sf)
+		}
+		sourceText := sf.Text()
+		flowSuppressionChecked := false
+		mayHaveFlowSuppression := false
+		codePaths := make(map[*ast.Node]*hookCodePath)
+		pathStateFor := func(node *ast.Node) (hookPathState, *ast.Node) {
+			root := cfg.RootOf(node)
+			if root == nil {
+				return hookPathState{}, nil
 			}
-			ctx.ReportNode(node, rule.RuleMessage{Description: msg})
+			codePath := codePaths[root]
+			if codePath == nil {
+				codePath = buildHookCodePath(root)
+				codePaths[root] = codePath
+			}
+			return codePath.state(node), root
+		}
+		isFlowSuppressed := func(node *ast.Node) bool {
+			if !flowSuppressionChecked {
+				flowSuppressionChecked = true
+				mayHaveFlowSuppression = strings.Contains(sourceText, "$FlowFixMe[react-rule-hook]")
+			}
+			return mayHaveFlowSuppression && hasFlowSuppression(sf, node)
 		}
 
-		return rule.RuleListeners{
+		report := func(node *ast.Node, msg string) {
+			if isFlowSuppressed(node) {
+				return
+			}
+			ctx.ReportRange(reportRange(sourceText, node), rule.RuleMessage{Description: msg})
+		}
+
+		listeners := rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
 				callee := call.Expression
+				if !mayBeHookCallee(callee) || !isHookCallee(callee) {
+					return
+				}
 
 				// Inline-call useEffectEvent that isn't being assigned.
 				// Mirrors upstream's standalone check: useEffectEvent must
@@ -847,36 +646,30 @@ var RulesOfHooksRule = rule.Rule{
 					}
 				}
 
-				if !isHookCallee(callee) {
-					return
-				}
-
-				hookText := makeHookText(callee, sf)
-				fn := findEnclosingFunction_rules_of_hooks(node)
+				fn := findEnclosingFunction(node)
 				isUse := isUseIdentifier(callee)
+				pathState, codePathRoot := pathStateFor(node)
 
-				// Skip unreachable hooks (preceded by a direct `return` or
-				// `throw` in the same block). Upstream's CFG marks the
-				// segment as `!reachable` and the rule loop `continue`s,
-				// emitting no diagnostic of any kind.
-				if fn != nil && isPrecededByDirectTerminator(node, fn) {
+				// Upstream skips every rule-of-hooks diagnostic for an
+				// unreachable code path segment.
+				if !pathState.reachable {
 					return
 				}
 
 				// Try/catch + use(): hard error, distinct from any other.
 				if isUse && isInsideTryCatchOfFunction(node, fn) {
-					report(callee, fmt.Sprintf(`React Hook "%s" cannot be called in a try/catch block.`, hookText))
+					report(callee, fmt.Sprintf(`React Hook "%s" cannot be called in a try/catch block.`, makeHookText(callee, sf)))
 				}
 
-				// Loop check (cycled || do-while). Skipped for use(), which
-				// upstream allows in loops.
-				inAnyLoop := false
+				// ESLint checks both cyclic code path segments and a syntactic
+				// do/while ancestor. The latter is an explicit upstream special
+				// case, while cycle membership comes from the shared CFG.
+				inAnyLoop := pathState.cyclic || isInsideDoWhileLoop(node, codePathRoot)
 				if !isUse {
-					inAnyLoop = isInsideLoopOfFunction(node, fn)
 					if inAnyLoop {
 						report(callee, fmt.Sprintf(
 							`React Hook "%s" may be executed more than once. Possibly because it is called in a loop. React Hooks must be called in the exact same order in every component render.`,
-							hookText,
+							makeHookText(callee, sf),
 						))
 					}
 				}
@@ -885,31 +678,27 @@ var RulesOfHooksRule = rule.Rule{
 				if fn == nil {
 					report(callee, fmt.Sprintf(
 						`React Hook "%s" cannot be called at the top level. React Hooks must be called in a React function component or a custom React Hook function.`,
-						hookText,
+						makeHookText(callee, sf),
 					))
 					return
 				}
 
 				if isComponentOrHookFn(fn) {
-					if hasAsyncModifier_rules_of_hooks(fn) {
-						report(callee, fmt.Sprintf(`React Hook "%s" cannot be called in an async function.`, hookText))
+					if hasAsyncModifier(fn) {
+						report(callee, fmt.Sprintf(`React Hook "%s" cannot be called in an async function.`, makeHookText(callee, sf)))
 						return
 					}
 					if isUse || inAnyLoop {
 						return
 					}
-					cond := isConditional(node, fn)
-					early := hasEarlyReturnBefore(node, fn)
-					labeled := hasLabeledBreakBefore(node, fn)
-					tryWithPrior := isInsideTryBlockWithPriorStmt(node, fn)
-					if cond || early || labeled || tryWithPrior {
+					if !pathState.onEveryFinalPath {
 						suffix := ""
-						if early {
+						if pathState.possiblyEarlyReturn {
 							suffix = " Did you accidentally call a React Hook after an early return?"
 						}
 						report(callee, fmt.Sprintf(
 							`React Hook "%s" is called conditionally. React Hooks must be called in the exact same order in every component render.%s`,
-							hookText, suffix,
+							makeHookText(callee, sf), suffix,
 						))
 					}
 					return
@@ -919,7 +708,7 @@ var RulesOfHooksRule = rule.Rule{
 				if isClassMember(fn) {
 					report(callee, fmt.Sprintf(
 						`React Hook "%s" cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.`,
-						hookText,
+						makeHookText(callee, sf),
 					))
 					return
 				}
@@ -928,7 +717,7 @@ var RulesOfHooksRule = rule.Rule{
 				if name := getFunctionName(fn); name != nil {
 					report(callee, fmt.Sprintf(
 						`React Hook "%s" is called in function "%s" that is neither a React function component nor a custom React Hook function. React component names must start with an uppercase letter. React Hook names must start with the word "use".`,
-						hookText, nameText(name, sf),
+						makeHookText(callee, sf), nameText(name, sf),
 					))
 					return
 				}
@@ -937,24 +726,24 @@ var RulesOfHooksRule = rule.Rule{
 				if !isUse && isInsideComponentOrHook(node) {
 					report(callee, fmt.Sprintf(
 						`React Hook "%s" cannot be called inside a callback. React Hooks must be called in a React function component or a custom React Hook function.`,
-						hookText,
+						makeHookText(callee, sf),
 					))
 				}
 			},
+		}
 
-			ast.KindIdentifier: func(node *ast.Node) {
-				if !isReferenceIdentifier_rules_of_hooks(node) {
+		if registry != nil {
+			listeners[ast.KindIdentifier] = func(node *ast.Node) {
+				name := node.AsIdentifier().Text
+				if !registry.hasName(name) || !isReferenceIdentifier(node) {
 					return
 				}
-				name := node.AsIdentifier().Text
 
-				// Resolution: TypeChecker-first, with a name-based per-container
-				// fallback when type info is unavailable. The TypeChecker path
-				// is robust under shadowing and aliasing — the fallback is
-				// best-effort and may misidentify references when two
-				// containers use the same binding name.
-				container := resolveBindingViaSymbol(tc, node)
-				if container == nil {
+				// RefStore resolves the common local-binding path without a
+				// TypeChecker round trip. A name-based fallback remains for
+				// direct callers that provide neither facility.
+				container, resolved := resolveBinding(ctx, node)
+				if !resolved {
 					container = registry.resolveContainer(node, name)
 				}
 				if container == nil {
@@ -969,15 +758,12 @@ var RulesOfHooksRule = rule.Rule{
 						called = true
 					}
 				}
-				if reportedIdentifiers[node.Pos()] {
+				if isFlowSuppressed(node) {
 					return
 				}
-				reportedIdentifiers[node.Pos()] = true
-				if hasFlowSuppression(sf, node) {
-					return
-				}
-				ctx.ReportNode(node, rule.RuleMessage{Description: useEffectEventErrorMessage(name, called)})
-			},
+				ctx.ReportRange(reportRange(sourceText, node), rule.RuleMessage{Description: useEffectEventErrorMessage(name, called)})
+			}
 		}
+		return listeners
 	},
 }

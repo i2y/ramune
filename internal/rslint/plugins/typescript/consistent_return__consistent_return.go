@@ -1,333 +1,83 @@
 package typescript
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/rule"
+	base "github.com/i2y/ramune/internal/rslint/rules/core"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
 
-type ConsistentReturnOptions struct {
-	TreatUndefinedAsUnspecified bool `json:"treatUndefinedAsUnspecified"`
-}
+//go:embed consistent_return__consistent_return.schema.json
+var schemaJSON_consistent_return []byte
 
-// ConsistentReturnRule enforces consistent return statements
+// https://github.com/typescript-eslint/typescript-eslint/blob/v8.67.0/packages/eslint-plugin/src/rules/consistent-return.ts
 var ConsistentReturnRule = rule.CreateRule(rule.Rule{
 	Name:             "consistent-return",
+	Schema:           rule.NewSchema(schemaJSON_consistent_return),
 	RequiresTypeInfo: true,
 	Run:              run_consistent_return,
 })
 
-// functionInfo tracks information about a function's return statements
-type functionInfo_consistent_return struct {
-	node                  *ast.Node
-	hasReturnWithValue    bool
-	hasReturnWithoutValue bool
-	isVoidOrPromiseVoid   bool
+func run_consistent_return(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	// Several bare returns in the same function need only one signature query.
+	// Keep the cache per file/run, never across checker or program lifetimes.
+	voidReturns := make(map[*ast.Node]bool)
+	return base.NewListeners(ctx, options, base.ReturnChecks{
+		SkipReturn: func(root, statement *ast.Node) bool {
+			if statement.Expression() != nil || root.Kind == ast.KindSourceFile || ctx.TypeChecker == nil {
+				return false
+			}
+			if result, ok := voidReturns[root]; ok {
+				return result
+			}
+			result := returnsVoid(ctx.TypeChecker, root)
+			voidReturns[root] = result
+			return result
+		},
+		IsUndefined: func(expression *ast.Node) bool {
+			if ctx.TypeChecker == nil {
+				return false
+			}
+			t := ctx.TypeChecker.GetTypeAtLocation(expression)
+			// The upstream check is exact: a union merely containing undefined
+			// must still be treated as a specified return value.
+			return t != nil && checker.Type_flags(t) == checker.TypeFlagsUndefined
+		},
+	})
 }
 
-func run_consistent_return(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-	options := rule.LegacyUnwrapOptions(_options)
-	opts := ConsistentReturnOptions{
-		TreatUndefinedAsUnspecified: false,
-	}
-
-	// Parse options
-	if options != nil {
-		if optArray, isArray := options.([]interface{}); isArray && len(optArray) > 0 {
-			if optsMap, ok := optArray[0].(map[string]interface{}); ok {
-				if v, exists := optsMap["treatUndefinedAsUnspecified"].(bool); exists {
-					opts.TreatUndefinedAsUnspecified = v
-				}
-			}
-		} else if optsMap, ok := options.(map[string]interface{}); ok {
-			if v, exists := optsMap["treatUndefinedAsUnspecified"].(bool); exists {
-				opts.TreatUndefinedAsUnspecified = v
-			}
-		}
-	}
-
-	// Stack to track nested functions
-	functionStack := make([]*functionInfo_consistent_return, 0)
-
-	// Helper to get current function
-	getCurrentFunction := func() *functionInfo_consistent_return {
-		if len(functionStack) > 0 {
-			return functionStack[len(functionStack)-1]
-		}
-		return nil
-	}
-
-	// Helper to check if type is Promise<void>
-	var isPromiseVoid func(typeChecker *checker.Checker, node *ast.Node, typeToCheck *checker.Type) bool
-	isPromiseVoid = func(typeChecker *checker.Checker, node *ast.Node, typeToCheck *checker.Type) bool {
-		if typeToCheck == nil {
-			return false
-		}
-
-		// Check if it's a thenable type
-		if !utils.IsThenableType(typeChecker, node, typeToCheck) {
-			return false
-		}
-
-		// Check if it's an object type (Promise<T>)
-		if utils.IsObjectType(typeToCheck) {
-			typeArgs := checker.Checker_getTypeArguments(typeChecker, typeToCheck)
-			if len(typeArgs) > 0 {
-				awaitedType := typeArgs[0]
-				if utils.IsIntrinsicVoidType(awaitedType) {
-					return true
-				}
-				// Recursively check for nested Promise<void>
-				return isPromiseVoid(typeChecker, node, awaitedType)
-			}
-		}
-
+func returnsVoid(typeChecker *checker.Checker, node *ast.Node) bool {
+	functionType := typeChecker.GetTypeAtLocation(node)
+	if functionType == nil {
 		return false
 	}
-
-	// Helper to check if a function returns void, undefined, or Promise<void>
-	isReturnVoidOrPromiseVoid := func(node *ast.Node) bool {
-		if ctx.TypeChecker == nil {
-			return false
-		}
-
-		// Get the type of the function
-		funcType := ctx.TypeChecker.GetTypeAtLocation(node)
-		if funcType == nil {
-			return false
-		}
-
-		// Get call signatures
-		callSignatures := utils.GetCallSignatures(ctx.TypeChecker, funcType)
-		if len(callSignatures) == 0 {
-			return false
-		}
-
-		for _, sig := range callSignatures {
-			returnType := checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, sig)
-			if returnType == nil {
-				continue
-			}
-
-			// Check if return type is void
-			if utils.IsIntrinsicVoidType(returnType) {
+	for _, signature := range utils.GetCallSignatures(typeChecker, functionType) {
+		returnType := checker.Checker_getReturnTypeOfSignature(typeChecker, signature)
+		if ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync) {
+			if isPromiseVoid(typeChecker, node, returnType) {
 				return true
 			}
-
-			// Check if return type is undefined (for explicit : undefined type annotation)
-			if utils.IsTypeFlagSet(returnType, checker.TypeFlagsUndefined) && !utils.IsTypeFlagSet(returnType, checker.TypeFlagsUnion) {
-				// Only return type that is purely undefined (not a union)
-				return true
-			}
-
-			// Check if return type is void | undefined
-			if utils.IsTypeFlagSet(returnType, checker.TypeFlagsUnion) {
-				// Check if it's a union that contains both void and undefined
-				unionParts := utils.UnionTypeParts(returnType)
-				if unionParts != nil {
-					hasVoid := false
-					hasUndefined := false
-					for _, t := range unionParts {
-						if t == nil {
-							continue
-						}
-						if utils.IsIntrinsicVoidType(t) {
-							hasVoid = true
-						}
-						if utils.IsTypeFlagSet(t, checker.TypeFlagsUndefined) {
-							hasUndefined = true
-						}
-					}
-					if hasVoid && hasUndefined {
-						return true
-					}
-				}
-			}
-
-			// Check if it's an async function returning Promise<void>
-			if node.Kind == ast.KindArrowFunction || node.Kind == ast.KindFunctionDeclaration || node.Kind == ast.KindFunctionExpression || node.Kind == ast.KindMethodDeclaration {
-				isAsync := ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync)
-
-				if isAsync && isPromiseVoid(ctx.TypeChecker, node, returnType) {
-					return true
-				}
-			}
+		} else if utils.IsTypeFlagSetWithUnion(returnType, checker.TypeFlagsVoid) {
+			return true
 		}
+	}
+	return false
+}
 
+func isPromiseVoid(typeChecker *checker.Checker, node *ast.Node, t *checker.Type) bool {
+	if !utils.IsTypeReference(t) || !utils.IsThenableType(typeChecker, node, t) {
 		return false
 	}
-
-	// Helper to check if return type is undefined
-	isUndefinedType := func(node *ast.Node) bool {
-		if ctx.TypeChecker == nil || node == nil {
-			return false
-		}
-
-		typeAtLocation := ctx.TypeChecker.GetTypeAtLocation(node)
-		if typeAtLocation == nil {
-			return false
-		}
-
-		return utils.IsTypeFlagSet(typeAtLocation, checker.TypeFlagsUndefined)
+	arguments := checker.Checker_getTypeArguments(typeChecker, t)
+	if len(arguments) == 0 {
+		return false
 	}
-
-	// Helper to get function name for better error messages
-	getFunctionName := func(node *ast.Node) string {
-		switch node.Kind {
-		case ast.KindFunctionDeclaration:
-			fn := node.AsFunctionDeclaration()
-			if fn != nil && fn.Name() != nil && fn.Name().Kind == ast.KindIdentifier {
-				ident := fn.Name().AsIdentifier()
-				if ident != nil {
-					return "function '" + ident.Text + "'"
-				}
-			}
-			return "function"
-		case ast.KindConstructor:
-			return "constructor"
-		case ast.KindMethodDeclaration:
-			method := node.AsMethodDeclaration()
-			if method != nil && method.Name() != nil {
-				name, _ := utils.GetNameFromMember(ctx.SourceFile, method.Name())
-				return "method '" + name + "'"
-			}
-			return "method"
-		case ast.KindGetAccessor:
-			accessor := node.AsGetAccessorDeclaration()
-			if accessor != nil && accessor.Name() != nil {
-				name, _ := utils.GetNameFromMember(ctx.SourceFile, accessor.Name())
-				return "getter '" + name + "'"
-			}
-			return "getter"
-		case ast.KindFunctionExpression:
-			parent := node.Parent
-			if parent != nil {
-				switch parent.Kind {
-				case ast.KindMethodDeclaration:
-					method := parent.AsMethodDeclaration()
-					if method != nil && method.Name() != nil {
-						name, _ := utils.GetNameFromMember(ctx.SourceFile, method.Name())
-						return "method '" + name + "'"
-					}
-				case ast.KindPropertyDeclaration:
-					prop := parent.AsPropertyDeclaration()
-					if prop != nil && prop.Name() != nil {
-						name, _ := utils.GetNameFromMember(ctx.SourceFile, prop.Name())
-						if name != "" {
-							return "function '" + name + "'"
-						}
-					}
-				case ast.KindPropertyAssignment:
-					prop := parent.AsPropertyAssignment()
-					if prop != nil && prop.Name() != nil {
-						name, _ := utils.GetNameFromMember(ctx.SourceFile, prop.Name())
-						if name != "" {
-							return "function '" + name + "'"
-						}
-					}
-				case ast.KindVariableDeclaration:
-					decl := parent.AsVariableDeclaration()
-					if decl != nil && decl.Name() != nil && decl.Name().Kind == ast.KindIdentifier {
-						ident := decl.Name().AsIdentifier()
-						if ident != nil {
-							return "function '" + ident.Text + "'"
-						}
-					}
-				}
-			}
-			return "function"
-		case ast.KindArrowFunction:
-			parent := node.Parent
-			if parent != nil && parent.Kind == ast.KindVariableDeclaration {
-				decl := parent.AsVariableDeclaration()
-				if decl != nil && decl.Name() != nil && decl.Name().Kind == ast.KindIdentifier {
-					ident := decl.Name().AsIdentifier()
-					if ident != nil {
-						return "arrow function '" + ident.Text + "'"
-					}
-				}
-			}
-			return "arrow function"
-		default:
-			return "function"
-		}
+	awaited := arguments[0]
+	if utils.IsTypeFlagSetWithUnion(awaited, checker.TypeFlagsVoid) {
+		return true
 	}
-
-	enterFunction := func(node *ast.Node) {
-		info := &functionInfo_consistent_return{
-			node:                  node,
-			hasReturnWithValue:    false,
-			hasReturnWithoutValue: false,
-			isVoidOrPromiseVoid:   isReturnVoidOrPromiseVoid(node),
-		}
-		functionStack = append(functionStack, info)
-	}
-
-	exitFunction := func(node *ast.Node) {
-		if len(functionStack) == 0 {
-			return
-		}
-
-		info := functionStack[len(functionStack)-1]
-		functionStack = functionStack[:len(functionStack)-1]
-
-		// Check for inconsistent returns
-		if info.hasReturnWithValue && info.hasReturnWithoutValue {
-			// Report error on the function
-			funcName := getFunctionName(node)
-
-			ctx.ReportNode(node, rule.RuleMessage{
-				Id:          "missingReturnValue",
-				Description: funcName + " has inconsistent return statements. Either all return statements should return a value, or none should.",
-			})
-		}
-	}
-
-	return rule.RuleListeners{
-		ast.KindFunctionDeclaration:                      enterFunction,
-		rule.ListenerOnExit(ast.KindFunctionDeclaration): exitFunction,
-
-		ast.KindFunctionExpression:                      enterFunction,
-		rule.ListenerOnExit(ast.KindFunctionExpression): exitFunction,
-
-		ast.KindArrowFunction:                      enterFunction,
-		rule.ListenerOnExit(ast.KindArrowFunction): exitFunction,
-
-		ast.KindMethodDeclaration:                      enterFunction,
-		rule.ListenerOnExit(ast.KindMethodDeclaration): exitFunction,
-
-		ast.KindGetAccessor:                      enterFunction,
-		rule.ListenerOnExit(ast.KindGetAccessor): exitFunction,
-
-		ast.KindReturnStatement: func(node *ast.Node) {
-			funcInfo := getCurrentFunction()
-			if funcInfo == nil {
-				return
-			}
-
-			returnExpr := node.Expression()
-
-			// If no return value and function returns void/Promise<void>, it's ok
-			if returnExpr == nil && funcInfo.isVoidOrPromiseVoid {
-				return
-			}
-
-			// Check if we're treating undefined as unspecified
-			if opts.TreatUndefinedAsUnspecified && returnExpr != nil {
-				if isUndefinedType(returnExpr) {
-					// Treat this as a return without value
-					funcInfo.hasReturnWithoutValue = true
-					return
-				}
-			}
-
-			// Track whether this return has a value
-			if returnExpr != nil {
-				funcInfo.hasReturnWithValue = true
-			} else {
-				funcInfo.hasReturnWithoutValue = true
-			}
-		},
-	}
+	return isPromiseVoid(typeChecker, node, awaited)
 }

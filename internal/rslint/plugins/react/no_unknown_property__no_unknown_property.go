@@ -5,18 +5,25 @@
 package react_plugin
 
 import (
+	_ "embed"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
+//go:embed no_unknown_property__no_unknown_property.schema.json
+var schemaJSON_no_unknown_property []byte
+
 var NoUnknownPropertyRule = rule.Rule{
-	Name: "react/no-unknown-property",
-	Run:  runRule_no_unknown_property,
+	Name:   "react/no-unknown-property",
+	Schema: rule.NewSchema(schemaJSON_no_unknown_property),
+	Run:    runRule_no_unknown_property,
 }
 
 // domAttributeNames maps HTML-cased attribute names to the React DOM property
@@ -344,18 +351,18 @@ var reactOnProps = []string{
 
 // buildDOMPropertyLookup builds a lowercased-name → canonical-name map for
 // the version-dependent set of recognized DOM property names, used as the
-// case-insensitive fallback in getStandardName. Built once per rule run;
+// case-insensitive fallback in getStandardName. Each version band is immutable;
 // upstream's `names.find(e => e.toLowerCase() === name.toLowerCase())` returns
 // the first match, so entries inserted earlier take precedence (later
 // duplicates are skipped).
 //
 // Older React versions (< 16.1) recognize `allowTransparency`;
 // React >= 16.4 adds pointer-event handlers; React >= 19 adds `precedence`.
-func buildDOMPropertyLookup(settings map[string]interface{}) map[string]string {
+func buildDOMPropertyLookup(version int) map[string]string {
 	// Upper bound: two full lists + optional extras.
 	m := make(map[string]string, len(domPropertyNamesTwoWords)+len(domPropertyNamesOneWord)+len(reactOnProps)+2)
 	add := func(name string) {
-		key := strings.ToLower(name)
+		key := ecmascript.StringToLowerCase(name)
 		if _, ok := m[key]; !ok {
 			m[key] = name
 		}
@@ -367,30 +374,51 @@ func buildDOMPropertyLookup(settings map[string]interface{}) map[string]string {
 		add(n)
 	}
 	// React < 16.1 still accepts `allowTransparency` (see facebook/react#10823).
-	if reactutil.ReactVersionLessThan(settings, 16, 1, 0) {
+	if version == 0 {
 		add("allowTransparency")
 		return m
 	}
 	// Pointer events arrived in React 16.4.
-	if !reactutil.ReactVersionLessThan(settings, 16, 4, 0) {
+	if version >= 2 {
 		for _, n := range reactOnProps {
 			add(n)
 		}
 		// `precedence` arrived in React 19 (stylesheet support).
-		if !reactutil.ReactVersionLessThan(settings, 19, 0, 0) {
+		if version >= 3 {
 			add("precedence")
 		}
 	}
 	return m
 }
 
+var domPropertyLookups [4]struct {
+	once  sync.Once
+	names map[string]string
+}
+
+func preparedDOMPropertyLookup(settings map[string]interface{}) map[string]string {
+	version := 0
+	switch {
+	case reactutil.ReactVersionLessThan(settings, 16, 1, 0):
+	case reactutil.ReactVersionLessThan(settings, 16, 4, 0):
+		version = 1
+	case reactutil.ReactVersionLessThan(settings, 19, 0, 0):
+		version = 2
+	default:
+		version = 3
+	}
+	lookup := &domPropertyLookups[version]
+	lookup.once.Do(func() { lookup.names = buildDOMPropertyLookup(version) })
+	return lookup.names
+}
+
 // normalizeAttributeCase returns the canonical casing for `name` when its
 // lowercased form matches a known case-insensitive entry, otherwise returns
 // `name` unchanged. This lets `charset` / `charSet` / `CHARSET` compare equal.
 func normalizeAttributeCase(name string) string {
-	lower := strings.ToLower(name)
+	lower := ecmascript.StringToLowerCase(name)
 	for _, canonical := range domPropertiesIgnoreCase {
-		if strings.ToLower(canonical) == lower {
+		if ecmascript.StringToLowerCase(canonical) == lower {
 			return canonical
 		}
 	}
@@ -401,11 +429,12 @@ func normalizeAttributeCase(name string) string {
 // React will accept: starts with `data-`, does not start with `data-xml`
 // (case-insensitive), and does not contain a colon.
 func isValidDataAttribute(name string) bool {
-	if !strings.HasPrefix(strings.ToLower(name), "data-") {
+	lower := ecmascript.StringToLowerCase(name)
+	if !strings.HasPrefix(lower, "data-") {
 		return false
 	}
 	// `data-xml*` is reserved and rejected by React.
-	if len(name) >= 8 && strings.EqualFold(name[:8], "data-xml") {
+	if strings.HasPrefix(lower, "data-xml") {
 		return false
 	}
 	// Colons split the attribute into a namespace; `data-*` must not contain
@@ -416,7 +445,7 @@ func isValidDataAttribute(name string) bool {
 // hasUpperCaseCharacter reports whether `name` contains any letter that
 // differs from its lowercased form.
 func hasUpperCaseCharacter(name string) bool {
-	return strings.ToLower(name) != name
+	return ecmascript.StringToLowerCase(name) != name
 }
 
 // getStandardName looks up `name` (case-insensitively, after the
@@ -430,7 +459,7 @@ func getStandardName(name string, domPropertyLookup map[string]string) string {
 	if v, ok := svgDomAttributeNames[name]; ok {
 		return v
 	}
-	if v, ok := domPropertyLookup[strings.ToLower(name)]; ok {
+	if v, ok := domPropertyLookup[ecmascript.StringToLowerCase(name)]; ok {
 		return v
 	}
 	return ""
@@ -544,11 +573,11 @@ func isValidHTMLTagInJSX(parent *ast.Node) bool {
 
 // runRule is the rule entrypoint. Registers a single JsxAttribute listener
 // and walks the decision tree from upstream's `JSXAttribute(node)` handler.
-func runRule_no_unknown_property(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-	options := rule.LegacyUnwrapOptions(_options)
+func runRule_no_unknown_property(ctx rule.RuleContext, options []any) rule.RuleListeners {
 	ignore := map[string]bool{}
 	requireDataLowercase := false
-	if optsMap := utils.GetOptionsMap(options); optsMap != nil {
+	if len(options) > 0 {
+		optsMap, _ := options[0].(map[string]interface{})
 		if raw, ok := optsMap["ignore"].([]interface{}); ok {
 			for _, v := range raw {
 				if s, ok := v.(string); ok {
@@ -556,13 +585,9 @@ func runRule_no_unknown_property(ctx rule.RuleContext, _options []any) rule.Rule
 				}
 			}
 		}
-		if v, ok := optsMap["requireDataLowercase"].(bool); ok {
-			requireDataLowercase = v
-		}
+		requireDataLowercase, _ = optsMap["requireDataLowercase"].(bool)
 	}
-	// Precompute the version-dependent DOM property lookup map once per run;
-	// settings are static for the duration of a rule invocation.
-	domPropertyLookup := buildDOMPropertyLookup(ctx.Settings)
+	domPropertyLookup := preparedDOMPropertyLookup(ctx.Settings)
 
 	return rule.RuleListeners{
 		ast.KindJsxAttribute: func(node *ast.Node) {
@@ -592,7 +617,7 @@ func runRule_no_unknown_property(ctx rule.RuleContext, _options []any) rule.Rule
 					ctx.ReportNode(node, rule.RuleMessage{
 						Id: "dataLowercaseRequired",
 						Description: "React does not recognize data-* props with uppercase characters on a DOM element. Found '" +
-							actualName + "', use '" + strings.ToLower(actualName) + "' instead",
+							actualName + "', use '" + ecmascript.StringToLowerCase(actualName) + "' instead",
 					})
 				}
 				return

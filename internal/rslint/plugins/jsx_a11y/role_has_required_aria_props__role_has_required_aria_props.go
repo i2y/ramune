@@ -71,6 +71,7 @@ import (
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
 // errorMessage mirrors upstream's `errorMessage(role, requiredProps)`
@@ -172,13 +173,14 @@ func isSemanticRoleElement(elementType string, attrs []*ast.Node, roleAttrValue 
 }
 
 var RoleHasRequiredAriaPropsRule = rule.Rule{
-	Name: "jsx-a11y/role-has-required-aria-props",
+	Name:   "jsx-a11y/role-has-required-aria-props",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
 				// Step 1: name === 'role' (case-insensitive — mirrors
 				// upstream `propName(attribute).toLowerCase() !== 'role'`).
-				if !strings.EqualFold(reactutil.GetJsxPropName(attr), "role") {
+				if !ecmascript.EqualsWhenLowercased(reactutil.GetJsxPropName(attr), "role") {
 					return
 				}
 
@@ -271,7 +273,7 @@ var RoleHasRequiredAriaPropsRule = rule.Rule{
 				// uses `.split(' ')` (single ASCII space, NOT `\s+`), so
 				// tabs / newlines / multiple spaces produce empty or
 				// non-matching tokens that fall out at this filter step.
-				normalized := strings.Split(strings.ToLower(roleAttrValue), " ")
+				normalized := strings.Split(ecmascript.StringToLowerCase(roleAttrValue), " ")
 				validRoles := make([]string, 0, len(normalized))
 				for _, tok := range normalized {
 					if jsxa11yutil.IsValidAriaRole(tok) {

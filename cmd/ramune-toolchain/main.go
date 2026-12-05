@@ -23,15 +23,6 @@ import (
 	"github.com/i2y/ramune"
 	"github.com/i2y/ramune/internal/gotranspiler"
 	"github.com/i2y/ramune/internal/gotranspiler/composer"
-	"github.com/i2y/ramune/internal/rslint/config"
-	"github.com/i2y/ramune/internal/rslint/linter"
-	"github.com/i2y/ramune/internal/rslint/rule"
-	rast "github.com/i2y/ramune/internal/rslint/shim/ast"
-	rcompiler "github.com/i2y/ramune/internal/rslint/shim/compiler"
-	rcore "github.com/i2y/ramune/internal/rslint/shim/core"
-	rscanner "github.com/i2y/ramune/internal/rslint/shim/scanner"
-	rosvfs "github.com/i2y/ramune/internal/rslint/shim/vfs/osvfs"
-	rslintutils "github.com/i2y/ramune/internal/rslint/utils"
 	"github.com/i2y/ramune/internal/tsgo/ast"
 	"github.com/i2y/ramune/internal/tsgo/compiler"
 	"github.com/i2y/ramune/internal/tsgo/core"
@@ -308,115 +299,6 @@ func checkCmd(args []string) {
 		os.Exit(1)
 	}
 	fmt.Fprintf(os.Stderr, "✓ %d file(s) checked, no errors\n", len(files))
-}
-
-func lintCmd(args []string) {
-	fset := flag.NewFlagSet("lint", flag.ExitOnError)
-	fix := fset.Bool("fix", false, "automatically fix lint issues")
-	fset.Parse(args)
-
-	targets := fset.Args()
-	if len(targets) == 0 {
-		targets = []string{"."}
-	}
-	files, err := collectFiles(targets, isJSOrTS, true)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
-	}
-	if len(files) == 0 {
-		fmt.Fprintln(os.Stderr, "No JS/TS files found")
-		os.Exit(1)
-	}
-
-	cwd, _ := os.Getwd()
-	fs := rosvfs.FS()
-	host := rslintutils.CreateCompilerHost(cwd, fs)
-
-	compilerOpts := &rcore.CompilerOptions{
-		NoEmit:       rcore.TSTrue,
-		AllowJs:      rcore.TSTrue,
-		CheckJs:      rcore.TSFalse,
-		Strict:       rcore.TSTrue,
-		SkipLibCheck: rcore.TSTrue,
-	}
-
-	program, err := rslintutils.CreateProgramFromOptions(true, compilerOpts, files, host)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
-	}
-
-	config.RegisterAllRules()
-
-	loader := config.NewConfigLoader(fs, cwd)
-	rslintConfig, _, _, configErr := loader.LoadConfiguration("")
-	useAllRules := configErr != nil
-	hasErrors := false
-
-	_, err = linter.RunLinter(linter.RunLinterOptions{
-		Programs:       []*rcompiler.Program{program},
-		SingleThreaded: true,
-		Scope:          linter.FileScope{Files: files},
-		// Explicitly-named CLI targets must never be silently dropped: nil
-		// falls back to the linter's default excludes (node_modules etc.),
-		// which collectFiles already applies during directory walks.
-		ExcludePaths: []string{},
-		GetRulesForFile: func(sourceFile *rast.SourceFile) []linter.ConfiguredRule {
-			if useAllRules {
-				var rules []linter.ConfiguredRule
-				for name, r := range config.GlobalRuleRegistry.GetAllRules() {
-					ruleCopy := r
-					rules = append(rules, linter.ConfiguredRule{
-						Name:     name,
-						Severity: rule.SeverityWarning,
-						Run: func(ctx rule.RuleContext) rule.RuleListeners {
-							return ruleCopy.Run(ctx, nil)
-						},
-					})
-				}
-				return rules
-			}
-			rules, _ := config.GlobalRuleRegistry.GetEnabledRules(rslintConfig, sourceFile.FileName(), cwd, false)
-			return rules
-		},
-		OnDiagnostic: func(d rule.RuleDiagnostic) {
-			hasErrors = true
-			severity := "warning"
-			if d.Severity == rule.SeverityError {
-				severity = "error"
-			}
-			if d.SourceFile != nil {
-				line, col := rscanner.GetECMALineAndUTF16CharacterOfPosition(d.SourceFile, d.Range.Pos())
-				fmt.Fprintf(os.Stderr, "%s(%d,%d): %s [%s] %s\n",
-					d.FilePath, line+1, col+1, d.Message.Description, d.RuleName, severity)
-			} else {
-				fmt.Fprintf(os.Stderr, "%s [%s] %s\n", d.Message.Description, d.RuleName, severity)
-			}
-
-			if *fix && d.SourceFile != nil {
-				fixes := d.Fixes()
-				if len(fixes) > 0 {
-					source := d.SourceFile.Text()
-					changes := make([]rcore.TextChange, len(fixes))
-					for i, f := range fixes {
-						changes[i] = rcore.TextChange{TextRange: f.Range, NewText: f.Text}
-					}
-					result := rcore.ApplyBulkEdits(source, changes)
-					os.WriteFile(d.FilePath, []byte(result), 0644)
-				}
-			}
-		},
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
-	}
-
-	if hasErrors {
-		os.Exit(1)
-	}
-	fmt.Fprintf(os.Stderr, "✓ %d file(s) linted, no issues\n", len(files))
 }
 
 func runTypeCheck(filename string) error {

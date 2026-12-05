@@ -1,10 +1,14 @@
 package promise_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed prefer_await_to_then__prefer_await_to_then.schema.json
+var schemaJSON_prefer_await_to_then []byte
 
 const skipTransparent_prefer_await_to_then = ast.OEKParentheses
 
@@ -12,14 +16,13 @@ type Options_prefer_await_to_then struct {
 	Strict bool
 }
 
-func parseOptions_prefer_await_to_then(options any) Options_prefer_await_to_then {
+func parseOptions_prefer_await_to_then(options []any) Options_prefer_await_to_then {
 	opts := Options_prefer_await_to_then{}
-	optsMap := utils.GetOptionsMap(options)
-	if optsMap != nil {
-		if v, ok := optsMap["strict"].(bool); ok {
-			opts.Strict = v
-		}
+	if len(options) == 0 {
+		return opts
 	}
+	optsMap, _ := options[0].(map[string]interface{})
+	opts.Strict, _ = optsMap["strict"].(bool)
 	return opts
 }
 
@@ -72,7 +75,7 @@ func isTopLevelScoped(node *ast.Node) bool {
 
 // isInsideYieldOrAwait reports whether any ancestor of node is an AwaitExpression
 // or YieldExpression.
-func isInsideYieldOrAwait(node *ast.Node) bool {
+func isInsideYieldOrAwait_prefer_await_to_then(node *ast.Node) bool {
 	for cur := node.Parent; cur != nil; cur = cur.Parent {
 		if cur.Kind == ast.KindAwaitExpression || cur.Kind == ast.KindYieldExpression {
 			return true
@@ -121,9 +124,9 @@ func isCypress(node *ast.Node) bool {
 }
 
 var PreferAwaitToThenRule = rule.Rule{
-	Name: "promise/prefer-await-to-then",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "promise/prefer-await-to-then",
+	Schema: rule.NewSchema(schemaJSON_prefer_await_to_then),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_prefer_await_to_then(options)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -148,7 +151,7 @@ var PreferAwaitToThenRule = rule.Rule{
 					return
 				}
 				if isTopLevelScoped(node) ||
-					(!opts.Strict && isInsideYieldOrAwait(node)) ||
+					(!opts.Strict && isInsideYieldOrAwait_prefer_await_to_then(node)) ||
 					(!opts.Strict && isInsideConstructor(node)) ||
 					isCypress(node) {
 					return

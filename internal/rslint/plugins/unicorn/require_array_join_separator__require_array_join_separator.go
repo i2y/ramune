@@ -15,44 +15,6 @@ var missingSeparatorMessage = rule.RuleMessage{
 	Description: "Missing the separator argument.",
 }
 
-func isIdentifierNamed_require_array_join_separator(node *ast.Node, name string) bool {
-	return node != nil && ast.IsIdentifier(node) && node.AsIdentifier().Text == name
-}
-
-// isArrayPrototypeProperty mirrors unicorn's isArrayPrototypeProperty helper.
-// It intentionally accepts only dotted, non-optional member access.
-func isArrayPrototypeProperty(node *ast.Node, property string) bool {
-	node = ast.SkipParentheses(node)
-	if node == nil || !ast.IsPropertyAccessExpression(node) {
-		return false
-	}
-
-	propertyAccess := node.AsPropertyAccessExpression()
-	if propertyAccess == nil || propertyAccess.QuestionDotToken != nil ||
-		!isIdentifierNamed_require_array_join_separator(propertyAccess.Name(), property) {
-		return false
-	}
-
-	object := ast.SkipParentheses(propertyAccess.Expression)
-	if object == nil {
-		return false
-	}
-	if ast.IsEmptyArrayLiteral(object) {
-		return true
-	}
-
-	if !ast.IsPropertyAccessExpression(object) {
-		return false
-	}
-	prototypeAccess := object.AsPropertyAccessExpression()
-	if prototypeAccess == nil || prototypeAccess.QuestionDotToken != nil ||
-		!isIdentifierNamed_require_array_join_separator(prototypeAccess.Name(), "prototype") {
-		return false
-	}
-
-	return isIdentifierNamed_require_array_join_separator(ast.SkipParentheses(prototypeAccess.Expression), "Array")
-}
-
 func directCallParenthesesRange(sourceFile *ast.SourceFile, node *ast.Node) (core.TextRange, core.TextRange, bool) {
 	call := node.AsCallExpression()
 	if call == nil || call.Expression == nil {
@@ -119,7 +81,8 @@ func appendSeparatorFix(closing core.TextRange, penultimateKind ast.Kind, isProt
 
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v64.0.0/docs/rules/require-array-join-separator.md
 var RequireArrayJoinSeparatorRule = rule.Rule{
-	Name: "unicorn/require-array-join-separator",
+	Name:   "unicorn/require-array-join-separator",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		zeroArguments := 0
 		oneArgument := 1
@@ -138,7 +101,7 @@ var RequireArrayJoinSeparatorRule = rule.Rule{
 					})
 					arguments := node.Arguments()
 					if !directMethod || ast.IsSpreadElement(arguments[0]) ||
-						!isArrayPrototypeProperty(call.Object, "join") {
+						!unicornutil.IsArrayPrototypeProperty(call.Object, "join") {
 						return
 					}
 					prototypeArgument = arguments[0]

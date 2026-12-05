@@ -4,84 +4,32 @@ import (
 	jestUtils "github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/shim/core"
+	testFramework "github.com/i2y/ramune/internal/rslint/utils/test_framework"
+	shared "github.com/i2y/ramune/internal/rslint/utils/test_framework/rules"
 )
 
-// Message Builders
-
-func buildPreferMatcherErrorMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "preferMatcher",
-		Description: "Use `toHaveBeenCalled`",
-	}
-}
-
-func isZeroLiteral(node *ast.Node) bool {
-	node = jestUtils.UnwrapBasicTypeAssertions(node)
-	if node == nil {
-		return false
-	}
-
-	return node.Kind == ast.KindNumericLiteral && node.AsNumericLiteral().Text == "0"
-}
-
-var PreferToHaveBeenCalledRule = rule.Rule{
+var PreferToHaveBeenCalledRule = shared.NewRule_prefer_to_have_been_called(shared.Config_prefer_to_have_been_called{
 	Name: "jest/prefer-to-have-been-called",
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				jestFnCall := jestUtils.ParseJestFnCall(node, ctx)
-				if jestFnCall == nil ||
-					jestFnCall.Kind != jestUtils.JestFnTypeExpect ||
-					(jestFnCall.Matcher != "toBeCalledTimes" && jestFnCall.Matcher != "toHaveBeenCalledTimes") {
-					return
+	Prepare: func(ctx rule.RuleContext) func(*ast.Node) []shared.Assertion_prefer_to_have_been_called {
+		analysis := jestUtils.GetJestCallAnalysis(ctx)
+		return func(node *ast.Node) []shared.Assertion_prefer_to_have_been_called {
+			parsed := analysis.ParseExpectCall(node)
+			// An outer call on the matcher result parses to the same matcher.
+			if parsed == nil || parsed.MatcherEntry == nil || testFramework.InvokedAccessorCall(parsed.MatcherEntry) != node {
+				return nil
+			}
+			var not *testFramework.MemberEntry
+			for i := range parsed.ModifierEntries {
+				if parsed.ModifierEntries[i].Name == "not" {
+					not = &parsed.ModifierEntries[i]
+					break
 				}
-
-				matcherCall := node.AsCallExpression()
-				if matcherCall == nil || matcherCall.Arguments == nil || len(matcherCall.Arguments.Nodes) == 0 {
-					return
-				}
-
-				if !isZeroLiteral(matcherCall.Arguments.Nodes[0]) {
-					return
-				}
-
-				matcherReceiver, matcherParent := jestUtils.GetAccessorReceiverAndParent(jestFnCall.MatcherEntry)
-				if matcherParent == nil || matcherReceiver == nil {
-					return
-				}
-
-				var notModifier *jestUtils.ParsedJestFnMemberEntry
-				for i := range jestFnCall.ModifierEntries {
-					if jestFnCall.ModifierEntries[i].Name == "not" {
-						notModifier = &jestFnCall.ModifierEntries[i]
-						break
-					}
-				}
-
-				replaceStart := matcherReceiver.End()
-				if notModifier != nil {
-					notReceiver, _ := jestUtils.GetAccessorReceiverAndParent(notModifier)
-					if notReceiver == nil {
-						return
-					}
-					replaceStart = notReceiver.End()
-				}
-
-				replacementMatcher := ".not.toHaveBeenCalled"
-				if notModifier != nil {
-					replacementMatcher = ".toHaveBeenCalled"
-				}
-
-				ctx.ReportNodeWithFixes(
-					jestFnCall.MatcherEntry.Node,
-					buildPreferMatcherErrorMessage(),
-					rule.RuleFixReplaceRange(
-						core.NewTextRange(replaceStart, node.End()),
-						replacementMatcher+"()",
-					),
-				)
-			},
+			}
+			return []shared.Assertion_prefer_to_have_been_called{{
+				Matcher: *parsed.MatcherEntry,
+				Not:     not,
+				CanFix:  true,
+			}}
 		}
 	},
-}
+})

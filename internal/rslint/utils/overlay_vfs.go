@@ -2,6 +2,7 @@ package utils
 
 import (
 	"io/fs"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,9 +35,18 @@ func (vfs *OverlayVFS) FileExists(path string) bool {
 
 func (vfs *OverlayVFS) ReadFile(path string) (contents string, ok bool) {
 	if src, ok := vfs.virtualFile(path); ok {
-		return src, ok
+		return strings.TrimPrefix(src, BOM), ok
 	}
 	return vfs.fs.ReadFile(path)
+}
+
+// ReadSourceBOM answers for content this overlay supplies; anything else is the
+// underlying file system's to answer. See [BOMSource].
+func (vfs *OverlayVFS) ReadSourceBOM(path string) (bool, error) {
+	if src, ok := vfs.virtualFile(path); ok {
+		return strings.HasPrefix(src, BOM), nil
+	}
+	return ReadSourceBOM(vfs.fs, path)
 }
 
 func (vfs *OverlayVFS) DirectoryExists(path string) bool {
@@ -44,8 +54,10 @@ func (vfs *OverlayVFS) DirectoryExists(path string) bool {
 	if !strings.HasSuffix(normalizedPath, "/") {
 		normalizedPath = normalizedPath + "/"
 	}
+	alternatePath := alternateAbsoluteDrivePath(normalizedPath)
 	for virtualFilePath := range vfs.VirtualFiles {
-		if strings.HasPrefix(virtualFilePath, normalizedPath) {
+		if strings.HasPrefix(virtualFilePath, normalizedPath) ||
+			(alternatePath != "" && strings.HasPrefix(virtualFilePath, alternatePath)) {
 			return true
 		}
 	}
@@ -55,14 +67,22 @@ func (vfs *OverlayVFS) DirectoryExists(path string) bool {
 
 func (vfs *OverlayVFS) GetAccessibleEntries(path string) (result vfs.Entries) {
 	result = vfs.fs.GetAccessibleEntries(path)
+	// Cached filesystems can return shared slices. Append must allocate before
+	// adding overlay entries to either backing array.
+	result.Files = slices.Clip(result.Files)
+	result.Directories = slices.Clip(result.Directories)
 
 	normalizedPath := tspath.NormalizePath(path)
 	if !strings.HasSuffix(normalizedPath, "/") {
 		normalizedPath = normalizedPath + "/"
 	}
+	alternatePath := alternateAbsoluteDrivePath(normalizedPath)
 
 	for virtualFilePath := range vfs.VirtualFiles {
 		withoutPrefix, found := strings.CutPrefix(virtualFilePath, normalizedPath)
+		if !found && alternatePath != "" {
+			withoutPrefix, found = strings.CutPrefix(virtualFilePath, alternatePath)
+		}
 		if !found {
 			continue
 		}
@@ -124,7 +144,7 @@ func (vfs *OverlayVFS) Stat(path string) vfs.FileInfo {
 	if src, ok := vfs.virtualFile(path); ok {
 		return &overlayVFSFileInfo{
 			name: path,
-			size: int64(len(src)),
+			size: int64(len(strings.TrimPrefix(src, BOM))),
 		}
 	}
 	return vfs.fs.Stat(path)
@@ -136,7 +156,7 @@ func (vfs *OverlayVFS) WalkDir(root string, walkFn vfs.WalkDirFunc) error {
 }
 
 func (vfs *OverlayVFS) Realpath(path string) string {
-	if _, ok := vfs.VirtualFiles[path]; ok {
+	if _, ok := vfs.directVirtualFile(path); ok {
 		if realPath := vfs.fs.Realpath(path); realPath != "" {
 			return realPath
 		}
@@ -167,15 +187,40 @@ func (vfs *OverlayVFS) Remove(path string) error {
 }
 
 func (vfs *OverlayVFS) virtualFile(path string) (string, bool) {
-	if src, ok := vfs.VirtualFiles[path]; ok {
+	if src, ok := vfs.directVirtualFile(path); ok {
 		return src, true
 	}
 	realPath := vfs.fs.Realpath(path)
 	if realPath == "" || realPath == path {
 		return "", false
 	}
-	src, ok := vfs.VirtualFiles[realPath]
-	return src, ok
+	return vfs.directVirtualFile(realPath)
+}
+
+// directVirtualFile keeps the caller's map live and gives exact entries
+// precedence. Drive aliases need no filesystem proof, including unsaved files.
+func (vfs *OverlayVFS) directVirtualFile(path string) (string, bool) {
+	if src, ok := vfs.VirtualFiles[path]; ok {
+		return src, true
+	}
+	if alternatePath := alternateAbsoluteDrivePath(path); alternatePath != "" {
+		src, ok := vfs.VirtualFiles[alternatePath]
+		return src, ok
+	}
+	return "", false
+}
+
+// alternateAbsoluteDrivePath lets raw overlay maps accept either spelling
+// without copying mutable input maps or indexing aliases across generations.
+func alternateAbsoluteDrivePath(path string) string {
+	volume, suffix, ok := tspath.SplitVolumePath(path)
+	if !ok || tspath.GetRootLength(path) <= len(volume) {
+		return ""
+	}
+	if path[:len(volume)] == volume {
+		volume = strings.ToUpper(volume) //nolint:forbidigo // SplitVolumePath returns an ASCII Windows drive volume.
+	}
+	return volume + suffix
 }
 
 func NewOverlayVFS(baseFS vfs.FS, virtualFiles map[string]string) vfs.FS {

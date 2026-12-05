@@ -26,13 +26,16 @@
 package jsx_a11y_plugin
 
 import (
+	_ "embed"
 	"slices"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed control_has_associated_label__control_has_associated_label.schema.json
+var schemaJSON_control_has_associated_label []byte
 
 // errorMessage mirrors upstream's `errorMessage` constant verbatim.
 const errorMessage_control_has_associated_label = "A control must be associated with a text label."
@@ -52,12 +55,12 @@ type options_control_has_associated_label struct {
 	depth             int
 }
 
-func parseOptions_control_has_associated_label(raw any) options_control_has_associated_label {
+func parseOptions_control_has_associated_label(raw []any) options_control_has_associated_label {
 	opts := options_control_has_associated_label{depth: defaultDepth_control_has_associated_label}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
+	m, _ := raw[0].(map[string]interface{})
 	opts.labelAttributes = jsxa11yutil.StringSliceOption(m["labelAttributes"])
 	opts.controlComponents = jsxa11yutil.StringSliceOption(m["controlComponents"])
 	opts.ignoreElements = jsxa11yutil.StringSliceOption(m["ignoreElements"])
@@ -78,10 +81,11 @@ func parseOptions_control_has_associated_label(raw any) options_control_has_asso
 }
 
 var ControlHasAssociatedLabelRule = rule.Rule{
-	Name: "jsx-a11y/control-has-associated-label",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/control-has-associated-label",
+	Schema: rule.NewSchema(schemaJSON_control_has_associated_label),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_control_has_associated_label(rawOptions)
+		controlPatterns := jsxa11yutil.CompileMinimatchPatterns(opts.controlComponents)
 		// Upstream `newIgnoreElements = new Set([].concat(ignoreElements,
 		// ignoreList))` where `ignoreList = ['link']`. The `link` entry is
 		// applied unconditionally — there is no way to opt out via config.
@@ -145,7 +149,7 @@ var ControlHasAssociatedLabelRule = rule.Rule{
 				return
 			}
 
-			if jsxa11yutil.MayHaveAccessibleLabel(elementNode, 0, opts.depth, opts.labelAttributes, opts.controlComponents, getElementType) {
+			if jsxa11yutil.MayHaveAccessibleLabel(elementNode, 0, opts.depth, opts.labelAttributes, controlPatterns, getElementType) {
 				return
 			}
 

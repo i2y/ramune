@@ -1,63 +1,24 @@
 package jest
 
 import (
-	"github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
+	jestUtils "github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	shared "github.com/i2y/ramune/internal/rslint/utils/test_framework/rules"
 )
 
-func buildReorderHooksMessage(currentHook, previousHook string) rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "reorderHooks",
-		Description: "`" + currentHook + "` hooks should be before any `" + previousHook + "` hooks",
-		Data: map[string]string{
-			"currentHook":  currentHook,
-			"previousHook": previousHook,
-		},
-	}
-}
-
-var PreferHooksInOrderRule = rule.Rule{
+var PreferHooksInOrderRule = shared.NewRule_prefer_hooks_in_order(shared.Config_prefer_hooks_in_order{
 	Name: "jest/prefer-hooks-in-order",
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		previousHookIndex := -1
-		inHook := false
-
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				if inHook {
-					return
+	Prepare: func(ctx rule.RuleContext) shared.Runtime_prefer_hooks_in_order {
+		analysis := jestUtils.GetJestCallAnalysis(ctx)
+		return shared.Runtime_prefer_hooks_in_order{
+			Parse: func(node *ast.Node) *shared.ParsedCall_prefer_hooks_in_order {
+				parsed := analysis.ParseFnCall(node)
+				if parsed == nil {
+					return nil
 				}
-
-				jestFnCall := utils.ParseJestFnCall(node, ctx)
-				if jestFnCall == nil || jestFnCall.Kind != utils.JestFnTypeHook {
-					previousHookIndex = -1
-					return
-				}
-
-				inHook = true
-				currentHook := jestFnCall.Name
-				currentHookIndex := utils.JestHookOrderIndex(currentHook)
-
-				if currentHookIndex < previousHookIndex {
-					ctx.ReportNode(node, buildReorderHooksMessage(currentHook, utils.JEST_HOOKS_ORDER[previousHookIndex]))
-					return
-				}
-
-				previousHookIndex = currentHookIndex
-			},
-			rule.ListenerOnExit(ast.KindCallExpression): func(node *ast.Node) {
-				if utils.IsTypeOfJestFnCall(node, ctx, utils.JestFnTypeHook) {
-					inHook = false
-					return
-				}
-
-				if inHook {
-					return
-				}
-
-				previousHookIndex = -1
+				return &parsed.ParsedCall
 			},
 		}
 	},
-}
+})

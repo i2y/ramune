@@ -1,6 +1,7 @@
 package typescript
 
 import (
+	_ "embed"
 	"fmt"
 	"math"
 	"strconv"
@@ -15,13 +16,21 @@ import (
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
 
-// strictNullishFlag matches the original typescript-eslint behavior:
-// only null and undefined are considered "nullish" for isAlwaysNullish.
-var strictNullishFlag = checker.TypeFlagsUndefined | checker.TypeFlagsNull
+//go:embed no_unnecessary_condition__no_unnecessary_condition.schema.json
+var schemaJSON_no_unnecessary_condition []byte
+
+// Only null and undefined are always nullish. Void is intentionally excluded:
+// it participates in possibly-nullish checks, but TypeScript permits functions
+// returning other values to satisfy a void return type.
+const alwaysNullishFlag = checker.TypeFlagsUndefined | checker.TypeFlagsNull
+
+// Upstream treats void as possibly nullish because a void-returning expression
+// can evaluate to undefined at runtime.
+const possiblyNullishFlag = alwaysNullishFlag | checker.TypeFlagsVoid
 
 // isNullishType checks if a type is strictly null or undefined.
 func isNullishType(t *checker.Type) bool {
-	return utils.IsTypeFlagSet(t, strictNullishFlag)
+	return utils.IsTypeFlagSet(t, alwaysNullishFlag)
 }
 
 // isAlwaysNullish checks if ALL union constituents are null or undefined.
@@ -31,12 +40,9 @@ func isAlwaysNullish(t *checker.Type) bool {
 	})
 }
 
-// isPossiblyNullish checks if ANY union constituent is null or undefined.
-// Matches original typescript-eslint: only Null and Undefined, not Void.
+// isPossiblyNullish checks if any union constituent is null, undefined, or void.
 func isPossiblyNullish(t *checker.Type) bool {
-	return utils.Some(utils.UnionTypeParts(t), func(part *checker.Type) bool {
-		return utils.IsTypeFlagSet(part, checker.TypeFlagsUndefined|checker.TypeFlagsNull)
-	})
+	return utils.IsTypeFlagSetWithUnion(t, possiblyNullishFlag)
 }
 
 // Sentinel types for distinguishing null and undefined in comparisons.
@@ -71,13 +77,20 @@ func toStaticValue(t *checker.Type) staticValue {
 	return staticValue{ok: false}
 }
 
-var boolOperators = map[string]bool{
-	"<": true, ">": true, "<=": true, ">=": true,
-	"==": true, "===": true, "!=": true, "!==": true,
-}
-
-func isBoolOperator(op string) bool {
-	return boolOperators[op]
+func boolOperatorText(kind ast.Kind) (string, bool) {
+	switch kind {
+	case ast.KindLessThanToken,
+		ast.KindGreaterThanToken,
+		ast.KindLessThanEqualsToken,
+		ast.KindGreaterThanEqualsToken,
+		ast.KindEqualsEqualsToken,
+		ast.KindEqualsEqualsEqualsToken,
+		ast.KindExclamationEqualsToken,
+		ast.KindExclamationEqualsEqualsToken:
+		return scanner.TokenToString(kind), true
+	default:
+		return "", false
+	}
 }
 
 // booleanComparison mimics JavaScript comparison semantics for literal types.
@@ -254,21 +267,22 @@ type ruleOptions_no_unnecessary_condition struct {
 	checkTypePredicates                                    bool
 }
 
-func parseOptions_no_unnecessary_condition(options any) ruleOptions_no_unnecessary_condition {
+func parseOptions_no_unnecessary_condition(options []any) ruleOptions_no_unnecessary_condition {
 	opts := ruleOptions_no_unnecessary_condition{
 		allowConstantLoopConditions: loopConditionNever,
 	}
-	optsMap := utils.GetOptionsMap(options)
-	if optsMap != nil {
-		if v, ok := optsMap["allowConstantLoopConditions"]; ok {
-			opts.allowConstantLoopConditions = normalizeAllowConstantLoopConditions(v)
-		}
-		if v, ok := optsMap["allowRuleToRunWithoutStrictNullChecksIKnowWhatIAmDoing"].(bool); ok {
-			opts.allowRuleToRunWithoutStrictNullChecksIKnowWhatIAmDoing = v
-		}
-		if v, ok := optsMap["checkTypePredicates"].(bool); ok {
-			opts.checkTypePredicates = v
-		}
+	if len(options) == 0 {
+		return opts
+	}
+	optsMap, _ := options[0].(map[string]interface{})
+	if v, ok := optsMap["allowConstantLoopConditions"]; ok {
+		opts.allowConstantLoopConditions = normalizeAllowConstantLoopConditions(v)
+	}
+	if v, ok := optsMap["allowRuleToRunWithoutStrictNullChecksIKnowWhatIAmDoing"].(bool); ok {
+		opts.allowRuleToRunWithoutStrictNullChecksIKnowWhatIAmDoing = v
+	}
+	if v, ok := optsMap["checkTypePredicates"].(bool); ok {
+		opts.checkTypePredicates = v
 	}
 	return opts
 }
@@ -323,13 +337,13 @@ func buildTypeGuardAlreadyIsTypeMessage(typeGuardOrAssertionFunction string) rul
 // Rule definition
 var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 	Name:             "no-unnecessary-condition",
+	Schema:           rule.NewSchema(schemaJSON_no_unnecessary_condition),
 	RequiresTypeInfo: true,
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_no_unnecessary_condition(options)
 		tc := ctx.TypeChecker
 
-		compilerOptions := ctx.Program.Options()
+		compilerOptions := ctx.Program().Options()
 		isStrictNullChecks := utils.IsStrictCompilerOptionEnabled(
 			compilerOptions,
 			compilerOptions.StrictNullChecks,
@@ -342,37 +356,76 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 
 		// --- Helper functions ---
 
-		nodeIsArrayType := func(node *ast.Node) bool {
-			nodeType := utils.GetConstrainedTypeAtLocation(tc, node)
-			return utils.Some(utils.UnionTypeParts(nodeType), func(part *checker.Type) bool {
-				return checker.Checker_isArrayType(tc, part)
-			})
-		}
-
-		nodeIsTupleType := func(node *ast.Node) bool {
-			nodeType := utils.GetConstrainedTypeAtLocation(tc, node)
-			return utils.Some(utils.UnionTypeParts(nodeType), func(part *checker.Type) bool {
-				return checker.IsTupleType(part)
-			})
-		}
-
 		isArrayIndexExpression := func(node *ast.Node) bool {
 			if !ast.IsElementAccessExpression(node) {
 				return false
 			}
 			elem := node.AsElementAccessExpression()
-			obj := elem.Expression
-			return nodeIsArrayType(obj) ||
-				(nodeIsTupleType(obj) && !ast.IsLiteralExpression(elem.ArgumentExpression))
+			// ESTree has no parenthesized-expression node, so `tuple[(0)]` has a
+			// literal property upstream; skip tsgo's parentheses to match.
+			isDynamicIndex := !ast.IsLiteralExpression(ast.SkipParentheses(elem.ArgumentExpression))
+			objectType := utils.GetConstrainedTypeAtLocation(tc, elem.Expression)
+			for _, part := range utils.UnionTypeParts(objectType) {
+				if checker.Checker_isArrayType(tc, part) || (isDynamicIndex && checker.IsTupleType(part)) {
+					return true
+				}
+			}
+			return false
 		}
 
-		// Conditional is always necessary if it involves any, unknown, or a naked type variable
+		// Conditional is always necessary if it involves any, unknown, a naked
+		// type variable, or an unresolved conditional type such as `Awaited<T>`.
 		isConditionalAlwaysNecessary := func(t *checker.Type) bool {
 			return utils.Some(utils.UnionTypeParts(t), func(part *checker.Type) bool {
 				return utils.IsTypeAnyType(part) ||
 					utils.IsTypeUnknownType(part) ||
-					utils.IsTypeFlagSet(part, checker.TypeFlagsTypeVariable)
+					utils.IsTypeFlagSet(part, checker.TypeFlagsTypeVariable|checker.TypeFlagsConditional)
 			})
+		}
+
+		// accessorReadType returns the getter type of an accessor property whose
+		// getter can return values its setter does not accept. TypeScript narrows
+		// such a property to the assigned (setter) type after `obj.prop = value`,
+		// but the next read runs the getter, which can still return any value of
+		// its declared type. Optional chains are excluded so the `undefined`
+		// introduced by the chain is preserved.
+		accessorReadType := func(node *ast.Node) *checker.Type {
+			node = ast.SkipParentheses(node)
+			if !ast.IsAccessExpression(node) || node.Flags&ast.NodeFlagsOptionalChain != 0 {
+				return nil
+			}
+			var symbol *ast.Symbol
+			if ast.IsPropertyAccessExpression(node) {
+				symbol = tc.GetSymbolAtLocation(node.Name())
+			} else {
+				argument := ast.SkipParentheses(node.AsElementAccessExpression().ArgumentExpression)
+				if !ast.IsStringLiteralLike(argument) && !ast.IsNumericLiteral(argument) {
+					return nil
+				}
+				symbol = tc.GetSymbolAtLocation(argument)
+			}
+			if symbol == nil || symbol.Flags&ast.SymbolFlagsGetAccessor == 0 || symbol.Flags&ast.SymbolFlagsSetAccessor == 0 {
+				return nil
+			}
+			readType := checker.Checker_getTypeOfSymbol(tc, symbol)
+			writeType := checker.Checker_getWriteTypeOfSymbol(tc, symbol)
+			if readType == nil || writeType == nil || checker.Checker_isTypeAssignableTo(tc, readType, writeType) {
+				return nil
+			}
+			return readType
+		}
+
+		// getConditionType returns the constrained type used to judge a
+		// condition, replacing assignment-narrowed accessor reads with the
+		// getter's declared type (see accessorReadType).
+		getConditionType := func(node *ast.Node) *checker.Type {
+			if readType := accessorReadType(node); readType != nil {
+				if constraint := checker.Checker_getBaseConstraintOfType(tc, readType); constraint != nil {
+					return constraint
+				}
+				return readType
+			}
+			return utils.GetConstrainedTypeAtLocation(tc, node)
 		}
 
 		isNullableMemberExpression := func(node *ast.Node) bool {
@@ -424,17 +477,22 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			// For logical expressions (except ??), only check the right side
+			// For logical expressions (except ??), only check the right side, and
+			// only when the expression is used for truthiness; otherwise the right
+			// side is a possible result value rather than a condition. The left
+			// side has already been checked by the logical-expression listener.
 			if ast.IsBinaryExpression(expression) {
 				binExpr := expression.AsBinaryExpression()
 				op := binExpr.OperatorToken.Kind
 				if op == ast.KindAmpersandAmpersandToken || op == ast.KindBarBarToken {
-					checkNode(binExpr.Right, false, nil)
+					if isOnlyUsedForTruthiness(expression) {
+						checkNode(binExpr.Right, false, nil)
+					}
 					return
 				}
 			}
 
-			t := utils.GetConstrainedTypeAtLocation(tc, expression)
+			t := getConditionType(expression)
 			if isConditionalAlwaysNecessary(t) {
 				return
 			}
@@ -467,10 +525,11 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			// tsgo's AST keeps ParenthesizedExpression nodes, so skip them to
 			// align the reported range with typescript-eslint (mirrors checkNode).
 			node = ast.SkipParentheses(node)
-			t := utils.GetConstrainedTypeAtLocation(tc, node)
+			t := getConditionType(node)
 
-			// Conditional is always necessary if it involves any, unknown, or type parameter
-			if utils.IsTypeFlagSetWithUnion(t, checker.TypeFlagsAny|checker.TypeFlagsUnknown|checker.TypeFlagsTypeParameter|checker.TypeFlagsTypeVariable) {
+			// Conditional is always necessary if it involves any, unknown, a type
+			// parameter, or an unresolved conditional type
+			if utils.IsTypeFlagSetWithUnion(t, checker.TypeFlagsAny|checker.TypeFlagsUnknown|checker.TypeFlagsTypeParameter|checker.TypeFlagsTypeVariable|checker.TypeFlagsConditional) {
 				return
 			}
 
@@ -479,24 +538,32 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			isMemberExpr := ast.IsAccessExpression(node)
-			if !isPossiblyNullish(t) && (!isMemberExpr || !isNullableMemberExpression(node)) {
-				// Skip array index expressions without noUncheckedIndexedAccess
-				if isNoUncheckedIndexedAccess ||
-					(!isArrayIndexExpression(node) &&
-						!isChainExpressionWithOptionalArrayIndex(node, isArrayIndexExpression)) {
-					ctx.ReportNode(node, buildNeverNullishMessage())
+			if !isPossiblyNullish(t) {
+				// Skip unsound array index expressions before nullable-member analysis;
+				// the latter performs additional property and index-signature queries.
+				if !isNoUncheckedIndexedAccess && isArrayIndexExpression(node) {
 					return
 				}
-			} else if isAlwaysNullish(t) {
+				if ast.IsAccessExpression(node) && isNullableMemberExpression(node) {
+					return
+				}
+				if !isNoUncheckedIndexedAccess &&
+					isChainExpressionWithOptionalArrayIndex(node, isArrayIndexExpression) {
+					return
+				}
+				ctx.ReportNode(node, buildNeverNullishMessage())
+				return
+			}
+
+			if isAlwaysNullish(t) && !hasPossiblyNonNullishComputedMemberProperty(tc, node) {
 				ctx.ReportNode(node, buildAlwaysNullishMessage())
 				return
 			}
 		}
 
 		checkIfBoolExpressionIsNecessaryConditional := func(node *ast.Node, left *ast.Node, right *ast.Node, operator string) {
-			leftType := utils.GetConstrainedTypeAtLocation(tc, left)
-			rightType := utils.GetConstrainedTypeAtLocation(tc, right)
+			leftType := getConditionType(left)
+			rightType := getConditionType(right)
 
 			leftStatic := toStaticValue(leftType)
 			rightStatic := toStaticValue(rightType)
@@ -519,7 +586,7 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			// Workaround for TypeScript issue #37160
 			if isStrictNullChecks {
 				isComparable := func(t *checker.Type, flag checker.TypeFlags) bool {
-					flag |= checker.TypeFlagsAny | checker.TypeFlagsUnknown | checker.TypeFlagsTypeParameter | checker.TypeFlagsTypeVariable
+					flag |= checker.TypeFlagsAny | checker.TypeFlagsUnknown | checker.TypeFlagsTypeParameter | checker.TypeFlagsTypeVariable | checker.TypeFlagsConditional
 					if operator == "==" || operator == "!=" {
 						flag |= checker.TypeFlagsNull | checker.TypeFlagsUndefined | checker.TypeFlagsVoid
 					}
@@ -620,6 +687,16 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			}
 
 			isComputed := ast.IsElementAccessExpression(node)
+			// Match upstream's `isIdentifier(node.property)` guard: a computed
+			// access is only attributed to its object when the key is an
+			// identifier (`a[k]`). For literal keys (`a[0]`, `a['x']`) the element
+			// type, e.g. `T | undefined` under noUncheckedIndexedAccess, is the
+			// access's own nullability and must not be blamed on the object.
+			// ESTree has no parenthesized-expression node, so `a[(k)]` also has an
+			// identifier key upstream.
+			if isComputed && !ast.IsIdentifier(ast.SkipParentheses(node.AsElementAccessExpression().ArgumentExpression)) {
+				return false
+			}
 			propName := ""
 			if !isComputed {
 				// Use Checker_getAccessedPropertyName for correct handling of
@@ -666,7 +743,7 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 		}
 
 		isOptionableExpression := func(node *ast.Node) bool {
-			t := utils.GetConstrainedTypeAtLocation(tc, node)
+			t := getConditionType(node)
 			isOwnNullable := true
 			if ast.IsAccessExpression(node) {
 				isOwnNullable = !isMemberExpressionNullableOriginFromObject(node)
@@ -747,7 +824,13 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 			if utils.IsArrayMethodCallWithPredicate(tc, callExpr) && len(callExpr.Arguments.Nodes) > 0 {
 				callback := callExpr.Arguments.Nodes[0]
 
-				if ast.IsArrowFunction(callback) || ast.IsFunctionExpression(callback) {
+				// An async or generator callback returns a Promise or generator
+				// object, which is what the array method consumes. Its returned
+				// expression is not the predicate result, so judge such callbacks
+				// by their signature return types below instead.
+				isInlineSyncCallback := (ast.IsArrowFunction(callback) || ast.IsFunctionExpression(callback)) &&
+					ast.GetFunctionFlags(callback)&(ast.FunctionFlagsAsync|ast.FunctionFlagsGenerator) == 0
+				if isInlineSyncCallback {
 					body := callback.Body()
 					if body != nil && !ast.IsBlock(body) {
 						// Arrow function with expression body: () => something
@@ -845,8 +928,7 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 				}
 
 				// Boolean comparison operators
-				opStr := scanner.TokenToString(op)
-				if isBoolOperator(opStr) {
+				if opStr, ok := boolOperatorText(op); ok {
 					checkIfBoolExpressionIsNecessaryConditional(node, binExpr.Left, binExpr.Right, opStr)
 					return
 				}
@@ -899,6 +981,75 @@ var NoUnnecessaryConditionRule = rule.CreateRule(rule.Rule{
 })
 
 // Helper functions
+
+// isOnlyUsedForTruthiness reports whether the value of a logical expression is
+// consumed only as a condition, so its right operand is a condition too. In
+// `(a && 'a') || b` the left operand of `||` is also a possible result value,
+// so `'a'` is not a condition there.
+func isOnlyUsedForTruthiness(node *ast.Node) bool {
+	child := node
+	parent := node.Parent
+	for parent != nil && ast.IsParenthesizedExpression(parent) {
+		child = parent
+		parent = parent.Parent
+	}
+	if parent == nil {
+		return false
+	}
+	switch parent.Kind {
+	case ast.KindConditionalExpression:
+		return parent.AsConditionalExpression().Condition == child
+	case ast.KindIfStatement:
+		return parent.AsIfStatement().Expression == child
+	case ast.KindWhileStatement:
+		return parent.AsWhileStatement().Expression == child
+	case ast.KindDoStatement:
+		return parent.AsDoStatement().Expression == child
+	case ast.KindForStatement:
+		return parent.AsForStatement().Condition == child
+	case ast.KindBinaryExpression:
+		binExpr := parent.AsBinaryExpression()
+		switch binExpr.OperatorToken.Kind {
+		case ast.KindAmpersandAmpersandToken:
+			return binExpr.Left == child || isOnlyUsedForTruthiness(parent)
+		case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+			return isOnlyUsedForTruthiness(parent)
+		}
+		return false
+	case ast.KindPrefixUnaryExpression:
+		return parent.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken
+	}
+	return false
+}
+
+// hasPossiblyNonNullishComputedMemberProperty reports whether a computed
+// member access whose key is a union of literals selects at least one
+// property that may hold a non-nullish value, e.g. `fields[key]` where key is
+// `'a' | 'b'` and `fields` is `{ a?: undefined; b?: number }`.
+func hasPossiblyNonNullishComputedMemberProperty(tc *checker.Checker, node *ast.Node) bool {
+	if !ast.IsElementAccessExpression(node) {
+		return false
+	}
+	elem := node.AsElementAccessExpression()
+	objectType := utils.GetConstrainedTypeAtLocation(tc, elem.Expression)
+	keyType := utils.GetConstrainedTypeAtLocation(tc, elem.ArgumentExpression)
+	propertyTypes := make([]*checker.Type, 0, 2)
+	for _, part := range utils.UnionTypeParts(keyType) {
+		if !part.IsStringLiteral() && !part.IsNumberLiteral() {
+			return false
+		}
+		propertyType := tc.GetTypeOfPropertyOfType(objectType, valueString(part.AsLiteralType().Value()))
+		if propertyType == nil {
+			return false
+		}
+		propertyTypes = append(propertyTypes, propertyType)
+	}
+	return utils.Some(propertyTypes, func(t *checker.Type) bool {
+		return utils.Some(utils.UnionTypeParts(t), func(part *checker.Type) bool {
+			return !isNullishType(part) && !utils.IsTypeFlagSet(part, checker.TypeFlagsVoid)
+		})
+	})
+}
 
 func isNullablePropertyType(tc *checker.Checker, objType *checker.Type, propertyType *checker.Type) bool {
 	if propertyType.IsUnion() {

@@ -9,79 +9,25 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-SRC="$ROOT_DIR/third_party/rslint/typescript-go/internal"
+SRC="$ROOT_DIR/third_party/rslint/typescript-go/tsc/internal"
 DST="$ROOT_DIR/internal/rslint/tsgo_pinned"
 
-OLD_MODULE="github.com/microsoft/typescript-go/internal"
+OLD_MODULE="github.com/microsoft/TypeScript/tsc/internal"
 NEW_MODULE="github.com/i2y/ramune/internal/rslint/tsgo_pinned"
-
-# Packages the rslint shim links into: the exact transitive closure of the
-# shim packages' tsgo imports, computed with
-#   go list -deps <shim import roots>  (run inside third_party/rslint/typescript-go)
-# Recompute after moving the rslint pin.
-PACKAGES=(
-    ast
-    astnav
-    binder
-    bundled
-    checker
-    collections
-    compiler
-    core
-    debug
-    diagnostics
-    diagnosticwriter
-    evaluator
-    format
-    glob
-    jsnum
-    json
-    jsonrpc
-    locale
-    ls
-    ls/autoimport
-    ls/change
-    ls/lsconv
-    ls/lsutil
-    lsp/lsproto
-    module
-    modulespecifiers
-    nodebuilder
-    outputpaths
-    packagejson
-    parser
-    printer
-    project
-    project/ata
-    project/background
-    project/dirty
-    project/logging
-    pseudochecker
-    scanner
-    semver
-    sourcemap
-    stringutil
-    symlinks
-    tracing
-    transformers
-    transformers/declarations
-    transformers/estransforms
-    transformers/inliners
-    transformers/jsxtransforms
-    transformers/moduletransforms
-    transformers/tstransforms
-    tsoptions
-    tspath
-    vfs
-    vfs/cachedvfs
-    vfs/internal
-    vfs/osvfs
-    vfs/vfsmatch
-    vfs/wrapvfs
-)
 
 if [ ! -d "$SRC" ]; then
     echo "ERROR: $SRC not found. Run 'git -C third_party/rslint submodule update --init --depth 1 typescript-go' first." >&2
+    exit 1
+fi
+
+# The tsgo packages the rslint code ramune uses depends on (see rslint-deps.sh).
+deps="$("$SCRIPT_DIR/rslint-deps.sh")"
+PACKAGES=()
+while read -r pkg; do
+    PACKAGES+=("$pkg")
+done < <(printf '%s\n' "$deps" | sed -n "s|^$OLD_MODULE/||p")
+if [ "${#PACKAGES[@]}" -eq 0 ]; then
+    echo "ERROR: rslint-deps.sh listed no tsgo packages" >&2
     exit 1
 fi
 
@@ -93,8 +39,8 @@ for pkg in "${PACKAGES[@]}"; do
     src_dir="$SRC/$pkg"
     dst_dir="$DST/$pkg"
     if [ ! -d "$src_dir" ]; then
-        echo "WARNING: $src_dir not found, skipping"
-        continue
+        echo "ERROR: $src_dir not found" >&2
+        exit 1
     fi
     mkdir -p "$dst_dir"
     for f in "$src_dir"/*; do
@@ -120,6 +66,6 @@ done
 # them), so the upstream file compiles as-is.
 find "$DST" -name '*.go' -exec sed -i '' "s|\"$OLD_MODULE/|\"$NEW_MODULE/|g" {} +
 
-cp "$ROOT_DIR/third_party/rslint/typescript-go/LICENSE" "$DST/LICENSE"
+cp "$ROOT_DIR/third_party/rslint/typescript-go/tsc/LICENSE" "$DST/LICENSE"
 
 echo "Synced $(find "$DST" -name '*.go' | wc -l | tr -d ' ') Go files to $DST"

@@ -1,10 +1,15 @@
 package jest
 
 import (
+	_ "embed"
+
 	jestUtils "github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 )
+
+//go:embed no_restricted_jest_methods__no_restricted_jest_methods.schema.json
+var schemaJSON_no_restricted_jest_methods []byte
 
 type restrictedMethod struct {
 	Message string
@@ -32,13 +37,12 @@ func buildRestrictedJestMethodWithMessage(method string, message string) rule.Ru
 	}
 }
 
-func parseOptions_no_restricted_jest_methods(options any) map[string]restrictedMethod {
-	normalized := rule.NormalizeOptions(options)
-	if len(normalized) == 0 {
+func parseOptions_no_restricted_jest_methods(options []any) map[string]restrictedMethod {
+	if len(options) == 0 {
 		return nil
 	}
 
-	raw, ok := normalized[0].(map[string]interface{})
+	raw, ok := options[0].(map[string]interface{})
 	if !ok {
 		return nil
 	}
@@ -89,9 +93,11 @@ func isNestedJestFnCall(node *ast.Node) bool {
 }
 
 var NoRestrictedJestMethodsRule = rule.Rule{
-	Name: "jest/no-restricted-jest-methods",
-	Run: func(ctx rule.RuleContext, newOptions []any) rule.RuleListeners {
-		restrictedMethods := parseOptions_no_restricted_jest_methods(rule.LegacyUnwrapOptions(newOptions))
+	Name:   "jest/no-restricted-jest-methods",
+	Schema: rule.NewSchema(schemaJSON_no_restricted_jest_methods),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		analysis := jestUtils.GetJestCallAnalysis(ctx)
+		restrictedMethods := parseOptions_no_restricted_jest_methods(options)
 		if len(restrictedMethods) == 0 {
 			return rule.RuleListeners{}
 		}
@@ -102,7 +108,7 @@ var NoRestrictedJestMethodsRule = rule.Rule{
 					return
 				}
 
-				jestFnCall := jestUtils.ParseJestFnCall(node, ctx)
+				jestFnCall := analysis.ParseFnCall(node)
 				if jestFnCall == nil || jestFnCall.Kind != jestUtils.JestFnTypeJest || len(jestFnCall.Members) == 0 {
 					return
 				}
@@ -113,7 +119,7 @@ var NoRestrictedJestMethodsRule = rule.Rule{
 					return
 				}
 
-				reportRange, ok := jestUtils.JestFnMemberEntriesRange(jestFnCall.MemberEntries)
+				reportRange, ok := jestUtils.JestFnMemberEntriesRange(ctx.SourceFile, jestFnCall.MemberEntries)
 				if !ok {
 					return
 				}

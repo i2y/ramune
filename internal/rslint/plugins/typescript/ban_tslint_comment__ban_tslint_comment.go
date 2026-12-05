@@ -8,7 +8,7 @@ import (
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
 // tslint regex
@@ -18,17 +18,21 @@ var enableDisableRegex = regexp.MustCompile(`^\s*tslint:(enable|disable)(?:-(lin
 // BanTslintCommentRule implements the ban-tslint-comment rule.
 // Disallows tslint directive comments like // tslint:disable
 var BanTslintCommentRule = rule.CreateRule(rule.Rule{
-	Name: "ban-tslint-comment",
-	Run:  run_ban_tslint_comment,
+	Name:   "ban-tslint-comment",
+	Schema: rule.EmptyArraySchema,
+	Run:    run_ban_tslint_comment,
 })
 
 func run_ban_tslint_comment(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 	text := ctx.SourceFile.Text()
+	if !strings.Contains(text, "tslint:") {
+		return rule.RuleListeners{}
+	}
 
-	utils.ForEachComment(&ctx.SourceFile.Node, func(comment *ast.CommentRange) {
+	for _, comment := range ctx.Comments.All() {
 		commentValue := extractCommentValue(text, comment)
 		if !enableDisableRegex.MatchString(commentValue) {
-			return
+			continue
 		}
 
 		commentText := extractCommentText(text, comment)
@@ -46,7 +50,7 @@ func run_ban_tslint_comment(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 			message,
 			fix,
 		)
-	}, ctx.SourceFile)
+	}
 
 	return rule.RuleListeners{}
 }
@@ -79,7 +83,7 @@ func extractCommentText(text string, comment *ast.CommentRange) string {
 	if comment.Pos() < 0 || comment.End() > len(text) {
 		return ""
 	}
-	return strings.TrimSpace(text[comment.Pos():comment.End()])
+	return ecmascript.StringTrim(text[comment.Pos():comment.End()])
 }
 
 func buildFix(sourceFile *ast.SourceFile, comment *ast.CommentRange, textLen int) rule.RuleFix {

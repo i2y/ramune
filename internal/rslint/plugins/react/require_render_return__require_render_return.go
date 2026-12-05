@@ -9,7 +9,7 @@ import (
 // isFunctionLikeExpression mirrors eslint-plugin-react's astUtil.isFunctionLikeExpression:
 // an expression whose value is a function (FunctionExpression or ArrowFunction),
 // not a regular function declaration.
-func isFunctionLikeExpression(node *ast.Node) bool {
+func isFunctionLikeExpression_require_render_return(node *ast.Node) bool {
 	if node == nil {
 		return false
 	}
@@ -66,11 +66,11 @@ func findAllRenderMembers(members []*ast.Node) []*ast.Node {
 		case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
 			out = append(out, m)
 		case ast.KindPropertyAssignment:
-			if isFunctionLikeExpression(m.AsPropertyAssignment().Initializer) {
+			if isFunctionLikeExpression_require_render_return(m.AsPropertyAssignment().Initializer) {
 				out = append(out, m)
 			}
 		case ast.KindPropertyDeclaration:
-			if isFunctionLikeExpression(m.AsPropertyDeclaration().Initializer) {
+			if isFunctionLikeExpression_require_render_return(m.AsPropertyDeclaration().Initializer) {
 				out = append(out, m)
 			}
 		}
@@ -181,7 +181,8 @@ func renderReturns(fn *ast.Node) bool {
 }
 
 var RequireRenderReturnRule = rule.Rule{
-	Name: "react/require-render-return",
+	Name:   "react/require-render-return",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		pragma := reactutil.GetReactPragma(ctx.Settings)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)

@@ -1,7 +1,7 @@
 package typescript
 
 import (
-	"encoding/json"
+	_ "embed"
 
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
@@ -9,6 +9,9 @@ import (
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed strict_void_return__strict_void_return.schema.json
+var schemaJSON_strict_void_return []byte
 
 func buildAsyncFuncMessage() rule.RuleMessage {
 	return rule.RuleMessage{
@@ -32,29 +35,30 @@ func buildNonVoidReturnMessage() rule.RuleMessage {
 }
 
 type StrictVoidReturnOptions struct {
-	AllowReturnAny *bool `json:"allowReturnAny,omitempty"`
+	AllowReturnAny bool
+}
+
+func parseOptions_strict_void_return(options []any) StrictVoidReturnOptions {
+	opts := StrictVoidReturnOptions{}
+	if len(options) == 0 {
+		return opts
+	}
+	optsMap, _ := options[0].(map[string]any)
+	if value, ok := optsMap["allowReturnAny"].(bool); ok {
+		opts.AllowReturnAny = value
+	}
+	return opts
 }
 
 var StrictVoidReturnRule = rule.CreateRule(rule.Rule{
 	Name:             "strict-void-return",
+	Schema:           rule.NewSchema(schemaJSON_strict_void_return),
 	RequiresTypeInfo: true,
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
-		opts, ok := options.(StrictVoidReturnOptions)
-		if !ok {
-			opts = StrictVoidReturnOptions{}
-			if optsMap := utils.GetOptionsMap(options); optsMap != nil {
-				if optsJSON, err := json.Marshal(optsMap); err == nil {
-					_ = json.Unmarshal(optsJSON, &opts)
-				}
-			}
-		}
-		if opts.AllowReturnAny == nil {
-			opts.AllowReturnAny = utils.Ref(false)
-		}
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_strict_void_return(options)
 
 		allowedReturnTypeFlags := checker.TypeFlagsVoid | checker.TypeFlagsNever | checker.TypeFlagsUndefined
-		if *opts.AllowReturnAny {
+		if opts.AllowReturnAny {
 			allowedReturnTypeFlags |= checker.TypeFlagsAny
 		}
 

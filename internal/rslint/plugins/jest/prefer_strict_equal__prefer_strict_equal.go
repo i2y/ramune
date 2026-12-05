@@ -4,73 +4,22 @@ import (
 	"github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/shim/core"
+	shared "github.com/i2y/ramune/internal/rslint/utils/test_framework/rules"
 )
 
-// Message Builders
-
-func buildUseToStrictEqualErrorMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "useToStrictEqual",
-		Description: "Use `toStrictEqual()` instead",
-	}
-}
-
-func buildSuggestReplaceWithStrictEqualErrorMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "suggestReplaceWithStrictEqual",
-		Description: "Replace with `toStrictEqual()`",
-	}
-}
-
-var PreferStrictEqualRule = rule.Rule{
+var PreferStrictEqualRule = shared.NewRule_prefer_strict_equal(shared.Config_prefer_strict_equal{
 	Name: "jest/prefer-strict-equal",
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				jestFnCall := utils.ParseJestFnCall(node, ctx)
-				if jestFnCall == nil || jestFnCall.Kind != utils.JestFnTypeExpect {
-					return
-				}
-
-				MemberEntries := jestFnCall.MemberEntries
-				if len(MemberEntries) == 0 {
-					return
-				}
-
-				for _, memberEntry := range MemberEntries {
-					kind := memberEntry.Node.Kind
-					if kind != ast.KindIdentifier && kind != ast.KindStringLiteral && kind != ast.KindNoSubstitutionTemplateLiteral {
-						continue
-					}
-
-					if memberEntry.Name != "toEqual" {
-						continue
-					}
-
-					ctx.ReportNodeWithSuggestions(
-						memberEntry.Node,
-						buildUseToStrictEqualErrorMessage(),
-						rule.RuleSuggestion{
-							Message: buildSuggestReplaceWithStrictEqualErrorMessage(),
-							FixesArr: []rule.RuleFix{
-								{
-									Range: core.NewTextRange(memberEntry.Node.Pos(), memberEntry.Node.End()),
-									Text: func() string {
-										if memberEntry.Node.Kind == ast.KindStringLiteral {
-											return "'toStrictEqual'"
-										}
-										if memberEntry.Node.Kind == ast.KindNoSubstitutionTemplateLiteral {
-											return "`toStrictEqual`"
-										}
-										return "toStrictEqual"
-									}(),
-								},
-							},
-						},
-					)
-				}
-			},
-		}
+	Prepare: func(ctx rule.RuleContext) shared.Runtime_prefer_strict_equal {
+		analysis := utils.GetJestCallAnalysis(ctx)
+		return shared.Runtime_prefer_strict_equal{Parse: func(node *ast.Node) *shared.ExpectCall_prefer_strict_equal {
+			parsed := analysis.ParseExpectCall(node)
+			if parsed == nil || parsed.MatcherEntry == nil {
+				return nil
+			}
+			return &shared.ExpectCall_prefer_strict_equal{
+				Matcher:      parsed.Matcher,
+				MatcherEntry: *parsed.MatcherEntry,
+			}
+		}}
 	},
-}
+})

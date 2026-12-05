@@ -7,6 +7,7 @@ import (
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
 // isCreateElementCallee reports whether a CallExpression callee is
@@ -40,7 +41,8 @@ func isCreateElementCallee(callee *ast.Node) bool {
 const dangerWithChildrenMessage = "Only set one of `children` or `props.dangerouslySetInnerHTML`"
 
 var NoDangerWithChildrenRule = rule.Rule{
-	Name: "react/no-danger-with-children",
+	Name:   "react/no-danger-with-children",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		// resolveObjectLiteralInit walks an Identifier back to its
 		// VariableDeclaration via the TypeChecker and returns the initializer
@@ -51,8 +53,8 @@ var NoDangerWithChildrenRule = rule.Rule{
 			if ident == nil || ident.Kind != ast.KindIdentifier {
 				return nil
 			}
-			// TypeChecker is nil for gap files (files in the program but not
-			// in typeInfoFiles). Without it we cannot resolve an identifier to
+			// TypeChecker is nil when this Program cannot provide semantic
+			// services. Without it we cannot resolve an identifier to
 			// its declaration — skip spread/identifier lookups and fall back to
 			// structural checks only, rather than panic in GetDeclaration.
 			if ctx.TypeChecker == nil {
@@ -197,7 +199,7 @@ var NoDangerWithChildrenRule = rule.Rule{
 				return false
 			}
 			text := child.AsJsxText().Text
-			if strings.TrimSpace(text) != "" {
+			if ecmascript.StringTrim(text) != "" {
 				return false
 			}
 			return strings.Contains(text, "\n")

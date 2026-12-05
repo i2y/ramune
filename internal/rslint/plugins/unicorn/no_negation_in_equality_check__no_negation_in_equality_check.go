@@ -1,0 +1,58 @@
+// Ported from eslint-plugin-unicorn v75.0.0; see LICENSE.
+package unicorn_plugin
+
+import (
+	"github.com/i2y/ramune/internal/rslint/plugins/unicorn/unicornutil"
+	"github.com/i2y/ramune/internal/rslint/rule"
+	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/shim/core"
+	"github.com/i2y/ramune/internal/rslint/utils"
+)
+
+var NoNegationInEqualityCheckRule = rule.Rule{
+	Name:   "unicorn/no-negation-in-equality-check",
+	Schema: rule.EmptyArraySchema,
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		return rule.RuleListeners{
+			ast.KindBinaryExpression: func(node *ast.Node) {
+				binary := node.AsBinaryExpression()
+				var replacement string
+				switch binary.OperatorToken.Kind {
+				case ast.KindEqualsEqualsEqualsToken:
+					replacement = "!=="
+				case ast.KindExclamationEqualsEqualsToken:
+					replacement = "==="
+				case ast.KindEqualsEqualsToken:
+					replacement = "!="
+				case ast.KindExclamationEqualsToken:
+					replacement = "=="
+				default:
+					return
+				}
+				left := utils.ESTreeRuntimeExpression(binary.Left)
+				if !isNegation(left) || isNegation(utils.ESTreeRuntimeExpression(left.AsPrefixUnaryExpression().Operand)) {
+					return
+				}
+				start := utils.TrimNodeTextRange(ctx.SourceFile, left).Pos()
+				bang := core.NewTextRange(start, start+1)
+				ctx.ReportRangeWithDeferredSuggestions(bang, rule.RuleMessage{
+					Id: "no-negation-in-equality-check/error", Description: "Negated expression is not allowed in equality check.",
+				}, func() []rule.RuleSuggestion {
+					fixes := unicornutil.SpaceAroundKeywordFixes(ctx.SourceFile, node)
+					afterBang, _ := utils.TokenAtOrAfter(ctx.SourceFile, bang.End())
+					fixes = append(fixes, unicornutil.ReturnOrThrowParenthesesFixes(ctx.SourceFile, node, afterBang.Start)...)
+					prefix := ""
+					if unicornutil.NeedsSemicolonBefore(ctx.SourceFile, node, afterBang.Text) {
+						prefix = ";"
+					}
+					fixes = append(fixes, rule.RuleFixReplaceRange(bang, prefix), rule.RuleFixReplace(ctx.SourceFile, binary.OperatorToken, replacement))
+					return []rule.RuleSuggestion{{Message: rule.RuleMessage{Id: "no-negation-in-equality-check/suggestion", Description: "Switch to '" + replacement + "' check.", Data: map[string]string{"operator": replacement}}, FixesArr: fixes}}
+				})
+			},
+		}
+	},
+}
+
+func isNegation(node *ast.Node) bool {
+	return node.Kind == ast.KindPrefixUnaryExpression && node.AsPrefixUnaryExpression().Operator == ast.KindExclamationToken
+}

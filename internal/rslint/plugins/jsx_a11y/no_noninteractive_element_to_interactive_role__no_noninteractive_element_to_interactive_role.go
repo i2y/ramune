@@ -57,14 +57,17 @@
 package jsx_a11y_plugin
 
 import (
+	_ "embed"
 	"slices"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed no_noninteractive_element_to_interactive_role__no_noninteractive_element_to_interactive_role.schema.json
+var schemaJSON_no_noninteractive_element_to_interactive_role []byte
 
 // errorMessage mirrors upstream's `errorMessage` string verbatim.
 const errorMessage_no_noninteractive_element_to_interactive_role = "Non-interactive elements should not be assigned interactive roles."
@@ -78,12 +81,12 @@ type options_no_noninteractive_element_to_interactive_role struct {
 	allowedRoles map[string][]string
 }
 
-func parseOptions_no_noninteractive_element_to_interactive_role(raw any) options_no_noninteractive_element_to_interactive_role {
+func parseOptions_no_noninteractive_element_to_interactive_role(raw []any) options_no_noninteractive_element_to_interactive_role {
 	opts := options_no_noninteractive_element_to_interactive_role{}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
+	m, _ := raw[0].(map[string]interface{})
 	for key, v := range m {
 		if parsed := jsxa11yutil.StringSliceOption(v); parsed != nil {
 			if opts.allowedRoles == nil {
@@ -96,9 +99,9 @@ func parseOptions_no_noninteractive_element_to_interactive_role(raw any) options
 }
 
 var NoNoninteractiveElementToInteractiveRoleRule = rule.Rule{
-	Name: "jsx-a11y/no-noninteractive-element-to-interactive-role",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/no-noninteractive-element-to-interactive-role",
+	Schema: rule.NewSchema(schemaJSON_no_noninteractive_element_to_interactive_role),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_no_noninteractive_element_to_interactive_role(rawOptions)
 
 		return rule.RuleListeners{

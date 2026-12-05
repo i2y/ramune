@@ -1,11 +1,16 @@
 package react_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
+
+//go:embed checked_requires_onchange_or_readonly__checked_requires_onchange_or_readonly.schema.json
+var schemaJSON_checked_requires_onchange_or_readonly []byte
 
 const (
 	msgMissingProperty           = "`checked` should be used with either `onChange` or `readOnly`."
@@ -29,27 +34,24 @@ type options_checked_requires_onchange_or_readonly struct {
 	ignoreExclusiveCheckedAttribute bool
 }
 
-func parseOptions_checked_requires_onchange_or_readonly(opts any) options_checked_requires_onchange_or_readonly {
+func parseOptions_checked_requires_onchange_or_readonly(opts []any) options_checked_requires_onchange_or_readonly {
 	o := options_checked_requires_onchange_or_readonly{}
-	optsMap := utils.GetOptionsMap(opts)
-	if optsMap == nil {
+	if len(opts) == 0 {
 		return o
 	}
-	if v, ok := optsMap["ignoreMissingProperties"].(bool); ok {
-		o.ignoreMissingProperties = v
-	}
-	if v, ok := optsMap["ignoreExclusiveCheckedAttribute"].(bool); ok {
-		o.ignoreExclusiveCheckedAttribute = v
-	}
+	optsMap, _ := opts[0].(map[string]interface{})
+	o.ignoreMissingProperties, _ = optsMap["ignoreMissingProperties"].(bool)
+	o.ignoreExclusiveCheckedAttribute, _ = optsMap["ignoreExclusiveCheckedAttribute"].(bool)
 	return o
 }
 
 var CheckedRequiresOnchangeOrReadonlyRule = rule.Rule{
-	Name: "react/checked-requires-onchange-or-readonly",
-	Run: func(ctx rule.RuleContext, _opts []any) rule.RuleListeners {
-		opts := rule.LegacyUnwrapOptions(_opts)
-		o := parseOptions_checked_requires_onchange_or_readonly(opts)
+	Name:   "react/checked-requires-onchange-or-readonly",
+	Schema: rule.NewSchema(schemaJSON_checked_requires_onchange_or_readonly),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		o := parseOptions_checked_requires_onchange_or_readonly(options)
 		pragma := reactutil.GetReactPragma(ctx.Settings)
+		scopes := scopeAnalysis.For(ctx)
 
 		// checkAndReport mirrors upstream's `checkAttributesAndReport`: report
 		// only when `checked` is present, then emit the exclusive-attribute and
@@ -93,7 +95,7 @@ var CheckedRequiresOnchangeOrReadonlyRule = rule.Rule{
 			ast.KindJsxSelfClosingElement: checkJsxElement,
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
-				if !reactutil.IsCreateElementCall(call.Expression, pragma) {
+				if !reactutil.IsCreateElementCall(call.Expression, pragma, scopes) {
 					return
 				}
 				// Upstream requires `arguments[0]` to be a string Literal "input"

@@ -1,154 +1,153 @@
 package typescript
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 )
+
+//go:embed no_this_alias__no_this_alias.schema.json
+var schemaJSON_no_this_alias []byte
 
 type NoThisAliasOptions struct {
 	AllowDestructuring bool     `json:"allowDestructuring"`
 	AllowedNames       []string `json:"allowedNames"`
 }
 
+var (
+	thisAssignmentMessage = rule.RuleMessage{
+		Id:          "thisAssignment",
+		Description: "Unexpected aliasing of 'this' to local variable.",
+	}
+	thisDestructureMessage = rule.RuleMessage{
+		Id:          "thisDestructure",
+		Description: "Unexpected aliasing of members of 'this' to local variables.",
+	}
+)
+
+// aliasTarget returns the ESTree-equivalent VariableDeclarator id or
+// AssignmentExpression left-hand side for a `this` value. ESTree elides
+// parentheses, while the TypeScript AST preserves them.
+func aliasTarget(node *ast.Node) *ast.Node {
+	value := node
+	parent := value.Parent
+	for parent != nil && parent.Kind == ast.KindParenthesizedExpression {
+		value = parent
+		parent = value.Parent
+	}
+
+	if parent == nil {
+		return nil
+	}
+
+	switch parent.Kind {
+	case ast.KindVariableDeclaration:
+		declaration := parent.AsVariableDeclaration()
+		if declaration.Initializer == value {
+			return declaration.Name()
+		}
+	case ast.KindBinaryExpression:
+		if !ast.IsAssignmentExpression(parent, false) {
+			return nil
+		}
+		expression := parent.AsBinaryExpression()
+		if expression.Right == value {
+			return ast.SkipParentheses(expression.Left)
+		}
+	}
+
+	return nil
+}
+
+func parseOptions_no_this_alias(options []any) NoThisAliasOptions {
+	opts := NoThisAliasOptions{AllowDestructuring: true}
+	if len(options) == 0 {
+		return opts
+	}
+
+	optsMap, ok := options[0].(map[string]interface{})
+	if !ok {
+		return opts
+	}
+	if allowDestructuring, ok := optsMap["allowDestructuring"].(bool); ok {
+		opts.AllowDestructuring = allowDestructuring
+	}
+	if allowedNames, ok := optsMap["allowedNames"].([]interface{}); ok {
+		opts.AllowedNames = make([]string, 0, len(allowedNames))
+		for _, name := range allowedNames {
+			if name, ok := name.(string); ok {
+				opts.AllowedNames = append(opts.AllowedNames, name)
+			}
+		}
+	}
+	return opts
+}
+
+func reportTarget(ctx *rule.RuleContext, target *ast.Node, message rule.RuleMessage) {
+	targetRange := target.Loc.WithPos(scanner.SkipTrivia(ctx.SourceFile.Text(), target.Pos()))
+	// TSESTree includes a variable declarator's definite-assignment marker and
+	// type annotation in the id range, including for binding patterns.
+	if target.Parent != nil && target.Parent.Kind == ast.KindVariableDeclaration {
+		declaration := target.Parent.AsVariableDeclaration()
+		if declaration.Name() == target {
+			if declaration.ExclamationToken != nil && declaration.ExclamationToken.End() > targetRange.End() {
+				targetRange = targetRange.WithEnd(declaration.ExclamationToken.End())
+			}
+			if declaration.Type != nil && declaration.Type.End() > targetRange.End() {
+				targetRange = targetRange.WithEnd(declaration.Type.End())
+			}
+		}
+	}
+	ctx.ReportRange(targetRange, message)
+}
+
+func defaultThisListener(ctx *rule.RuleContext) func(node *ast.Node) {
+	return func(node *ast.Node) {
+		target := aliasTarget(node)
+		if target == nil || target.Kind != ast.KindIdentifier {
+			return
+		}
+		reportTarget(ctx, target, thisAssignmentMessage)
+	}
+}
+
+func configuredThisListener(ctx *rule.RuleContext, opts NoThisAliasOptions) func(node *ast.Node) {
+	return func(node *ast.Node) {
+		target := aliasTarget(node)
+		if target == nil {
+			return
+		}
+
+		if target.Kind == ast.KindIdentifier {
+			name := target.AsIdentifier().Text
+			for _, allowedName := range opts.AllowedNames {
+				if name == allowedName {
+					return
+				}
+			}
+			reportTarget(ctx, target, thisAssignmentMessage)
+			return
+		}
+
+		if !opts.AllowDestructuring {
+			reportTarget(ctx, target, thisDestructureMessage)
+		}
+	}
+}
+
 var NoThisAliasRule = rule.CreateRule(rule.Rule{
-	Name: "no-this-alias",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
-		opts := NoThisAliasOptions{
-			AllowDestructuring: true,
-			AllowedNames:       []string{},
+	Name:   "no-this-alias",
+	Schema: rule.NewSchema(schemaJSON_no_this_alias),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		if len(options) == 0 {
+			return rule.RuleListeners{ast.KindThisKeyword: defaultThisListener(&ctx)}
 		}
-
-		// Parse options with dual-format support
-		if options != nil {
-			var optsMap map[string]interface{}
-			var ok bool
-
-			// Handle array format: [{ option: value }]
-			if optArray, isArray := options.([]interface{}); isArray && len(optArray) > 0 {
-				optsMap, ok = optArray[0].(map[string]interface{})
-			} else {
-				// Handle direct object format: { option: value }
-				optsMap, ok = options.(map[string]interface{})
-			}
-
-			if ok {
-				if allowDestructuring, ok := optsMap["allowDestructuring"].(bool); ok {
-					opts.AllowDestructuring = allowDestructuring
-				}
-				if allowedNames, ok := optsMap["allowedNames"].([]interface{}); ok {
-					for _, name := range allowedNames {
-						if nameStr, ok := name.(string); ok {
-							opts.AllowedNames = append(opts.AllowedNames, nameStr)
-						}
-					}
-				}
-			}
+		opts := parseOptions_no_this_alias(options)
+		if opts.AllowDestructuring && len(opts.AllowedNames) == 0 {
+			return rule.RuleListeners{ast.KindThisKeyword: defaultThisListener(&ctx)}
 		}
-
-		// Helper to check if initializer is `this`
-		isThisKeyword := func(node *ast.Node) bool {
-			return node != nil && node.Kind == ast.KindThisKeyword
-		}
-
-		return rule.RuleListeners{
-			ast.KindVariableDeclaration: func(node *ast.Node) {
-				varDecl := node.AsVariableDeclaration()
-				if varDecl == nil || varDecl.Initializer == nil {
-					return
-				}
-
-				// Check if initializer is `this`
-				if !isThisKeyword(varDecl.Initializer) {
-					return
-				}
-
-				// Get the name node
-				nameNode := varDecl.Name()
-				if nameNode == nil {
-					return
-				}
-
-				// Check if it's destructuring
-				switch nameNode.Kind {
-				case ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
-					// Destructuring pattern
-					if !opts.AllowDestructuring {
-						ctx.ReportNode(nameNode, rule.RuleMessage{
-							Id:          "thisDestructure",
-							Description: "Destructuring `this` is not allowed.",
-						})
-					}
-					return
-				case ast.KindIdentifier:
-					// Check if the identifier name is in allowedNames
-					id := nameNode.AsIdentifier()
-					if id != nil {
-						idName := id.Text
-						for _, allowedName := range opts.AllowedNames {
-							if idName == allowedName {
-								// Name is allowed, don't report
-								return
-							}
-						}
-					}
-					// Regular identifier assignment - report it
-					ctx.ReportNode(nameNode, rule.RuleMessage{
-						Id:          "thisAssignment",
-						Description: "Unexpected aliasing of `this` to local variable.",
-					})
-					return
-				}
-			},
-			ast.KindBinaryExpression: func(node *ast.Node) {
-				binExpr := node.AsBinaryExpression()
-				if binExpr == nil {
-					return
-				}
-
-				// Check for assignment (=) operator
-				if binExpr.OperatorToken == nil || binExpr.OperatorToken.Kind != ast.KindEqualsToken {
-					return
-				}
-
-				// Check if right side is `this`
-				if !isThisKeyword(binExpr.Right) {
-					return
-				}
-
-				// Check left side
-				if binExpr.Left != nil {
-					switch binExpr.Left.Kind {
-					case ast.KindObjectLiteralExpression, ast.KindArrayLiteralExpression:
-						// Destructuring pattern
-						if !opts.AllowDestructuring {
-							ctx.ReportNode(binExpr.Left, rule.RuleMessage{
-								Id:          "thisDestructure",
-								Description: "Destructuring `this` is not allowed.",
-							})
-						}
-						return
-					case ast.KindIdentifier:
-						// Check if the identifier name is in allowedNames
-						id := binExpr.Left.AsIdentifier()
-						if id != nil {
-							idName := id.Text
-							for _, allowedName := range opts.AllowedNames {
-								if idName == allowedName {
-									// Name is allowed, don't report
-									return
-								}
-							}
-						}
-						// Regular identifier assignment
-						ctx.ReportNode(binExpr.Left, rule.RuleMessage{
-							Id:          "thisAssignment",
-							Description: "Unexpected aliasing of `this` to local variable.",
-						})
-						return
-					}
-				}
-			},
-		}
+		return rule.RuleListeners{ast.KindThisKeyword: configuredThisListener(&ctx, opts)}
 	},
 })

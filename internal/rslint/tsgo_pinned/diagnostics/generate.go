@@ -5,7 +5,6 @@ package main
 import (
 	"bytes"
 	"cmp"
-	"compress/gzip"
 	"encoding/xml"
 	"flag"
 	"fmt"
@@ -20,11 +19,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
+	"github.com/klauspost/compress/gzip"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/collections"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/json"
-	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/repo"
 	"golang.org/x/text/language"
 )
 
@@ -81,7 +81,7 @@ func main() {
 		return
 	}
 
-	rawDiagnosticMessages := readRawMessages(filepath.Join(repo.TypeScriptSubmodulePath(), "src", "compiler", "diagnosticMessages.json"))
+	rawDiagnosticMessages := readRawMessages("diagnosticMessages.json")
 
 	_, filename, _, ok := runtime.Caller(0)
 	if !ok {
@@ -198,12 +198,12 @@ func generateLocalizations(knownKeys map[string]bool, locDir string) *bytes.Buff
 	}
 
 	// Generate locale maps
-	localeFiles, err := filepath.Glob(filepath.Join(repo.TypeScriptSubmodulePath(), "src", "loc", "lcl", "*", "diagnosticMessages", "diagnosticMessages.generated.json.lcl"))
+	localeFiles, err := filepath.Glob(filepath.Join("..", "locale", "lcl", "*", "diagnosticMessages", "diagnosticMessages.generated.json.lcl"))
 	if err != nil {
 		log.Fatalf("failed to find locale files: %v", err)
 	}
 	if len(localeFiles) == 0 {
-		log.Fatalf("no locale files found in %s", filepath.Join(repo.TypeScriptSubmodulePath(), "src", "loc", "lcl"))
+		log.Fatalf("no locale files found in %s", filepath.Join("..", "locale", "lcl"))
 	}
 	slices.Sort(localeFiles)
 
@@ -271,6 +271,7 @@ func generateLocalizations(knownKeys map[string]bool, locDir string) *bytes.Buff
 		if err != nil {
 			log.Fatalf("failed to create gzip writer for locale %s: %v", tgtCul, err)
 		}
+		gzipWriter.ModTime = time.Unix(0, 0)
 		if _, err := gzipWriter.Write(jsonData); err != nil {
 			log.Fatalf("failed to compress locale %s: %v", tgtCul, err)
 		}

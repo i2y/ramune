@@ -52,8 +52,14 @@ type NodeBuilderLinks struct {
 }
 
 type NodeBuilderSymbolLinks struct {
-	specifierCache module.ModeAwareCache[string]
+	specifierCache module.ModeAwareCache[moduleSpecifierResult]
 }
+
+type moduleSpecifierResult struct {
+	specifier            string
+	importAttributesType *Type
+}
+
 type NodeBuilderContext struct {
 	host                            Host
 	tracker                         nodebuilder.SymbolTracker
@@ -236,13 +242,19 @@ func (b *NodeBuilderImpl) checkTypeExpandability(t *Type) {
 	}
 	// Push t onto the type stack so shouldExpandType's cycle detection works correctly.
 	b.ctx.typeStack = append(b.ctx.typeStack, t)
+	defer func() {
+		b.ctx.typeStack = b.ctx.typeStack[:len(b.ctx.typeStack)-1]
+	}()
+	// If t is an ancestor in the current expansion, return early to avoid unbounded recursion.
+	if b.isTypeOnStack(t) {
+		return
+	}
 	if t.alias != nil {
 		b.shouldExpandType(t, true)
 	}
 	if !b.ctx.canIncreaseExpansionDepth {
 		b.shouldExpandType(t, false)
 	}
-	b.ctx.typeStack = b.ctx.typeStack[:len(b.ctx.typeStack)-1]
 	if b.ctx.canIncreaseExpansionDepth {
 		return
 	}
@@ -477,30 +489,6 @@ func (b *NodeBuilderImpl) setCommentRange(node *ast.Node, range_ *ast.Node) {
 	}
 }
 
-func (b *NodeBuilderImpl) tryReuseExistingTypeNode(typeNode *ast.TypeNode, t *Type, host *ast.Node, addUndefined bool) *ast.TypeNode {
-	originalType := t
-	if addUndefined {
-		t = b.ch.getOptionalType(t, !ast.IsParameterDeclaration(host))
-	}
-	clone := b.tryReuseExistingNonParameterTypeNode(typeNode, t, host, nil)
-	if clone != nil {
-		// explicitly add `| undefined` if it's missing from the input type nodes and the type contains `undefined` (and not the missing type)
-		if addUndefined && containsNonMissingUndefinedType(b.ch, t) && !someType(b.getTypeFromTypeNode(typeNode, false), func(t *Type) bool {
-			return t.flags&TypeFlagsUndefined != 0
-		}) {
-			return b.f.NewUnionTypeNode(b.f.NewNodeList([]*ast.TypeNode{clone, b.f.NewKeywordTypeNode(ast.KindUndefinedKeyword)}))
-		}
-		return clone
-	}
-	if addUndefined && originalType != t {
-		cloneMissingUndefined := b.tryReuseExistingNonParameterTypeNode(typeNode, originalType, host, nil)
-		if cloneMissingUndefined != nil {
-			return b.f.NewUnionTypeNode(b.f.NewNodeList([]*ast.TypeNode{cloneMissingUndefined, b.f.NewKeywordTypeNode(ast.KindUndefinedKeyword)}))
-		}
-	}
-	return nil
-}
-
 func (b *NodeBuilderImpl) typeNodeIsEquivalentToType(annotatedDeclaration *ast.Node, t *Type, typeFromTypeNode *Type) bool {
 	if typeFromTypeNode == t {
 		return true
@@ -516,6 +504,23 @@ func (b *NodeBuilderImpl) typeNodeIsEquivalentToType(annotatedDeclaration *ast.N
 	return false
 }
 
+func (b *NodeBuilderImpl) canReuseExistingJSTypeNode(existing *ast.TypeNode, t *Type) bool {
+	return b.ch.getIntendedTypeFromJSDocTypeReference(existing) == nil && b.existingTypeNodeIsNotReferenceOrIsReferenceWithCompatibleTypeArgumentCount(existing, t)
+}
+
+func (b *NodeBuilderImpl) tryGetResolvedSymbolFromTypeNode(node *ast.Node) *ast.Symbol {
+	if node == nil || node.Parent == nil {
+		return nil
+	}
+	b.ch.getTypeFromTypeNode(node)
+	// call to ensure symbol is resolved
+	links := b.ch.symbolNodeLinks.TryGet(node)
+	if links == nil {
+		return nil
+	}
+	return links.resolvedSymbol
+}
+
 func (b *NodeBuilderImpl) existingTypeNodeIsNotReferenceOrIsReferenceWithCompatibleTypeArgumentCount(existing *ast.TypeNode, t *Type) bool {
 	// In JS, you can say something like `Foo` and get a `Foo<any>` implicitly - we don't want to preserve that original `Foo` in these cases, though.
 	if t.objectFlags&ObjectFlagsReference == 0 {
@@ -524,18 +529,15 @@ func (b *NodeBuilderImpl) existingTypeNodeIsNotReferenceOrIsReferenceWithCompati
 	if !ast.IsTypeReferenceNode(existing) {
 		return true
 	}
-	// `type` is a reference type, and `existing` is a type reference node, but we still need to make sure they refer to the _same_ target type
-	// before we go comparing their type argument counts.
-	b.ch.getTypeFromTypeReference(existing)
-	// call to ensure symbol is resolved
-	links := b.ch.symbolNodeLinks.TryGet(existing)
-	if links == nil {
-		return true
-	}
-	symbol := links.resolvedSymbol
+
+	symbol := b.tryGetResolvedSymbolFromTypeNode(existing)
 	if symbol == nil {
 		return true
 	}
+
+	// `type` is a reference type, and `existing` is a type reference node, but we still need to make sure they refer to the _same_ target type
+	// before we go comparing their type argument counts.
+
 	existingTarget := b.ch.getDeclaredTypeOfSymbol(symbol)
 	if existingTarget == nil || existingTarget != t.AsTypeReference().target {
 		return true
@@ -550,7 +552,7 @@ func (b *NodeBuilderImpl) tryReuseExistingNonParameterTypeNode(existing *ast.Typ
 	if annotationType == nil {
 		annotationType = b.getTypeFromTypeNode(existing, true)
 	}
-	if annotationType != nil && b.typeNodeIsEquivalentToType(host, t, annotationType) && b.existingTypeNodeIsNotReferenceOrIsReferenceWithCompatibleTypeArgumentCount(existing, t) {
+	if annotationType != nil && b.typeNodeIsEquivalentToType(host, t, annotationType) && b.canReuseExistingJSTypeNode(existing, t) {
 		result := b.tryReuseExistingNodeHelper(existing)
 		if result != nil {
 			return result
@@ -663,24 +665,20 @@ func (b *NodeBuilderImpl) symbolToTypeNode(symbol *ast.Symbol, mask ast.SymbolFl
 		}
 		contextFile := ast.GetSourceFileOfNode(b.e.MostOriginal(b.ctx.enclosingDeclaration)) // TODO: Just use b.ctx.enclosingFile ? Or is the delayed lookup important for context moves?
 		targetFile := ast.GetSourceFileOfModule(chain[0])
-		var specifier string
-		var attributes *ast.Node
+		var specifierResult moduleSpecifierResult
+		var importModeOverride core.ResolutionMode
 		if b.ch.compilerOptions.GetModuleResolutionKind() == core.ModuleResolutionKindNode16 || b.ch.compilerOptions.GetModuleResolutionKind() == core.ModuleResolutionKindNodeNext {
 			// An `import` type directed at an esm format file is only going to resolve in esm mode - set the esm mode assertion
 			if targetFile != nil && contextFile != nil && b.ch.program.GetEmitModuleFormatOfFile(targetFile) == core.ModuleKindESNext && b.ch.program.GetEmitModuleFormatOfFile(targetFile) != b.ch.program.GetEmitModuleFormatOfFile(contextFile) {
-				specifier = b.getSpecifierForModuleSymbol(chain[0], core.ModuleKindESNext)
-				attributes = b.f.NewImportAttributes(
-					ast.KindWithKeyword,
-					b.f.NewNodeList([]*ast.Node{b.f.NewImportAttribute(b.newStringLiteral("resolution-mode"), b.newStringLiteral("import"))}),
-					false,
-				)
+				specifierResult = b.getSpecifierForModuleSymbol(chain[0], core.ModuleKindESNext)
+				importModeOverride = core.ModuleKindESNext
 			}
 		}
-		if len(specifier) == 0 {
-			specifier = b.getSpecifierForModuleSymbol(chain[0], core.ResolutionModeNone)
+		if len(specifierResult.specifier) == 0 {
+			specifierResult = b.getSpecifierForModuleSymbol(chain[0], core.ResolutionModeNone)
 		}
-		if (b.ctx.flags&nodebuilder.FlagsAllowNodeModulesRelativePaths == 0) /* && b.ch.compilerOptions.GetModuleResolutionKind() != core.ModuleResolutionKindClassic */ && strings.Contains(specifier, "/node_modules/") {
-			oldSpecifier := specifier
+		if (b.ctx.flags&nodebuilder.FlagsAllowNodeModulesRelativePaths == 0) /* && b.ch.compilerOptions.GetModuleResolutionKind() != core.ModuleResolutionKindClassic */ && strings.Contains(specifierResult.specifier, "/node_modules/") {
+			oldSpecifierResult := specifierResult
 
 			if b.ch.compilerOptions.GetModuleResolutionKind() == core.ModuleResolutionKindNode16 || b.ch.compilerOptions.GetModuleResolutionKind() == core.ModuleResolutionKindNodeNext {
 				// We might be able to write a portable import type using a mode override; try specifier generation again, but with a different mode set
@@ -688,34 +686,27 @@ func (b *NodeBuilderImpl) symbolToTypeNode(symbol *ast.Symbol, mask ast.SymbolFl
 				if b.ch.program.GetEmitModuleFormatOfFile(contextFile) == core.ModuleKindESNext {
 					swappedMode = core.ModuleKindCommonJS
 				}
-				specifier = b.getSpecifierForModuleSymbol(chain[0], swappedMode)
+				specifierResult = b.getSpecifierForModuleSymbol(chain[0], swappedMode)
 
-				if strings.Contains(specifier, "/node_modules/") {
+				if strings.Contains(specifierResult.specifier, "/node_modules/") {
 					// Still unreachable :(
-					specifier = oldSpecifier
+					specifierResult = oldSpecifierResult
 				} else {
-					modeStr := "require"
-					if swappedMode == core.ModuleKindESNext {
-						modeStr = "import"
-					}
-					attributes = b.f.NewImportAttributes(
-						ast.KindWithKeyword,
-						b.f.NewNodeList([]*ast.Node{b.f.NewImportAttribute(b.newStringLiteral("resolution-mode"), b.newStringLiteral(modeStr))}),
-						false,
-					)
+					importModeOverride = swappedMode
 				}
 			}
 
-			if attributes == nil {
+			if importModeOverride == core.ResolutionModeNone {
 				// If ultimately we can only name the symbol with a reference that dives into a `node_modules` folder, we should error
 				// since declaration files with these kinds of references are liable to fail when published :(
 				b.ctx.encounteredError = true
-				b.ctx.tracker.ReportLikelyUnsafeImportRequiredError(oldSpecifier, symbol.Name)
+				b.ctx.tracker.ReportLikelyUnsafeImportRequiredError(oldSpecifierResult.specifier, symbol.Name)
 			}
 		}
 
-		lit := b.f.NewLiteralTypeNode(b.newStringLiteral(specifier))
-		b.ctx.approximateLength += len(specifier) + 10 // specifier + import("")
+		attributes := b.createImportAttributesForModuleSpecifier(specifierResult, importModeOverride)
+		lit := b.f.NewLiteralTypeNode(b.newStringLiteral(specifierResult.specifier))
+		b.ctx.approximateLength += len(specifierResult.specifier) + 10 // specifier + import("")
 		if nonRootParts == nil || ast.IsEntityName(nonRootParts) {
 			if nonRootParts != nil {
 				// !!! TODO: smuggle type arguments out
@@ -872,9 +863,9 @@ func (b *NodeBuilderImpl) createExpressionFromSymbolChain(chain []*ast.Symbol, i
 	}
 
 	if startsWithSingleOrDoubleQuote(symbolName) && core.Some(symbol.Declarations, hasNonGlobalAugmentationExternalModuleSymbol) {
-		specifier := b.getSpecifierForModuleSymbol(symbol, core.ResolutionModeNone)
-		b.ctx.approximateLength += 2 + len(specifier)
-		return b.newStringLiteral(specifier)
+		specifierResult := b.getSpecifierForModuleSymbol(symbol, core.ResolutionModeNone)
+		b.ctx.approximateLength += 2 + len(specifierResult.specifier)
+		return b.newStringLiteral(specifierResult.specifier)
 	}
 
 	if index == 0 || canUsePropertyAccess(symbolName) {
@@ -1025,10 +1016,7 @@ func (b *NodeBuilderImpl) getNameOfSymbolAsWritten(symbol *ast.Symbol) string {
 	if len(name) > 0 {
 		return name
 	}
-	if symbol.Name == ast.InternalSymbolNameMissing {
-		return "__missing"
-	}
-	return symbol.Name
+	return ast.EscapeInternalSymbolName(symbol.Name)
 }
 
 // The full set of type parameters for a generic class or interface type consists of its outer type parameters plus
@@ -1108,7 +1096,7 @@ func (b *NodeBuilderImpl) getSymbolChain(symbol *ast.Symbol, meaning ast.SymbolF
 		if len(parents) > 0 {
 			parentSpecifiers := core.Map(parents, func(symbol *ast.Symbol) sortedSymbolNamePair {
 				if core.Some(symbol.Declarations, hasNonGlobalAugmentationExternalModuleSymbol) {
-					return sortedSymbolNamePair{symbol, b.getSpecifierForModuleSymbol(symbol, core.ResolutionModeNone)}
+					return sortedSymbolNamePair{symbol, b.getSpecifierForModuleSymbol(symbol, core.ResolutionModeNone).specifier}
 				}
 				return sortedSymbolNamePair{symbol, ""}
 			})
@@ -1208,13 +1196,13 @@ func TryGetModuleSpecifierFromDeclaration(node *ast.Node) *ast.Node {
 func tryGetModuleSpecifierFromDeclarationWorker(node *ast.Node) *ast.Node {
 	switch node.Kind {
 	case ast.KindVariableDeclaration, ast.KindBindingElement:
-		requireCall := ast.FindAncestor(node.Initializer(), func(node *ast.Node) bool {
-			return ast.IsRequireCall(node, true /*requireStringLiteralLikeArgument*/)
+		moduleCall := ast.FindAncestor(node.Initializer(), func(node *ast.Node) bool {
+			return ast.IsRequireCall(node, true /*requireStringLiteralLikeArgument*/) || ast.IsImportCall(node)
 		})
-		if requireCall == nil {
+		if moduleCall == nil {
 			return nil
 		}
-		return requireCall.Arguments()[0]
+		return moduleCall.Arguments()[0]
 	case ast.KindImportDeclaration, ast.KindExportDeclaration, ast.KindJSDocImportTag:
 		return node.ModuleSpecifier()
 	case ast.KindImportEqualsDeclaration:
@@ -1253,7 +1241,17 @@ func tryGetModuleSpecifierFromDeclarationWorker(node *ast.Node) *ast.Node {
 	}
 }
 
-func (b *NodeBuilderImpl) getSpecifierForModuleSymbol(symbol *ast.Symbol, overrideImportMode core.ResolutionMode) string {
+func (b *NodeBuilderImpl) getSpecifierForModuleSymbol(symbol *ast.Symbol, overrideImportMode core.ResolutionMode) moduleSpecifierResult {
+	enclosingDeclaration := b.e.MostOriginal(b.ctx.enclosingDeclaration)
+	var originalModuleSpecifier *ast.Node
+	if canHaveModuleSpecifier(enclosingDeclaration) {
+		originalModuleSpecifier = TryGetModuleSpecifierFromDeclaration(enclosingDeclaration)
+	}
+	var originalImportAttributesType *Type
+	if originalModuleSpecifier != nil {
+		originalImportAttributesType = b.ch.getImportAttributesTypeForModuleSpecifier(originalModuleSpecifier)
+	}
+
 	file := ast.GetDeclarationOfKind(symbol, ast.KindSourceFile)
 	if file == nil {
 		equivalentSymbol := core.FirstNonNil(symbol.Declarations, func(d *ast.Node) *ast.Symbol {
@@ -1265,22 +1263,24 @@ func (b *NodeBuilderImpl) getSpecifierForModuleSymbol(symbol *ast.Symbol, overri
 	}
 
 	if file == nil {
-		if ast.IsAmbientModuleSymbolName(symbol.Name) {
-			return stringutil.StripQuotes(symbol.Name)
+		if declaration := core.Find(symbol.Declarations, ast.IsModuleWithStringLiteralName); declaration != nil {
+			specifier := declaration.Name().Text()
+			if originalImportAttributesType != nil && b.moduleSpecifierResolvesToSymbol(specifier, originalImportAttributesType, symbol) {
+				return moduleSpecifierResult{specifier: specifier, importAttributesType: originalImportAttributesType}
+			}
+			return moduleSpecifierResult{specifier: specifier, importAttributesType: b.ch.getTypeOfModuleImportAttributes(symbol)}
+		}
+		if specifier, ok := ast.TryGetAmbientModuleNameFromSymbolName(symbol.Name); ok {
+			return moduleSpecifierResult{specifier: specifier}
 		}
 	}
 	if b.ctx.enclosingFile == nil {
-		if ast.IsAmbientModuleSymbolName(symbol.Name) {
-			return stringutil.StripQuotes(symbol.Name)
+		if specifier, ok := ast.TryGetAmbientModuleNameFromSymbolName(symbol.Name); ok {
+			return moduleSpecifierResult{specifier: specifier}
 		}
-		return ast.GetSourceFileOfModule(symbol).FileName()
+		return moduleSpecifierResult{specifier: ast.GetSourceFileOfModule(symbol).FileName()}
 	}
 
-	enclosingDeclaration := b.e.MostOriginal(b.ctx.enclosingDeclaration)
-	var originalModuleSpecifier *ast.Node
-	if canHaveModuleSpecifier(enclosingDeclaration) {
-		originalModuleSpecifier = TryGetModuleSpecifierFromDeclaration(enclosingDeclaration)
-	}
 	contextFile := b.ctx.enclosingFile
 	resolutionMode := overrideImportMode
 	if resolutionMode == core.ResolutionModeNone && originalModuleSpecifier != nil {
@@ -1291,11 +1291,11 @@ func (b *NodeBuilderImpl) getSpecifierForModuleSymbol(symbol *ast.Symbol, overri
 	cacheKey := module.ModeAwareCacheKey{Name: string(contextFile.Path()), Mode: resolutionMode}
 	links := b.symbolLinks.Get(symbol)
 	if links.specifierCache == nil {
-		links.specifierCache = make(module.ModeAwareCache[string])
+		links.specifierCache = make(module.ModeAwareCache[moduleSpecifierResult])
 	}
 	result, ok := links.specifierCache[cacheKey]
 	if ok {
-		return result
+		return b.moduleSpecifierResultForSymbol(result, originalImportAttributesType, symbol)
 	}
 	// For declaration bundles, we need to generate absolute paths relative to the common source dir for imports,
 	// just like how the declaration emitter does for the ambient module declarations - we can easily accomplish this
@@ -1308,8 +1308,7 @@ func (b *NodeBuilderImpl) getSpecifierForModuleSymbol(symbol *ast.Symbol, overri
 	if resolutionMode == core.ResolutionModeESM {
 		endingPref = modulespecifiers.ImportModuleSpecifierEndingPreferenceJs
 	}
-
-	allSpecifiers := modulespecifiers.GetModuleSpecifiers(
+	moduleSpecifiersResult := modulespecifiers.GetModuleSpecifiers(
 		symbol,
 		b.ch,
 		specifierCompilerOptions,
@@ -1324,13 +1323,74 @@ func (b *NodeBuilderImpl) getSpecifierForModuleSymbol(symbol *ast.Symbol, overri
 		},
 		false, /*forAutoImports*/
 	)
-	if len(allSpecifiers) == 0 {
-		links.specifierCache[cacheKey] = ""
-		return ""
+	debug.Assert(len(moduleSpecifiersResult.Specifiers) > 0)
+	result = moduleSpecifierResult{specifier: moduleSpecifiersResult.Specifiers[0]}
+	if moduleSpecifiersResult.AmbientModuleSymbol != nil {
+		result.importAttributesType = b.ch.getTypeOfModuleImportAttributes(moduleSpecifiersResult.AmbientModuleSymbol)
 	}
-	specifier := allSpecifiers[0]
-	links.specifierCache[cacheKey] = specifier
-	return specifier
+	links.specifierCache[cacheKey] = result
+	return b.moduleSpecifierResultForSymbol(result, originalImportAttributesType, symbol)
+}
+
+func (b *NodeBuilderImpl) moduleSpecifierResultForSymbol(result moduleSpecifierResult, importAttributesType *Type, symbol *ast.Symbol) moduleSpecifierResult {
+	if importAttributesType != nil && b.moduleSpecifierResolvesToSymbol(result.specifier, importAttributesType, symbol) {
+		result.importAttributesType = importAttributesType
+	}
+	return result
+}
+
+func (b *NodeBuilderImpl) moduleSpecifierResolvesToSymbol(specifier string, importAttributesType *Type, symbol *ast.Symbol) bool {
+	location := b.ctx.enclosingDeclaration
+	if location == nil && b.ctx.enclosingFile != nil {
+		location = b.ctx.enclosingFile.AsNode()
+	}
+	if location == nil {
+		return false
+	}
+	resolved := b.ch.resolveExternalModule(location, specifier, nil, nil, false /*isForAugmentation*/, importAttributesType)
+	return resolved != nil && b.ch.getMergedSymbol(resolved) == b.ch.getMergedSymbol(symbol)
+}
+
+func (b *NodeBuilderImpl) createImportAttributesForModuleSpecifier(result moduleSpecifierResult, importModeOverride core.ResolutionMode) *ast.Node {
+	isEmptyAttributesType := result.importAttributesType == nil || b.ch.isEmptyObjectType(result.importAttributesType)
+	if isEmptyAttributesType && importModeOverride == core.ResolutionModeNone {
+		return nil
+	}
+
+	var properties []*ast.Symbol
+	if !isEmptyAttributesType {
+		properties = slices.Clone(b.ch.getPropertiesOfType(result.importAttributesType))
+	}
+	slices.SortFunc(properties, func(a, b *ast.Symbol) int { return strings.Compare(a.Name, b.Name) })
+	attributes := make([]*ast.Node, 0, len(properties)+1)
+	resolutionMode := ""
+	if importModeOverride != core.ResolutionModeNone {
+		resolutionMode = core.IfElse(importModeOverride == core.ResolutionModeESM, "import", "require")
+		attributes = append(attributes, b.f.NewImportAttribute(b.newStringLiteral("resolution-mode"), b.newStringLiteral(resolutionMode)))
+		b.ctx.approximateLength += len("resolution-mode") + len(resolutionMode) + 6 // `"resolution-mode": "value"`
+	}
+	for _, property := range properties {
+		name := property.Name
+		propertyType := b.ch.getTypeOfSymbol(property)
+		if propertyType.flags&TypeFlagsStringLiteral == 0 {
+			continue
+		}
+		value := getStringLiteralValue(propertyType)
+		var nameNode *ast.Node
+		if scanner.IsIdentifierText(name, core.LanguageVariantStandard) {
+			nameNode = b.f.NewIdentifier(name)
+		} else {
+			nameNode = b.newStringLiteral(name)
+			b.ctx.approximateLength += 2
+		}
+		attributes = append(attributes, b.f.NewImportAttribute(nameNode, b.newStringLiteral(value)))
+		b.ctx.approximateLength += len(name) + len(value) + 4 // `name: "value"`
+	}
+	if len(attributes) == 0 {
+		return nil
+	}
+	b.ctx.approximateLength += 16 + 2*(len(attributes)-1) // `, { with: { , ... , } }`
+	return b.f.NewImportAttributes(ast.KindWithKeyword, b.f.NewNodeList(attributes), false)
 }
 
 func (b *NodeBuilderImpl) typeParameterToDeclarationWithConstraint(typeParameter *Type, constraintNode *ast.TypeNode) *ast.TypeParameterDeclarationNode {
@@ -2167,7 +2227,15 @@ func (b *NodeBuilderImpl) indexInfoToIndexSignatureDeclarationHelper(indexInfo *
 }
 
 func hasTypeAnnotation(declaration *ast.Declaration) bool {
-	return declaration != nil && declaration.Type() != nil
+	if declaration == nil || declaration.Type() == nil {
+		return false
+	}
+	// Type alias declarations have a .Type() that is their type definition, not a type annotation on a value.
+	// Exclude them so callers don't mistake them for annotated value declarations.
+	if ast.IsTypeAliasDeclaration(declaration) || ast.IsJSTypeAliasDeclaration(declaration) {
+		return false
+	}
+	return true
 }
 
 /**
@@ -2191,14 +2259,22 @@ func (b *NodeBuilderImpl) serializeTypeForDeclaration(declaration *ast.Declarati
 		symbol = b.ch.getSymbolOfDeclaration(declaration)
 	}
 	if t == nil {
-		t = b.ctx.enclosingSymbolTypes[ast.GetSymbolId(symbol)]
-		if t == nil {
-			if symbol.Flags&ast.SymbolFlagsAccessor != 0 && declaration.Kind == ast.KindSetAccessor {
-				t = b.ch.instantiateType(b.ch.getWriteTypeOfSymbol(symbol), b.ctx.mapper)
-			} else if symbol != nil && (symbol.Flags&(ast.SymbolFlagsTypeLiteral|ast.SymbolFlagsSignature) == 0) {
-				t = b.ch.instantiateType(b.ch.getWidenedLiteralType(b.ch.getTypeOfSymbol(symbol)), b.ctx.mapper)
+		if symbol == nil {
+			if ast.IsVariableLike(declaration) {
+				t = b.ch.getTypeForVariableLikeDeclaration(declaration, false, CheckModeNormal)
 			} else {
 				t = b.ch.errorType
+			}
+		} else {
+			t = b.ctx.enclosingSymbolTypes[ast.GetSymbolId(symbol)]
+			if t == nil {
+				if symbol.Flags&ast.SymbolFlagsAccessor != 0 && declaration.Kind == ast.KindSetAccessor {
+					t = b.ch.instantiateType(b.ch.getWriteTypeOfSymbol(symbol), b.ctx.mapper)
+				} else if symbol != nil && (symbol.Flags&(ast.SymbolFlagsTypeLiteral|ast.SymbolFlagsSignature) == 0) {
+					t = b.ch.instantiateType(b.ch.getWidenedLiteralType(b.ch.getTypeOfSymbol(symbol)), b.ctx.mapper)
+				} else {
+					t = b.ch.errorType
+				}
 			}
 		}
 	}
@@ -2220,14 +2296,17 @@ func (b *NodeBuilderImpl) serializeTypeForDeclaration(declaration *ast.Declarati
 	var reportedInferenceFallback bool
 	// !!! expandable hover support
 	if !b.isActivelyExpanding() && tryReuse && b.ctx.enclosingDeclaration != nil && declaration != nil && (ast.IsAccessor(declaration) || (ast.HasInferredType(declaration) && !ast.NodeIsSynthesized(declaration) && (t.ObjectFlags()&ObjectFlagsRequiresWidening) == 0)) {
-		remove := b.addSymbolTypeToContext(symbol, t)
+		var remove func()
+		if symbol != nil {
+			remove = b.addSymbolTypeToContext(symbol, t)
+		}
 		var pt *pseudochecker.PseudoType
 		if ast.IsAccessor(declaration) {
 			pt = b.pc.GetTypeOfAccessor(declaration)
 		} else {
 			pt = b.pc.GetTypeOfDeclaration(declaration)
 		}
-		if (pt == nil || pt.Kind == pseudochecker.PseudoTypeKindNoResult) && ast.IsBinaryExpression(declaration) {
+		if (pt == nil || pt.Kind == pseudochecker.PseudoTypeKindNoResult) && ast.IsBinaryExpression(declaration) && symbol != nil {
 			if decl := core.Find(symbol.Declarations, hasTypeAnnotation); decl != nil {
 				// Binary expressions have a first-in-wins type annotation system. The first one with an annotation supplies the type for the rest.
 				pt = b.pc.GetTypeOfDeclaration(decl)
@@ -2248,7 +2327,15 @@ func (b *NodeBuilderImpl) serializeTypeForDeclaration(declaration *ast.Declarati
 			// typeToTypeNode serialization (mirroring the suppression that
 			// pseudoTypeToNodeWithCheckerFallback provides).
 			reportedInferenceFallback = reportErrors && pt.Kind == pseudochecker.PseudoTypeKindInferred && len(pt.AsPseudoTypeInferred().ErrorNodes) > 0
+			shouldAddUndefined := false
 			if requiresAddingUndefined {
+				if ptt := b.pseudoTypeToType(pt); ptt != nil {
+					shouldAddUndefined = !containsNonMissingUndefinedType(b.ch, ptt)
+				} else {
+					shouldAddUndefined = !pseudochecker.CouldAlreadyReferToUndefinedType(pt)
+				}
+			}
+			if shouldAddUndefined {
 				pt = pseudochecker.NewPseudoTypeUnion([]*pseudochecker.PseudoType{pt, pseudochecker.PseudoTypeUndefined})
 				if b.pseudoTypeEquivalentToType(pt, t, false, reportErrors) {
 					result = b.pseudoTypeToNodeWithCheckerFallback(pt, t)
@@ -2256,7 +2343,9 @@ func (b *NodeBuilderImpl) serializeTypeForDeclaration(declaration *ast.Declarati
 				}
 			}
 		}
-		remove()
+		if remove != nil {
+			remove()
+		}
 	}
 	if result == nil {
 		if reportedInferenceFallback {
@@ -2401,7 +2490,7 @@ func (b *NodeBuilderImpl) isSingleQuotedStringNamed(d *ast.Declaration) bool {
 	return name != nil && ast.IsStringLiteral(name) && name.AsStringLiteral().TokenFlags&ast.TokenFlagsSingleQuote != 0
 }
 
-func (b *NodeBuilderImpl) getPropertyNameNodeForSymbol(symbol *ast.Symbol) *ast.Node {
+func (b *NodeBuilderImpl) getPropertyNameNodeForSymbol(symbol *ast.Symbol, enclosingDeclaration *ast.Node) *ast.Node {
 	// For hash-private names, clone the original private identifier from the declaration
 	if symbol.ValueDeclaration != nil {
 		declName := symbol.ValueDeclaration.Name()
@@ -2412,7 +2501,7 @@ func (b *NodeBuilderImpl) getPropertyNameNodeForSymbol(symbol *ast.Symbol) *ast.
 	stringNamed := len(symbol.Declarations) != 0 && core.Every(symbol.Declarations, b.isStringNamed)
 	singleQuote := len(symbol.Declarations) != 0 && core.Every(symbol.Declarations, b.isSingleQuotedStringNamed)
 	isMethod := symbol.Flags&ast.SymbolFlagsMethod != 0
-	fromNameType := b.getPropertyNameNodeForSymbolFromNameType(symbol, singleQuote, stringNamed, isMethod)
+	fromNameType := b.getPropertyNameNodeForSymbolFromNameType(symbol, enclosingDeclaration, singleQuote, stringNamed, isMethod)
 	if fromNameType != nil {
 		return fromNameType
 	}
@@ -2430,13 +2519,31 @@ func (b *NodeBuilderImpl) getPropertyNameNodeForSymbol(symbol *ast.Symbol) *ast.
 }
 
 // See getNameForSymbolFromNameType for a stringy equivalent
-func (b *NodeBuilderImpl) getPropertyNameNodeForSymbolFromNameType(symbol *ast.Symbol, singleQuote bool, stringNamed bool, isMethod bool) *ast.Node {
+func (b *NodeBuilderImpl) getPropertyNameNodeForSymbolFromNameType(symbol *ast.Symbol, enclosingDeclaration *ast.Node, singleQuote bool, stringNamed bool, isMethod bool) *ast.Node {
 	if !b.ch.valueSymbolLinks.Has(symbol) {
 		return nil
 	}
 	nameType := b.ch.valueSymbolLinks.TryGet(symbol).nameType
 	if nameType == nil {
 		return nil
+	}
+	enumEnclosingDeclaration := enclosingDeclaration
+	if enumEnclosingDeclaration == nil && b.ctx.enclosingFile != nil {
+		enumEnclosingDeclaration = b.ctx.enclosingFile.AsNode()
+	}
+	if nameType.flags&TypeFlagsEnumLiteral != 0 {
+		enumSymbol := nameType.symbol.Parent
+		if enumSymbol == nil {
+			enumSymbol = nameType.symbol
+		}
+		if enumEnclosingDeclaration != nil &&
+			b.ch.IsSymbolAccessibleByFlags(enumSymbol, enumEnclosingDeclaration, ast.SymbolFlagsValue) {
+			saveEnclosingDeclaration := b.ctx.enclosingDeclaration
+			b.ctx.enclosingDeclaration = enumEnclosingDeclaration
+			result := b.f.NewComputedPropertyName(b.symbolToExpression(nameType.symbol, ast.SymbolFlagsValue))
+			b.ctx.enclosingDeclaration = saveEnclosingDeclaration
+			return result
+		}
 	}
 	if nameType.flags&TypeFlagsStringOrNumberLiteral != 0 {
 		var name string
@@ -2495,7 +2602,7 @@ func (b *NodeBuilderImpl) addPropertyToElementList(propertySymbol *ast.Symbol, t
 	} else {
 		b.ctx.enclosingDeclaration = saveEnclosingDeclaration
 	}
-	propertyName := b.getPropertyNameNodeForSymbol(propertySymbol)
+	propertyName := b.getPropertyNameNodeForSymbol(propertySymbol, saveEnclosingDeclaration)
 	b.ctx.enclosingDeclaration = saveEnclosingDeclaration
 	b.ctx.approximateLength += len(ast.SymbolName(propertySymbol)) + 1
 
@@ -2735,11 +2842,13 @@ func getTypeAliasForTypeLiteral(c *Checker, t *Type) *ast.Symbol {
 	return nil
 }
 
-func (b *NodeBuilderImpl) shouldWriteTypeOfFunctionSymbol(symbol *ast.Symbol, typeId TypeId) bool {
-	isStaticMethodSymbol := symbol.Flags&ast.SymbolFlagsMethod != 0 && core.Some(symbol.Declarations, func(declaration *ast.Node) bool {
+func (b *NodeBuilderImpl) shouldWriteTypeOfFunctionSymbol(symbol *ast.Symbol, typeId TypeId) (bool, *ast.Symbol) {
+	// `typeof C.name` can only be written when the member name is a valid identifier
+	isStaticMethodSymbol := symbol.Flags&ast.SymbolFlagsMethod != 0 && scanner.IsIdentifierText(symbol.Name, core.LanguageVariantStandard) && core.Some(symbol.Declarations, func(declaration *ast.Node) bool {
 		return ast.IsStatic(declaration) && !b.ch.isLateBindableIndexSignature(ast.GetNameOfDeclaration(declaration))
 	})
 	isNonLocalFunctionSymbol := false
+	isFunctionExpressionSymbol := false
 	if symbol.Flags&ast.SymbolFlagsFunction != 0 {
 		if symbol.Parent != nil {
 			isNonLocalFunctionSymbol = true
@@ -2749,19 +2858,41 @@ func (b *NodeBuilderImpl) shouldWriteTypeOfFunctionSymbol(symbol *ast.Symbol, ty
 					isNonLocalFunctionSymbol = true
 					break
 				}
+				if ast.IsFunctionExpressionOrArrowFunction(declaration) && ast.IsVariableDeclaration(declaration.Parent) &&
+					ast.IsVariableDeclarationList(declaration.Parent.Parent) && ast.IsVariableStatement(declaration.Parent.Parent.Parent) &&
+					declaration.Parent.Parent.Parent.Parent != nil &&
+					(declaration.Parent.Parent.Parent.Parent.Kind == ast.KindSourceFile || declaration.Parent.Parent.Parent.Parent.Kind == ast.KindModuleBlock) {
+					isNonLocalFunctionSymbol = true
+					isFunctionExpressionSymbol = true
+					break
+				}
 			}
 		}
 	}
 	if isStaticMethodSymbol || isNonLocalFunctionSymbol {
+		if isFunctionExpressionSymbol && symbol.ValueDeclaration != nil && symbol.ValueDeclaration.Parent != nil && symbol.ValueDeclaration.Parent != b.ctx.enclosingDeclaration {
+			symbol = b.ch.getMergedSymbol(symbol.ValueDeclaration.Parent.Symbol())
+		}
 		// typeof is allowed only for static/non local functions
 		return (b.ctx.flags&nodebuilder.FlagsUseTypeOfFunction != 0 || b.ctx.visitedTypes.Has(typeId)) && // it is type of the symbol uses itself recursively
-			(b.ctx.flags&nodebuilder.FlagsUseStructuralFallback == 0 || b.ch.IsValueSymbolAccessible(symbol, b.ctx.enclosingDeclaration)) // And the build is going to succeed without visibility error or there is no structural fallback allowed
+			(b.ctx.flags&nodebuilder.FlagsUseStructuralFallback == 0 || b.ch.IsValueSymbolAccessible(symbol, b.ctx.enclosingDeclaration)), symbol // And the build is going to succeed without visibility error or there is no structural fallback allowed
 	}
-	return false
+	return false, symbol
 }
 
 func (b *NodeBuilderImpl) createAnonymousTypeNode(t *Type) *ast.TypeNode {
 	return b.createAnonymousTypeNodeEx(t, false, false)
+}
+
+func (b *NodeBuilderImpl) shouldEmitTypeOfSymbol(forceExpansion bool, forceClassExpansion bool, isInstanceType ast.SymbolFlags, symbol *ast.Symbol, typeId TypeId) (bool, *ast.Symbol) {
+	if forceExpansion {
+		return false, symbol
+	}
+	nonFunctionResult := symbol.Flags&ast.SymbolFlagsClass != 0 && !forceClassExpansion && b.ch.getBaseTypeVariableOfClass(symbol) == nil && !(symbol.ValueDeclaration != nil && ast.IsClassLike(symbol.ValueDeclaration) && b.ctx.flags&nodebuilder.FlagsWriteClassExpressionAsTypeLiteral != 0 && (!ast.IsClassDeclaration(symbol.ValueDeclaration) || b.ch.IsSymbolAccessible(symbol, b.ctx.enclosingDeclaration, isInstanceType, false /*shouldComputeAliasesToMakeVisible*/).Accessibility != printer.SymbolAccessibilityAccessible)) || symbol.Flags&(ast.SymbolFlagsEnum|ast.SymbolFlagsValueModule) != 0
+	if nonFunctionResult {
+		return true, symbol
+	}
+	return b.shouldWriteTypeOfFunctionSymbol(symbol, typeId)
 }
 
 func (b *NodeBuilderImpl) createAnonymousTypeNodeEx(t *Type, forceClassExpansion bool, forceExpansion bool) *ast.TypeNode {
@@ -2812,8 +2943,7 @@ func (b *NodeBuilderImpl) createAnonymousTypeNodeEx(t *Type, forceClassExpansion
 		// 	// Instance and static types share the same symbol; only add 'typeof' for the static side.
 		// 	return b.symbolToTypeNode(symbol, isInstanceType, nil)
 		// } else
-		if !forceExpansion &&
-			(symbol.Flags&ast.SymbolFlagsClass != 0 && !forceClassExpansion && b.ch.getBaseTypeVariableOfClass(symbol) == nil && !(symbol.ValueDeclaration != nil && ast.IsClassLike(symbol.ValueDeclaration) && b.ctx.flags&nodebuilder.FlagsWriteClassExpressionAsTypeLiteral != 0 && (!ast.IsClassDeclaration(symbol.ValueDeclaration) || b.ch.IsSymbolAccessible(symbol, b.ctx.enclosingDeclaration, isInstanceType, false /*shouldComputeAliasesToMakeVisible*/).Accessibility != printer.SymbolAccessibilityAccessible)) || symbol.Flags&(ast.SymbolFlagsEnum|ast.SymbolFlagsValueModule) != 0 || b.shouldWriteTypeOfFunctionSymbol(symbol, typeId)) {
+		if ok, symbol := b.shouldEmitTypeOfSymbol(forceExpansion, forceClassExpansion, isInstanceType, symbol, typeId); ok {
 			if b.shouldExpandType(t, false /*isAlias*/) {
 				b.ctx.depth++
 			} else {
@@ -2840,6 +2970,9 @@ func (b *NodeBuilderImpl) createAnonymousTypeNodeEx(t *Type, forceClassExpansion
 
 func (b *NodeBuilderImpl) getTypeFromTypeNode(node *ast.TypeNode, noMappedTypes bool) *Type {
 	// !!! noMappedTypes optional param support
+	if node.Parent == nil {
+		return b.ch.errorType
+	}
 	t := b.ch.getTypeFromTypeNode(node)
 	if b.ctx.mapper == nil {
 		return t
@@ -3529,8 +3662,12 @@ func (b *NodeBuilderImpl) lookupInstantiatedTypeArgumentNodes(chain []*ast.Symbo
 		}
 
 		targetSymbol := symbol
-		if symbol.Flags&ast.SymbolFlagsAlias != 0 {
+		if symbol.Flags&ast.SymbolFlagsAlias != 0 && !b.ch.canGetTypeParametersOfClassOrInterface(symbol) {
 			targetSymbol = b.ch.resolveAlias(symbol)
+		}
+
+		if !b.ch.canGetTypeParametersOfClassOrInterface(targetSymbol) {
+			return nil
 		}
 
 		params := b.getTypeParametersOfClassOrInterface(targetSymbol)

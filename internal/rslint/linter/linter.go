@@ -2,87 +2,70 @@ package linter
 
 import (
 	"context"
-	"os"
-	"strings"
+	"errors"
+	"fmt"
+	"runtime"
+	"time"
 
+	"github.com/i2y/ramune/internal/rslint/program"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/utils"
 
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
-	"github.com/i2y/ramune/internal/rslint/shim/compiler"
-	"github.com/i2y/ramune/internal/rslint/shim/core"
-	"github.com/i2y/ramune/internal/rslint/shim/tspath"
 )
 
-// isFileAllowed checks if fileName matches any path in allowFiles.
-// It first tries fast string equality, then falls back to os.SameFile
-// (using pre-computed FileInfo) to handle symlinks (e.g. /var vs /private/var on macOS).
-func isFileAllowed(fileName string, allowFiles []string, allowFileInfos []os.FileInfo) bool {
-	for _, filePath := range allowFiles {
-		if filePath == fileName {
-			return true
-		}
+var (
+	errNilProgram                    = errors.New("linter: Program must not be nil")
+	errInvalidProgram                = errors.New("linter: Program must be created by internal/program")
+	errTypeCheckOnlyProgramsWithPlan = errors.New("linter: TypeCheckOnlyPrograms must be nil when LintPlan is provided")
+)
+
+func validateProgram(sourceProgram *program.Program) error {
+	if sourceProgram == nil {
+		return errNilProgram
 	}
-	// Fallback: compare by inode to handle directory symlinks
-	fileInfo, err := os.Stat(fileName)
-	if err != nil {
-		return false
+	if !sourceProgram.IsValid() {
+		return errInvalidProgram
 	}
-	for _, info := range allowFileInfos {
-		if os.SameFile(fileInfo, info) {
-			return true
-		}
-	}
-	return false
+	return nil
 }
 
-// precomputeAllowFileInfos collects os.FileInfo for each allowFile once,
-// so that isFileAllowed can use os.SameFile without repeated os.Stat calls.
-// Files that do not exist are silently skipped.
-func precomputeAllowFileInfos(allowFiles []string) []os.FileInfo {
-	infos := make([]os.FileInfo, 0, len(allowFiles))
-	for _, f := range allowFiles {
-		if info, err := os.Stat(f); err == nil {
-			infos = append(infos, info)
+func validatePrograms(sourcePrograms []*program.Program) error {
+	for _, sourceProgram := range sourcePrograms {
+		if err := validateProgram(sourceProgram); err != nil {
+			return err
 		}
 	}
-	return infos
+	return nil
 }
 
-// isDirAllowed checks if fileName is inside any directory in allowDirs.
-// Uses tspath.StartsWithDirectory to correctly handle src/ vs src-other/.
-func isDirAllowed(fileName string, allowDirs []string) bool {
-	for _, dirPath := range allowDirs {
-		if tspath.StartsWithDirectory(fileName, dirPath, true) {
-			return true
-		}
-	}
-	return false
-}
-
-// runProgramOptions is the internal per-program input to runLintRulesInProgram.
-type runProgramOptions struct {
-	Program          *compiler.Program
-	Scope            FileScope
-	ExcludePaths     []string
-	FileFilter       FileFilter
-	TargetFiles      []string
-	HasTargetFiles   bool
-	SyntaxErrorFiles map[string]struct{}
-	GetRulesForFile  RuleHandler
-	// CollectExecutedRules controls whether runLintRulesInProgram builds the
-	// per-program rule-name set returned in programLintResult. LintSingleFile
-	// leaves this disabled because it does not consume that result.
+// programRunOptions contains the run-scoped sinks and scheduling knobs that do
+// not change a prepared plan's meaning.
+type programRunOptions struct {
+	Cwd                  string
 	CollectExecutedRules bool
-	// SingleThreaded, when true, lints this program's file shards
-	// sequentially on the calling goroutine instead of in parallel workers.
-	SingleThreaded bool
-	// TypeInfoFiles is the set of files with reliable project type information.
-	// Rules that require type information are filtered for every other file,
-	// and remaining rules receive a nil TypeChecker. nil = no gap distinction.
-	TypeInfoFiles map[string]struct{}
-	OnDiagnostic  DiagnosticHandler
+	SingleThreaded       bool
+	Timing               *TimingCollector
+	reservation          *programReservation
+	checkerFreeWorkers   int
+}
+
+// Keep checker-free lint shards large enough to amortize their goroutine,
+// listener-registry, and shared-consumer overhead. Checker-capable Programs
+// retain their checker-defined shards and do not use this heuristic.
+const minCheckerFreeFilesPerLintWorker = 128
+
+func checkerFreeLintWorkerCount(fileCount int, maxWorkers int) int {
+	if fileCount <= 0 || maxWorkers <= 0 {
+		return 0
+	}
+	return max(1, min(maxWorkers, fileCount/minCheckerFreeFilesPerLintWorker))
+}
+
+type lintShard struct {
+	checker *checker.Checker
+	files   []*lintFilePlan
 }
 
 type programLintResult struct {
@@ -90,208 +73,169 @@ type programLintResult struct {
 	executedRules   map[string]struct{}
 }
 
-// runLintRulesInProgram lints files in a single Program. Files are filtered
-// through ExcludePaths, Scope (Files+Dirs), and FileFilter before rule
-// execution. Pass FileFilter=nil to disable that layer.
+type listenerRegistry struct {
+	byKind      map[ast.Kind][]func(node *ast.Node)
+	activeKinds []ast.Kind
+}
+
+func newListenerRegistry() listenerRegistry {
+	return listenerRegistry{
+		byKind:      make(map[ast.Kind][]func(node *ast.Node), 20),
+		activeKinds: make([]ast.Kind, 0, 20),
+	}
+}
+
+func (r *listenerRegistry) add(kind ast.Kind, listener func(node *ast.Node)) {
+	listeners := r.byKind[kind]
+	if len(listeners) == 0 {
+		r.activeKinds = append(r.activeKinds, kind)
+	}
+	r.byKind[kind] = append(listeners, listener)
+}
+
+func (r *listenerRegistry) listeners(kind ast.Kind) []func(node *ast.Node) {
+	return r.byKind[kind]
+}
+
+// reset releases every listener closure from the completed file while
+// retaining the sparse registry's backing storage for the next file in the
+// same checker-shard task.
+func (r *listenerRegistry) reset() {
+	for _, kind := range r.activeKinds {
+		listeners := r.byKind[kind]
+		clear(listeners)
+		r.byKind[kind] = listeners[:0]
+	}
+	r.activeKinds = r.activeKinds[:0]
+}
+
+// runLintRulesInProgram executes the files and rules already frozen for one
+// Program. It does not perform target discovery, filtering, or rule resolution.
 //
 // Unless SingleThreaded is set, files are linted in parallel shards — one
-// worker per pool checker, each worker owning its checker exclusively and
+// task per pool checker, each task owning its checker exclusively and
 // processing the files associated to it (see the sharding comment in the
 // function body for the invariants this preserves).
 //
-// This is the post-refactor internal implementation behind both RunLinter and
-// LintSingleFile. It does NOT run type-check — type-check is a program-level
-// concern handled by RunLinter directly.
-func runLintRulesInProgram(opts runProgramOptions) programLintResult {
-	if opts.OnDiagnostic == nil {
-		opts.OnDiagnostic = func(rule.RuleDiagnostic) {}
-	}
-	getRulesForFile := opts.GetRulesForFile
-	if getRulesForFile == nil {
+// This project executor is shared by lintExecution and LintSingleFile.
+// Program-wide type checking is a separate phase coordinated by lintExecution.
+// consumer is passed separately because edit demand belongs to the reporting
+// pass, not to the immutable plan or the Program itself.
+func runLintRulesInProgram(plan *programLintPlan, opts programRunOptions, consumer rule.DiagnosticConsumer) programLintResult {
+	if plan == nil || !plan.program.IsValid() {
 		return programLintResult{}
 	}
-
-	// Collect files to lint (applying all filters). Shared with
-	// CollectLintTargets so the eslint-plugin dispatch path observes the
-	// exact same file set as native linting.
-	filesToLint := collectFilesToLint(opts)
+	filesToLint := plan.files
+	sourceProgram := plan.program
 
 	result := programLintResult{lintedFileCount: int32(len(filesToLint))}
 
-	// Early-out: if every file in this program was filtered, do not pay the
+	// Early-out: if this Program has no selected lint targets, do not pay the
 	// cost of acquiring a TypeChecker (which forces program binding and is
 	// non-trivial when the checker hasn't been created yet).
 	if result.lintedFileCount == 0 {
 		return result
 	}
 
-	// lintFile lints one file with its already-resolved rules and checker. All per-file state
-	// (listener map, comments, DisableManager, rule contexts) lives inside
-	// this function, so concurrent calls for different files are independent;
-	// the checker is the only shared resource and is owned exclusively by the
-	// calling worker (see the sharding below).
-	lintFile := func(file *ast.SourceFile, rules []ConfiguredRule, chk *checker.Checker) {
-		registeredListeners := make(map[ast.Kind][](func(node *ast.Node)), 20)
+	// lintFile lints one file with its already-resolved rules and checker. Its
+	// comments, DisableManager, and rule contexts are per-file. The listener
+	// registry belongs to the calling checker-shard task and is empty on entry;
+	// reset clears all captured per-file state before the next serial file.
+	lintFile := func(filePlan *lintFilePlan, chk *checker.Checker, registeredListeners *listenerRegistry) {
+		file := filePlan.file
+		rules := filePlan.rules.native
 
-		comments := make([]*ast.CommentRange, 0)
-		utils.ForEachComment(&file.Node, func(comment *ast.CommentRange) { comments = append(comments, comment) }, file)
-
-		// Create disable manager for this file
-		disableManager := rule.NewDisableManager(file, comments)
-
-		// Parse inline `/* global */` comments once per file, same as
-		// DisableManager above. Rules receive both declaration metadata and the
-		// merged result instead of parsing comments or config themselves.
-		inlineGlobals, inlineGlobalDeclarations := rule.ParseInlineGlobals(file, comments)
-		fileChecker := chk
-		if opts.TypeInfoFiles != nil {
-			if _, hasTypeInfo := opts.TypeInfoFiles[file.FileName()]; !hasTypeInfo {
-				fileChecker = nil
-			}
+		// Per-rule durations for this file, parallel to rules. Listeners are
+		// wrapped at registration time, so when timing is off the traversal
+		// hot path pays nothing. All rules share one AST traversal; timing
+		// each listener invocation is what attributes traversal time to the
+		// rule that registered the listener.
+		var ruleDurations []time.Duration
+		if opts.Timing != nil {
+			ruleDurations = make([]time.Duration, len(rules))
 		}
 
-		for _, r := range rules {
-			ctx := rule.RuleContext{
-				SourceFile:     file,
-				Program:        opts.Program,
-				Settings:       r.Settings,
-				ConfigGlobals:  r.Globals,
-				InlineGlobals:  inlineGlobalDeclarations,
-				Globals:        rule.MergeGlobals(r.Globals, inlineGlobals),
-				TypeChecker:    fileChecker,
-				DisableManager: disableManager,
-				ReportRange: func(textRange core.TextRange, msg rule.RuleMessage) {
-					if disableManager.IsRuleDisabled(r.Name, textRange.Pos()) {
-						return
-					}
-					opts.OnDiagnostic(rule.RuleDiagnostic{
-						RuleName:   r.Name,
-						Range:      textRange,
-						Message:    msg,
-						SourceFile: file,
-						FilePath:   file.FileName(),
-						Severity:   r.Severity,
-					})
-				},
-				ReportRangeWithFixes: func(textRange core.TextRange, msg rule.RuleMessage, fixes ...rule.RuleFix) {
-					if disableManager.IsRuleDisabled(r.Name, textRange.Pos()) {
-						return
-					}
-					opts.OnDiagnostic(rule.RuleDiagnostic{
-						RuleName:   r.Name,
-						Range:      textRange,
-						Message:    msg,
-						FixesPtr:   &fixes,
-						SourceFile: file,
-						FilePath:   file.FileName(),
-						Severity:   r.Severity,
-					})
-				},
-				ReportRangeWithSuggestions: func(textRange core.TextRange, msg rule.RuleMessage, suggestions ...rule.RuleSuggestion) {
-					if disableManager.IsRuleDisabled(r.Name, textRange.Pos()) {
-						return
-					}
-					opts.OnDiagnostic(rule.RuleDiagnostic{
-						RuleName:    r.Name,
-						Range:       textRange,
-						Message:     msg,
-						Suggestions: &suggestions,
-						SourceFile:  file,
-						FilePath:    file.FileName(),
-						Severity:    r.Severity,
-					})
-				},
-				ReportNode: func(node *ast.Node, msg rule.RuleMessage) {
-					trimmedRange := utils.TrimNodeTextRange(file, node)
-					if disableManager.IsRuleDisabled(r.Name, trimmedRange.Pos()) {
-						return
-					}
-					opts.OnDiagnostic(rule.RuleDiagnostic{
-						RuleName:   r.Name,
-						Range:      trimmedRange,
-						Message:    msg,
-						SourceFile: file,
-						FilePath:   file.FileName(),
-						Severity:   r.Severity,
-					})
-				},
-				ReportNodeWithFixes: func(node *ast.Node, msg rule.RuleMessage, fixes ...rule.RuleFix) {
-					trimmedRange := utils.TrimNodeTextRange(file, node)
-					if disableManager.IsRuleDisabled(r.Name, trimmedRange.Pos()) {
-						return
-					}
-					opts.OnDiagnostic(rule.RuleDiagnostic{
-						RuleName:   r.Name,
-						Range:      trimmedRange,
-						Message:    msg,
-						FixesPtr:   &fixes,
-						SourceFile: file,
-						FilePath:   file.FileName(),
-						Severity:   r.Severity,
-					})
-				},
-				ReportNodeWithSuggestions: func(node *ast.Node, msg rule.RuleMessage, suggestions ...rule.RuleSuggestion) {
-					trimmedRange := utils.TrimNodeTextRange(file, node)
-					if disableManager.IsRuleDisabled(r.Name, trimmedRange.Pos()) {
-						return
-					}
-					opts.OnDiagnostic(rule.RuleDiagnostic{
-						RuleName:    r.Name,
-						Range:       trimmedRange,
-						Message:     msg,
-						Suggestions: &suggestions,
-						SourceFile:  file,
-						FilePath:    file.FileName(),
-						Severity:    r.Severity,
-					})
-				},
-				ReportNodeWithFixesAndSuggestions: func(node *ast.Node, msg rule.RuleMessage, fixes []rule.RuleFix, suggestions []rule.RuleSuggestion) {
-					trimmedRange := utils.TrimNodeTextRange(file, node)
-					if disableManager.IsRuleDisabled(r.Name, trimmedRange.Pos()) {
-						return
-					}
-					opts.OnDiagnostic(rule.RuleDiagnostic{
-						RuleName:    r.Name,
-						Range:       trimmedRange,
-						Message:     msg,
-						FixesPtr:    &fixes,
-						Suggestions: &suggestions,
-						SourceFile:  file,
-						FilePath:    file.FileName(),
-						Severity:    r.Severity,
-					})
-				},
-				ReportRangeWithFixesAndSuggestions: func(textRange core.TextRange, msg rule.RuleMessage, fixes []rule.RuleFix, suggestions []rule.RuleSuggestion) {
-					if disableManager.IsRuleDisabled(r.Name, textRange.Pos()) {
-						return
-					}
-					opts.OnDiagnostic(rule.RuleDiagnostic{
-						RuleName:    r.Name,
-						Range:       textRange,
-						Message:     msg,
-						FixesPtr:    &fixes,
-						Suggestions: &suggestions,
-						SourceFile:  file,
-						FilePath:    file.FileName(),
-						Severity:    r.Severity,
-					})
-				},
+		// One lazy store is shared by directives, inline globals, and every
+		// comment-aware rule in this file. Most files never materialize it.
+		comments := rule.NewCommentStore(file)
+
+		// Directive parsing is itself lazy and only runs when a rule reports.
+		disableManager := rule.NewDisableManager(file, comments)
+
+		// A cheap source-text check inside each parser avoids asking the store
+		// for all comments unless that inline directive is possible.
+		inlineGlobals, inlineGlobalDeclarations := rule.ParseInlineGlobals(file, comments)
+		inlineExported, inlineExportedDeclarations := rule.ParseInlineExported(file, comments)
+		var environment rule.RuleEnvironment
+		if filePlan.rules.environment != nil {
+			environment = *filePlan.rules.environment
+		}
+
+		// Resolve immutable language initialization once per file. Globals and
+		// RefStore receive their own concrete data and never inspect the current
+		// selection input (the file extension) themselves.
+		globalsInit, refsInit, languageOptions := rule.ResolveLanguageDefaults(file.FileName(), environment.LanguageOptions)
+
+		fileChecker := chk
+
+		// One lazy reference index shared by every rule in this file; most
+		// files never materialize it. fileChecker is passed as a fallback for
+		// identifiers the binder scope walk can't resolve (declared outside
+		// this file); nil there just disables the fallback.
+		refs := rule.NewRefStore(file, sourceProgram.Options(), fileChecker, refsInit)
+
+		// One lazy byte-order-mark answer shared by every rule in this file.
+		// The mark is gone from the text by the time the file is parsed, so
+		// answering means going back to whatever produced that text; a file no
+		// rule asks about never does.
+		sourceBOM := rule.NewSourceBOM(sourceProgram.FS(), file.FileName())
+		fileCache := rule.NewFileCacheWithEnvironment(opts.Cwd, filePlan.rules.environment)
+		baseContext := (rule.RuleContext{
+			SourceFile:      file,
+			Settings:        environment.Settings,
+			LanguageOptions: languageOptions,
+			Globals:         rule.NewGlobals(languageOptions, globalsInit, environment.Globals, inlineGlobals, inlineGlobalDeclarations),
+			Exported:        rule.NewExported(inlineExported, inlineExportedDeclarations),
+			Comments:        comments,
+			Refs:            refs,
+			BOM:             sourceBOM,
+			TypeChecker:     fileChecker,
+			DisableManager:  disableManager,
+		}).WithProgram(sourceProgram).WithFileCache(fileCache)
+
+		for ruleIndex, r := range rules {
+			ctx := baseContext
+			ctx = ctx.WithDiagnosticConsumer(
+				r.Name,
+				r.Severity,
+				consumer,
+			)
+
+			var runStart time.Time
+			if ruleDurations != nil {
+				runStart = time.Now()
+			}
+			ruleListeners := r.Run(ctx)
+			if ruleDurations != nil {
+				ruleDurations[ruleIndex] += time.Since(runStart)
 			}
 
-			for kind, listener := range r.Run(ctx) {
-				listeners, ok := registeredListeners[kind]
-				if !ok {
-					listeners = make([](func(node *ast.Node)), 0, len(rules))
+			for kind, listener := range ruleListeners {
+				if ruleDurations != nil {
+					inner := listener
+					listener = func(node *ast.Node) {
+						start := time.Now()
+						inner(node)
+						ruleDurations[ruleIndex] += time.Since(start)
+					}
 				}
-				registeredListeners[kind] = append(listeners, listener)
+				registeredListeners.add(kind, listener)
 			}
 		}
 
 		runListeners := func(kind ast.Kind, node *ast.Node) {
-			if listeners, ok := registeredListeners[kind]; ok {
-				for _, listener := range listeners {
-					listener(node)
-				}
+			for _, listener := range registeredListeners.listeners(kind) {
+				listener(node)
 			}
 		}
 
@@ -312,6 +256,13 @@ func runLintRulesInProgram(opts runProgramOptions) programLintResult {
 		var childVisitor ast.Visitor
 		var patternVisitor func(node *ast.Node)
 		patternVisitor = func(node *ast.Node) {
+			if expression := utils.JSDocTypeCastExpression(node); expression != nil {
+				patternVisitor(expression)
+				return
+			}
+			if utils.IsJSDocSyntaxNode(node) {
+				return
+			}
 			runListeners(node.Kind, node)
 			kind := rule.ListenerOnAllowPattern(node.Kind)
 			runListeners(kind, node)
@@ -328,6 +279,14 @@ func runLintRulesInProgram(opts runProgramOptions) programLintResult {
 			case ast.KindSpreadElement, ast.KindSpreadAssignment:
 				patternVisitor(node.Expression())
 			case ast.KindPropertyAssignment:
+				// Only the value of a pattern property is an assignment
+				// target; its key stays an ordinary expression (a computed one
+				// is even evaluated as such). ESTree visits that key like any
+				// other child, so visit it through the normal path before
+				// propagating pattern context to the initializer.
+				if name := node.Name(); name != nil {
+					childVisitor(name)
+				}
 				patternVisitor(node.Initializer())
 			default:
 				node.ForEachChild(childVisitor)
@@ -337,6 +296,13 @@ func runLintRulesInProgram(opts runProgramOptions) programLintResult {
 			runListeners(rule.ListenerOnExit(node.Kind), node)
 		}
 		childVisitor = func(node *ast.Node) bool {
+			if expression := utils.JSDocTypeCastExpression(node); expression != nil {
+				childVisitor(expression)
+				return false
+			}
+			if utils.IsJSDocSyntaxNode(node) {
+				return false
+			}
 			runListeners(node.Kind, node)
 
 			switch node.Kind {
@@ -361,75 +327,107 @@ func runLintRulesInProgram(opts runProgramOptions) programLintResult {
 			return false
 		}
 		file.Node.ForEachChild(childVisitor)
-		clear(registeredListeners)
+		if opts.Timing != nil {
+			opts.Timing.addFile(file.FileName(), rules, ruleDurations)
+		}
+		registeredListeners.reset()
 	}
 
 	// Phase 1 parallelism is per-file within the program: files are grouped
 	// by the checker the pool associated to them (for the compiler pool this
 	// is the stable index%N mapping built in checkerpool.go), and each group
-	// is linted serially by ONE worker holding that checker exclusively.
+	// is linted serially by one checker-shard task holding that checker
+	// exclusively.
 	// This keeps three invariants:
 	//   - a checker is never used by two goroutines at once (pool contract:
 	//     checkers must not be accessed concurrently);
-	//   - every file's diagnostics are emitted by a single worker, so the
+	//   - every file's diagnostics are emitted by a single task, so the
 	//     file-internal diagnostic order stays deterministic — the fixer's
 	//     tie-breaking and reporters rely on this;
-	//   - Phase 2 type-check visits files through the same association,
-	//     reusing the type caches warmed during lint.
+	//   - native lint visits files through the same checker association as
+	//     program-wide type checking, reusing the type caches warmed when
+	//     type-check runs first.
 	// The LSP project pool builds its file association dynamically on first
 	// GetChecker instead of precomputing index%N — with this loop's
 	// acquire/release probing, a fresh project pool associates every file
 	// to the first checker, so the grouping collapses to a single group
 	// (no intra-program parallelism on that path; today it is only reached
 	// via LintSingleFile, where one file means one group anyway).
-	// Correctness never depends on the grouping: each worker only uses the
+	// Correctness never depends on the grouping: each task only uses the
 	// checker it acquired exclusively for its own shard.
 	ctx := context.Background()
-	rulesByFile := make(map[*ast.SourceFile][]ConfiguredRule, len(filesToLint))
-	checkerGroups := make(map[*checker.Checker][]*ast.SourceFile)
-	for _, file := range filesToLint {
-		if shouldSkipRulesForSyntax(opts, file, ctx) {
+	checkerGroups := make(map[*checker.Checker][]*lintFilePlan)
+	checkerFreeGeneration := true
+	for fileIndex := range filesToLint {
+		filePlan := &filesToLint[fileIndex]
+		file := filePlan.file
+		if filePlan.hasTypeChecker {
+			checkerFreeGeneration = false
+		}
+		if filePlan.rules == nil {
 			continue
 		}
-		rules := filterRulesForTypeInfo(
-			getRulesForFile(file),
-			file.FileName(),
-			opts.TypeInfoFiles,
-		)
-		if opts.CollectExecutedRules && len(rules) > 0 {
+		rules := filePlan.rules
+		if opts.CollectExecutedRules {
 			if result.executedRules == nil {
-				result.executedRules = make(map[string]struct{}, len(rules))
+				result.executedRules = make(map[string]struct{}, len(rules.all))
 			}
-			for _, configuredRule := range rules {
+			for _, configuredRule := range rules.all {
 				result.executedRules[configuredRule.Name] = struct{}{}
 			}
 		}
-		rules = filterNativeRules(rules)
-		if len(rules) == 0 {
+		if len(rules.native) == 0 {
 			continue
 		}
-		rulesByFile[file] = rules
-		if opts.TypeInfoFiles != nil {
-			if _, hasTypeInfo := opts.TypeInfoFiles[file.FileName()]; !hasTypeInfo {
-				checkerGroups[nil] = append(checkerGroups[nil], file)
-				continue
-			}
+		if !filePlan.hasTypeChecker {
+			checkerGroups[nil] = append(checkerGroups[nil], filePlan)
+			continue
 		}
-		chk, release := opts.Program.GetTypeCheckerForFile(ctx, file)
+		chk, release := sourceProgram.TypeCheckerForFile(ctx, file)
 		release()
-		checkerGroups[chk] = append(checkerGroups[chk], file)
+		checkerGroups[chk] = append(checkerGroups[chk], filePlan)
 	}
 
-	wg := core.NewWorkGroup(opts.SingleThreaded)
-	for chk, files := range checkerGroups {
+	shards := make([]lintShard, 0, len(checkerGroups))
+	for chk, tasks := range checkerGroups {
+		// A source generation with no checker capability has no checker-owned
+		// shard topology. Its files are independent, so split the nil-checker
+		// group.
+		if chk == nil && checkerFreeGeneration && !opts.SingleThreaded && len(tasks) > 1 {
+			workerCount := checkerFreeLintWorkerCount(len(tasks), runtime.GOMAXPROCS(0))
+			if opts.checkerFreeWorkers > 0 {
+				workerCount = opts.reservation.claimShards(min(len(tasks), opts.checkerFreeWorkers))
+			}
+			if workerCount < 2 {
+				shards = append(shards, lintShard{files: tasks})
+				continue
+			}
+			chunkSize := (len(tasks) + workerCount - 1) / workerCount
+			for worker := range workerCount {
+				start := worker * chunkSize
+				end := min(start+chunkSize, len(tasks))
+				if start < end {
+					shards = append(shards, lintShard{files: tasks[start:end]})
+				}
+			}
+			continue
+		}
+		shards = append(shards, lintShard{checker: chk, files: tasks})
+	}
+	opts.reservation.ready(len(shards))
+	wg := newLintWorkGroup(opts.SingleThreaded)
+	for _, shard := range shards {
 		wg.Queue(func() {
+			defer opts.reservation.done()
+			registeredListeners := newListenerRegistry()
+			chk := shard.checker
 			if chk != nil {
 				var done func()
-				chk, done = opts.Program.GetTypeCheckerForFileExclusive(ctx, files[0])
+				chk, done = sourceProgram.TypeCheckerForFileExclusive(ctx, shard.files[0].file)
 				defer done()
 			}
-			for _, file := range files {
-				lintFile(file, rulesByFile[file], chk)
+			for _, task := range shard.files {
+				lintFile(task, chk, &registeredListeners)
 			}
 		})
 	}
@@ -438,351 +436,92 @@ func runLintRulesInProgram(opts runProgramOptions) programLintResult {
 	return result
 }
 
-// filterNativeRules removes Node-dispatched ESLint plugin placeholders from
-// the native pass without mutating the resolver's shared cached slice. The
-// original list remains available to CollectLintTargets for plugin dispatch.
-func filterNativeRules(rules []ConfiguredRule) []ConfiguredRule {
-	firstPlugin := -1
-	for i, configuredRule := range rules {
-		if configuredRule.IsEslintPluginRule {
-			firstPlugin = i
-			break
-		}
-	}
-	if firstPlugin < 0 {
-		return rules
-	}
-
-	nativeRules := make([]ConfiguredRule, 0, len(rules)-1)
-	nativeRules = append(nativeRules, rules[:firstPlugin]...)
-	for _, configuredRule := range rules[firstPlugin+1:] {
-		if !configuredRule.IsEslintPluginRule {
-			nativeRules = append(nativeRules, configuredRule)
-		}
-	}
-	return nativeRules
-}
-
-func filterRulesForTypeInfo(rules []ConfiguredRule, fileName string, typeInfoFiles map[string]struct{}) []ConfiguredRule {
-	if typeInfoFiles == nil {
-		return rules
-	}
-	if _, hasTypeInfo := typeInfoFiles[fileName]; hasTypeInfo {
-		return rules
-	}
-	return FilterNonTypeAwareRules(rules)
-}
-
-func shouldSkipRulesForSyntax(opts runProgramOptions, file *ast.SourceFile, ctx context.Context) bool {
-	if opts.SyntaxErrorFiles != nil {
-		_, invalid := opts.SyntaxErrorFiles[file.FileName()]
-		return invalid
-	}
-	return len(opts.Program.GetSyntacticDiagnostics(ctx, file)) > 0
-}
-
-// RunLinter runs all configured lint rules across the given programs in
-// parallel, then optionally collects program-level type-check diagnostics
-// aligned with `tsc --noEmit` semantics.
+// RunLinter optionally collects program-level type-check diagnostics aligned
+// with `tsc --noEmit` semantics and runs all configured lint rules across the
+// given programs in parallel.
 //
-// Phase 1 — lint rules: each program is processed via
-// runLintRulesInProgram, with files filtered through opts.ExcludePaths,
-// opts.Scope, opts.PerProgramFilter and, in legacy scan mode, the program's
-// own owned-file set. When opts.TargetFiles is non-nil, Phase 1 uses that exact
-// per-Program target plan instead of scanning Program roots.
-// Within a program, files are linted in parallel shards (one per pool
-// checker); diagnostics therefore arrive in nondeterministic cross-file
-// order and callers that print them should impose an explicit order.
-// When opts.GetRulesForFile is nil, Phase 1 is skipped entirely — no work
-// group is created and no per-program goroutines are spawned. This is how
-// callers run a pure type-check pass (--type-check-only) without paying
-// lint-side setup cost.
+// Type-check phase (skipped when opts.TypeCheck is false): runs before native
+// lint rules acquire checkers on the same Program so rule-driven out-of-order
+// type queries cannot shift or suppress TypeScript diagnostics. The linter
+// asks each Program whether it can supply program-wide diagnostics and
+// schedules only that capability. Capable Programs aggregate diagnostics
+// through collectNoEmitDiagnostics, a helper that mirrors
+// compiler.GetDiagnosticsOfAnyProgram(file=nil) while enforcing `tsc --noEmit`
+// semantics regardless of whether the user's tsconfig sets noEmit. Type-check
+// is not constrained by the lint plan; it covers the full Program just like
+// tsc. Type-check diagnostics are buffered and published after native reports
+// in stable Program input order.
 //
-// Phase 2 — type-check (skipped when opts.TypeCheck is false): each
-// non-skipped program is handed to runTypeCheckAcrossPrograms, which
-// aggregates diagnostics through collectNoEmitDiagnostics — a helper that
-// mirrors compiler.GetDiagnosticsOfAnyProgram(file=nil) but enforces
-// `tsc --noEmit` semantics regardless of whether the user's tsconfig
-// sets noEmit. Type-check is NOT constrained by Scope / PerProgramFilter
-// / ExcludePaths — it covers the full program just like tsc.
+// Native lint phase: each Program is processed through the exact immutable
+// file/rule projection in opts.LintPlan. Within a program, files are linted in
+// parallel shards (one per pool checker); diagnostics therefore arrive in
+// nondeterministic cross-file order and callers that print them should impose
+// an explicit order. When opts.LintPlan is nil, native lint is skipped
+// entirely — no work group is created and no per-Program goroutines are
+// spawned. This is how callers run a pure type-check pass (--type-check-only)
+// without paying lint-side setup cost.
 //
 // See RunLinterOptions for each field's zero-value semantics.
 func RunLinter(opts RunLinterOptions) (*LintResult, error) {
-	if opts.ExcludePaths == nil {
-		opts.ExcludePaths = utils.ExcludePaths
+	execution, err := prepareLintExecution(opts, ProgramPhases, false)
+	if err != nil {
+		return nil, err
 	}
-	if opts.OnDiagnostic == nil {
-		opts.OnDiagnostic = func(rule.RuleDiagnostic) {}
-	}
-
-	executedRules := make(map[string]struct{})
-	var lintedFileCount int32
-
-	// Phase 1: lint rules per program (parallel). Skipped when no rule
-	// handler was supplied — see doc above.
-	if opts.GetRulesForFile != nil {
-		programResults := make([]programLintResult, len(opts.Programs))
-		wg := core.NewWorkGroup(opts.SingleThreaded)
-		for i, program := range opts.Programs {
-			var perProgramFilter FileFilter
-			if i < len(opts.PerProgramFilter) {
-				perProgramFilter = opts.PerProgramFilter[i]
-			}
-			var targetFiles []string
-			if opts.TargetFiles != nil && i < len(opts.TargetFiles) {
-				targetFiles = opts.TargetFiles[i]
-			}
-			filter := perProgramFilter
-			if opts.TargetFiles == nil {
-				ownedFiles := buildOwnedFileSet(program)
-				filter = composeOwnedFilter(perProgramFilter, ownedFiles)
-			}
-
-			programOpts := runProgramOptions{
-				Program:              program,
-				Scope:                opts.Scope,
-				ExcludePaths:         opts.ExcludePaths,
-				FileFilter:           filter,
-				TargetFiles:          targetFiles,
-				HasTargetFiles:       opts.TargetFiles != nil,
-				GetRulesForFile:      opts.GetRulesForFile,
-				CollectExecutedRules: true,
-				SyntaxErrorFiles:     opts.SyntaxErrorFiles,
-				SingleThreaded:       opts.SingleThreaded,
-				TypeInfoFiles:        opts.TypeInfoFiles,
-				OnDiagnostic:         opts.OnDiagnostic,
-			}
-			programIndex := i
-			programOptions := programOpts
-			wg.Queue(func() {
-				programResults[programIndex] = runLintRulesInProgram(programOptions)
-			})
-		}
-		wg.RunAndWait()
-		for _, programResult := range programResults {
-			lintedFileCount += programResult.lintedFileCount
-			for name := range programResult.executedRules {
-				executedRules[name] = struct{}{}
-			}
-		}
-	}
-
-	// Phase 2: program-level type-check (tsc-aligned).
-	if opts.TypeCheck {
-		runTypeCheckAcrossPrograms(typeCheckRequest{
-			Programs:       opts.Programs,
-			Skip:           opts.SkipTypeCheckPrograms,
-			SingleThreaded: opts.SingleThreaded,
-			OnDiagnostic:   opts.OnDiagnostic,
-		})
-	}
-
-	return &LintResult{
-		LintedFileCount: lintedFileCount,
-		ExecutedRules:   executedRules,
-	}, nil
+	consumer := normalizeDiagnosticConsumer(opts.Consumer)
+	result, typeDiagnostics := execution.run(consumer)
+	emitDeduplicatedTypeCheckDiagnostics(typeDiagnostics, consumer.Report)
+	return result, nil
 }
 
-// collectFilesToLint applies the ExcludePaths / Scope / FileFilter layers
-// to a program's source files. Shared by runLintRulesInProgram (native
-// lint) and CollectLintTargets (eslint-plugin dispatch) so both observe an
-// identical file set.
-func collectFilesToLint(opts runProgramOptions) []*ast.SourceFile {
-	if opts.HasTargetFiles {
-		return collectExactFilesToLint(opts)
-	}
-
-	var allowFileInfos []os.FileInfo
-	if opts.Scope.Files != nil {
-		allowFileInfos = precomputeAllowFileInfos(opts.Scope.Files)
-	}
-	var filesToLint []*ast.SourceFile
-	for _, file := range opts.Program.GetSourceFiles() {
-		p := string(file.Path())
-		// skip lint node_modules and bundled files
-		skipFile := false
-		for _, skipPattern := range opts.ExcludePaths {
-			if strings.Contains(p, skipPattern) {
-				skipFile = true
-				break
-			}
-		}
-		if skipFile {
-			continue
-		}
-		// Filter by Scope.Files / Scope.Dirs (OR logic: match either one).
-		if opts.Scope.Files != nil || opts.Scope.Dirs != nil {
-			fileAllowed := opts.Scope.Files != nil && isFileAllowed(file.FileName(), opts.Scope.Files, allowFileInfos)
-			dirAllowed := opts.Scope.Dirs != nil && isDirAllowed(file.FileName(), opts.Scope.Dirs)
-			if !fileAllowed && !dirAllowed {
-				continue
-			}
-		}
-		// Caller-supplied filter (multi-config ownership / config `ignores`).
-		if opts.FileFilter != nil && !opts.FileFilter(file.FileName()) {
-			continue
-		}
-		filesToLint = append(filesToLint, file)
-	}
-	return filesToLint
-}
-
-func collectExactFilesToLint(opts runProgramOptions) []*ast.SourceFile {
-	var filesToLint []*ast.SourceFile
-	seen := make(map[string]struct{}, len(opts.TargetFiles))
-	for _, target := range opts.TargetFiles {
-		file := opts.Program.GetSourceFile(target)
-		if file == nil {
-			continue
-		}
-		fileName := file.FileName()
-		if _, ok := seen[fileName]; ok {
-			continue
-		}
-		seen[fileName] = struct{}{}
-		p := string(file.Path())
-		skipFile := false
-		for _, skipPattern := range opts.ExcludePaths {
-			if strings.Contains(p, skipPattern) {
-				skipFile = true
-				break
-			}
-		}
-		if skipFile {
-			continue
-		}
-		if opts.FileFilter != nil && !opts.FileFilter(fileName) {
-			continue
-		}
-		filesToLint = append(filesToLint, file)
-	}
-	return filesToLint
-}
-
-// LintTarget is one file paired with the rules configured for it, as
-// resolved by RunLinterOptions.GetRulesForFile.
-type LintTarget struct {
-	File  *ast.SourceFile
-	Rules []ConfiguredRule
-}
-
-// CollectLintTargets resolves, for every file RunLinter would lint, the
-// rules configured for it — WITHOUT running them. The CLI/LSP host uses it
-// to split out eslint-plugin rules and dispatch them to the Node worker in
-// parallel with native linting, reusing the exact same file-set filtering
-// as RunLinter (exact TargetFiles when present, otherwise Scope / legacy
-// owned-file filtering, plus ExcludePaths and per-program filters).
-func CollectLintTargets(opts RunLinterOptions) []LintTarget {
-	if opts.GetRulesForFile == nil {
-		return nil
-	}
-	excludePaths := opts.ExcludePaths
-	if excludePaths == nil {
-		excludePaths = utils.ExcludePaths
-	}
-	var targets []LintTarget
-	for i, program := range opts.Programs {
-		var perProgramFilter FileFilter
-		if i < len(opts.PerProgramFilter) {
-			perProgramFilter = opts.PerProgramFilter[i]
-		}
-		var targetFiles []string
-		if opts.TargetFiles != nil && i < len(opts.TargetFiles) {
-			targetFiles = opts.TargetFiles[i]
-		}
-		filter := perProgramFilter
-		if opts.TargetFiles == nil {
-			filter = composeOwnedFilter(perProgramFilter, buildOwnedFileSet(program))
-		}
-		files := collectFilesToLint(runProgramOptions{
-			Program:          program,
-			Scope:            opts.Scope,
-			ExcludePaths:     excludePaths,
-			FileFilter:       filter,
-			TargetFiles:      targetFiles,
-			HasTargetFiles:   opts.TargetFiles != nil,
-			SyntaxErrorFiles: opts.SyntaxErrorFiles,
-			TypeInfoFiles:    opts.TypeInfoFiles,
-		})
-		for _, file := range files {
-			if shouldSkipRulesForSyntax(runProgramOptions{
-				Program:          program,
-				SyntaxErrorFiles: opts.SyntaxErrorFiles,
-			}, file, context.Background()) {
-				continue
-			}
-			rules := filterRulesForTypeInfo(opts.GetRulesForFile(file), file.FileName(), opts.TypeInfoFiles)
-			if len(rules) == 0 {
-				continue
-			}
-			targets = append(targets, LintTarget{File: file, Rules: rules})
-		}
-	}
-	return targets
-}
-
-// LintSingleFile runs lint rules against a single file in a single program.
-// The caller owns syntactic diagnostics; this pass does not run type-check.
+// LintSingleFile runs lint rules against one already selected file in one
+// Program. The caller owns target selection and syntactic diagnostics; this
+// pass does not apply path exclusions or run type-check. A non-empty request
+// whose File is absent from Program violates the exact-file contract and
+// panics.
 func LintSingleFile(opts LintSingleFileOptions) {
-	if opts.ExcludePaths == nil {
-		opts.ExcludePaths = utils.ExcludePaths
+	if !opts.Consumer.Demand.IsValid() {
+		panic("linter: invalid native edit demand")
 	}
-	if opts.OnDiagnostic == nil {
-		opts.OnDiagnostic = func(rule.RuleDiagnostic) {}
-	}
+	consumer := normalizeDiagnosticConsumer(opts.Consumer)
 	getRulesForFile := opts.GetRulesForFile
-	if !opts.HasTypeInfo && getRulesForFile != nil {
+	if getRulesForFile == nil {
+		return
+	}
+	if err := validateProgram(opts.Program); err != nil {
+		panic(err)
+	}
+	file := opts.Program.GetSourceFile(opts.File)
+	if file == nil {
+		panic(fmt.Errorf("%w: %q", errTargetNotInProgram, opts.File))
+	}
+	if !opts.HasTypeInfo {
 		base := getRulesForFile
-		getRulesForFile = func(file *ast.SourceFile) []ConfiguredRule {
-			return FilterNonTypeAwareRules(base(file))
+		getRulesForFile = func(file *ast.SourceFile) []rule.ConfiguredRule {
+			return rule.FilterNonTypeAwareRules(base(file))
 		}
 	}
-	runLintRulesInProgram(runProgramOptions{
-		Program:          opts.Program,
-		ExcludePaths:     opts.ExcludePaths,
-		TargetFiles:      []string{opts.File},
-		HasTargetFiles:   true,
-		GetRulesForFile:  getRulesForFile,
-		SyntaxErrorFiles: map[string]struct{}{},
+	plan, err := prepareProgramLintPlanForFiles(programRulePlanOptions{
+		Program:         opts.Program,
+		SkipSyntaxCheck: true,
+		GetRulesForFile: getRulesForFile,
+	}, []*ast.SourceFile{file})
+	if err != nil {
+		panic(err)
+	}
+	runLintRulesInProgram(&plan, programRunOptions{
+		Cwd: opts.Cwd,
 		// A single file is a single shard — run it on the calling goroutine
-		// instead of spawning a worker.
+		// instead of scheduling a background task.
 		SingleThreaded: true,
-		OnDiagnostic:   opts.OnDiagnostic,
-	})
+	}, consumer)
 }
 
-// composeOwnedFilter combines a caller-supplied filter with the program's
-// owned-file restriction. Either component may be nil.
-func composeOwnedFilter(extra FileFilter, owned map[string]struct{}) FileFilter {
-	if extra == nil && owned == nil {
-		return nil
+func normalizeDiagnosticConsumer(consumer rule.DiagnosticConsumer) rule.DiagnosticConsumer {
+	if consumer.Report == nil {
+		consumer.Demand = rule.EditDemandNone
+		consumer.Report = discardDiagnostic
 	}
-	return func(name string) bool {
-		if extra != nil && !extra(name) {
-			return false
-		}
-		if owned != nil {
-			if _, ok := owned[name]; !ok {
-				return false
-			}
-		}
-		return true
-	}
+	return consumer
 }
 
-// buildOwnedFileSet returns a set of file names that this program directly owns
-// (listed in its tsconfig include/files patterns, or as gap file root files).
-// Files in GetSourceFiles() but NOT in this set were pulled in through import
-// resolution or project references — they belong to other programs.
-// Returns nil for programs with no root files (should not happen in practice).
-func buildOwnedFileSet(program *compiler.Program) map[string]struct{} {
-	fileNames := program.CommandLine().FileNames()
-	if len(fileNames) == 0 {
-		return nil
-	}
-	owned := make(map[string]struct{}, len(fileNames))
-	for _, fn := range fileNames {
-		owned[fn] = struct{}{}
-	}
-	return owned
-}
+func discardDiagnostic(rule.RuleDiagnostic) {}

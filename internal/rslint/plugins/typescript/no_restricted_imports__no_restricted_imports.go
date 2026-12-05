@@ -22,23 +22,27 @@
 package typescript
 
 import (
-	"strings"
+	_ "embed"
 
 	"github.com/i2y/ramune/internal/rslint/rule"
-	core "github.com/i2y/ramune/internal/rslint/rules"
+	core "github.com/i2y/ramune/internal/rslint/rules/core"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
+//go:embed no_restricted_imports__no_restricted_imports.schema.json
+var schemaJSON_no_restricted_imports []byte
+
 var NoRestrictedImportsRule = rule.CreateRule(rule.Rule{
-	Name: "no-restricted-imports",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
-		engine := core.NewEngine(options)
+	Name:   "no-restricted-imports",
+	Schema: rule.NewSchema(schemaJSON_no_restricted_imports),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		engine := core.NewEngineForContext(ctx, "@typescript-eslint/no-restricted-imports", options)
 		if !engine.IsActive() {
 			return rule.RuleListeners{}
 		}
-		isAllowedTypeSource := core.BuildAllowTypeImportSourceFilter(options)
+		isAllowedTypeSource := engine.AllowTypeImportSourceFilter()
 
 		return rule.RuleListeners{
 			ast.KindImportDeclaration: func(node *ast.Node) {
@@ -46,7 +50,7 @@ var NoRestrictedImportsRule = rule.CreateRule(rule.Rule{
 				if d.ModuleSpecifier == nil {
 					return
 				}
-				source := strings.TrimSpace(utils.GetStaticStringValue(d.ModuleSpecifier))
+				source := ecmascript.StringTrim(utils.GetStaticStringValue(d.ModuleSpecifier))
 				if source == "" {
 					return
 				}
@@ -61,7 +65,7 @@ var NoRestrictedImportsRule = rule.CreateRule(rule.Rule{
 				if d.ModuleSpecifier == nil {
 					return
 				}
-				source := strings.TrimSpace(utils.GetStaticStringValue(d.ModuleSpecifier))
+				source := ecmascript.StringTrim(utils.GetStaticStringValue(d.ModuleSpecifier))
 				if source == "" {
 					return
 				}
@@ -85,7 +89,7 @@ var NoRestrictedImportsRule = rule.CreateRule(rule.Rule{
 				if ext.Expression == nil {
 					return
 				}
-				source := strings.TrimSpace(utils.GetStaticStringValue(ext.Expression))
+				source := ecmascript.StringTrim(utils.GetStaticStringValue(ext.Expression))
 				if source == "" {
 					return
 				}

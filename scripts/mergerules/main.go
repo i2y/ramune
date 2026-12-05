@@ -8,12 +8,15 @@
 // package per registry pays it once.
 //
 // Each argument is target=parent, both relative to the module root: every
-// package directly under parent, except the -skip names, is merged into
-// target. Merged files are named <rule dir>__<file>.go. Package-level names
-// that would clash in the merged package get a _<rule dir> suffix, and
-// imports of merged packages are rewritten. Anything the tool does not model
-// (build constraints, cgo, dot imports, test files, non-Go files, nested
-// packages, names that would be shadowed) stops it before it writes anything.
+// package under parent, at any depth and except the -skip names, is merged
+// into target. A target without Go files yet is created, named after its
+// directory. A package's merged name is its path below parent with "/" as
+// "_". Its files become <merged name>__<file>, embedded files included, with
+// //go:embed lines rewritten to match. Package-level names that would clash in
+// the merged package get a _<merged name> suffix, and imports of merged
+// packages are rewritten. Anything the tool does not model (build constraints,
+// cgo, dot imports, test files, files that are neither Go nor embedded by
+// name, names that would be shadowed) stops it before it writes anything.
 package main
 
 import (
@@ -28,6 +31,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -63,6 +67,12 @@ type pkg struct {
 	types *types.Package
 	info  *types.Info
 	group *group // the group the package becomes part of, if any
+	// mergedName is a merged package's path below its group's parent, with
+	// "/" as "_": the prefix of its files and the suffix of renamed names.
+	mergedName string
+	// embeds are the files the package embeds, from the //go:embed patterns
+	// of its Go files. Recorded for full packages only.
+	embeds []string
 }
 
 type file struct {
@@ -76,6 +86,7 @@ type group struct {
 	targetPath  string
 	parentDir   string
 	sourcePaths []string
+	mergedNames map[string]string // by source path
 	target      *pkg
 	sources     []*pkg
 }
@@ -83,6 +94,11 @@ type group struct {
 func run(args, skip []string) error {
 	root, err := os.Getwd()
 	if err != nil {
+		return err
+	}
+	// filepath.WalkDir does not descend into a root that is a symlink, and
+	// Getwd keeps a symlinked $PWD.
+	if root, err = filepath.EvalSymlinks(root); err != nil {
 		return err
 	}
 	modPath, err := modulePath(filepath.Join(root, "go.mod"))
@@ -110,23 +126,36 @@ func run(args, skip []string) error {
 		if !ok {
 			return fmt.Errorf("argument %q is not target=parent", arg)
 		}
-		g := &group{targetPath: l.importPath(target), parentDir: filepath.Join(root, parent)}
-		entries, err := os.ReadDir(g.parentDir)
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			name := e.Name()
-			if !e.IsDir() || slices.Contains(skip, name) || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
-				continue
-			}
-			if err := checkSourceDir(filepath.Join(g.parentDir, name)); err != nil {
+		g := &group{targetPath: l.importPath(target), parentDir: filepath.Join(root, parent), mergedNames: map[string]string{}}
+		targetDir := filepath.Join(root, target)
+		err := filepath.WalkDir(g.parentDir, func(dir string, d fs.DirEntry, err error) error {
+			if err != nil || !d.IsDir() || dir == g.parentDir {
 				return err
 			}
-			p := l.importPath(filepath.Join(parent, name))
+			name := d.Name()
+			if slices.Contains(skip, name) || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+				return filepath.SkipDir
+			}
+			if dir == targetDir {
+				return fmt.Errorf("%s is both the target and a package to merge into it", dir)
+			}
+			isPkg, err := checkSourceDir(dir)
+			if err != nil || !isPkg {
+				return err
+			}
+			sub, err := filepath.Rel(g.parentDir, dir)
+			if err != nil {
+				return err
+			}
+			p := l.importPath(filepath.Join(parent, sub))
 			g.sourcePaths = append(g.sourcePaths, p)
+			g.mergedNames[p] = strings.ReplaceAll(filepath.ToSlash(sub), "/", "_")
 			sourceOf[p] = g
 			members[p] = true
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 		members[g.targetPath] = true
 		groups = append(groups, g)
@@ -144,7 +173,7 @@ func run(args, skip []string) error {
 	}
 
 	for _, g := range groups {
-		if g.target, err = l.load(g.targetPath); err != nil {
+		if g.target, err = l.loadOrCreate(g.targetPath); err != nil {
 			return err
 		}
 		g.target.group = g
@@ -153,6 +182,10 @@ func run(args, skip []string) error {
 			if err != nil {
 				return err
 			}
+			if err := checkEmbeds(s); err != nil {
+				return err
+			}
+			s.mergedName = g.mergedNames[sp]
 			s.group = g
 			g.sources = append(g.sources, s)
 		}
@@ -206,9 +239,14 @@ func run(args, skip []string) error {
 			}
 			dst := f.path
 			if g := p.group; g != nil && g.target != p {
-				dst = filepath.Join(g.target.dir, filepath.Base(p.dir)+"__"+filepath.Base(f.path))
+				dst = filepath.Join(g.target.dir, p.mergedName+"__"+filepath.Base(f.path))
 				if _, err := os.Stat(dst); err == nil || outputs[dst] != nil {
 					errs = append(errs, fmt.Errorf("%s already exists", dst))
+					continue
+				}
+				// The new name may end in _<GOOS>.go where the old one did not.
+				if err := checkBuiltEverywhere(dst, out); err != nil {
+					errs = append(errs, err)
 					continue
 				}
 			} else if out == nil {
@@ -216,11 +254,31 @@ func run(args, skip []string) error {
 			}
 			outputs[dst] = out
 		}
+		if g := p.group; g != nil && g.target != p {
+			for _, name := range p.embeds {
+				dst := filepath.Join(g.target.dir, p.mergedName+"__"+name)
+				if _, err := os.Stat(dst); err == nil || outputs[dst] != nil {
+					errs = append(errs, fmt.Errorf("%s already exists", dst))
+					continue
+				}
+				data, err := os.ReadFile(filepath.Join(p.dir, name))
+				if err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				outputs[dst] = data
+			}
+		}
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
 
+	for _, g := range groups {
+		if err := os.MkdirAll(g.target.dir, 0o755); err != nil {
+			return err
+		}
+	}
 	for _, dst := range slices.Sorted(mapKeys(outputs)) {
 		if err := os.WriteFile(dst, outputs[dst], 0o644); err != nil {
 			return err
@@ -234,9 +292,18 @@ func run(args, skip []string) error {
 			}
 			merged++
 		}
-		if entries, err := os.ReadDir(g.parentDir); err == nil && len(entries) == 0 {
-			if err := os.Remove(g.parentDir); err != nil {
-				return err
+		// Remove the directories left empty, up to and including parent.
+		for _, s := range g.sources {
+			for dir := filepath.Dir(s.dir); dir != g.target.dir; dir = filepath.Dir(dir) {
+				if entries, err := os.ReadDir(dir); err != nil || len(entries) > 0 {
+					break
+				}
+				if err := os.Remove(dir); err != nil {
+					return err
+				}
+				if dir == g.parentDir {
+					break
+				}
 			}
 		}
 	}
@@ -288,7 +355,7 @@ func planRenames(g *group, sourceOf map[string]*group, newName map[types.Object]
 	}
 	given := map[string]bool{}
 	for _, s := range g.sources {
-		suffix := "_" + filepath.Base(s.dir)
+		suffix := "_" + s.mergedName
 		scope := s.types.Scope()
 		for _, n := range scope.Names() {
 			if count[n] == 1 && !taken[n] && !imported[n] && types.Universe.Lookup(n) == nil {
@@ -329,6 +396,22 @@ func (rw *rewriter) file(p *pkg, f *file) ([]byte, error) {
 
 	if own != nil && own.target != p {
 		edits = append(edits, edit{off(f.ast.Name.Pos()), off(f.ast.Name.End()), own.target.types.Name()})
+		// Embedded files move along with the Go files, under the same prefix.
+		for _, cg := range f.ast.Comments {
+			for _, c := range cg.List {
+				names, ok := embedDirective(c.Text)
+				if !ok {
+					continue
+				}
+				for i, name := range names {
+					if !slices.Contains(p.embeds, name) {
+						fail(c.Pos(), "unexpected //go:embed pattern %q", name)
+					}
+					names[i] = p.mergedName + "__" + name
+				}
+				edits = append(edits, edit{off(c.Pos()), off(c.End()), "//go:embed " + strings.Join(names, " ")})
+			}
+		}
 	}
 
 	removed := map[*ast.ImportSpec]bool{}
@@ -524,30 +607,109 @@ func apply(src []byte, edits []edit) ([]byte, error) {
 	return format.Source(b.Bytes())
 }
 
-// checkSourceDir accepts a directory that holds only non-test Go files.
-func checkSourceDir(dir string) error {
+// checkSourceDir reports whether dir holds a package to merge: non-test Go
+// files, plus regular files that checkEmbeds later requires to be embedded. A
+// directory without Go files may hold only directories.
+func checkSourceDir(dir string) (bool, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return err
+		return false, err
 	}
-	n := 0
+	goFiles, others := 0, 0
 	for _, e := range entries {
 		name := e.Name()
 		switch {
 		case e.IsDir():
-			return fmt.Errorf("%s: nested directory %s is not supported", dir, name)
+		case !e.Type().IsRegular():
+			return false, fmt.Errorf("%s: %s is not a regular file", dir, name)
 		case strings.HasSuffix(name, "_test.go"):
-			return fmt.Errorf("%s: test file %s is not supported", dir, name)
+			return false, fmt.Errorf("%s: test file %s is not supported", dir, name)
 		case strings.HasSuffix(name, ".go"):
-			n++
+			goFiles++
 		default:
-			return fmt.Errorf("%s: %s is not supported, only Go files can be merged", dir, name)
+			others++
 		}
 	}
-	if n == 0 {
-		return fmt.Errorf("%s: no Go files", dir)
+	if goFiles == 0 && others > 0 {
+		return false, fmt.Errorf("%s: files outside a Go package are not supported", dir)
+	}
+	return goFiles > 0, nil
+}
+
+// checkBuiltEverywhere requires a merged file to be built on every platform
+// the loader checks, judging by its new name and its content.
+func checkBuiltEverywhere(path string, src []byte) error {
+	dir, name := filepath.Split(path)
+	for _, pl := range append([][2]string{{build.Default.GOOS, build.Default.GOARCH}}, otherPlatforms...) {
+		c := build.Default
+		c.GOOS, c.GOARCH = pl[0], pl[1]
+		c.OpenFile = func(string) (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(src)), nil }
+		ok, err := c.MatchFile(dir, name)
+		if err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+		if !ok {
+			return fmt.Errorf("%s: the merged file name excludes it from %s/%s builds", path, pl[0], pl[1])
+		}
 	}
 	return nil
+}
+
+// checkEmbeds requires every non-Go file of s to be embedded by its exact
+// name, and nothing else to be embedded: a pattern that names a directory or
+// uses a wildcard could not be rewritten to the merged file names.
+func checkEmbeds(s *pkg) error {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return err
+	}
+	var others []string
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".go") {
+			others = append(others, e.Name())
+		}
+	}
+	var found []string
+	for _, f := range s.files {
+		for _, cg := range f.ast.Comments {
+			for _, c := range cg.List {
+				names, ok := embedDirective(c.Text)
+				if !ok {
+					continue
+				}
+				if len(names) == 0 {
+					return fmt.Errorf("%s: //go:embed without a file name", s.position(c.Pos()))
+				}
+				for _, name := range names {
+					if strings.ContainsAny(name, "*?[\\/\"`") || name == "." || name == ".." {
+						return fmt.Errorf("%s: //go:embed %s: only plain file names are supported", s.position(c.Pos()), name)
+					}
+					found = append(found, name)
+				}
+			}
+		}
+	}
+	slices.Sort(found)
+	found = slices.Compact(found)
+	// go/build reads the same directives; disagreeing with it means the
+	// directive syntax was not understood.
+	if !slices.Equal(found, s.embeds) {
+		return fmt.Errorf("%s: //go:embed patterns %q, go/build reports %q", s.path, found, s.embeds)
+	}
+	slices.Sort(others)
+	if !slices.Equal(found, others) {
+		return fmt.Errorf("%s: embedded files %q, other files in the directory %q; each non-Go file must be embedded by name", s.path, found, others)
+	}
+	return nil
+}
+
+// embedDirective returns the patterns of a //go:embed comment.
+func embedDirective(text string) ([]string, bool) {
+	rest, ok := strings.CutPrefix(text, "//go:embed")
+	if !ok || (rest != "" && rest[0] != ' ' && rest[0] != '\t') {
+		return nil, false
+	}
+	return strings.Fields(rest), true
 }
 
 // findImporters returns the packages outside the groups that import a package
@@ -652,6 +814,7 @@ func (l *loader) load(path string) (*pkg, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	if p.full {
+		p.embeds = slices.Compact(slices.Sorted(slices.Values(bp.EmbedPatterns)))
 		if len(bp.CgoFiles)+len(bp.IgnoredGoFiles)+len(bp.InvalidGoFiles) > 0 {
 			return nil, fmt.Errorf("%s: cgo and build-constrained files are not supported", path)
 		}
@@ -693,6 +856,33 @@ func (l *loader) load(path string) (*pkg, error) {
 		return nil, fmt.Errorf("type-checking %s: %w", path, err)
 	}
 	p.types = tp
+	return p, nil
+}
+
+// loadOrCreate loads the package at path, or stands in an empty package named
+// after its directory if the directory does not exist or holds no Go files.
+func (l *loader) loadOrCreate(path string) (*pkg, error) {
+	rel := strings.TrimPrefix(strings.TrimPrefix(path, l.modPath), "/")
+	dir := filepath.Join(l.root, filepath.FromSlash(rel))
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return strings.HasSuffix(e.Name(), ".go") }) {
+		return l.load(path)
+	}
+	name := filepath.Base(dir)
+	if !token.IsIdentifier(name) || name == "main" {
+		return nil, fmt.Errorf("%s: cannot create a package named %q", path, name)
+	}
+	p := &pkg{
+		path:  path,
+		dir:   dir,
+		full:  true,
+		types: types.NewPackage(path, name),
+		info:  &types.Info{Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}, Implicits: map[ast.Node]types.Object{}},
+	}
+	l.pkgs[path] = p
 	return p, nil
 }
 

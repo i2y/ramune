@@ -74,7 +74,7 @@ func isInlineElement(node *ast.Node) bool {
 // The synthetic trailing nil drives the final iteration where `child` is the
 // last real child and `nextChild` is nil — needed for spacingAfterPrev to fire
 // when an inline element is the penultimate child.
-func handleJSX(ctx rule.RuleContext, node *ast.Node) {
+func handleJSX_jsx_child_element_spacing(ctx rule.RuleContext, node *ast.Node) {
 	children := reactutil.GetJsxChildren(node)
 	if len(children) == 0 {
 		return
@@ -110,11 +110,12 @@ func handleJSX(ctx rule.RuleContext, node *ast.Node) {
 }
 
 var JsxChildElementSpacingRule = rule.Rule{
-	Name: "react/jsx-child-element-spacing",
+	Name:   "react/jsx-child-element-spacing",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		return rule.RuleListeners{
-			ast.KindJsxElement:  func(node *ast.Node) { handleJSX(ctx, node) },
-			ast.KindJsxFragment: func(node *ast.Node) { handleJSX(ctx, node) },
+			ast.KindJsxElement:  func(node *ast.Node) { handleJSX_jsx_child_element_spacing(ctx, node) },
+			ast.KindJsxFragment: func(node *ast.Node) { handleJSX_jsx_child_element_spacing(ctx, node) },
 		}
 	},
 }

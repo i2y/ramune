@@ -98,7 +98,8 @@ func main() {
 // executable first, then $PATH.
 func execToolchain(subcmd string, args []string) {
 	toolchain := ""
-	if exe, err := os.Executable(); err == nil {
+	exe, exeErr := os.Executable()
+	if exeErr == nil {
 		candidate := filepath.Join(filepath.Dir(exe), "ramune-toolchain")
 		if _, err := os.Stat(candidate); err == nil {
 			toolchain = candidate
@@ -114,6 +115,10 @@ func execToolchain(subcmd string, args []string) {
 		os.Exit(1)
 	}
 	c := exec.Command(toolchain, append([]string{subcmd}, args...)...)
+	if exeErr == nil {
+		// The toolchain runs JavaScript, such as lint configs, with this binary.
+		c.Env = append(os.Environ(), "RAMUNE_EXECUTABLE="+exe)
+	}
 	c.Stdin = os.Stdin
 	c.Stdout = os.Stdout
 	c.Stderr = os.Stderr

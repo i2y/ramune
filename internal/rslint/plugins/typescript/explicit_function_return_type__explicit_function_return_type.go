@@ -1,11 +1,16 @@
 package typescript
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/typescript/typescriptutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed explicit_function_return_type__explicit_function_return_type.schema.json
+var schemaJSON_explicit_function_return_type []byte
 
 type options_explicit_function_return_type struct {
 	allowConciseArrowFunctionExpressionsStartingWithVoid bool
@@ -18,7 +23,7 @@ type options_explicit_function_return_type struct {
 	allowTypedFunctionExpressions                        bool
 }
 
-func parseOptions_explicit_function_return_type(rawOpts any) options_explicit_function_return_type {
+func parseOptions_explicit_function_return_type(rawOpts []any) options_explicit_function_return_type {
 	opts := options_explicit_function_return_type{
 		allowConciseArrowFunctionExpressionsStartingWithVoid: false,
 		allowDirectConstAssertionInArrowFunctions:            true,
@@ -30,10 +35,11 @@ func parseOptions_explicit_function_return_type(rawOpts any) options_explicit_fu
 		allowTypedFunctionExpressions:       true,
 	}
 
-	optsMap := utils.GetOptionsMap(rawOpts)
-	if optsMap == nil {
+	if len(rawOpts) == 0 {
 		return opts
 	}
+	optsMap, _ := rawOpts[0].(map[string]interface{})
+
 	if v, ok := optsMap["allowConciseArrowFunctionExpressionsStartingWithVoid"].(bool); ok {
 		opts.allowConciseArrowFunctionExpressionsStartingWithVoid = v
 	}
@@ -65,32 +71,40 @@ func parseOptions_explicit_function_return_type(rawOpts any) options_explicit_fu
 	return opts
 }
 
-type functionInfo_explicit_function_return_type struct {
-	node    *ast.Node
-	returns []*ast.Node
+type functionInfo struct {
+	needsReturnType      bool
+	hasReturn            bool
+	returnsOnlyFunctions bool
 }
 
 var ExplicitFunctionReturnTypeRule = rule.CreateRule(rule.Rule{
-	Name: "explicit-function-return-type",
-	Run:  run_explicit_function_return_type,
+	Name:   "explicit-function-return-type",
+	Schema: rule.NewSchema(schemaJSON_explicit_function_return_type),
+	Run:    run_explicit_function_return_type,
 })
 
-func run_explicit_function_return_type(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-	rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+func run_explicit_function_return_type(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 	opts := parseOptions_explicit_function_return_type(rawOptions)
-	functionStack := make([]*functionInfo_explicit_function_return_type, 0)
+	var functionStack []functionInfo
 
 	enterFunction := func(node *ast.Node) {
-		functionStack = append(functionStack, &functionInfo_explicit_function_return_type{node: node})
+		functionStack = append(functionStack, functionInfo{
+			needsReturnType: node.Body() != nil &&
+				utils.ESTreeType(node) == nil &&
+				node.Kind != ast.KindConstructor &&
+				node.Kind != ast.KindSetAccessor,
+			returnsOnlyFunctions: true,
+		})
 	}
 
-	popFunctionInfo := func() *functionInfo_explicit_function_return_type {
+	popFunctionInfo := func() (functionInfo, bool) {
 		if len(functionStack) == 0 {
-			return nil
+			return functionInfo{}, false
 		}
-		info := functionStack[len(functionStack)-1]
-		functionStack = functionStack[:len(functionStack)-1]
-		return info
+		last := len(functionStack) - 1
+		info := functionStack[last]
+		functionStack = functionStack[:last]
+		return info, true
 	}
 
 	report := func(node *ast.Node) {
@@ -101,33 +115,18 @@ func run_explicit_function_return_type(ctx rule.RuleContext, _rawOptions []any) 
 		})
 	}
 
-	// checkFunctionReturnType checks the common validity conditions:
-	// - allowHigherOrderFunctions + doesImmediatelyReturnFunctionExpression
-	// - has explicit return type
-	// - is constructor or setter
+	// checkFunctionReturnType checks whether the function needs a return type,
+	// including the allowHigherOrderFunctions exemption.
 	// Returns true if the function is valid (no error should be reported).
-	checkFunctionReturnType := func(info *functionInfo_explicit_function_return_type) bool {
-		node := info.node
-		// Skip bodyless functions: declare functions, abstract methods, overload signatures.
-		// ESLint models these as TSDeclareFunction / TSAbstractMethodDefinition which are
-		// separate node types not visited by the rule. In tsgo they share the same Kind.
-		if node.Body() == nil {
+	checkFunctionReturnType := func(node *ast.Node, info functionInfo) bool {
+		if !info.needsReturnType {
 			return true
 		}
-		if opts.allowHigherOrderFunctions && typescriptutil.DoesImmediatelyReturnFunctionExpression(node, info.returns) {
-			return true
-		}
-		if node.Type() != nil {
-			return true
-		}
-		if node.Kind == ast.KindConstructor || node.Kind == ast.KindSetAccessor {
-			return true
-		}
-		return false
+		return opts.allowHigherOrderFunctions && doesImmediatelyReturnFunctionExpression(node, info)
 	}
 
 	isAllowedFunction := func(node *ast.Node) bool {
-		if opts.allowFunctionsWithoutTypeParameters && node.TypeParameters() == nil {
+		if opts.allowFunctionsWithoutTypeParameters && len(utils.ESTreeTypeParameters(node)) == 0 {
 			return true
 		}
 		if opts.allowIIFEs && isIIFE(node) {
@@ -141,8 +140,8 @@ func run_explicit_function_return_type(ctx rule.RuleContext, _rawOptions []any) 
 
 	// exitFunctionExpression handles ArrowFunction and FunctionExpression exit
 	exitFunctionExpression := func(node *ast.Node) {
-		info := popFunctionInfo()
-		if info == nil {
+		info, ok := popFunctionInfo()
+		if !ok {
 			return
 		}
 
@@ -171,32 +170,32 @@ func run_explicit_function_return_type(ctx rule.RuleContext, _rawOptions []any) 
 			return
 		}
 
-		if !checkFunctionReturnType(info) {
+		if !checkFunctionReturnType(node, info) {
 			report(node)
 		}
 	}
 
 	// exitFunctionDeclaration handles FunctionDeclaration exit
 	exitFunctionDeclaration := func(node *ast.Node) {
-		info := popFunctionInfo()
-		if info == nil {
+		info, ok := popFunctionInfo()
+		if !ok {
 			return
 		}
 		if isAllowedFunction(node) {
 			return
 		}
-		if opts.allowTypedFunctionExpressions && node.Type() != nil {
+		if opts.allowTypedFunctionExpressions && utils.ESTreeType(node) != nil {
 			return
 		}
-		if !checkFunctionReturnType(info) {
+		if !checkFunctionReturnType(node, info) {
 			report(node)
 		}
 	}
 
 	// exitMethodOrAccessor handles MethodDeclaration and GetAccessor exit
 	exitMethodOrAccessor := func(node *ast.Node) {
-		info := popFunctionInfo()
-		if info == nil {
+		info, ok := popFunctionInfo()
+		if !ok {
 			return
 		}
 		if isAllowedFunction(node) {
@@ -213,7 +212,7 @@ func run_explicit_function_return_type(ctx rule.RuleContext, _rawOptions []any) 
 			}
 		}
 
-		if !checkFunctionReturnType(info) {
+		if !checkFunctionReturnType(node, info) {
 			report(node)
 		}
 	}
@@ -244,24 +243,40 @@ func run_explicit_function_return_type(ctx rule.RuleContext, _rawOptions []any) 
 
 		// Return statement listener
 		ast.KindReturnStatement: func(node *ast.Node) {
-			if len(functionStack) > 0 {
-				info := functionStack[len(functionStack)-1]
-				info.returns = append(info.returns, node)
+			if len(functionStack) == 0 || !opts.allowHigherOrderFunctions {
+				return
+			}
+			info := &functionStack[len(functionStack)-1]
+			if !info.needsReturnType {
+				return
+			}
+			info.hasReturn = true
+			if info.returnsOnlyFunctions {
+				argument := node.Expression()
+				info.returnsOnlyFunctions = argument != nil &&
+					typescriptutil.IsFunction(utils.ESTreeRuntimeExpression(argument))
 			}
 		},
 	}
 }
 
+func doesImmediatelyReturnFunctionExpression(node *ast.Node, info functionInfo) bool {
+	if node.Kind == ast.KindArrowFunction {
+		body := node.AsArrowFunction().Body
+		if body != nil && body.Kind != ast.KindBlock {
+			return typescriptutil.IsFunction(utils.ESTreeRuntimeExpression(body))
+		}
+	}
+	return info.hasReturn && info.returnsOnlyFunctions
+}
+
 // isIIFE checks if a function node is the callee of an immediately invoked call expression.
 func isIIFE(node *ast.Node) bool {
-	parent := node.Parent
-	for parent != nil && parent.Kind == ast.KindParenthesizedExpression {
-		parent = parent.Parent
-	}
+	parent := typescriptutil.GetEffectiveParent(node)
 	if parent == nil || parent.Kind != ast.KindCallExpression {
 		return false
 	}
-	callee := ast.SkipParentheses(parent.AsCallExpression().Expression)
+	callee := utils.ESTreeRuntimeExpression(parent.AsCallExpression().Expression)
 	return callee == node
 }
 
@@ -303,7 +318,7 @@ func isNameAllowed(sourceFile *ast.SourceFile, node *ast.Node, allowedNames []st
 			}
 		}
 		if funcName == "" {
-			parent := node.Parent
+			parent := typescriptutil.GetEffectiveParent(node)
 			if parent == nil {
 				return false
 			}

@@ -214,7 +214,9 @@ func ClassEnd(pattern string, start int, flags RegexFlags) (int, bool) {
 
 // SkipPatternEscape returns how many bytes a `\`-prefixed escape consumes at
 // pattern[i] (including the leading `\`) for the purposes of class-boundary
-// scanning. Returns ok=false at EOF on `\`.
+// scanning. A step of 1 means the backslash isn't opening an escape at all and
+// stands on its own as a literal. Returns ok=false at EOF on `\`, and where an
+// escape is well-formed only outside u/v mode.
 func SkipPatternEscape(pattern string, i int, flags RegexFlags) (int, bool) {
 	if i+1 >= len(pattern) {
 		return 0, false
@@ -242,10 +244,20 @@ func SkipPatternEscape(pattern string, i int, flags RegexFlags) (int, bool) {
 		}
 		return 2, true
 	case 'c':
+		// `\cX` is a control escape only for a ControlLetter, which Annex B
+		// widens to ClassControlLetter [0-9_] inside a class body. With none of
+		// those following, u/v rejects the pattern and Annex B leaves the
+		// backslash standing alone as a literal `\`.
 		if i+2 < len(pattern) {
-			return 3, true
+			if next := pattern[i+2]; isASCIILetter(next) ||
+				!flags.UV() && (isRegexDigit(next) || next == '_') {
+				return 3, true
+			}
 		}
-		return 2, true
+		if flags.UV() {
+			return 0, false
+		}
+		return 1, true
 	case 'p', 'P':
 		if flags.UV() && i+2 < len(pattern) && pattern[i+2] == '{' {
 			closeRel := strings.IndexByte(pattern[i+3:], '}')
@@ -289,6 +301,42 @@ func SkipPatternEscape(pattern string, i int, flags RegexFlags) (int, bool) {
 // nested classes should iterate them via IterateRegexCharacterClasses and
 // call ParseRegexCharacterClass on each separately.
 func ParseRegexCharacterClass(pattern string, start int, flags RegexFlags) ([]RegexCharElement, int, bool) {
+	return parseRegexCharacterClass(pattern, start, flags, 0)
+}
+
+// ParseRegexCharacterClassWithEnd is ParseRegexCharacterClass with a
+// previously discovered class end. Non-v callers use the known byte span as
+// an element-capacity hint to avoid repeated slice growth for large classes.
+// Unicode-set classes deliberately skip that preallocation:
+// each nested callback receives the outer span, whose byte length can be much
+// larger than its own flat element count. The cap also bounds over-allocation
+// for escape-heavy and multibyte input, where bytes can outnumber elements.
+func ParseRegexCharacterClassWithEnd(pattern string, start, end int, flags RegexFlags) ([]RegexCharElement, int, bool) {
+	if start < 0 || end <= start || end > len(pattern) || pattern[end-1] != ']' {
+		return nil, start, false
+	}
+	elementCapacity := 0
+	if !flags.UnicodeSets {
+		elementCapacity = end - start - 2
+		if elementCapacity < 0 {
+			elementCapacity = 0
+		} else if elementCapacity > maxRegexCharacterClassPreallocation {
+			elementCapacity = maxRegexCharacterClassPreallocation
+		}
+	}
+	elements, parsedEnd, ok := parseRegexCharacterClass(pattern, start, flags, elementCapacity)
+	if !ok || parsedEnd != end {
+		return nil, start, false
+	}
+	if len(elements) == 0 {
+		elements = nil
+	}
+	return elements, parsedEnd, true
+}
+
+const maxRegexCharacterClassPreallocation = 16 << 10
+
+func parseRegexCharacterClass(pattern string, start int, flags RegexFlags, elementCapacity int) ([]RegexCharElement, int, bool) {
 	if start >= len(pattern) || pattern[start] != '[' {
 		return nil, start, false
 	}
@@ -298,6 +346,9 @@ func ParseRegexCharacterClass(pattern string, start int, flags RegexFlags) ([]Re
 	}
 
 	var out []RegexCharElement
+	if elementCapacity > 0 {
+		out = make([]RegexCharElement, 0, elementCapacity)
+	}
 	pendingIdx := -1 // index into `out` of the last RegexCharSingle (candidate for range start)
 
 	for i < len(pattern) {

@@ -114,7 +114,8 @@ func matchedObjectName(call *ast.CallExpression, pattern *regexp.Regexp) string 
 // `{ k: ... }`, `return ...`, an arrow expression body, or the RHS of an
 // assignment — matching upstream exactly.
 var NoRenderReturnValueRule = rule.Rule{
-	Name: "react/no-render-return-value",
+	Name:   "react/no-render-return-value",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		pattern := calleeObjectRe(ctx.Settings)
 
@@ -164,6 +165,22 @@ var NoRenderReturnValueRule = rule.Rule{
 // skipped so `(a) => (call())` reaches the same ArrowFunction.
 func consumesReturnValue(parent *ast.Node, call *ast.Node) bool {
 	switch parent.Kind {
+	case ast.KindComputedPropertyName:
+		computed := parent.AsComputedPropertyName()
+		if ast.SkipParentheses(computed.Expression) != call || parent.Parent == nil {
+			return false
+		}
+		owner := parent.Parent
+		switch owner.Kind {
+		case ast.KindPropertyAssignment,
+			ast.KindBindingElement:
+			return true
+		case ast.KindMethodDeclaration,
+			ast.KindGetAccessor,
+			ast.KindSetAccessor:
+			return owner.Parent != nil && owner.Parent.Kind == ast.KindObjectLiteralExpression
+		}
+		return false
 	case ast.KindVariableDeclaration,
 		ast.KindPropertyAssignment,
 		ast.KindReturnStatement:

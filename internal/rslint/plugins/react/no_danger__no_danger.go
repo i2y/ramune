@@ -1,25 +1,30 @@
 package react_plugin
 
 import (
+	_ "embed"
 	"path"
-	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
+
+//go:embed no_danger__no_danger.schema.json
+var schemaJSON_no_danger []byte
 
 var dangerousProps = map[string]bool{
 	"dangerouslySetInnerHTML": true,
 }
 
 var NoDangerRule = rule.Rule{
-	Name: "react/no-danger",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "react/no-danger",
+	Schema: rule.NewSchema(schemaJSON_no_danger),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		var customComponentNames []string
-		if optsMap := utils.GetOptionsMap(options); optsMap != nil {
+		if len(options) > 0 {
+			optsMap, _ := options[0].(map[string]interface{})
 			if arr, ok := optsMap["customComponentNames"].([]interface{}); ok {
 				for _, item := range arr {
 					if name, ok := item.(string); ok {
@@ -86,5 +91,5 @@ func getTagNameText_no_danger(sourceFile *ast.SourceFile, tagName *ast.Node) str
 		return tagName.AsIdentifier().Text
 	}
 	trimmed := utils.TrimNodeTextRange(sourceFile, tagName)
-	return strings.TrimSpace(sourceFile.Text()[trimmed.Pos():trimmed.End()])
+	return ecmascript.StringTrim(sourceFile.Text()[trimmed.Pos():trimmed.End()])
 }

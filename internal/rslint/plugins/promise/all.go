@@ -11,14 +11,17 @@ func GetAllRules() []rule.Rule {
 		CatchOrReturnRule,
 		NoCallbackInPromiseRule,
 		NoMultipleResolvedRule,
+		NoNativeRule,
 		NoNestingRule,
 		NoNewStaticsRule,
 		NoPromiseInCallbackRule,
 		NoReturnInFinallyRule,
 		NoReturnWrapRule,
 		ParamNamesRule,
+		PreferAwaitToCallbacksRule,
 		PreferAwaitToThenRule,
 		PreferCatchRule,
+		SpecOnlyRule,
 		ValidParamsRule,
 	}
 }

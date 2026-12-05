@@ -1,6 +1,7 @@
 package react_plugin
 
 import (
+	_ "embed"
 	"fmt"
 	"strconv"
 
@@ -8,8 +9,10 @@ import (
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed jsx_max_depth__jsx_max_depth.schema.json
+var schemaJSON_jsx_max_depth []byte
 
 // Bound on the identifier-resolution chain length. Upstream uses ESLint's
 // `containDuplicates` check on the scope reference list; we approximate it
@@ -26,12 +29,12 @@ type options_jsx_max_depth struct {
 	max int
 }
 
-func parseOptions_jsx_max_depth(raw any) options_jsx_max_depth {
+func parseOptions_jsx_max_depth(raw []any) options_jsx_max_depth {
 	opts := options_jsx_max_depth{max: defaultMaxDepth}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
+	m, _ := raw[0].(map[string]interface{})
 	if v, ok := m["max"]; ok {
 		// JS-config / CLI numbers come through as float64 (json.Unmarshal default);
 		// Go-test maps may pass int / int64 directly. Reject negatives — upstream's
@@ -1007,10 +1010,10 @@ func checkDescendant(ctx rule.RuleContext, baseDepth, maxDepth int, children []*
 }
 
 var JsxMaxDepthRule = rule.Rule{
-	Name: "react/jsx-max-depth",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
-		opts := parseOptions_jsx_max_depth(rawOptions)
+	Name:   "react/jsx-max-depth",
+	Schema: rule.NewSchema(schemaJSON_jsx_max_depth),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_jsx_max_depth(options)
 
 		handleJSX := func(node *ast.Node) {
 			// Only the OUTERMOST leaf in a leaf chain reports here; non-leaf

@@ -4,10 +4,10 @@ package bundled
 
 import (
 	"fmt"
-	"os"
 	"sync"
 	"testing"
 
+	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/osutil"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/vfs"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/vfs/osvfs"
@@ -20,7 +20,7 @@ func wrapFS(fs vfs.FS) vfs.FS {
 }
 
 var executableDir = sync.OnceValue(func() string {
-	exe, err := os.Executable()
+	exe, err := osutil.Executable()
 	if err != nil {
 		panic(fmt.Sprintf("bundled: failed to get executable path: %v", err))
 	}

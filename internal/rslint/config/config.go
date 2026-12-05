@@ -6,20 +6,10 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
-	"sync"
 
-	"github.com/bmatcuk/doublestar/v4"
 	"github.com/i2y/ramune/internal/rslint/shim/tspath"
-	importPlugin "github.com/i2y/ramune/internal/rslint/plugins/import"
-	jestPlugin "github.com/i2y/ramune/internal/rslint/plugins/jest"
-	jsxA11yPlugin "github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y"
-	promisePlugin "github.com/i2y/ramune/internal/rslint/plugins/promise"
-	reactPlugin "github.com/i2y/ramune/internal/rslint/plugins/react"
-	reactHooksPlugin "github.com/i2y/ramune/internal/rslint/plugins/react_hooks"
-	typescriptPlugin "github.com/i2y/ramune/internal/rslint/plugins/typescript"
-	unicornPlugin "github.com/i2y/ramune/internal/rslint/plugins/unicorn"
 	"github.com/i2y/ramune/internal/rslint/rule"
-	coreRules "github.com/i2y/ramune/internal/rslint/rules"
+	"github.com/i2y/ramune/internal/rslint/utils"
 )
 
 // RslintConfig represents the top-level configuration array
@@ -28,6 +18,10 @@ type RslintConfig []ConfigEntry
 // ConfigEntry represents a single configuration entry in the config array
 type ConfigEntry struct {
 	Name string `json:"name,omitempty"`
+	// BasePath is ESLint flat config's entry-local matching base. A pointer
+	// preserves the distinction between omission and an explicitly authored
+	// empty string; both are valid, but only the latter scopes the entry.
+	BasePath *string `json:"basePath,omitempty"`
 	// Files retains the established Go construction API for top-level OR
 	// patterns. FilePatternGroups stores nested arrays, each of which is an AND
 	// group. JSON encoding combines both fields back into one mixed `files`
@@ -36,37 +30,163 @@ type ConfigEntry struct {
 	FilePatternGroups [][]string       `json:"-"`
 	Ignores           []string         `json:"ignores,omitempty"`
 	LanguageOptions   *LanguageOptions `json:"languageOptions,omitempty"`
-	Rules             Rules            `json:"rules"`
-	Plugins           []string         `json:"plugins,omitempty"`
-	Settings          Settings         `json:"settings,omitempty"`
+	// Omit an absent rules map when marshaling. Emitting an invented
+	// `"rules": null` changes flat-config object-shape semantics when the JSON
+	// is decoded again: an ignores-only global entry becomes an entry-local
+	// ignore. Authored `rules: null` is still preserved as non-global on decode.
+	Rules    Rules    `json:"rules,omitempty"`
+	Plugins  []string `json:"plugins,omitempty"`
+	Settings Settings `json:"settings,omitempty"`
+
+	// authoredPathBase stores the entry's effective path origin when it differs
+	// from the owning config's default path semantics. API composition and
+	// config loading populate it before downstream config consumers run.
+	authoredPathBase *configEntryPathBase
+}
+
+type configEntryPathBase struct {
+	directory string
+	// configArrayBase records the ConfigArray root whose directory itself must
+	// remain traversable for a basePath-scoped entry.
+	configArrayBase string
+	basePathScoped  bool
+}
+
+// ConfigWithAuthoredPathBase returns a shallow config snapshot whose entries
+// retain directory as their authored origin. It is used when a flat-config
+// suffix is composed from a different origin; the input config and its
+// maps/slices are not mutated.
+func ConfigWithAuthoredPathBase(config RslintConfig, directory string) RslintConfig {
+	if len(config) == 0 {
+		return config
+	}
+	directory = tspath.NormalizePath(directory)
+	effective := append(RslintConfig(nil), config...)
+	for index := range effective {
+		// Entries with basePath inherit the ConfigArray root instead and are
+		// materialized by ConfigWithResolvedBasePaths.
+		if effective[index].BasePath == nil {
+			effective[index].authoredPathBase = &configEntryPathBase{directory: directory}
+		}
+	}
+	return effective
+}
+
+func configEntryBaseDirectory(entry ConfigEntry, defaultDirectory string) string {
+	return configEntryPathOrigin(entry, defaultDirectory).directory
+}
+
+func configEntryPathOrigin(entry ConfigEntry, defaultDirectory string) configEntryPathBase {
+	if entry.authoredPathBase != nil && entry.authoredPathBase.directory != "" {
+		return *entry.authoredPathBase
+	}
+	if entry.BasePath != nil {
+		return configEntryPathBase{
+			directory:       tspath.ResolvePath(defaultDirectory, *entry.BasePath),
+			configArrayBase: defaultDirectory,
+			basePathScoped:  true,
+		}
+	}
+	return configEntryPathBase{directory: defaultDirectory}
+}
+
+// ConfigWithResolvedBasePaths resolves every authored basePath once at the
+// config boundary and returns a shallow immutable snapshot. configArrayBase is
+// normally the config module directory, or the invocation cwd for an explicitly
+// selected config.
+func ConfigWithResolvedBasePaths(
+	config RslintConfig,
+	configArrayBase string,
+) RslintConfig {
+	usesBasePath := false
+	for _, entry := range config {
+		if entry.BasePath != nil && entry.authoredPathBase == nil {
+			usesBasePath = true
+			break
+		}
+	}
+	if !usesBasePath {
+		return config
+	}
+	configArrayBase = tspath.NormalizePath(configArrayBase)
+	effective := append(RslintConfig(nil), config...)
+	for index := range effective {
+		entry := &effective[index]
+		if entry.BasePath == nil || entry.authoredPathBase != nil {
+			continue
+		}
+		base := tspath.ResolvePath(configArrayBase, *entry.BasePath)
+		entry.authoredPathBase = &configEntryPathBase{
+			directory:       base,
+			configArrayBase: configArrayBase,
+			basePathScoped:  true,
+		}
+	}
+	return effective
+}
+
+func configNeedsTargetResolver(config RslintConfig) bool {
+	for _, entry := range config {
+		if entry.BasePath != nil || entry.authoredPathBase != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (entry ConfigEntry) MarshalJSON() ([]byte, error) {
 	type configEntryAlias ConfigEntry
-	if len(entry.FilePatternGroups) == 0 {
-		return json.Marshal(configEntryAlias(entry))
-	}
-
 	encoded, err := json.Marshal(configEntryAlias(entry))
 	if err != nil {
 		return nil, err
+	}
+	if len(entry.FilePatternGroups) == 0 && entry.Rules == nil && entry.Plugins == nil && entry.Settings == nil {
+		return encoded, nil
 	}
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(encoded, &object); err != nil {
 		return nil, err
 	}
-	selectors := make([]any, 0, len(entry.Files)+len(entry.FilePatternGroups))
-	for _, pattern := range entry.Files {
-		selectors = append(selectors, pattern)
+	if entry.Rules != nil {
+		rulesJSON, err := json.Marshal(entry.Rules)
+		if err != nil {
+			return nil, err
+		}
+		object["rules"] = rulesJSON
 	}
-	for _, group := range entry.FilePatternGroups {
-		selectors = append(selectors, group)
+	// Empty maps/slices are meaningful at the flat-config boundary: their key
+	// presence keeps an ignores-bearing object entry-local. encoding/json's
+	// omitempty drops them, so restore the authored shape explicitly. Settings{}
+	// also serves as the decoder's sentinel for a currently unsupported key or
+	// an authored null field whose presence made the object non-global.
+	if entry.Plugins != nil {
+		pluginsJSON, err := json.Marshal(entry.Plugins)
+		if err != nil {
+			return nil, err
+		}
+		object["plugins"] = pluginsJSON
 	}
-	filesJSON, err := json.Marshal(selectors)
-	if err != nil {
-		return nil, err
+	if entry.Settings != nil {
+		settingsJSON, err := json.Marshal(entry.Settings)
+		if err != nil {
+			return nil, err
+		}
+		object["settings"] = settingsJSON
 	}
-	object["files"] = filesJSON
+	if len(entry.FilePatternGroups) > 0 {
+		selectors := make([]any, 0, len(entry.Files)+len(entry.FilePatternGroups))
+		for _, pattern := range entry.Files {
+			selectors = append(selectors, pattern)
+		}
+		for _, group := range entry.FilePatternGroups {
+			selectors = append(selectors, group)
+		}
+		filesJSON, err := json.Marshal(selectors)
+		if err != nil {
+			return nil, err
+		}
+		object["files"] = filesJSON
+	}
 	return json.Marshal(object)
 }
 
@@ -113,6 +233,15 @@ func (config *RslintConfig) UnmarshalJSON(data []byte) error {
 
 		var decoded configEntryAlias
 		entryForDecode := rawEntry
+		if rawBasePath, ok := raw["basePath"]; ok {
+			var basePath any
+			if err := json.Unmarshal(rawBasePath, &basePath); err != nil {
+				return err
+			}
+			if _, valid := basePath.(string); !valid {
+				return fmt.Errorf("config entry at index %d: key \"basePath\": expected value to be a string", index)
+			}
+		}
 		if rawFiles, ok := raw["files"]; ok {
 			files, groups, err := decodeFilesSelectors(rawFiles, index)
 			if err != nil {
@@ -144,7 +273,7 @@ func (config *RslintConfig) UnmarshalJSON(data []byte) error {
 		// neutral but remains non-nil for isGlobalIgnoreEntry.
 		hasNonGlobalKey := false
 		for key := range raw {
-			if key != "ignores" && key != "name" {
+			if key != "ignores" && key != "name" && key != "basePath" {
 				hasNonGlobalKey = true
 				break
 			}
@@ -203,14 +332,14 @@ func decodeFilesSelectors(raw json.RawMessage, entryIndex int) ([]string, [][]st
 	return files, groups, nil
 }
 
-// ValidateConfig checks config invariants for configs constructed in Go. JSON
-// config ingress rejects explicit null/empty `files` during unmarshaling.
+// ValidateConfig checks config invariants for configs constructed in Go.
+// Serialized ingress rejects explicit null/empty `files` during unmarshaling.
 func ValidateConfig(config RslintConfig) error {
 	for index, entry := range config {
 		if (entry.Files != nil || entry.FilePatternGroups != nil) && len(entry.Files) == 0 && len(entry.FilePatternGroups) == 0 {
 			return fmt.Errorf("config entry at index %d: key \"files\": expected value to be a non-empty array", index)
 		}
-		if err := validateConfigGlobals(entry.LanguageOptions); err != nil {
+		if err := validateLanguageOptions(entry.LanguageOptions); err != nil {
 			return fmt.Errorf("config entry at index %d: %w", index, err)
 		}
 		if err := validateConfigRules(entry.Rules); err != nil {
@@ -218,6 +347,47 @@ func ValidateConfig(config RslintConfig) error {
 		}
 	}
 	return nil
+}
+
+func validateLanguageOptions(languageOptions *LanguageOptions) error {
+	if err := validateConfigGlobals(languageOptions); err != nil {
+		return err
+	}
+	if err := validateConfigSourceType(languageOptions); err != nil {
+		return err
+	}
+	if languageOptions == nil || languageOptions.Raw == nil {
+		return nil
+	}
+
+	if value, present := languageOptions.Raw["ecmaVersion"]; present {
+		if _, ok := normalizeConfigECMAVersion(value); !ok {
+			return fmt.Errorf(
+				"key \"languageOptions.ecmaVersion\": invalid value %v; expected \"latest\", 3, 5, an edition from 6 through %d, or a year from 2015 through %d",
+				value,
+				rule.LatestECMAScriptVersion-2009,
+				rule.LatestECMAScriptVersion,
+			)
+		}
+	}
+
+	return nil
+}
+
+func normalizeConfigECMAVersion(value any) (int, bool) {
+	if text, ok := value.(string); ok {
+		if text == "latest" {
+			// Keep `latest` semantic instead of freezing the config to this
+			// release's numeric edition. rule.LanguageOptions uses zero for latest.
+			return 0, true
+		}
+		return 0, false
+	}
+	version, ok := utils.CoerceIntegral(value)
+	if !ok {
+		return 0, false
+	}
+	return rule.NormalizeECMAScriptVersion(version)
 }
 
 func validateConfigGlobals(languageOptions *LanguageOptions) error {
@@ -236,7 +406,7 @@ func validateConfigGlobals(languageOptions *LanguageOptions) error {
 		if name != strings.TrimSpace(name) {
 			return fmt.Errorf("key \"languageOptions.globals\": global %q has leading or trailing whitespace", name)
 		}
-		if !isValidGlobalAccess(access) {
+		if _, valid := utils.NormalizeGlobalAccess(access); !valid {
 			return fmt.Errorf(
 				"key \"languageOptions.globals\": global %q has invalid access %v; expected a boolean, null, \"true\", \"false\", \"readonly\", \"readable\", \"writable\", \"writeable\", or \"off\"",
 				name,
@@ -247,17 +417,27 @@ func validateConfigGlobals(languageOptions *LanguageOptions) error {
 	return nil
 }
 
-func isValidGlobalAccess(value any) bool {
-	switch value := value.(type) {
-	case nil, bool:
-		return true
-	case string:
-		switch value {
-		case "true", "writable", "writeable", "false", "readonly", "readable", "off":
-			return true
-		}
+// validateConfigSourceType rejects authored `languageOptions.sourceType`
+// values that are not ESLint's "module" / "script" / "commonjs". Absent is
+// fine — ResolveLanguageDefaults fills the filename default afterward.
+// Matches the JS language plugin, which only reads the top-level field (no
+// legacy `parserOptions.sourceType`).
+func validateConfigSourceType(languageOptions *LanguageOptions) error {
+	if languageOptions == nil || languageOptions.Raw == nil {
+		return nil
 	}
-	return false
+	value, present := languageOptions.Raw["sourceType"]
+	if !present {
+		return nil
+	}
+	s, ok := value.(string)
+	if !ok || !rule.IsValidSourceType(s) {
+		return fmt.Errorf(
+			"key \"languageOptions.sourceType\": invalid value %v; expected \"module\", \"script\", or \"commonjs\"",
+			value,
+		)
+	}
+	return nil
 }
 
 func validateConfigRules(rules Rules) error {
@@ -273,10 +453,10 @@ func validateConfigRules(rules Rules) error {
 type LanguageOptions struct {
 	ParserOptions *ParserOptions `json:"parserOptions,omitempty"`
 	// Raw retains the full languageOptions object as authored (sourceType,
-	// globals, parserOptions.ecmaFeatures, …) — fields the Go core does not
-	// model but the Node eslint-plugin worker needs. Go computes the
-	// per-file merged value via GetConfigForFile and forwards it on the
-	// wire; it is not (de)serialized through this struct's own field tags.
+	// ecmaVersion, globals, parserOptions.ecmaFeatures, …). Go normalizes
+	// ecmaVersion for native globals and forwards the full value to the Node
+	// eslint-plugin worker. It is not (de)serialized through this struct's own
+	// field tags.
 	Raw map[string]any `json:"-"`
 }
 
@@ -297,6 +477,31 @@ func (lo *LanguageOptions) UnmarshalJSON(data []byte) error {
 	lo.ParserOptions = ps.ParserOptions
 	lo.Raw = raw
 	return nil
+}
+
+// MarshalJSON preserves the open languageOptions object captured in Raw while
+// folding any typed ParserOptions updates back into its parserOptions member.
+// Without this counterpart to UnmarshalJSON, a config JSON round trip would
+// silently discard ecmaVersion, globals, sourceType, and unknown parser keys.
+func (lo LanguageOptions) MarshalJSON() ([]byte, error) {
+	raw := deepMergeConfigObjects(nil, lo.Raw)
+	if lo.ParserOptions != nil {
+		encodedParserOptions, err := json.Marshal(lo.ParserOptions)
+		if err != nil {
+			return nil, err
+		}
+		var typedParserOptions map[string]any
+		if err := json.Unmarshal(encodedParserOptions, &typedParserOptions); err != nil {
+			return nil, err
+		}
+		if lo.ParserOptions.TsconfigRootDir == nil && lo.ParserOptions.rootDirInvalid != nil {
+			// Preserve invalid root values without a float64 round trip.
+			typedParserOptions["tsconfigRootDir"] = lo.ParserOptions.rootDirInvalid
+		}
+		baseParserOptions, _ := configObject(raw["parserOptions"])
+		raw["parserOptions"] = deepMergeConfigObjects(baseParserOptions, typedParserOptions)
+	}
+	return json.Marshal(raw)
 }
 
 // ProjectPaths represents project paths that can be either a single string or an array of strings
@@ -321,10 +526,84 @@ func (p *ProjectPaths) UnmarshalJSON(data []byte) error {
 }
 
 // ParserOptions contains parser-specific configuration.
-// ProjectService uses *bool to distinguish "not set" (nil) from "explicitly false".
+// ProjectService distinguishes omission from false; TsconfigRootDir retains an
+// empty string so final policy validation cannot confuse it with a null reset.
 type ParserOptions struct {
-	ProjectService *bool        `json:"projectService,omitempty"`
-	Project        ProjectPaths `json:"project,omitempty"`
+	ProjectService  *bool        `json:"projectService,omitempty"`
+	Project         ProjectPaths `json:"project,omitempty"`
+	TsconfigRootDir *string      `json:"tsconfigRootDir,omitempty"`
+	ProjectDisabled bool         `json:"-"`
+
+	projectAutomatic bool
+	rootDirSet       bool
+	rootDirInvalid   json.RawMessage
+}
+
+// UnmarshalJSON keeps explicit null/false overrides distinct from omission.
+// This matters when a later flat-config entry clears a preset's project mode.
+func (options *ParserOptions) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	*options = ParserOptions{}
+	if value, ok := fields["projectService"]; ok {
+		var enabled bool
+		if err := json.Unmarshal(value, &enabled); err != nil {
+			return errors.New("parserOptions.projectService supports only a boolean; object options are not supported")
+		}
+		options.ProjectService = BoolPtr(enabled)
+	}
+	if value, ok := fields["project"]; ok {
+		switch string(value) {
+		case "false", "null", `""`:
+			options.ProjectDisabled = true
+		case "true":
+			options.projectAutomatic = true
+		default:
+			if err := json.Unmarshal(value, &options.Project); err != nil {
+				return fmt.Errorf("parserOptions.project: %w", err)
+			}
+		}
+	}
+	if value, ok := fields["tsconfigRootDir"]; ok {
+		options.rootDirSet = true
+		var root *string
+		if err := json.Unmarshal(value, &root); err != nil {
+			// The enclosing object is valid JSON. Keep only this field's
+			// type error until matching and merging determine its final value.
+			options.rootDirInvalid = value
+		} else {
+			options.TsconfigRootDir = root
+		}
+	}
+	return nil
+}
+
+// MarshalJSON preserves the three project states used by resolution: omitted,
+// an explicit empty array, and one or more explicit paths. The default
+// `omitempty` encoder collapses a non-nil empty slice into omission, which
+// would re-enable tsconfig.json fallback after a config round trip.
+func (options ParserOptions) MarshalJSON() ([]byte, error) {
+	encoded := make(map[string]any, 2)
+	if options.ProjectService != nil {
+		encoded["projectService"] = *options.ProjectService
+	}
+	if options.Project != nil {
+		encoded["project"] = options.Project
+	} else if options.ProjectDisabled {
+		encoded["project"] = false
+	} else if options.projectAutomatic {
+		encoded["project"] = true
+	}
+	if options.TsconfigRootDir != nil {
+		encoded["tsconfigRootDir"] = *options.TsconfigRootDir
+	} else if options.rootDirInvalid != nil {
+		encoded["tsconfigRootDir"] = options.rootDirInvalid
+	} else if options.rootDirSet {
+		encoded["tsconfigRootDir"] = nil
+	}
+	return json.Marshal(encoded)
 }
 
 // BoolPtr returns a pointer to the given bool value.
@@ -379,78 +658,6 @@ func (rc *RuleConfig) GetSeverity() rule.DiagnosticSeverity {
 		return rule.SeverityError
 	}
 	return rule.ParseSeverity(rc.Level)
-}
-
-// PluginInfo defines a known plugin with its rule prefix and all accepted declaration names.
-type PluginInfo struct {
-	RulePrefix  string   // Rule name prefix, e.g. "import"
-	DeclNames   []string // All accepted declaration names, e.g. ["eslint-plugin-import", "import"]
-	getAllRules func() []rule.Rule
-}
-
-// KnownPlugins is the single source of truth for all supported plugins.
-var KnownPlugins = []PluginInfo{
-	{
-		RulePrefix:  "@typescript-eslint",
-		DeclNames:   []string{"@typescript-eslint"},
-		getAllRules: func() []rule.Rule { return typescriptPlugin.GetAllRules() },
-	},
-	{
-		RulePrefix:  "import",
-		DeclNames:   []string{"eslint-plugin-import", "import"},
-		getAllRules: func() []rule.Rule { return importPlugin.GetAllRules() },
-	},
-	{
-		RulePrefix:  "jest",
-		DeclNames:   []string{"eslint-plugin-jest", "jest"},
-		getAllRules: func() []rule.Rule { return jestPlugin.GetAllRules() },
-	},
-	{
-		RulePrefix:  "jsx-a11y",
-		DeclNames:   []string{"eslint-plugin-jsx-a11y", "jsx-a11y"},
-		getAllRules: func() []rule.Rule { return jsxA11yPlugin.GetAllRules() },
-	},
-	{
-		RulePrefix:  "promise",
-		DeclNames:   []string{"eslint-plugin-promise", "promise"},
-		getAllRules: func() []rule.Rule { return promisePlugin.GetAllRules() },
-	},
-	{
-		RulePrefix:  "react",
-		DeclNames:   []string{"react"},
-		getAllRules: func() []rule.Rule { return reactPlugin.GetAllRules() },
-	},
-	{
-		RulePrefix:  "react-hooks",
-		DeclNames:   []string{"eslint-plugin-react-hooks", "react-hooks"},
-		getAllRules: func() []rule.Rule { return reactHooksPlugin.GetAllRules() },
-	},
-	{
-		RulePrefix:  "unicorn",
-		DeclNames:   []string{"eslint-plugin-unicorn", "unicorn"},
-		getAllRules: func() []rule.Rule { return unicornPlugin.GetAllRules() },
-	},
-}
-
-// pluginByDeclName is a lookup table built from KnownPlugins: declaration name → *PluginInfo.
-var pluginByDeclName map[string]*PluginInfo
-
-func init() {
-	pluginByDeclName = make(map[string]*PluginInfo)
-	for i := range KnownPlugins {
-		for _, name := range KnownPlugins[i].DeclNames {
-			pluginByDeclName[name] = &KnownPlugins[i]
-		}
-	}
-}
-
-// NormalizePluginName converts a plugin declaration name to its rule prefix form.
-// Looks up KnownPlugins; returns the input unchanged if not found.
-func NormalizePluginName(pluginName string) string {
-	if info, ok := pluginByDeclName[pluginName]; ok {
-		return info.RulePrefix
-	}
-	return pluginName
 }
 
 // parseArrayRuleConfig parses array-style rule configuration like ["error", {...options}]
@@ -551,85 +758,9 @@ func invalidRuleSeverity(value any) error {
 	)
 }
 
-var registerOnce sync.Once
-
-func RegisterAllRules() {
-	registerOnce.Do(func() {
-		registerAllTypeScriptEslintPluginRules()
-		registerAllImportPluginRules()
-		registerAllReactPluginRules()
-		registerAllReactHooksPluginRules()
-		registerAllJestPluginRules()
-		registerAllJsxA11yPluginRules()
-		registerAllPromisePluginRules()
-		registerAllUnicornPluginRules()
-		registerAllCoreEslintRules()
-	})
-}
-
-func registerAllReactPluginRules() {
-	for _, rule := range reactPlugin.GetAllRules() {
-		GlobalRuleRegistry.Register(rule.Name, rule)
-	}
-}
-
-func registerAllReactHooksPluginRules() {
-	for _, rule := range reactHooksPlugin.GetAllRules() {
-		GlobalRuleRegistry.Register(rule.Name, rule)
-	}
-}
-
-func registerAllJestPluginRules() {
-	for _, rule := range jestPlugin.GetAllRules() {
-		GlobalRuleRegistry.Register(rule.Name, rule)
-	}
-}
-
-func registerAllJsxA11yPluginRules() {
-	for _, rule := range jsxA11yPlugin.GetAllRules() {
-		GlobalRuleRegistry.Register(rule.Name, rule)
-	}
-}
-
-func registerAllPromisePluginRules() {
-	for _, rule := range promisePlugin.GetAllRules() {
-		GlobalRuleRegistry.Register(rule.Name, rule)
-	}
-}
-
-func registerAllUnicornPluginRules() {
-	for _, rule := range unicornPlugin.GetAllRules() {
-		GlobalRuleRegistry.Register(rule.Name, rule)
-	}
-}
-
-func registerAllTypeScriptEslintPluginRules() {
-	for _, rule := range typescriptPlugin.GetAllRules() {
-		GlobalRuleRegistry.Register(rule.Name, rule)
-	}
-}
-
-func registerAllImportPluginRules() {
-	for _, rule := range importPlugin.GetAllRules() {
-		GlobalRuleRegistry.Register(rule.Name, rule)
-	}
-}
-
-func registerAllCoreEslintRules() {
-	for _, rule := range coreRules.GetAllRules() {
-		GlobalRuleRegistry.Register(rule.Name, rule)
-	}
-}
-
 // normalizePattern cleans up a glob pattern to match paths produced by normalizePath.
 // normalizePath uses tspath.NormalizePath on file paths (strips leading "./", collapses
 // "/./", resolves ".."), so patterns must undergo the same transformation.
-// matchGlob matches a glob pattern against a path using doublestar.
-func matchGlob(pattern, path string) bool {
-	m, err := doublestar.Match(pattern, path)
-	return err == nil && m
-}
-
 func normalizePattern(pattern string) string {
 	return tspath.NormalizePath(pattern)
 }
@@ -640,6 +771,12 @@ func normalizePattern(pattern string) string {
 // aligns with ESLint v10: `dir/**` blocks directory traversal entirely, and
 // `!` negation cannot undo it.
 func isDirBlockedByIgnores(filePath string, patterns []IgnorePattern, cwd string) bool {
+
+	dirPath, ok := ignoreDirectoryPath(filePath, cwd)
+	return ok && isDirAbsolutelyBlocked(dirPath, patterns)
+}
+
+func ignoreDirectoryPath(filePath string, cwd string) (string, bool) {
 	var dirPath string
 	if cwd != "" {
 		dirPath = normalizePath(tspath.GetDirectoryPath(filePath), cwd)
@@ -649,17 +786,75 @@ func isDirBlockedByIgnores(filePath string, patterns []IgnorePattern, cwd string
 	dirPath = strings.ReplaceAll(dirPath, "\\", "/")
 	dirPath = strings.TrimSuffix(dirPath, "/")
 	if dirPath == "" || dirPath == "." {
+		return "", false
+	}
+	return dirPath, true
+}
+
+// directoryBlockMatcher caches path-only directory decisions for one immutable
+// ignore-pattern set and cwd. The exact lexical parent is the key: no case,
+// separator, realpath, or filesystem equivalence is introduced by the cache.
+type directoryBlockMatcher struct {
+	patterns []IgnorePattern
+	cwd      string
+	results  publishOnceCache[string, bool]
+}
+
+func newDirectoryBlockMatcher(patterns []IgnorePattern, cwd string) *directoryBlockMatcher {
+	if len(patterns) == 0 {
+		return nil
+	}
+	return &directoryBlockMatcher{patterns: patterns, cwd: cwd}
+}
+
+func (matcher *directoryBlockMatcher) blocksFileDirectory(filePath string) bool {
+	if matcher == nil {
 		return false
 	}
-	return isDirAbsolutelyBlocked(dirPath, patterns)
+	lexicalDirectory := tspath.GetDirectoryPath(filePath)
+	return matcher.results.getOrInit(lexicalDirectory, func() bool {
+		return isDirBlockedByIgnores(filePath, matcher.patterns, matcher.cwd)
+	})
 }
 
 // normalizePath converts file path to be relative to cwd for consistent matching
 func normalizePath(filePath, cwd string) string {
+	return normalizePathWithCaseSensitivity(filePath, cwd, true)
+}
+
+func normalizePathWithCaseSensitivity(filePath, cwd string, useCaseSensitive bool) string {
 	return tspath.NormalizePath(tspath.ConvertToRelativePath(filePath, tspath.ComparePathsOptions{
-		UseCaseSensitiveFileNames: true,
+		UseCaseSensitiveFileNames: useCaseSensitive,
 		CurrentDirectory:          cwd,
 	}))
+}
+
+// fileMatchPath keeps the path representations shared by config-entry
+// selectors and file-level ignores for one resolution. It initializes lazily
+// so directory-blocked files and entries without path matchers do no extra
+// normalization work.
+type fileMatchPath struct {
+	original   string
+	cwd        string
+	normalized string
+	unix       string
+	ready      bool
+}
+
+func newFileMatchPath(filePath string, cwd string) fileMatchPath {
+	return fileMatchPath{original: filePath, cwd: cwd}
+}
+
+func (path *fileMatchPath) normalizedPaths() (string, string) {
+	if !path.ready {
+		path.normalized = path.original
+		if path.cwd != "" {
+			path.normalized = normalizePath(path.original, path.cwd)
+		}
+		path.unix = strings.ReplaceAll(path.normalized, "\\", "/")
+		path.ready = true
+	}
+	return path.normalized, path.unix
 }
 
 // MergedConfig is the final computed configuration for a single file
@@ -668,16 +863,30 @@ type MergedConfig struct {
 	Settings        Settings
 	LanguageOptions *LanguageOptions
 	Plugins         map[string]struct{}
+	// project retains the path origin of the entry that supplied the effective
+	// project value. Later rule or root overrides must not replace that origin.
+	project *ProjectDeclaration
 }
 
 func extractConfigIgnores(config RslintConfig) []IgnorePattern {
-	var ignores []string
+	var ignores []IgnorePattern
 	for _, entry := range config {
-		if isGlobalIgnoreEntry(entry) {
-			ignores = append(ignores, entry.Ignores...)
+		if !isGlobalIgnoreEntry(entry) {
+			continue
+		}
+		entryIgnores := ParseIgnorePatterns(entry.Ignores)
+		if len(entryIgnores) == 0 {
+			continue
+		}
+		if len(ignores) == 0 {
+			// Reuse the first immutable group. Limiting capacity guarantees a
+			// later append cannot mutate its config-owned backing array.
+			ignores = entryIgnores[:len(entryIgnores):len(entryIgnores)]
+		} else {
+			ignores = append(ignores, entryIgnores...)
 		}
 	}
-	return ParseIgnorePatterns(ignores)
+	return ignores
 }
 
 // IsFileIgnored reports whether filePath is excluded by the config's global
@@ -687,6 +896,10 @@ func extractConfigIgnores(config RslintConfig) []IgnorePattern {
 // this method. Program-wide type-check diagnostics are intentionally governed
 // by tsconfig membership instead.
 func (config RslintConfig) IsFileIgnored(filePath string, cwd string) bool {
+	if configNeedsTargetResolver(config) {
+		return newConfigTargetResolver(config, cwd, nil).
+			resolve(filePath, "").globallyIgnored
+	}
 	patterns := extractConfigIgnores(config)
 	if len(patterns) == 0 {
 		return false
@@ -708,102 +921,37 @@ func (config RslintConfig) IsFileIgnored(filePath string, cwd string) bool {
 // After global ignore check, entries are merged in order if their files match and ignores don't.
 // cwd is the directory the config lives in; file paths are resolved relative to it.
 func (config RslintConfig) GetConfigForFile(filePath string, cwd string) *MergedConfig {
-	merged := &MergedConfig{
-		Rules:   make(map[string]*RuleConfig),
-		Plugins: make(map[string]struct{}),
-	}
-
-	// 1. Collect all global ignore patterns and evaluate once.
-	// This allows `!` negation patterns in separate entries to work correctly,
-	// aligned with ESLint v10 which merges all global ignores before evaluating.
-	globalIgnorePatterns := extractConfigIgnores(config)
-	if len(globalIgnorePatterns) > 0 {
-		// Phase 1: directory-level check. Patterns like `dir/**` block the
-		// directory entirely — `!` negation cannot undo this. Aligned with
-		// ESLint v10's isDirectoryIgnored behavior.
-		if isDirBlockedByIgnores(filePath, globalIgnorePatterns, cwd) {
+	if configNeedsTargetResolver(config) {
+		decision := newConfigTargetResolver(config, cwd, nil).resolve(filePath, "")
+		if !decision.matched || !decision.selected || decision.globallyIgnored {
 			return nil
 		}
-		// Phase 2: file-level check with sequential `!` negation support.
-		if isFileIgnored(filePath, globalIgnorePatterns, cwd) {
-			return nil
-		}
+		return config.mergeConfigEntries(decision.key, cwd)
 	}
-
-	// A CLI/API explicit target can bypass config `files` for parsing, but it
-	// must not make unscoped entries apply to a path the config itself never
-	// selected. Conversely, an explicit selector makes unscoped entries apply
-	// to that file, as in ESLint flat config cascading.
-	if !isFileSelectedByConfig(config, filePath, cwd) {
-		return nil
-	}
-
-	// Track whether any non-global entry matched this file
-	entryMatched := false
-
-	for _, entry := range config {
-		if isGlobalIgnoreEntry(entry) {
-			continue
-		}
-
-		// 2. files matching
-		if hasFileSelectors(entry) && !isFileMatchedByConfigEntry(filePath, entry, cwd) {
-			continue
-		}
-
-		// 3. Entry-level ignores. Parsed per entry; entry.Ignores is usually
-		// empty (ESLint configs put ignores in a dedicated global-ignore entry),
-		// so ParseIgnorePatterns returns nil and this is free in the common case.
-		if isFileIgnored(filePath, ParseIgnorePatterns(entry.Ignores), cwd) {
-			continue
-		}
-
-		entryMatched = true
-
-		// 4. Rules: later entries override earlier ones. When the later value
-		// changes only severity, ESLint retains the earlier rule options.
-		for ruleName, ruleValue := range entry.Rules {
-			next, hasOptions, err := parseRuleConfigValue(ruleValue)
-			if err != nil {
-				// Config ingress validates rule values before merge. Keep this
-				// guard for callers that construct a config without validating it.
-				continue
-			}
-			if previous := merged.Rules[ruleName]; !hasOptions && previous != nil {
-				next.Options = append([]interface{}(nil), previous.Options...)
-			}
-			merged.Rules[ruleName] = next
-		}
-
-		// 5. Plugins: union from all matching entries (normalized to rule prefix form)
-		for _, plugin := range entry.Plugins {
-			merged.Plugins[NormalizePluginName(plugin)] = struct{}{}
-		}
-
-		// 6. Settings: recursively merge ordinary objects; arrays and scalar
-		// values are replaced by the later entry.
-		if entry.Settings != nil {
-			merged.Settings = Settings(deepMergeConfigObjects(
-				map[string]any(merged.Settings),
-				map[string]any(entry.Settings),
-			))
-		}
-
-		// 7. LanguageOptions: deep merge
-		merged.LanguageOptions = mergeLanguageOptions(merged.LanguageOptions, entry.LanguageOptions)
-	}
-
-	// No entry matched this file — do not lint it
-	if !entryMatched {
-		return nil
-	}
-
-	return merged
+	// Collect all global ignore patterns and evaluate once. This allows `!`
+	// negation patterns in separate entries to work correctly, aligned with
+	// ESLint v10 which merges all global ignores before evaluating. Callers
+	// resolving many files against the same config (FileConfigResolver)
+	// should precompute this once via extractConfigIgnores and call
+	// getConfigForFileWithIgnores directly instead of re-parsing every
+	// pattern string on every call.
+	return config.getConfigForFileWithIgnores(filePath, cwd, extractConfigIgnores(config))
 }
 
-// isGlobalIgnoreEntry returns true if the entry has only ignores and an
-// optional name. Empty config objects are still present and make ignores local
-// to the entry, matching ESLint flat config semantics.
+// getConfigForFileWithIgnores is GetConfigForFile with the global ignore
+// patterns supplied by the caller, so repeated calls against the same config
+// (one per lint target) don't re-parse the same ignore pattern strings.
+func (config RslintConfig) getConfigForFileWithIgnores(filePath string, cwd string, globalIgnorePatterns []IgnorePattern) *MergedConfig {
+	key, matched := config.matchConfigEntries(filePath, cwd, globalIgnorePatterns, nil, nil)
+	if !matched {
+		return nil
+	}
+	return config.mergeConfigEntries(key, cwd)
+}
+
+// isGlobalIgnoreEntry returns true if the entry has only ignores plus optional
+// flat-config metadata (name and basePath). Empty config objects are still
+// present and make ignores local to the entry, matching ESLint semantics.
 func isGlobalIgnoreEntry(entry ConfigEntry) bool {
 	return entry.Files == nil &&
 		entry.FilePatternGroups == nil &&
@@ -819,14 +967,19 @@ func hasFileSelectors(entry ConfigEntry) bool {
 }
 
 func isFileMatchedByConfigEntry(filePath string, entry ConfigEntry, cwd string) bool {
-	if isFileMatched(filePath, entry.Files, cwd) {
+	matchPath := newFileMatchPath(filePath, cwd)
+	return matchPath.matchesConfigEntry(entry)
+}
+
+func (path *fileMatchPath) matchesConfigEntry(entry ConfigEntry) bool {
+	if path.matchesAny(entry.Files) {
 		return true
 	}
 	for _, group := range entry.FilePatternGroups {
 		// ESLint treats an empty nested selector as a vacuously true AND group.
 		matched := true
 		for _, pattern := range group {
-			if !isSingleFilePatternMatched(filePath, pattern, cwd) {
+			if !path.matchesSingle(pattern) {
 				matched = false
 				break
 			}
@@ -886,48 +1039,47 @@ func cloneConfigValue(value any) any {
 
 // isFileMatched checks if a file matches any of the given glob patterns
 func isFileMatched(filePath string, patterns []string, cwd string) bool {
+	matchPath := newFileMatchPath(filePath, cwd)
+	return matchPath.matchesAny(patterns)
+}
+
+func (path *fileMatchPath) matchesAny(patterns []string) bool {
 	for _, pattern := range patterns {
-		if isSingleFilePatternMatched(filePath, pattern, cwd) {
+		if path.matchesSingle(pattern) {
 			return true
 		}
 	}
 	return false
 }
 
-func isSingleFilePatternMatched(filePath string, pattern string, cwd string) bool {
+func (path *fileMatchPath) matchesSingle(pattern string) bool {
 	negated := false
 	for strings.HasPrefix(pattern, "!") {
 		negated = !negated
 		pattern = strings.TrimPrefix(pattern, "!")
 	}
-	matched := isPositiveFilePatternMatched(filePath, pattern, cwd)
+	matched := path.matchesPositive(pattern)
 	if negated {
 		return !matched
 	}
 	return matched
 }
 
-func isPositiveFilePatternMatched(filePath string, pattern string, cwd string) bool {
-	var normalizedPath string
-	if cwd != "" {
-		normalizedPath = normalizePath(filePath, cwd)
-	} else {
-		normalizedPath = filePath
-	}
+func (path *fileMatchPath) matchesPositive(pattern string) bool {
+	normalizedPath, unixPath := path.normalizedPaths()
 
 	normalizedPattern := normalizePattern(pattern)
 
-	if matched, err := doublestar.Match(normalizedPattern, normalizedPath); err == nil && matched {
+	if utils.MatchGlob(normalizedPattern, normalizedPath) {
 		return true
 	}
-	if normalizedPath != filePath {
-		if matched, err := doublestar.Match(normalizedPattern, filePath); err == nil && matched {
+	if normalizedPath != path.original {
+		if utils.MatchGlob(normalizedPattern, path.original) {
 			return true
 		}
 	}
-	unixPath := strings.ReplaceAll(normalizedPath, "\\", "/")
 	if unixPath != normalizedPath {
-		if matched, err := doublestar.Match(normalizedPattern, unixPath); err == nil && matched {
+		if utils.MatchGlob(normalizedPattern, unixPath) {
 			return true
 		}
 	}
@@ -951,8 +1103,15 @@ func mergeLanguageOptions(base, override *LanguageOptions) *LanguageOptions {
 			if override.ParserOptions.ProjectService != nil {
 				po.ProjectService = override.ParserOptions.ProjectService
 			}
-			if override.ParserOptions.Project != nil {
+			if override.ParserOptions.Project != nil || override.ParserOptions.ProjectDisabled || override.ParserOptions.projectAutomatic {
 				po.Project = override.ParserOptions.Project
+				po.ProjectDisabled = override.ParserOptions.ProjectDisabled
+				po.projectAutomatic = override.ParserOptions.projectAutomatic
+			}
+			if override.ParserOptions.TsconfigRootDir != nil || override.ParserOptions.rootDirSet {
+				po.TsconfigRootDir = override.ParserOptions.TsconfigRootDir
+				po.rootDirSet = override.ParserOptions.rootDirSet
+				po.rootDirInvalid = override.ParserOptions.rootDirInvalid
 			}
 			merged.ParserOptions = &po
 		}
@@ -962,11 +1121,11 @@ func mergeLanguageOptions(base, override *LanguageOptions) *LanguageOptions {
 }
 
 // ExtractGlobals reads the effective `languageOptions.globals` for a merged
-// config and normalizes it to a simple "is this name declared" set.
+// config and normalizes every authored alias to its access level.
 //
-// Writable and readonly aliases both declare the name. As in ESLint v10, null
-// normalizes to readonly; only the string "off" disables a declaration.
-func ExtractGlobals(langOpts *LanguageOptions) map[string]bool {
+// Values ValidateConfig rejects are dropped here rather than guessed at, so a
+// config that skipped validation behaves as if it never mentioned the name.
+func ExtractGlobals(langOpts *LanguageOptions) map[string]utils.GlobalAccess {
 	if langOpts == nil || langOpts.Raw == nil {
 		return nil
 	}
@@ -974,28 +1133,32 @@ func ExtractGlobals(langOpts *LanguageOptions) map[string]bool {
 	if !ok {
 		return nil
 	}
-	globals := make(map[string]bool, len(raw))
+	globals := make(map[string]utils.GlobalAccess, len(raw))
 	for name, value := range raw {
-		globals[name] = value != "off"
+		if access, ok := utils.NormalizeGlobalAccess(value); ok {
+			globals[name] = access
+		}
 	}
 	return globals
 }
 
-// RulePluginPrefix extracts the plugin prefix from a rule name.
-// "@typescript-eslint/no-explicit-any" → "@typescript-eslint"
-// "import/no-unresolved" → "import"
-// "no-debugger" → "" (core rule)
-func RulePluginPrefix(ruleName string) string {
-	lastSlash := strings.LastIndex(ruleName, "/")
-	if lastSlash < 0 {
-		return ""
+// ExtractLanguageOptions normalizes the effective per-file language options
+// for native rules. The zero value deliberately represents ESLint flat-config
+// defaults, so a missing languageOptions object needs no allocation.
+func ExtractLanguageOptions(langOpts *LanguageOptions) rule.LanguageOptions {
+	var result rule.LanguageOptions
+	if langOpts == nil || langOpts.Raw == nil {
+		return result
 	}
-	return ruleName[:lastSlash]
-}
-
-// GetCoreRules returns core ESLint rules (those without a "/" prefix in their registered name).
-func GetCoreRules() []rule.Rule {
-	return coreRules.GetAllRules()
+	if value, present := langOpts.Raw["ecmaVersion"]; present {
+		if version, ok := normalizeConfigECMAVersion(value); ok {
+			result.ECMAVersion = version
+		}
+	}
+	if sourceType, ok := langOpts.Raw["sourceType"].(string); ok && rule.IsValidSourceType(sourceType) {
+		result.SourceType = sourceType
+	}
+	return result
 }
 
 // InitDefaultConfig, createDefaultConfig, migrateJSONConfig and related helpers

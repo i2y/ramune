@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/collections"
+	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/contentmapper"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/core"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/ls"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/ls/autoimport"
@@ -24,59 +27,292 @@ import (
 )
 
 type Snapshot struct {
+	host     *SnapshotHost
 	id       uint64
 	parentId uint64
 	refCount atomic.Int32
 
-	// Session options are immutable for the server lifetime,
-	// so can be a pointer.
-	sessionOptions *SessionOptions
-	toPath         func(fileName string) tspath.Path
-	converters     *lsconv.Converters
+	converters *lsconv.Converters
 
 	// Immutable state, cloned between snapshots
-	fs                                 *SnapshotFS
-	ProjectCollection                  *ProjectCollection
-	ConfigFileRegistry                 *ConfigFileRegistry
-	AutoImports                        *autoimport.Registry
-	autoImportsWatch                   *WatchedFiles[map[tspath.Path]string]
-	compilerOptionsForInferredProjects *core.CompilerOptions
-	userPreferences                    lsutil.UserPreferences
+	fs                                     *SnapshotFS
+	ProjectCollection                      *ProjectCollection
+	ConfigFileRegistry                     *ConfigFileRegistry
+	AutoImports                            *autoimport.Registry
+	autoImportsWatch                       *WatchedFiles[map[tspath.Path]string]
+	compilerOptionsForInferredProjects     *core.CompilerOptions
+	inferredProjectContentMappers          []*contentmapper.Mapper
+	inferredProjectContentMapperExtensions []string
+	userPreferences                        lsutil.UserPreferences
+	contentMapperWatchStateOnce            sync.Once
+	contentMapperExtensions                []string
+	contentMapperWatchedFiles              *collections.Set[tspath.Path]
 
 	builderLogs *logging.LogTree
 	apiError    error
 }
 
-// NewSnapshot initializes a snapshot with refCount 1.
-// The caller is responsible for calling Deref when done.
-func NewSnapshot(
+func (s *Snapshot) contentMapperWatchState() ([]string, *collections.Set[tspath.Path]) {
+	s.contentMapperWatchStateOnce.Do(func() {
+		configured := s.ConfigFileRegistry.contentMappers()
+		if configured != nil {
+			s.contentMapperExtensions = slices.Clone(configured.extensions)
+		}
+		s.contentMapperExtensions = append(s.contentMapperExtensions, s.inferredProjectContentMapperExtensions...)
+		slices.Sort(s.contentMapperExtensions)
+		s.contentMapperExtensions = slices.Compact(s.contentMapperExtensions)
+
+		s.contentMapperWatchedFiles = &collections.Set[tspath.Path]{}
+		for _, project := range s.ProjectCollection.Projects() {
+			if project.contentMapperWatchedFiles != nil {
+				for path := range project.contentMapperWatchedFiles.Keys() {
+					s.contentMapperWatchedFiles.Add(path)
+				}
+			}
+		}
+	})
+	return s.contentMapperExtensions, s.contentMapperWatchedFiles
+}
+
+func (host *SnapshotHost) newSnapshot(
 	id uint64,
 	fs *SnapshotFS,
-	sessionOptions *SessionOptions,
 	configFileRegistry *ConfigFileRegistry,
 	compilerOptionsForInferredProjects *core.CompilerOptions,
 	userPreferences lsutil.UserPreferences,
 	autoImports *autoimport.Registry,
 	autoImportsWatch *WatchedFiles[map[tspath.Path]string],
-	toPath func(fileName string) tspath.Path,
 ) *Snapshot {
 	s := &Snapshot{
-		id: id,
-
-		sessionOptions: sessionOptions,
-		toPath:         toPath,
+		host: host,
+		id:   id,
 
 		fs:                                 fs,
 		ConfigFileRegistry:                 configFileRegistry,
-		ProjectCollection:                  &ProjectCollection{toPath: toPath, openFiles: openFilePaths(fs.overlays)},
+		ProjectCollection:                  &ProjectCollection{toPath: host.toPath, openFiles: openFilePaths(fs.overlays)},
 		compilerOptionsForInferredProjects: compilerOptionsForInferredProjects,
 		userPreferences:                    userPreferences,
 		AutoImports:                        autoImports,
 		autoImportsWatch:                   autoImportsWatch,
 	}
 	s.refCount.Store(1)
-	s.converters = lsconv.NewConverters(s.sessionOptions.PositionEncoding, s.LSPLineMap)
+	s.converters = lsconv.NewConverters(host.options.PositionEncoding, s.LSPLineMap)
 	return s
+}
+
+// cloneForProgram clones a snapshot and creates a single synthetic inferred
+// project representing createProgram input.
+func (s *Snapshot) cloneForProgram(
+	ctx context.Context,
+	rootFileNames []string,
+	compilerOptions *core.CompilerOptions,
+	projectReferences []*core.ProjectReference,
+	configFileParsingDiagnostics []*ast.Diagnostic,
+	oldProject *Project,
+	fileChanges FileChangeSummary,
+	sessionLogger logging.Logger,
+) *Snapshot {
+	store := s.host
+	var logger *logging.LogTree
+
+	if store.options.LoggingEnabled && sessionLogger != nil {
+		defer func() {
+			if r := recover(); r != nil {
+				sessionLogger.Log(logger.String())
+				panic(r)
+			}
+		}()
+		logger = logging.NewLogTree(fmt.Sprintf("Cloning snapshot %d for program", s.id))
+	}
+
+	start := time.Now()
+	fs := newSnapshotFSBuilder(store.fs, s.fs.overlays, s.fs.overlays, s.fs.diskFiles, s.fs.diskDirectories, s.fs.nodeModulesRealpathAliases, store.options.PositionEncoding, store.toPath)
+	fileChanges = s.processFileChanges(fs, fileChanges, logger, nil)
+
+	newSnapshotID := store.nextSnapshotID()
+	projectCollectionBuilder := newProjectCollectionBuilder(
+		ctx,
+		newSnapshotID,
+		fs,
+		s.ProjectCollection,
+		s.ConfigFileRegistry,
+		APIState{},
+		compilerOptions,
+		s.inferredProjectContentMappers,
+		s.inferredProjectContentMapperExtensions,
+		store.options,
+		s.ConfigFileRegistry.customConfigFileName,
+		store.parseCache,
+		store.contentMappedParseCache,
+		store.extendedConfigCache,
+		store.contentMapperHost,
+		nil,
+	)
+
+	projectCollectionBuilder.seedInferredProjectForProgram(oldProject, logger)
+	if !fileChanges.IsEmpty() {
+		changeLogger := logger
+		if changeLogger != nil {
+			changeLogger = logger.Fork("DidChangeFiles")
+		}
+		projectCollectionBuilder.DidChangeFiles(fileChanges, changeLogger)
+	}
+	updateLogger := logger
+	if updateLogger != nil {
+		updateLogger = logger.Fork("UpdateProgramConfig")
+	}
+	projectCollectionBuilder.updateOrCreateInferredProject(
+		slices.Clone(rootFileNames),
+		compilerOptions,
+		projectReferences,
+		configFileParsingDiagnostics,
+		s.inferredProjectContentMappers,
+		updateLogger,
+	)
+	if projectCollectionBuilder.inferredProject.Value().dirty {
+		createLogger := logger
+		if createLogger != nil {
+			createLogger = logger.Fork("CreateProgram")
+		}
+		projectCollectionBuilder.updateProgram(projectCollectionBuilder.inferredProject, createLogger)
+	}
+	projectCollectionBuilder.cleanupAllConfiguredProjects(logger.Fork("cleanupAllConfiguredProjects"))
+	newProjectCollection, newConfigFileRegistry := projectCollectionBuilder.Finalize(logger)
+
+	cleanFilesStart := time.Now()
+	removedFiles := 0
+	fs.diskFiles.Range(func(entry *dirty.SyncMapEntry[tspath.Path, *diskFile]) bool {
+		for _, project := range newProjectCollection.Projects() {
+			if project.host != nil && project.host.sourceFS.SeenFile(entry.Key()) {
+				return true
+			}
+		}
+		entry.Delete()
+		removedFiles++
+		return true
+	})
+	if logger != nil {
+		logger.Logf("Removed %d cached file(s) in %v", removedFiles, time.Since(cleanFilesStart))
+	}
+
+	snapshotFS, _ := fs.Finalize()
+	newSnapshot := store.newSnapshot(
+		newSnapshotID,
+		snapshotFS,
+		newConfigFileRegistry,
+		compilerOptions,
+		s.userPreferences,
+		nil,
+		nil,
+	)
+	newSnapshot.parentId = s.id
+	newSnapshot.ProjectCollection = newProjectCollection
+	newSnapshot.ConfigFileRegistry = newConfigFileRegistry
+	newSnapshot.inferredProjectContentMappers = s.inferredProjectContentMappers
+	newSnapshot.inferredProjectContentMapperExtensions = s.inferredProjectContentMapperExtensions
+	newSnapshot.builderLogs = logger
+
+	for _, project := range newSnapshot.ProjectCollection.Projects() {
+		if project.Program != nil {
+			store.programCounter.Ref(project.Program)
+			if project.ProgramLastUpdate == newSnapshotID {
+				project.host.freeze(snapshotFS, newConfigFileRegistry)
+			}
+		}
+	}
+
+	for _, config := range newSnapshot.ConfigFileRegistry.configs {
+		if config.commandLine != nil && config.commandLine.ConfigFile != nil {
+			for _, file := range config.commandLine.ConfigFile.ExtendedSourceFiles {
+				store.extendedConfigCache.AddOwner(store.toPath(file), newSnapshot.id)
+			}
+		}
+	}
+
+	if logger != nil {
+		logger.Logf("Finished cloning snapshot %d into snapshot %d for program in %v", s.id, newSnapshot.id, time.Since(start))
+	}
+	return newSnapshot
+}
+
+func (s *Snapshot) cloneWithTemporaryFile(
+	ctx context.Context,
+	uri lsproto.DocumentUri,
+	newText string,
+) (*Snapshot, error) {
+	path := uri.Path(s.UseCaseSensitiveFileNames())
+
+	overlays := maps.Clone(s.fs.overlays)
+	version := int32(0)
+	var fileChanges FileChangeSummary
+	existing := overlays[path]
+	var scriptKind core.ScriptKind
+	if existing != nil {
+		version = existing.Version() + 1
+		scriptKind = existing.Kind()
+		fileChanges.Changed.Add(uri)
+	} else {
+		scriptKind = core.GetScriptKindFromFileName(uri.FileName())
+		if scriptKind == core.ScriptKindUnknown {
+			return nil, fmt.Errorf("unsupported file extension: %s", uri.FileName())
+		}
+		fileChanges.Opened = uri
+	}
+	overlays[path] = newOverlay(uri.FileName(), newText, version, scriptKind)
+
+	return s.Clone(ctx, SnapshotChange{
+		fileChanges: fileChanges,
+		ResourceRequest: ResourceRequest{
+			Documents: []lsproto.DocumentUri{uri},
+		},
+	}, overlays, nil), nil
+}
+
+func (s *Snapshot) processFileChanges(
+	fs *snapshotFSBuilder,
+	fileChanges FileChangeSummary,
+	logger *logging.LogTree,
+	contentMapperContributions *ContentMapperContributions,
+) FileChangeSummary {
+	if fileChanges.HasExcessiveWatchEvents() {
+		invalidateStart := time.Now()
+		if fileChanges.InvalidateAll {
+			fs.invalidateCache()
+			if logger != nil {
+				logger.Logf("InvalidateAll: invalidated file cache in %v", time.Since(invalidateStart))
+			}
+		} else if !fs.watchChangesOverlapCache(fileChanges) {
+			// All watch changes/deletes are files we haven't seen; should be irrelevant to us (probably an external tool's build or something)
+			fileChanges.Changed = collections.Set[lsproto.DocumentUri]{}
+			fileChanges.Deleted = collections.Set[lsproto.DocumentUri]{}
+		} else if fileChanges.IncludesWatchChangeOutsideNodeModules {
+			fs.invalidateCache()
+			if logger != nil {
+				logger.Logf("Excessive watch changes detected, invalidated file cache in %v", time.Since(invalidateStart))
+			}
+		} else {
+			fs.invalidateNodeModulesCache()
+			if logger != nil {
+				logger.Logf("npm install detected, invalidated node_modules cache in %v", time.Since(invalidateStart))
+			}
+		}
+	} else {
+		var contentMapperExtensions []string
+		if contentMapperContributions == nil {
+			contentMapperExtensions, _ = s.contentMapperWatchState()
+		} else {
+			if configuredContentMappers := s.ConfigFileRegistry.contentMappers(); configuredContentMappers != nil {
+				contentMapperExtensions = slices.Clone(configuredContentMappers.extensions)
+			}
+			contentMapperExtensions = append(contentMapperExtensions, contentMapperContributions.Extensions...)
+		}
+		_, contentMapperWatchedFiles := s.contentMapperWatchState()
+		fileChanges = fs.expandAndFilterWatchEvents(fileChanges, contentMapperExtensions, contentMapperWatchedFiles)
+		fileChanges = s.fs.expandRealpathAliases(fileChanges)
+		fileChanges = fs.markDirtyFiles(fileChanges)
+		fileChanges = fs.convertOpenAndCloseToChanges(fileChanges)
+	}
+	return fileChanges
 }
 
 func (s *Snapshot) GetDefaultProject(uri lsproto.DocumentUri) *Project {
@@ -85,7 +321,7 @@ func (s *Snapshot) GetDefaultProject(uri lsproto.DocumentUri) *Project {
 
 func (s *Snapshot) GetProjectsContainingFile(uri lsproto.DocumentUri) []ls.Project {
 	fileName := uri.FileName()
-	path := s.toPath(fileName)
+	path := s.host.toPath(fileName)
 	// TODO!! sheetal may be change this to handle symlinks!!
 	return s.ProjectCollection.GetProjectsContainingFile(path)
 }
@@ -128,6 +364,10 @@ func (s *Snapshot) ID() uint64 {
 	return s.id
 }
 
+func (s *Snapshot) toPath(fileName string) tspath.Path {
+	return s.host.toPath(fileName)
+}
+
 func (s *Snapshot) UseCaseSensitiveFileNames() bool {
 	return s.fs.fs.UseCaseSensitiveFileNames()
 }
@@ -159,6 +399,8 @@ func (s *Snapshot) ReadDirectory(currentDir string, path string, extensions []st
 type APISnapshotRequest struct {
 	OpenProjects  *collections.Set[string]
 	CloseProjects *collections.Set[tspath.Path]
+	OpenFiles     *collections.Set[lsproto.DocumentUri]
+	CloseFiles    *collections.Set[tspath.Path]
 }
 
 type ProjectTreeRequest struct {
@@ -210,10 +452,12 @@ type SnapshotChange struct {
 	// It should only be set the value in the next snapshot should be changed. If nil, the
 	// value from the previous snapshot will be copied to the new snapshot.
 	compilerOptionsForInferredProjects *core.CompilerOptions
+	contentMapperContributions         *ContentMapperContributions
 	newConfig                          *lsutil.UserPreferences
 	// ataChanges contains ATA-related changes to apply to projects in the new snapshot.
 	ataChanges map[tspath.Path]*ATAStateChange
 	apiRequest *APISnapshotRequest
+	client     Client
 	// cleanDiskCache triggers cleaning of cached disk files not referenced by any open project.
 	cleanDiskCache bool
 }
@@ -230,20 +474,26 @@ type ATAStateChange struct {
 	Logs                *logging.LogTree
 }
 
-func (s *Snapshot) Clone(ctx context.Context, change SnapshotChange, overlays map[tspath.Path]*Overlay, session *Session) *Snapshot {
+func (s *Snapshot) Clone(
+	ctx context.Context,
+	change SnapshotChange,
+	overlays map[tspath.Path]*Overlay,
+	sessionLogger logging.Logger,
+) *Snapshot {
+	store := s.host
 	var logger *logging.LogTree
 
 	// Print in-progress logs immediately if cloning fails
-	if session.options.LoggingEnabled {
+	if store.options.LoggingEnabled && sessionLogger != nil {
 		defer func() {
 			if r := recover(); r != nil {
-				session.logger.Log(logger.String())
+				sessionLogger.Log(logger.String())
 				panic(r)
 			}
 		}()
 	}
 
-	if session.options.LoggingEnabled {
+	if store.options.LoggingEnabled && sessionLogger != nil {
 		logger = logging.NewLogTree(fmt.Sprintf("Cloning snapshot %d", s.id))
 		getDetails := func() string {
 			details := ""
@@ -280,37 +530,25 @@ func (s *Snapshot) Clone(ctx context.Context, change SnapshotChange, overlays ma
 			logger.Logf("Reason: RequestedLoadProjectTree - %v", getDetails())
 		case UpdateReasonIdleCleanDiskCache:
 			logger.Logf("Reason: IdleCleanDiskCache")
+		case UpdateReasonDidChangeConfigFile:
+			logger.Logf("Reason: DidChangeConfigFile - %v", getDetails())
+		case UpdateReasonDidChangeContentMapperContributions:
+			logger.Logf("Reason: DidChangeContentMapperContributions - %v", getDetails())
 		}
 	}
 
 	start := time.Now()
-	fs := newSnapshotFSBuilder(session.fs.fs, s.fs.overlays, overlays, s.fs.diskFiles, s.fs.diskDirectories, s.fs.nodeModulesRealpathAliases, session.options.PositionEncoding, s.toPath)
-	if change.fileChanges.HasExcessiveWatchEvents() {
-		invalidateStart := time.Now()
-		if change.fileChanges.InvalidateAll {
-			fs.invalidateCache()
-			logger.Logf("InvalidateAll: invalidated file cache in %v", time.Since(invalidateStart))
-		} else if !fs.watchChangesOverlapCache(change.fileChanges) {
-			// All watch changes/deletes are files we haven't seen; should be irrelevant to us (probably an external tool's build or something)
-			change.fileChanges.Changed = collections.Set[lsproto.DocumentUri]{}
-			change.fileChanges.Deleted = collections.Set[lsproto.DocumentUri]{}
-		} else if change.fileChanges.IncludesWatchChangeOutsideNodeModules {
-			fs.invalidateCache()
-			logger.Logf("Excessive watch changes detected, invalidated file cache in %v", time.Since(invalidateStart))
-		} else {
-			fs.invalidateNodeModulesCache()
-			logger.Logf("npm install detected, invalidated node_modules cache in %v", time.Since(invalidateStart))
-		}
-	} else {
-		change.fileChanges = fs.expandAndFilterWatchEvents(change.fileChanges)
-		change.fileChanges = s.fs.expandRealpathAliases(change.fileChanges)
-		fs.markDirtyFiles(change.fileChanges)
-		change.fileChanges = fs.convertOpenAndCloseToChanges(change.fileChanges)
+	inferredContentMappers := s.inferredProjectContentMappers
+	inferredContentMapperExtensions := s.inferredProjectContentMapperExtensions
+	if change.contentMapperContributions != nil {
+		inferredContentMappers = change.contentMapperContributions.Mappers
+		inferredContentMapperExtensions = change.contentMapperContributions.Extensions
 	}
+	fs := newSnapshotFSBuilder(store.fs, s.fs.overlays, overlays, s.fs.diskFiles, s.fs.diskDirectories, s.fs.nodeModulesRealpathAliases, store.options.PositionEncoding, store.toPath)
+	change.fileChanges = s.processFileChanges(fs, change.fileChanges, logger, change.contentMapperContributions)
 
 	compilerOptionsForInferredProjects := s.compilerOptionsForInferredProjects
 	if change.compilerOptionsForInferredProjects != nil {
-		// !!! mark inferred projects as dirty?
 		compilerOptionsForInferredProjects = change.compilerOptionsForInferredProjects
 	}
 
@@ -320,20 +558,24 @@ func (s *Snapshot) Clone(ctx context.Context, change SnapshotChange, overlays ma
 		customConfigFileName = change.newConfig.CustomConfigFileName
 	}
 
-	newSnapshotID := session.snapshotID.Add(1)
+	newSnapshotID := store.nextSnapshotID()
 	projectCollectionBuilder := newProjectCollectionBuilder(
 		ctx,
 		newSnapshotID,
 		fs,
 		s.ProjectCollection,
 		s.ConfigFileRegistry,
-		s.ProjectCollection.apiOpenedProjects,
+		s.ProjectCollection.apiState,
 		compilerOptionsForInferredProjects,
-		s.sessionOptions,
+		inferredContentMappers,
+		inferredContentMapperExtensions,
+		store.options,
 		customConfigFileName,
-		session.parseCache,
-		session.extendedConfigCache,
-		session.client,
+		store.parseCache,
+		store.contentMappedParseCache,
+		store.extendedConfigCache,
+		store.contentMapperHost,
+		change.client,
 	)
 
 	if len(change.ataChanges) != 0 {
@@ -341,6 +583,22 @@ func (s *Snapshot) Clone(ctx context.Context, change SnapshotChange, overlays ma
 	}
 
 	projectCollectionBuilder.DidChangeCustomConfigFileName(logger.Fork("DidChangeCustomConfigFileName"))
+	if change.compilerOptionsForInferredProjects != nil && projectCollectionBuilder.inferredProject.Value() != nil {
+		projectCollectionBuilder.updateInferredProject(
+			projectCollectionBuilder.inferredProject.Value().CommandLine.FileNames(),
+			change.compilerOptionsForInferredProjects,
+			projectCollectionBuilder.inferredProject.Value().CommandLine.ProjectReferences(),
+			projectCollectionBuilder.inferredProject.Value().CommandLine.Errors,
+			projectCollectionBuilder.inferredProject.Value().CommandLine.ContentMappers(),
+			logger.Fork("DidChangeCompilerOptionsForInferredProjects"),
+		)
+	}
+	if change.contentMapperContributions != nil {
+		projectCollectionBuilder.DidChangeContentMapperContributions(logger.Fork("DidChangeContentMapperContributions"))
+	}
+	if change.newConfig != nil {
+		projectCollectionBuilder.DidChangeUserPreferences(s.userPreferences, *change.newConfig, logger.Fork("DidChangeUserPreferences"))
+	}
 
 	if !change.fileChanges.IsEmpty() {
 		projectCollectionBuilder.DidChangeFiles(change.fileChanges, logger.Fork("DidChangeFiles"))
@@ -399,7 +657,7 @@ func (s *Snapshot) Clone(ctx context.Context, change SnapshotChange, overlays ma
 				removedFiles++
 				return true
 			})
-			if session.options.LoggingEnabled {
+			if logger != nil {
 				logger.Logf("Removed %d cached file(s) in %v", removedFiles, time.Since(cleanFilesStart))
 			}
 		}
@@ -412,10 +670,10 @@ func (s *Snapshot) Clone(ctx context.Context, change SnapshotChange, overlays ma
 
 	autoImportHost := newAutoImportRegistryCloneHost(
 		projectCollection,
-		session.parseCache,
+		store.parseCache,
 		fs,
-		s.sessionOptions.CurrentDirectory,
-		s.toPath,
+		store.options.CurrentDirectory,
+		store.toPath,
 	)
 	openFiles := make(map[tspath.Path]string, len(overlays))
 	for path, overlay := range overlays {
@@ -427,7 +685,7 @@ func (s *Snapshot) Clone(ctx context.Context, change SnapshotChange, overlays ma
 	}
 	oldAutoImports := s.AutoImports
 	if oldAutoImports == nil {
-		oldAutoImports = autoimport.NewRegistry(s.toPath, s.userPreferences)
+		oldAutoImports = autoimport.NewRegistry(store.toPath, s.userPreferences)
 	}
 	var autoImportsWatch *WatchedFiles[map[tspath.Path]string]
 	autoImports, err := oldAutoImports.Clone(ctx, autoimport.RegistryChange{
@@ -444,26 +702,26 @@ func (s *Snapshot) Clone(ctx context.Context, change SnapshotChange, overlays ma
 	}
 
 	snapshotFS, _ := fs.Finalize()
-	newSnapshot := NewSnapshot(
+	newSnapshot := store.newSnapshot(
 		newSnapshotID,
 		snapshotFS,
-		s.sessionOptions,
 		nil,
 		compilerOptionsForInferredProjects,
 		config,
 		autoImports,
 		autoImportsWatch,
-		s.toPath,
 	)
 	newSnapshot.parentId = s.id
 	newSnapshot.ProjectCollection = projectCollection
 	newSnapshot.ConfigFileRegistry = configFileRegistry
+	newSnapshot.inferredProjectContentMappers = inferredContentMappers
+	newSnapshot.inferredProjectContentMapperExtensions = inferredContentMapperExtensions
 	newSnapshot.builderLogs = logger
 	newSnapshot.apiError = apiError
 
 	for _, project := range newSnapshot.ProjectCollection.Projects() {
 		if project.Program != nil {
-			session.programCounter.Ref(project.Program)
+			store.programCounter.Ref(project.Program)
 			if project.ProgramLastUpdate == newSnapshotID {
 				// If the program was updated during this clone, the project and its host are new
 				// and still retain references to the builder. Freezing clears the builder reference
@@ -484,7 +742,7 @@ func (s *Snapshot) Clone(ctx context.Context, change SnapshotChange, overlays ma
 	for _, config := range newSnapshot.ConfigFileRegistry.configs {
 		if config.commandLine != nil && config.commandLine.ConfigFile != nil {
 			for _, file := range config.commandLine.ConfigFile.ExtendedSourceFiles {
-				session.extendedConfigCache.AddOwner(newSnapshot.toPath(file), newSnapshot.id)
+				store.extendedConfigCache.AddOwner(store.toPath(file), newSnapshot.id)
 			}
 		}
 	}
@@ -497,8 +755,7 @@ func (s *Snapshot) Clone(ctx context.Context, change SnapshotChange, overlays ma
 
 // ref increments the snapshot's reference count, preventing it from being
 // disposed until a corresponding Deref is called. The snapshot must still
-// be alive (refCount > 0) when ref is called. Only the project Session
-// should call ref(), and it should be done while holding session.snapshotMu.
+// be alive (refCount > 0) when ref is called.
 func (s *Snapshot) ref() {
 	if s.refCount.Add(1) <= 1 {
 		panic(fmt.Sprintf("snapshot %d: ref on disposed snapshot, parentId=%d", s.id, s.parentId))
@@ -521,20 +778,24 @@ func (s *Snapshot) tryRef() bool {
 }
 
 // Deref decrements the snapshot's reference count. When the count reaches
-// zero, the snapshot is disposed and its resources are released.
-func (s *Snapshot) Deref(session *Session) {
+// zero, the snapshot is disposed and its store-owned resources are released.
+func (s *Snapshot) Deref() {
 	rc := s.refCount.Add(-1)
 	if rc < 0 {
 		panic(fmt.Sprintf("snapshot %d: ref count below zero, parentId=%d", s.id, s.parentId))
 	}
 	if rc == 0 {
-		s.dispose(session)
+		s.dispose()
 	}
 }
 
-func (s *Snapshot) dispose(session *Session) {
+func (s *Snapshot) dispose() {
+	store := s.host
 	for _, project := range s.ProjectCollection.Projects() {
-		if project.Program != nil && session.programCounter.Deref(project.Program) {
+		if project.Program != nil && store.programCounter.Deref(project.Program) {
+			if contentMapperProject := project.Program.ContentMapperProject(); contentMapperProject != nil {
+				_ = contentMapperProject.Close()
+			}
 			// This program is no longer referenced by any snapshot.
 			// Mark its checker pool as discarded so its idle-cleanup timer stops
 			// keeping the pool alive, allowing the pool and any idle checkers it
@@ -543,17 +804,29 @@ func (s *Snapshot) dispose(session *Session) {
 				project.checkerPool.Discard()
 			}
 			for _, file := range project.Program.SourceFiles() {
-				session.parseCache.Deref(NewParseCacheKey(file.ParseOptions(), file.Hash, file.ScriptKind))
+				if !file.IsContentMapperFailureStub() && !file.IsContentMapperSupplemental() {
+					if file.ContentMapper() != "" {
+						store.contentMappedParseCache.Deref(contentMappedParseCacheKeyForFile(file))
+					} else {
+						store.parseCache.Deref(parseCacheKeyForFile(file))
+					}
+				}
 			}
 			for _, file := range project.Program.DuplicateSourceFiles() {
-				session.parseCache.Deref(NewParseCacheKey(file.ParseOptions, file.Hash, file.ScriptKind))
+				if !file.IsContentMapperFailureStub {
+					if file.ContentMapper != "" {
+						store.contentMappedParseCache.Deref(contentMappedParseCacheKeyForDuplicate(file))
+					} else {
+						store.parseCache.Deref(parseCacheKeyForDuplicate(file))
+					}
+				}
 			}
 		}
 	}
 	for _, config := range s.ConfigFileRegistry.configs {
 		if config.commandLine != nil {
 			for _, file := range config.commandLine.ExtendedSourceFiles() {
-				session.extendedConfigCache.Release(session.toPath(file), s.id)
+				store.extendedConfigCache.Release(store.toPath(file), s.id)
 			}
 		}
 	}

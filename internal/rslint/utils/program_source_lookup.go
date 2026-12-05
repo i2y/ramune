@@ -8,8 +8,8 @@ import (
 )
 
 // ProgramSourceLookup resolves a filesystem target to the exact source file in
-// one Program. Its canonical source index is built lazily and lives only for
-// the lookup's owning lint operation.
+// one Program. Its canonical source index is built lazily and lives for the
+// owning Program generation.
 type ProgramSourceLookup struct {
 	program             *compiler.Program
 	fs                  vfs.FS
@@ -22,18 +22,25 @@ func NewProgramSourceLookup(program *compiler.Program, fs vfs.FS) *ProgramSource
 	return &ProgramSourceLookup{program: program, fs: fs}
 }
 
-func exactProgramSourcePathID(filePath string) string {
-	return string(tspath.ToPath(tspath.NormalizePath(filePath), "", true))
+// UpdateProgramForReusedGraph preserves path identities after a source edit.
+// The caller must have received a reused graph from Program.UpdateProgram:
+// membership and resolution are unchanged, but source objects may be replaced.
+func (lookup *ProgramSourceLookup) UpdateProgramForReusedGraph(program *compiler.Program, fs vfs.FS) {
+	lookup.program = program
+	lookup.fs = fs
+	for canonicalID, sourceFile := range lookup.canonicalSources {
+		lookup.canonicalSources[canonicalID] = program.GetSourceFileByPath(sourceFile.Path())
+	}
 }
 
-func (lookup *ProgramSourceLookup) canonicalPathID(filePath string) string {
+func canonicalSourcePathID(filePath string, fs vfs.FS) string {
 	filePath = tspath.NormalizePath(filePath)
-	if lookup.fs != nil {
-		if realPath := lookup.fs.Realpath(filePath); realPath != "" {
+	if fs != nil {
+		if realPath := fs.Realpath(filePath); realPath != "" {
 			filePath = tspath.NormalizePath(realPath)
 		}
 	}
-	return exactProgramSourcePathID(filePath)
+	return ExactPathID(filePath)
 }
 
 // SourceFileForCandidate validates a Program lookup against the target's exact
@@ -48,13 +55,13 @@ func (lookup *ProgramSourceLookup) SourceFileForCandidate(candidate string, cano
 	if sourceFile == nil {
 		return nil
 	}
-	if exactProgramSourcePathID(sourceFile.FileName()) == exactProgramSourcePathID(candidate) {
+	if ExactPathID(sourceFile.FileName()) == ExactPathID(candidate) {
 		return sourceFile
 	}
 	if canonicalTarget == "" {
 		return nil
 	}
-	if lookup.canonicalPathID(sourceFile.FileName()) == lookup.canonicalPathID(canonicalTarget) {
+	if canonicalSourcePathID(sourceFile.FileName(), lookup.fs) == canonicalSourcePathID(canonicalTarget, lookup.fs) {
 		return sourceFile
 	}
 	return nil
@@ -66,23 +73,66 @@ func (lookup *ProgramSourceLookup) CanonicalSourceFile(canonicalPath string) *as
 	if lookup == nil || lookup.program == nil || lookup.fs == nil || canonicalPath == "" {
 		return nil
 	}
+	return lookup.canonicalSourceFileByID(canonicalSourcePathID(canonicalPath, lookup.fs), nil)
+}
+
+func (lookup *ProgramSourceLookup) canonicalSourceFileByID(canonicalID string, indexFS func() vfs.FS) *ast.SourceFile {
+	if lookup == nil || lookup.program == nil || lookup.fs == nil || canonicalID == "" {
+		return nil
+	}
 	if !lookup.canonicalIndexBuilt {
+		fs := lookup.fs
+		if indexFS != nil {
+			fs = indexFS()
+		}
 		lookup.canonicalIndexBuilt = true
 		lookup.canonicalSources = make(map[string]*ast.SourceFile)
 		for _, sourceFile := range lookup.program.GetSourceFiles() {
-			canonicalID := lookup.canonicalPathID(sourceFile.FileName())
+			canonicalID := canonicalSourcePathID(sourceFile.FileName(), fs)
 			existing := lookup.canonicalSources[canonicalID]
 			if existing == nil || sourceFile.FileName() < existing.FileName() {
 				lookup.canonicalSources[canonicalID] = sourceFile
 			}
 		}
 	}
-	return lookup.canonicalSources[lookup.canonicalPathID(canonicalPath)]
+	return lookup.canonicalSources[canonicalID]
+}
+
+// SourceFileForTarget resolves a caller-visible path using a canonical target
+// identity that was frozen by an earlier discovery/snapshot boundary. It never
+// performs another filesystem identity lookup for either spelling, so source
+// selection cannot observe a different generation from config selection.
+func (lookup *ProgramSourceLookup) SourceFileForTarget(filePath string, canonicalPath string) *ast.SourceFile {
+	if lookup == nil || lookup.program == nil || filePath == "" {
+		return nil
+	}
+	filePath = tspath.NormalizePath(filePath)
+	if sourceFile := lookup.SourceFileForCandidate(filePath, ""); sourceFile != nil {
+		return sourceFile
+	}
+	if canonicalPath == "" {
+		return nil
+	}
+	canonicalPath = tspath.NormalizePath(canonicalPath)
+	canonicalID := ExactPathID(canonicalPath)
+	if sourceFile := lookup.program.GetSourceFile(filePath); sourceFile != nil &&
+		canonicalSourcePathID(sourceFile.FileName(), lookup.fs) == canonicalID {
+		return sourceFile
+	}
+	if ExactPathID(canonicalPath) != ExactPathID(filePath) {
+		if sourceFile := lookup.program.GetSourceFile(canonicalPath); sourceFile != nil &&
+			canonicalSourcePathID(sourceFile.FileName(), lookup.fs) == canonicalID {
+			return sourceFile
+		}
+	}
+	return lookup.canonicalSourceFileByID(canonicalID, nil)
 }
 
 // SourceFileForPath resolves a lexical filesystem path through exact and
-// canonical Program source identities.
-func (lookup *ProgramSourceLookup) SourceFileForPath(filePath string) *ast.SourceFile {
+// canonical Program source identities. indexFS is called only to build a cold
+// canonical source index. Its view must preserve the Program's frozen overlay
+// mapping and is not retained; nil uses the lookup's own filesystem.
+func (lookup *ProgramSourceLookup) SourceFileForPath(filePath string, indexFS func() vfs.FS) *ast.SourceFile {
 	if lookup == nil || lookup.program == nil || filePath == "" {
 		return nil
 	}
@@ -100,10 +150,10 @@ func (lookup *ProgramSourceLookup) SourceFileForPath(filePath string) *ast.Sourc
 	if sourceFile := lookup.SourceFileForCandidate(filePath, canonicalPath); sourceFile != nil {
 		return sourceFile
 	}
-	if exactProgramSourcePathID(canonicalPath) != exactProgramSourcePathID(filePath) {
+	if ExactPathID(canonicalPath) != ExactPathID(filePath) {
 		if sourceFile := lookup.SourceFileForCandidate(canonicalPath, canonicalPath); sourceFile != nil {
 			return sourceFile
 		}
 	}
-	return lookup.CanonicalSourceFile(canonicalPath)
+	return lookup.canonicalSourceFileByID(canonicalSourcePathID(canonicalPath, lookup.fs), indexFS)
 }

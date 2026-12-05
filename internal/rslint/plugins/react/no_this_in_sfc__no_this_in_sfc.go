@@ -4,6 +4,7 @@ import (
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
 
 // isPropertyOwnedSFC mirrors upstream's
@@ -39,10 +40,12 @@ func isPropertyOwnedSFC(component *ast.Node) bool {
 }
 
 var NoThisInSfcRule = rule.Rule{
-	Name: "react/no-this-in-sfc",
+	Name:   "react/no-this-in-sfc",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		pragma := reactutil.GetReactPragma(ctx.Settings)
 		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+		scopes := scopeAnalysis.For(ctx)
 
 		report := func(node *ast.Node) {
 			ctx.ReportNode(node, rule.RuleMessage{
@@ -60,7 +63,7 @@ var NoThisInSfcRule = rule.Rule{
 			if ast.SkipParentheses(expr).Kind != ast.KindThisKeyword {
 				return
 			}
-			component := reactutil.GetParentStatelessComponent(node, pragma, wrappers)
+			component := reactutil.GetParentStatelessComponent(node, pragma, wrappers, scopes)
 			if component == nil {
 				return
 			}

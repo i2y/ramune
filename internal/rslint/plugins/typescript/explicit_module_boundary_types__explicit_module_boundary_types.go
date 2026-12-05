@@ -1,6 +1,7 @@
 package typescript
 
 import (
+	_ "embed"
 	"sort"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/typescript/typescriptutil"
@@ -10,6 +11,9 @@ import (
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed explicit_module_boundary_types__explicit_module_boundary_types.schema.json
+var schemaJSON_explicit_module_boundary_types []byte
 
 // options mirrors upstream's schema.
 type options_explicit_module_boundary_types struct {
@@ -21,7 +25,7 @@ type options_explicit_module_boundary_types struct {
 	allowTypedFunctionExpressions             bool
 }
 
-func parseOptions_explicit_module_boundary_types(rawOpts any) options_explicit_module_boundary_types {
+func parseOptions_explicit_module_boundary_types(rawOpts []any) options_explicit_module_boundary_types {
 	opts := options_explicit_module_boundary_types{
 		allowArgumentsExplicitlyTypedAsAny:        false,
 		allowDirectConstAssertionInArrowFunctions: true,
@@ -30,10 +34,10 @@ func parseOptions_explicit_module_boundary_types(rawOpts any) options_explicit_m
 		allowOverloadFunctions:        false,
 		allowTypedFunctionExpressions: true,
 	}
-	optsMap := utils.GetOptionsMap(rawOpts)
-	if optsMap == nil {
+	if len(rawOpts) == 0 {
 		return opts
 	}
+	optsMap, _ := rawOpts[0].(map[string]interface{})
 	if v, ok := optsMap["allowArgumentsExplicitlyTypedAsAny"].(bool); ok {
 		opts.allowArgumentsExplicitlyTypedAsAny = v
 	}
@@ -60,7 +64,8 @@ func parseOptions_explicit_module_boundary_types(rawOpts any) options_explicit_m
 }
 
 var ExplicitModuleBoundaryTypesRule = rule.CreateRule(rule.Rule{
-	Name: "explicit-module-boundary-types",
+	Name:   "explicit-module-boundary-types",
+	Schema: rule.NewSchema(schemaJSON_explicit_module_boundary_types),
 	// Upstream rule isn't type-aware (uses ESLint's scope manager) but a
 	// TypeScript rule running on a TS project always has a TypeChecker
 	// available, and the symbol-based scope walk we use here is strictly
@@ -71,8 +76,7 @@ var ExplicitModuleBoundaryTypesRule = rule.CreateRule(rule.Rule{
 	Run:              run_explicit_module_boundary_types,
 })
 
-func run_explicit_module_boundary_types(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-	rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+func run_explicit_module_boundary_types(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 	opts := parseOptions_explicit_module_boundary_types(rawOptions)
 
 	// Per-file state. rslint constructs a new RuleListeners for each file, so
@@ -106,7 +110,7 @@ func run_explicit_module_boundary_types(ctx rule.RuleContext, _rawOptions []any)
 	}
 
 	reportMissingReturn := func(node *ast.Node) {
-		reportRange(functionHeadReportRange(ctx.SourceFile, node), rule.RuleMessage{
+		reportRange(utils.GetFunctionHeadLoc(ctx.SourceFile, node), rule.RuleMessage{
 			Id:          "missingReturnType",
 			Description: "Missing return type on function.",
 		})
@@ -195,21 +199,22 @@ func run_explicit_module_boundary_types(ctx rule.RuleContext, _rawOptions []any)
 		// only `foo`, not the access modifier. Mirror that by switching the
 		// report range to the binding name.
 		reportTarget := param
-		if !isRest && ast.HasSyntacticModifier(param, ast.ModifierFlagsParameterPropertyModifier) {
+		if !isRest && utils.ESTreeModifierFlags(param)&ast.ModifierFlagsParameterPropertyModifier != 0 {
 			reportTarget = nameNode
 		}
-		if pd.Type == nil {
+		paramType := utils.ESTreeType(param)
+		if paramType == nil {
 			reportParam(reportTarget, "missingArgType", "missingArgTypeUnnamed", nameNode, isRest)
 			return
 		}
-		if !opts.allowArgumentsExplicitlyTypedAsAny && pd.Type.Kind == ast.KindAnyKeyword {
+		if !opts.allowArgumentsExplicitlyTypedAsAny && paramType.Kind == ast.KindAnyKeyword {
 			reportParam(reportTarget, "anyTypedArg", "anyTypedArgUnnamed", nameNode, isRest)
 			return
 		}
 	}
 
 	checkParameters := func(node *ast.Node) {
-		for _, p := range node.Parameters() {
+		for _, p := range utils.ESTreeParameters(node) {
 			checkParameter(p)
 		}
 	}
@@ -370,7 +375,7 @@ func run_explicit_module_boundary_types(ctx rule.RuleContext, _rawOptions []any)
 		}
 		checkedFunctions[node] = true
 
-		if isAllowedName(node.Parent) ||
+		if isAllowedName(typescriptutil.GetEffectiveParent(node)) ||
 			typescriptutil.IsTypedFunctionExpression(node, opts.allowTypedFunctionExpressions) ||
 			typescriptutil.AncestorHasReturnType(node) {
 			return
@@ -392,7 +397,7 @@ func run_explicit_module_boundary_types(ctx rule.RuleContext, _rawOptions []any)
 		// check for constructors / set-accessors; always check parameters.
 		isConstructor := node.Kind == ast.KindConstructor
 		isSetAccessor := node.Kind == ast.KindSetAccessor
-		if !isConstructor && !isSetAccessor && node.Type() == nil {
+		if !isConstructor && !isSetAccessor && utils.ESTreeType(node) == nil {
 			// Upstream reports on the TSEmptyBodyFunctionExpression node,
 			// which spans from `(` to (typically) the trailing `;`. tsgo
 			// doesn't model the empty body separately — emulate the range by
@@ -409,7 +414,7 @@ func run_explicit_module_boundary_types(ctx rule.RuleContext, _rawOptions []any)
 		// Filter out private and #private members. AccessorProperty is a
 		// PropertyDeclaration with the `accessor` modifier in tsgo, so the
 		// same handling applies.
-		if ast.HasSyntacticModifier(node, ast.ModifierFlagsPrivate) {
+		if utils.ESTreeModifierFlags(node)&ast.ModifierFlagsPrivate != 0 {
 			return
 		}
 		name := node.Name()
@@ -441,6 +446,13 @@ func run_explicit_module_boundary_types(ctx rule.RuleContext, _rawOptions []any)
 			return
 		}
 		alreadyVisited[node] = true
+		if utils.IsJSDocSyntaxNode(node) {
+			return
+		}
+		if expression := utils.ESTreeRuntimeExpression(node); expression != node {
+			checkNode(expression)
+			return
+		}
 
 		switch node.Kind {
 		case ast.KindArrowFunction, ast.KindFunctionExpression:
@@ -518,7 +530,7 @@ func run_explicit_module_boundary_types(ctx rule.RuleContext, _rawOptions []any)
 		return false
 	}
 	isExportedHigherOrderFunction := func(node *ast.Node) bool {
-		current := node.Parent
+		current := typescriptutil.GetEffectiveParent(node)
 		for current != nil {
 			if current.Kind == ast.KindReturnStatement {
 				// upstream skips the wrapping Block — `current.parent.parent`.
@@ -538,7 +550,7 @@ func run_explicit_module_boundary_types(ctx rule.RuleContext, _rawOptions []any)
 			if checkedFunctions[current] {
 				return true
 			}
-			current = current.Parent
+			current = typescriptutil.GetEffectiveParent(current)
 		}
 		return false
 	}
@@ -576,9 +588,8 @@ func run_explicit_module_boundary_types(ctx rule.RuleContext, _rawOptions []any)
 	// Sort pending diagnostics by display-range start so the order matches
 	// ESLint's RuleTester (which compares by `loc.start.line`,
 	// `loc.start.column`). The display range comes from `getFunctionHeadLoc`
-	// for missingReturnType and from the param node for missingArgType —
-	// `functionHeadReportRange` already handles the AccessorProperty carve-
-	// out, so simple range-based sorting is enough.
+	// for missingReturnType and from the param node for missingArgType, so
+	// simple range-based sorting is enough.
 	sort.SliceStable(pending, func(i, j int) bool {
 		if pending[i].rng.Pos() != pending[j].rng.Pos() {
 			return pending[i].rng.Pos() < pending[j].rng.Pos()
@@ -592,30 +603,6 @@ func run_explicit_module_boundary_types(ctx rule.RuleContext, _rawOptions []any)
 	// No live listeners — all work happens eagerly above. Returning nil is
 	// not currently supported, so we return an empty map.
 	return rule.RuleListeners{}
-}
-
-// functionHeadReportRange returns the range used as the diagnostic's display
-// range for a missingReturnType report. For most function-likes it forwards
-// to utils.GetFunctionHeadLoc — the existing helper that mirrors ESLint's
-// `getFunctionHeadLoc`. The one carve-out is AccessorProperty (tsgo:
-// PropertyDeclaration with the `accessor` modifier): upstream's
-// `getFunctionHeadLoc` has a dedicated PropertyDefinition case but NOT an
-// AccessorProperty case, so AccessorProperty arrows fall back to the arrow's
-// own loc (`=>` token range), not the property header. Mirror that so the
-// sorted order matches upstream when an accessor field's arrow lacks parens
-// (`accessor bool = arg => body` reports arg before the head, but
-// `bool = arg => body` reports the head first).
-func functionHeadReportRange(sf *ast.SourceFile, node *ast.Node) core.TextRange {
-	if node.Kind == ast.KindArrowFunction && node.Parent != nil &&
-		node.Parent.Kind == ast.KindPropertyDeclaration &&
-		ast.HasSyntacticModifier(node.Parent, ast.ModifierFlagsAccessor) {
-		af := node.AsArrowFunction()
-		if af.EqualsGreaterThanToken != nil {
-			arrowRange := scanner.GetRangeOfTokenAtPosition(sf, af.EqualsGreaterThanToken.Pos())
-			return core.NewTextRange(arrowRange.Pos(), arrowRange.End())
-		}
-	}
-	return utils.GetFunctionHeadLoc(sf, node)
 }
 
 // bodylessReportRange constructs the report range that upstream's
@@ -675,7 +662,7 @@ func isValidFunctionReturnType(node *ast.Node, returns []*ast.Node, opts options
 	if opts.allowHigherOrderFunctions && typescriptutil.DoesImmediatelyReturnFunctionExpression(node, returns) {
 		return true
 	}
-	if node.Type() != nil {
+	if utils.ESTreeType(node) != nil {
 		return true
 	}
 	// Constructor / set-accessor never need a return type.
@@ -779,7 +766,11 @@ func collectMetadata(
 	assignmentsMap map[*ast.Symbol][]*ast.Node,
 	currentFn *ast.Node,
 ) {
-	if node == nil {
+	if node == nil || utils.IsJSDocSyntaxNode(node) {
+		return
+	}
+	if expression := utils.ESTreeRuntimeExpression(node); expression != node {
+		collectMetadata(ctx, expression, returnsMap, assignmentsMap, currentFn)
 		return
 	}
 	switch node.Kind {

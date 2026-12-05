@@ -1,8 +1,7 @@
 package typescript
 
 import (
-	"math"
-	"strconv"
+	_ "embed"
 
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
@@ -11,6 +10,9 @@ import (
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed prefer_destructuring__prefer_destructuring.schema.json
+var schemaJSON_prefer_destructuring []byte
 
 // destructuringConfig holds the array/object enforcement flags for a given context.
 type destructuringConfig struct {
@@ -29,34 +31,26 @@ type options_prefer_destructuring struct {
 	EnforceForDeclarationWithTypeAnnotation bool
 }
 
-func parseOptions_prefer_destructuring(raw any) options_prefer_destructuring {
+// parseOptions reads the two-element option tuple
+// [enabledTypes, enforcementOptions].
+func parseOptions_prefer_destructuring(raw []any) options_prefer_destructuring {
 	opts := options_prefer_destructuring{
 		VariableDeclarator:   destructuringConfig{Array: true, Object: true},
 		AssignmentExpression: destructuringConfig{Array: true, Object: true},
 	}
 
-	if raw == nil {
+	if len(raw) == 0 {
 		return opts
 	}
 
-	// Options come as an array [enabledTypes, enforcementOptions]
-	optArray, isArray := raw.([]interface{})
-	if !isArray || len(optArray) == 0 {
-		// Try bare object format (from CLI single-option unwrap)
-		if m, ok := raw.(map[string]interface{}); ok {
-			parseFirstOption(m, &opts)
-		}
-		return opts
-	}
-
-	// Parse first element: enabled types
-	if first, ok := optArray[0].(map[string]interface{}); ok {
+	// First element: enabled types
+	if first, ok := raw[0].(map[string]interface{}); ok {
 		parseFirstOption(first, &opts)
 	}
 
-	// Parse second element: enforcement options
-	if len(optArray) > 1 {
-		if second, ok := optArray[1].(map[string]interface{}); ok {
+	// Second element: enforcement options
+	if len(raw) > 1 {
+		if second, ok := raw[1].(map[string]interface{}); ok {
 			if v, ok := second["enforceForRenamedProperties"].(bool); ok {
 				opts.EnforceForRenamedProperties = v
 			}
@@ -126,9 +120,9 @@ const precedenceOfAssignmentExpr = 1
 // PreferDestructuringRule implements @typescript-eslint/prefer-destructuring.
 var PreferDestructuringRule = rule.CreateRule(rule.Rule{
 	Name:             "prefer-destructuring",
+	Schema:           rule.NewSchema(schemaJSON_prefer_destructuring),
 	RequiresTypeInfo: true,
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_prefer_destructuring(rawOptions)
 
 		return rule.RuleListeners{
@@ -156,13 +150,10 @@ var PreferDestructuringRule = rule.CreateRule(rule.Rule{
 
 			// AssignmentExpression (ESTree) → BinaryExpression with = operator (tsgo)
 			ast.KindBinaryExpression: func(node *ast.Node) {
+				if !ast.IsAssignmentExpression(node, true) {
+					return
+				}
 				bin := node.AsBinaryExpression()
-				if bin == nil || bin.OperatorToken == nil {
-					return
-				}
-				if bin.OperatorToken.Kind != ast.KindEqualsToken {
-					return
-				}
 				performCheck(ctx, opts, bin.Left, bin.Right, node, false)
 			},
 		}
@@ -178,7 +169,7 @@ func performCheck(ctx rule.RuleContext, opts options_prefer_destructuring, leftN
 	right := ast.SkipParentheses(rightNode)
 
 	// RHS must be a member expression (property access or element access)
-	if right.Kind != ast.KindPropertyAccessExpression && right.Kind != ast.KindElementAccessExpression {
+	if !ast.IsAccessExpression(right) {
 		return
 	}
 
@@ -187,19 +178,15 @@ func performCheck(ctx rule.RuleContext, opts options_prefer_destructuring, leftN
 		return
 	}
 
-	// Skip super access and private identifiers
-	var objectNode *ast.Node
-	if right.Kind == ast.KindPropertyAccessExpression {
+	// Skip super access and private identifiers.
+	if ast.IsPropertyAccessExpression(right) {
 		pae := right.AsPropertyAccessExpression()
-		objectNode = pae.Expression
 		if pae.Name() != nil && ast.IsPrivateIdentifier(pae.Name()) {
 			return
 		}
-	} else {
-		eae := right.AsElementAccessExpression()
-		objectNode = eae.Expression
 	}
 
+	objectNode := utils.AccessExpressionObject(right)
 	if objectNode != nil && ast.SkipParentheses(objectNode).Kind == ast.KindSuperKeyword {
 		return
 	}
@@ -224,7 +211,7 @@ func performCheck(ctx rule.RuleContext, opts options_prefer_destructuring, leftN
 	}
 
 	// Check for integer-literal index access (array-like)
-	if isArrayLiteralIntegerIndexAccess(right) {
+	if utils.IsIntegerElementAccess(right) {
 		// typescript-eslint uses type info to determine if this is truly iterable
 		if ctx.TypeChecker != nil && objectNode != nil {
 			objType := ctx.TypeChecker.GetTypeAtLocation(objectNode)
@@ -302,27 +289,6 @@ func hasTypeAnnotation(node *ast.Node) bool {
 	return false
 }
 
-// isArrayLiteralIntegerIndexAccess checks if the node is a member expression
-// accessing an integer index (e.g., x[0], x[1]).
-func isArrayLiteralIntegerIndexAccess(node *ast.Node) bool {
-	if node.Kind != ast.KindElementAccessExpression {
-		return false
-	}
-	eae := node.AsElementAccessExpression()
-	if eae.ArgumentExpression == nil {
-		return false
-	}
-	arg := ast.SkipParentheses(eae.ArgumentExpression)
-	if arg.Kind != ast.KindNumericLiteral {
-		return false
-	}
-	val, err := strconv.ParseFloat(arg.Text(), 64)
-	if err != nil {
-		return false
-	}
-	return val == math.Trunc(val) && !math.IsInf(val, 0) && !math.IsNaN(val)
-}
-
 // isTypeAnyOrIterableType checks if the type is any or has [Symbol.iterator].
 // For union types, all members must be any-or-iterable.
 func isTypeAnyOrIterableType(t *checker.Type, tc *checker.Checker) bool {
@@ -343,7 +309,7 @@ func isTypeAnyOrIterableType(t *checker.Type, tc *checker.Checker) bool {
 // getIdentifierName returns the name of an Identifier node (skipping parens).
 func getIdentifierName(node *ast.Node) string {
 	n := ast.SkipParentheses(node)
-	if n.Kind == ast.KindIdentifier {
+	if n != nil && ast.IsIdentifier(n) {
 		return n.Text()
 	}
 	return ""
@@ -354,10 +320,10 @@ func getIdentifierName(node *ast.Node) string {
 // PropertyAccessExpression RHS, and matching names.
 func shouldFix(leftNode *ast.Node, rightNode *ast.Node) bool {
 	left := ast.SkipParentheses(leftNode)
-	if left.Kind != ast.KindIdentifier {
+	if left == nil || !ast.IsIdentifier(left) {
 		return false
 	}
-	if rightNode.Kind != ast.KindPropertyAccessExpression {
+	if !ast.IsPropertyAccessExpression(rightNode) {
 		return false
 	}
 	pae := rightNode.AsPropertyAccessExpression()
@@ -367,8 +333,19 @@ func shouldFix(leftNode *ast.Node, rightNode *ast.Node) bool {
 	return left.Text() == pae.Name().Text()
 }
 
-// reportWithFix reports the diagnostic with an autofix.
+// reportWithFix reports the diagnostic and defers optional autofix planning.
 func reportWithFix(ctx rule.RuleContext, leftNode *ast.Node, rightNode *ast.Node, reportNode *ast.Node) {
+	ctx.ReportNodeWithDeferredFixes(reportNode, buildPreferDestructuringMessage("object"), func() []rule.RuleFix {
+		return buildObjectDestructuringFix(ctx, leftNode, rightNode, reportNode)
+	})
+}
+
+func buildObjectDestructuringFix(
+	ctx rule.RuleContext,
+	leftNode *ast.Node,
+	rightNode *ast.Node,
+	reportNode *ast.Node,
+) []rule.RuleFix {
 	pae := rightNode.AsPropertyAccessExpression()
 	propName := pae.Name().Text()
 	objectExpr := pae.Expression
@@ -379,14 +356,14 @@ func reportWithFix(ctx rule.RuleContext, leftNode *ast.Node, rightNode *ast.Node
 	// 1. Between the identifier and the object expression (covers `id /* c */ = ...`)
 	// 2. Between the object expression end and the member-expr end (covers `obj /* c */ .prop`)
 	text := ctx.SourceFile.Text()
+	comments := ctx.Comments.All()
 	idRange := utils.TrimNodeTextRange(ctx.SourceFile, leftNode)
 	objRange := utils.TrimNodeTextRange(ctx.SourceFile, objectExpr)
 	nodeRange := utils.TrimNodeTextRange(ctx.SourceFile, reportNode)
 
-	if hasCommentInText(text, idRange.End(), objRange.Pos()) ||
-		hasCommentInText(text, objRange.End(), nodeRange.End()) {
-		ctx.ReportNode(reportNode, buildPreferDestructuringMessage("object"))
-		return
+	if utils.HasCommentInSpan(comments, idRange.End(), objRange.Pos()) ||
+		utils.HasCommentInSpan(comments, objRange.End(), nodeRange.End()) {
+		return nil
 	}
 
 	// Get the inner expression text, stripping outer ParenthesizedExpression.
@@ -397,10 +374,9 @@ func reportWithFix(ctx rule.RuleContext, leftNode *ast.Node, rightNode *ast.Node
 	innerRange := utils.TrimNodeTextRange(ctx.SourceFile, innerObj)
 
 	// If stripping parens would lose a comment (e.g., `(/* c */ obj)`), suppress fix.
-	if hasCommentInText(text, objRange.Pos(), innerRange.Pos()) ||
-		hasCommentInText(text, innerRange.End(), objRange.End()) {
-		ctx.ReportNode(reportNode, buildPreferDestructuringMessage("object"))
-		return
+	if utils.HasCommentInSpan(comments, objRange.Pos(), innerRange.Pos()) ||
+		utils.HasCommentInSpan(comments, innerRange.End(), objRange.End()) {
+		return nil
 	}
 
 	objectText := text[innerRange.Pos():innerRange.End()]
@@ -416,24 +392,5 @@ func reportWithFix(ctx rule.RuleContext, leftNode *ast.Node, rightNode *ast.Node
 	replacement := "{" + propName + "} = " + objectText
 	fixRange := core.NewTextRange(idRange.Pos(), nodeRange.End())
 
-	ctx.ReportNodeWithFixes(reportNode, buildPreferDestructuringMessage("object"),
-		rule.RuleFixReplaceRange(fixRange, replacement),
-	)
-}
-
-// hasCommentInText checks whether a `/*` or `//` comment literal exists in the
-// source text between positions start and end. This is a simple text scan that
-// doesn't require scanner integration, and correctly finds comments anywhere in
-// the range (unlike GetCommentsInRange which only scans from the range start).
-func hasCommentInText(text string, start, end int) bool {
-	if start < 0 || end > len(text) || start >= end {
-		return false
-	}
-	s := text[start:end]
-	for i := range len(s) - 1 {
-		if s[i] == '/' && (s[i+1] == '/' || s[i+1] == '*') {
-			return true
-		}
-	}
-	return false
+	return []rule.RuleFix{rule.RuleFixReplaceRange(fixRange, replacement)}
 }

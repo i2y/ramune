@@ -1,23 +1,25 @@
 package react_plugin
 
 import (
-	"strings"
+	_ "embed"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
+//go:embed jsx_no_duplicate_props__jsx_no_duplicate_props.schema.json
+var schemaJSON_jsx_no_duplicate_props []byte
+
 var JsxNoDuplicatePropsRule = rule.Rule{
-	Name: "react/jsx-no-duplicate-props",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "react/jsx-no-duplicate-props",
+	Schema: rule.NewSchema(schemaJSON_jsx_no_duplicate_props),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		ignoreCase := false
-		if optsMap := utils.GetOptionsMap(options); optsMap != nil {
-			if v, ok := optsMap["ignoreCase"].(bool); ok {
-				ignoreCase = v
-			}
+		if len(options) > 0 {
+			optsMap, _ := options[0].(map[string]interface{})
+			ignoreCase, _ = optsMap["ignoreCase"].(bool)
 		}
 
 		check := func(node *ast.Node) {
@@ -47,7 +49,7 @@ var JsxNoDuplicatePropsRule = rule.Rule{
 				}
 				name := nameNode.AsIdentifier().Text
 				if ignoreCase {
-					name = strings.ToLower(name)
+					name = ecmascript.StringToLowerCase(name)
 				}
 				if _, dup := seen[name]; dup {
 					ctx.ReportNode(attr, rule.RuleMessage{

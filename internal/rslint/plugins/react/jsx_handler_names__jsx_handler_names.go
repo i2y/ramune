@@ -1,15 +1,20 @@
 package react_plugin
 
 import (
-	"regexp"
+	_ "embed"
 	"strings"
-	"unicode"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
+	esregexp "github.com/i2y/ramune/internal/rslint/utils/ecmascript/regexp"
+	"github.com/i2y/ramune/internal/rslint/utils/minimatch3"
 )
+
+//go:embed jsx_handler_names__jsx_handler_names.schema.json
+var schemaJSON_jsx_handler_names []byte
 
 const (
 	msgBadHandlerName = "Handler function for {{propKey}} prop key must be a camelCase name beginning with '{{handlerPrefix}}' only"
@@ -21,16 +26,16 @@ type options_jsx_handler_names struct {
 	eventHandlerPropPrefix string
 	checkLocalVariables    bool
 	checkInlineFunction    bool
-	ignoreComponentNames   []string
+	ignoreComponentNames   []*minimatch3.Matcher
 
 	// nil when the corresponding prefix is disabled (`false`); upstream's
 	// `EVENT_HANDLER_REGEX` / `PROP_EVENT_HANDLER_REGEX` are also `null` in
 	// that case and serve as a sentinel "this side is disabled" gate.
-	eventHandlerRegex     *regexp.Regexp
-	propEventHandlerRegex *regexp.Regexp
+	eventHandlerRegex     *esregexp.RegExp
+	propEventHandlerRegex *esregexp.RegExp
 }
 
-func parseOptions_jsx_handler_names(raw any) options_jsx_handler_names {
+func parseOptions_jsx_handler_names(raw []any) options_jsx_handler_names {
 	opts := options_jsx_handler_names{
 		eventHandlerPrefix:     "handle",
 		eventHandlerPropPrefix: "on",
@@ -38,8 +43,8 @@ func parseOptions_jsx_handler_names(raw any) options_jsx_handler_names {
 	prefixDisabled := false
 	propPrefixDisabled := false
 
-	m := utils.GetOptionsMap(raw)
-	if m != nil {
+	if len(raw) > 0 {
+		m, _ := raw[0].(map[string]interface{})
 		// Mirror upstream's `configuration.eventHandlerPrefix || 'handle'`:
 		// `false` disables the side; any other falsy value (empty string,
 		// missing key) falls back to the default. Only a non-empty string
@@ -68,16 +73,12 @@ func parseOptions_jsx_handler_names(raw any) options_jsx_handler_names {
 				}
 			}
 		}
-		if v, ok := m["checkLocalVariables"].(bool); ok {
-			opts.checkLocalVariables = v
-		}
-		if v, ok := m["checkInlineFunction"].(bool); ok {
-			opts.checkInlineFunction = v
-		}
+		opts.checkLocalVariables, _ = m["checkLocalVariables"].(bool)
+		opts.checkInlineFunction, _ = m["checkInlineFunction"].(bool)
 		if v, ok := m["ignoreComponentNames"].([]interface{}); ok {
 			for _, p := range v {
 				if s, ok := p.(string); ok {
-					opts.ignoreComponentNames = append(opts.ignoreComponentNames, s)
+					opts.ignoreComponentNames = append(opts.ignoreComponentNames, minimatch3.New(s, minimatch3.Options{}))
 				}
 			}
 		}
@@ -102,15 +103,15 @@ func parseOptions_jsx_handler_names(raw any) options_jsx_handler_names {
 		if propPrefixDisabled {
 			propAlt = ""
 		}
-		if re, err := regexp.Compile(
-			`^((props\.` + propAlt + `)|((.*\.)?` + opts.eventHandlerPrefix + `))[0-9]*[A-Z].*$`,
+		if re, err := esregexp.Compile(
+			`^((props\.`+propAlt+`)|((.*\.)?`+opts.eventHandlerPrefix+`))[0-9]*[A-Z].*$`, "",
 		); err == nil {
 			opts.eventHandlerRegex = re
 		}
 	}
 	if !propPrefixDisabled {
-		if re, err := regexp.Compile(
-			`^(` + opts.eventHandlerPropPrefix + `[A-Z].*|ref)$`,
+		if re, err := esregexp.Compile(
+			`^(`+opts.eventHandlerPropPrefix+`[A-Z].*|ref)$`, "",
 		); err == nil {
 			opts.propEventHandlerRegex = re
 		}
@@ -126,42 +127,21 @@ func parseOptions_jsx_handler_names(raw any) options_jsx_handler_names {
 }
 
 // stripWhitespace removes every character that JS's `\s` regex matches,
-// mirroring upstream's `propValue.replace(/\s*/g, ”)`. The set is JS
-// WhiteSpace + LineTerminator per ECMA-262: ASCII whitespace, U+00A0
-// NBSP, U+FEFF ZWNBSP, U+2028 / U+2029 line/paragraph separators, and
-// Unicode "Space_Separator" (Zs) code points.
-//
-// Go's `unicode.IsSpace` differs from JS `\s` in two chars only:
-//
-//   - U+0085 NEL — Go matches, JS does not.
-//   - U+FEFF BOM — Go does not match, JS does.
-//
-// We patch those two so the strip behavior is byte-for-byte aligned with
-// JS — otherwise an exotic-whitespace member-access chain could produce
-// different regex outcomes here vs. upstream.
+// mirroring upstream's `propValue.replace(/\s*/g, ”)`. That set is JS
+// WhiteSpace + LineTerminator, which is what
+// [ecmascript.IsWhiteSpaceOrLineTerminator] answers — an exotic-whitespace
+// member-access chain would otherwise produce different regex outcomes here and
+// upstream.
 func stripWhitespace(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {
-		if isJSWhitespace(r) {
+		if ecmascript.IsWhiteSpaceOrLineTerminator(r) {
 			continue
 		}
 		b.WriteRune(r)
 	}
 	return b.String()
-}
-
-func isJSWhitespace(r rune) bool {
-	switch r {
-	case '\u0085':
-		// NEL: Go's unicode.IsSpace matches it, JS \s does not.
-		return false
-	case '\uFEFF':
-		// BOM: JS \s matches it (legacy WhiteSpace category), Go's
-		// unicode.IsSpace does not.
-		return true
-	}
-	return unicode.IsSpace(r)
 }
 
 // stripThisOrBindBase mirrors upstream's `.replace(/^this\.|.*::/, ”)`
@@ -224,10 +204,10 @@ func isPlainMemberAccess(node *ast.Node) bool {
 }
 
 var JsxHandlerNamesRule = rule.Rule{
-	Name: "react/jsx-handler-names",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
-		opts := parseOptions_jsx_handler_names(rawOptions)
+	Name:   "react/jsx-handler-names",
+	Schema: rule.NewSchema(schemaJSON_jsx_handler_names),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_jsx_handler_names(options)
 
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {
@@ -239,7 +219,7 @@ var JsxHandlerNamesRule = rule.Rule{
 				parent := reactutil.GetJsxParentElement(node)
 				componentName := reactutil.GetJsxElementTypeString(parent)
 				for _, pattern := range opts.ignoreComponentNames {
-					if reactutil.MatchGlob(componentName, pattern) {
+					if pattern.Match(componentName) {
 						return
 					}
 				}
@@ -333,8 +313,8 @@ var JsxHandlerNamesRule = rule.Rule{
 					propValue = stripThisOrBindBase(propValue)
 				}
 
-				propIsEventHandler := opts.propEventHandlerRegex != nil && opts.propEventHandlerRegex.MatchString(propKey)
-				propFnIsNamedCorrectly := opts.eventHandlerRegex != nil && opts.eventHandlerRegex.MatchString(propValue)
+				propIsEventHandler := opts.propEventHandlerRegex != nil && opts.propEventHandlerRegex.Test(propKey)
+				propFnIsNamedCorrectly := opts.eventHandlerRegex != nil && opts.eventHandlerRegex.Test(propValue)
 
 				switch {
 				case propIsEventHandler && opts.eventHandlerRegex != nil && !propFnIsNamedCorrectly:

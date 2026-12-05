@@ -1,11 +1,16 @@
 package promise_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/promise/promiseutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed no_callback_in_promise__no_callback_in_promise.schema.json
+var schemaJSON_no_callback_in_promise []byte
 
 const skipTransparent_no_callback_in_promise = ast.OEKParentheses
 
@@ -17,22 +22,14 @@ type Options_no_callback_in_promise struct {
 	TimeoutsErr bool
 }
 
-func parseOptions_no_callback_in_promise(options any) Options_no_callback_in_promise {
+func parseOptions_no_callback_in_promise(options []any) Options_no_callback_in_promise {
 	opts := Options_no_callback_in_promise{}
-	optsMap := utils.GetOptionsMap(options)
-	if optsMap == nil {
+	if len(options) == 0 {
 		return opts
 	}
-	if v, ok := optsMap["timeoutsErr"].(bool); ok {
-		opts.TimeoutsErr = v
-	}
-	if v, ok := optsMap["exceptions"].([]interface{}); ok {
-		for _, e := range v {
-			if s, ok := e.(string); ok {
-				opts.Exceptions = append(opts.Exceptions, s)
-			}
-		}
-	}
+	optsMap, _ := options[0].(map[string]interface{})
+	opts.TimeoutsErr, _ = optsMap["timeoutsErr"].(bool)
+	opts.Exceptions = utils.ToStringSlice(optsMap["exceptions"])
 	return opts
 }
 
@@ -44,7 +41,7 @@ func buildCallbackMessage() rule.RuleMessage {
 }
 
 // isCallbackName returns true if name is in cbBlacklist and not in exceptions.
-func isCallbackName(name string, exceptions []string) bool {
+func isCallbackName_no_callback_in_promise(name string, exceptions []string) bool {
 	for _, e := range exceptions {
 		if name == e {
 			return false
@@ -65,7 +62,7 @@ func isCallbackCall(node *ast.Node, exceptions []string) bool {
 		return false
 	}
 	callee := ast.SkipOuterExpressions(node.AsCallExpression().Expression, skipTransparent_no_callback_in_promise)
-	return callee != nil && ast.IsIdentifier(callee) && isCallbackName(callee.AsIdentifier().Text, exceptions)
+	return callee != nil && ast.IsIdentifier(callee) && isCallbackName_no_callback_in_promise(callee.AsIdentifier().Text, exceptions)
 }
 
 // getMemberCallName returns the member-property name (for a.foo()) or the direct identifier name
@@ -143,9 +140,9 @@ func ancestorSome(node *ast.Node, pred func(*ast.Node) bool) bool {
 }
 
 var NoCallbackInPromiseRule = rule.Rule{
-	Name: "promise/no-callback-in-promise",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "promise/no-callback-in-promise",
+	Schema: rule.NewSchema(schemaJSON_no_callback_in_promise),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_no_callback_in_promise(options)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -169,7 +166,7 @@ var NoCallbackInPromiseRule = rule.Rule{
 						// Scenario A: a.then(cb) — callback passed directly as argument. Report the
 						// unwrapped identifier (firstArg) to match upstream's node.arguments[0]; the raw
 						// Nodes[0] would span the surrounding parens, e.g. `(cb)` instead of `cb`.
-						if firstArgName != "" && isCallbackName(firstArgName, exceptions) {
+						if firstArgName != "" && isCallbackName_no_callback_in_promise(firstArgName, exceptions) {
 							ctx.ReportNode(firstArg, buildCallbackMessage())
 						}
 						return

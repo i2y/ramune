@@ -12,13 +12,16 @@
 package jsx_a11y_plugin
 
 import (
+	_ "embed"
 	"fmt"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed no_distracting_elements__no_distracting_elements.schema.json
+var schemaJSON_no_distracting_elements []byte
 
 // errorMessage mirrors upstream's `errorMessage(element)` template literal
 // verbatim. The element name is interpolated into the diagnostic so a
@@ -37,12 +40,12 @@ type options_no_distracting_elements struct {
 	elements []string
 }
 
-func parseOptions_no_distracting_elements(raw any) options_no_distracting_elements {
+func parseOptions_no_distracting_elements(raw []any) options_no_distracting_elements {
 	opts := options_no_distracting_elements{elements: defaultElements_no_distracting_elements}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
+	m, _ := raw[0].(map[string]interface{})
 	// Upstream: `const elementOptions = options.elements || DEFAULT_ELEMENTS`.
 	// `||` only falls through when the LHS is JS-falsy (undefined / null /
 	// "" / 0 / NaN). An EXPLICITLY empty array is JS-truthy so it replaces
@@ -59,9 +62,9 @@ func parseOptions_no_distracting_elements(raw any) options_no_distracting_elemen
 }
 
 var NoDistractingElementsRule = rule.Rule{
-	Name: "jsx-a11y/no-distracting-elements",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/no-distracting-elements",
+	Schema: rule.NewSchema(schemaJSON_no_distracting_elements),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_no_distracting_elements(rawOptions)
 
 		// Empty element list — rule is effectively disabled for this run.

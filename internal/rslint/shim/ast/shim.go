@@ -97,6 +97,9 @@ const CheckFlagsContainsPrivate = ast.CheckFlagsContainsPrivate
 const CheckFlagsContainsProtected = ast.CheckFlagsContainsProtected
 const CheckFlagsContainsPublic = ast.CheckFlagsContainsPublic
 const CheckFlagsContainsStatic = ast.CheckFlagsContainsStatic
+const CheckFlagsContainsWritePrivate = ast.CheckFlagsContainsWritePrivate
+const CheckFlagsContainsWriteProtected = ast.CheckFlagsContainsWriteProtected
+const CheckFlagsContainsWritePublic = ast.CheckFlagsContainsWritePublic
 const CheckFlagsDeferredType = ast.CheckFlagsDeferredType
 const CheckFlagsHasLiteralType = ast.CheckFlagsHasLiteralType
 const CheckFlagsHasNeverType = ast.CheckFlagsHasNeverType
@@ -172,6 +175,7 @@ type ConstructorTypeNode = ast.ConstructorTypeNode
 type ConstructorTypeNodeNode = ast.ConstructorTypeNodeNode
 //go:linkname ContainsObjectRestOrSpread github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.ContainsObjectRestOrSpread
 func ContainsObjectRestOrSpread(node *ast.Node) bool
+type ContentMapperSourceFileInfo = ast.ContentMapperSourceFileInfo
 type ContinueStatement = ast.ContinueStatement
 type ContinueStatementNode = ast.ContinueStatementNode
 //go:linkname CreateModifiersFromModifierFlags github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.CreateModifiersFromModifierFlags
@@ -218,6 +222,10 @@ type EqualsGreaterThanToken = ast.EqualsGreaterThanToken
 type EqualsToken = ast.EqualsToken
 //go:linkname EscapeAllInternalSymbolNames github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.EscapeAllInternalSymbolNames
 func EscapeAllInternalSymbolNames(name string) string
+//go:linkname EscapeInternalSymbolName github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.EscapeInternalSymbolName
+func EscapeInternalSymbolName(name string) string
+//go:linkname EscapeSymbolName github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.EscapeSymbolName
+func EscapeSymbolName(name string) string
 type ExclamationToken = ast.ExclamationToken
 type ExponentiationOperator = ast.ExponentiationOperator
 type ExportAssignment = ast.ExportAssignment
@@ -257,6 +265,8 @@ const FindAncestorTrue = ast.FindAncestorTrue
 func FindConstructorDeclaration(node *ast.ClassLikeDeclaration) *ast.Node
 //go:linkname FindLastVisibleNode github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.FindLastVisibleNode
 func FindLastVisibleNode(nodes []*ast.Node) *ast.Node
+//go:linkname FindManyAncestors github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.FindManyAncestors
+func FindManyAncestors(node *ast.Node, callbacks ...func(*ast.Node) bool) []*ast.Node
 type FlowFlags = ast.FlowFlags
 const FlowFlagsArrayMutation = ast.FlowFlagsArrayMutation
 const FlowFlagsAssignment = ast.FlowFlagsAssignment
@@ -353,10 +363,8 @@ func GetEnclosingBlockScopeContainer(node *ast.Node) *ast.Node
 func GetExports(symbol *ast.Symbol) ast.SymbolTable
 //go:linkname GetExpressionPrecedence github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetExpressionPrecedence
 func GetExpressionPrecedence(expression *ast.Expression) ast.OperatorPrecedence
-//go:linkname GetExtendsHeritageClauseElement github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetExtendsHeritageClauseElement
-func GetExtendsHeritageClauseElement(node *ast.Node) *ast.ExpressionWithTypeArgumentsNode
 //go:linkname GetExtendsHeritageClauseElements github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetExtendsHeritageClauseElements
-func GetExtendsHeritageClauseElements(node *ast.Node) []*ast.ExpressionWithTypeArgumentsNode
+func GetExtendsHeritageClauseElements(node *ast.Node) []*ast.HeritageClauseElement
 //go:linkname GetExternalModuleImportEqualsDeclarationExpression github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetExternalModuleImportEqualsDeclarationExpression
 func GetExternalModuleImportEqualsDeclarationExpression(node *ast.Node) *ast.Node
 //go:linkname GetExternalModuleIndicatorOptions github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetExternalModuleIndicatorOptions
@@ -371,16 +379,16 @@ func GetFirstIdentifier(node *ast.Node) *ast.Node
 func GetFunctionFlags(node *ast.Node) ast.FunctionFlags
 //go:linkname GetHeritageClause github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetHeritageClause
 func GetHeritageClause(node *ast.Node, kind ast.Kind) *ast.Node
+//go:linkname GetHeritageClauseElementName github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetHeritageClauseElementName
+func GetHeritageClauseElementName(node *ast.HeritageClauseElement) *ast.Node
 //go:linkname GetHeritageElements github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetHeritageElements
-func GetHeritageElements(node *ast.Node, kind ast.Kind) []*ast.Node
+func GetHeritageElements(node *ast.Node, kind ast.Kind) []*ast.HeritageClauseElement
 //go:linkname GetHostSignatureFromJSDoc github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetHostSignatureFromJSDoc
 func GetHostSignatureFromJSDoc(node *ast.Node) *ast.Node
 //go:linkname GetImmediatelyInvokedFunctionExpression github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetImmediatelyInvokedFunctionExpression
 func GetImmediatelyInvokedFunctionExpression(fn *ast.Node) *ast.Node
 //go:linkname GetImplementsHeritageClauseElements github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetImplementsHeritageClauseElements
-func GetImplementsHeritageClauseElements(node *ast.Node) []*ast.ExpressionWithTypeArgumentsNode
-//go:linkname GetImplementsTypeNodes github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetImplementsTypeNodes
-func GetImplementsTypeNodes(node *ast.Node) []*ast.ExpressionWithTypeArgumentsNode
+func GetImplementsHeritageClauseElements(node *ast.Node) []*ast.HeritageClauseElement
 //go:linkname GetImpliedNodeFormatForEmitWorker github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetImpliedNodeFormatForEmitWorker
 func GetImpliedNodeFormatForEmitWorker(fileName string, emitModuleKind core.ModuleKind, sourceFileMetaData ast.SourceFileMetaData) core.ResolutionMode
 //go:linkname GetImpliedNodeFormatForFile github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetImpliedNodeFormatForFile
@@ -433,6 +441,9 @@ func GetNonAssignedNameOfDeclaration(declaration *ast.Node) *ast.Node
 func GetNonAugmentationDeclaration(symbol *ast.Symbol) *ast.Node
 //go:linkname GetOperatorPrecedence github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetOperatorPrecedence
 func GetOperatorPrecedence(nodeKind ast.Kind, operatorKind ast.Kind, flags ast.OperatorPrecedenceFlags) ast.OperatorPrecedence
+func GetOrComputeSourceFileData[T any](file *ast.SourceFile, key *ast.SourceFileDataKey[T], compute func(*ast.SourceFile) T) T {
+	return ast.GetOrComputeSourceFileData[T](file, key, compute)
+}
 //go:linkname GetPragmaArgument github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetPragmaArgument
 func GetPragmaArgument(pragma *ast.Pragma, name string) string
 //go:linkname GetPragmaFromSourceFile github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.GetPragmaFromSourceFile
@@ -486,6 +497,8 @@ func HasDecorators(node *ast.Node) bool
 //go:linkname HasDynamicName github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.HasDynamicName
 func HasDynamicName(declaration *ast.Node) bool
 type HasFileName = ast.HasFileName
+//go:linkname HasImportAttributes github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.HasImportAttributes
+func HasImportAttributes(node *ast.Node) bool
 //go:linkname HasInferredType github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.HasInferredType
 func HasInferredType(node *ast.Node) bool
 //go:linkname HasInitializer github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.HasInitializer
@@ -505,6 +518,8 @@ func HasSyntacticModifier(node *ast.Node, flags ast.ModifierFlags) bool
 //go:linkname HasTypeArguments github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.HasTypeArguments
 func HasTypeArguments(node *ast.Node) bool
 type HeritageClause = ast.HeritageClause
+type HeritageClauseElement = ast.HeritageClauseElement
+type HeritageClauseElementList = ast.HeritageClauseElementList
 type HeritageClauseList = ast.HeritageClauseList
 type HeritageClauseNode = ast.HeritageClauseNode
 type Identifier = ast.Identifier
@@ -1170,6 +1185,8 @@ func IsModuleWithStringLiteralName(node *ast.Node) bool
 func IsMultiplicativeOperator(kind ast.Kind) bool
 //go:linkname IsMultiplicativeOperatorOrHigher github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.IsMultiplicativeOperatorOrHigher
 func IsMultiplicativeOperatorOrHigher(kind ast.Kind) bool
+//go:linkname IsNameOfHeritageClauseTypeReference github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.IsNameOfHeritageClauseTypeReference
+func IsNameOfHeritageClauseTypeReference(node *ast.Node) bool
 //go:linkname IsNamedEvaluationSource github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.IsNamedEvaluationSource
 func IsNamedEvaluationSource(node *ast.Node) bool
 //go:linkname IsNamedExports github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.IsNamedExports
@@ -1248,8 +1265,6 @@ func IsParenthesizedExpression(node *ast.Node) bool
 func IsParenthesizedTypeNode(node *ast.Node) bool
 //go:linkname IsParseTreeNode github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.IsParseTreeNode
 func IsParseTreeNode(node *ast.Node) bool
-//go:linkname IsPartOfExclusivelyTypeOnlyImportOrExportDeclaration github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.IsPartOfExclusivelyTypeOnlyImportOrExportDeclaration
-func IsPartOfExclusivelyTypeOnlyImportOrExportDeclaration(node *ast.Node) bool
 //go:linkname IsPartOfParameterDeclaration github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.IsPartOfParameterDeclaration
 func IsPartOfParameterDeclaration(node *ast.Node) bool
 //go:linkname IsPartOfTypeNode github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.IsPartOfTypeNode
@@ -1362,6 +1377,8 @@ func IsStatic(node *ast.Node) bool
 func IsStringLiteral(node *ast.Node) bool
 //go:linkname IsStringLiteralLike github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.IsStringLiteralLike
 func IsStringLiteralLike(node *ast.Node) bool
+//go:linkname IsStringLiteralLikeType github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.IsStringLiteralLikeType
+func IsStringLiteralLikeType(node *ast.Node) bool
 //go:linkname IsStringOrNumericLiteralLike github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.IsStringOrNumericLiteralLike
 func IsStringOrNumericLiteralLike(node *ast.Node) bool
 //go:linkname IsStringTextContainingNode github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.IsStringTextContainingNode
@@ -2043,6 +2060,10 @@ type LocalsContainerBase = ast.LocalsContainerBase
 type LogicalOperator = ast.LogicalOperator
 type LogicalOperatorOrHigher = ast.LogicalOperatorOrHigher
 type LogicalOrCoalescingAssignmentOperator = ast.LogicalOrCoalescingAssignmentOperator
+type MappedDiagnosticDirective = ast.MappedDiagnosticDirective
+type MappedDiagnosticDirectivePolicy = ast.MappedDiagnosticDirectivePolicy
+const MappedDiagnosticDirectivePolicyExpect = ast.MappedDiagnosticDirectivePolicyExpect
+const MappedDiagnosticDirectivePolicyIgnore = ast.MappedDiagnosticDirectivePolicyIgnore
 type MappedTypeNode = ast.MappedTypeNode
 type MappedTypeNodeNode = ast.MappedTypeNodeNode
 type MemberExpressionBase = ast.MemberExpressionBase
@@ -2148,8 +2169,12 @@ func NewDiagnostic(file *ast.SourceFile, loc core.TextRange, message *diagnostic
 func NewDiagnosticChain(chain *ast.Diagnostic, message *diagnostics.Message, args ...any) *ast.Diagnostic
 //go:linkname NewDiagnosticFromSerialized github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.NewDiagnosticFromSerialized
 func NewDiagnosticFromSerialized(file *ast.SourceFile, loc core.TextRange, code int32, category diagnostics.Category, messageKey diagnostics.Key, messageArgs []string, messageChain []*ast.Diagnostic, relatedInformation []*ast.Diagnostic, reportsUnnecessary bool, reportsDeprecated bool, skippedOnNoEmit bool) *ast.Diagnostic
+//go:linkname NewDiagnosticFromText github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.NewDiagnosticFromText
+func NewDiagnosticFromText(file *ast.SourceFile, loc core.TextRange, code int32, category diagnostics.Category, text string, messageChain []*ast.Diagnostic, relatedInformation []*ast.Diagnostic, reportsUnnecessary bool, reportsDeprecated bool) *ast.Diagnostic
 type NewExpression = ast.NewExpression
 type NewExpressionNode = ast.NewExpressionNode
+//go:linkname NewExternalDiagnostic github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.NewExternalDiagnostic
+func NewExternalDiagnostic(file *ast.SourceFile, loc core.TextRange, source string, category diagnostics.Category, code int32, messageText string) *ast.Diagnostic
 //go:linkname NewFlowReduceLabelData github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.NewFlowReduceLabelData
 func NewFlowReduceLabelData(target *ast.FlowLabel, antecedents *ast.FlowList) *ast.Node
 //go:linkname NewFlowSwitchClauseData github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.NewFlowSwitchClauseData
@@ -2160,6 +2185,9 @@ func NewHasFileName(fileName string, path tspath.Path) ast.HasFileName
 func NewNodeFactory(hooks ast.NodeFactoryHooks) *ast.NodeFactory
 //go:linkname NewNodeVisitor github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.NewNodeVisitor
 func NewNodeVisitor(visit func(node *ast.Node) *ast.Node, factory *ast.NodeFactory, hooks ast.NodeVisitorHooks) *ast.NodeVisitor
+func NewSourceFileDataKey[T any]() *ast.SourceFileDataKey[T] {
+	return ast.NewSourceFileDataKey[T]()
+}
 type NoSubstitutionTemplateLiteral = ast.NoSubstitutionTemplateLiteral
 type NoSubstitutionTemplateLiteralNode = ast.NoSubstitutionTemplateLiteralNode
 type Node = ast.Node
@@ -2245,8 +2273,12 @@ type NumericLiteral = ast.NumericLiteral
 type NumericLiteralNode = ast.NumericLiteralNode
 type NumericOrStringLikeLiteral = ast.NumericOrStringLikeLiteral
 const OEKAll = ast.OEKAll
+const OEKAllExceptAssertionsOrExpressionsWithTypeArguments = ast.OEKAllExceptAssertionsOrExpressionsWithTypeArguments
 const OEKAssertions = ast.OEKAssertions
+const OEKAssignments = ast.OEKAssignments
+const OEKComma = ast.OEKComma
 const OEKExcludeJSDocTypeAssertion = ast.OEKExcludeJSDocTypeAssertion
+const OEKExpressionTypePassthrough = ast.OEKExpressionTypePassthrough
 const OEKExpressionsWithTypeArguments = ast.OEKExpressionsWithTypeArguments
 const OEKNonNullAssertions = ast.OEKNonNullAssertions
 const OEKParentheses = ast.OEKParentheses
@@ -2502,7 +2534,6 @@ const SymbolFlagsBlockScopedVariableExcludes = ast.SymbolFlagsBlockScopedVariabl
 const SymbolFlagsClass = ast.SymbolFlagsClass
 const SymbolFlagsClassExcludes = ast.SymbolFlagsClassExcludes
 const SymbolFlagsClassMember = ast.SymbolFlagsClassMember
-const SymbolFlagsClassifiable = ast.SymbolFlagsClassifiable
 const SymbolFlagsConstEnum = ast.SymbolFlagsConstEnum
 const SymbolFlagsConstEnumExcludes = ast.SymbolFlagsConstEnumExcludes
 const SymbolFlagsConstEnumOnlyModule = ast.SymbolFlagsConstEnumOnlyModule
@@ -2634,10 +2665,12 @@ type TokenNode = ast.TokenNode
 type TokenSyntaxKind = ast.TokenSyntaxKind
 type TriviaSyntaxKind = ast.TriviaSyntaxKind
 type TrueLiteral = ast.TrueLiteral
+//go:linkname TryGetAmbientModuleNameFromSymbolName github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.TryGetAmbientModuleNameFromSymbolName
+func TryGetAmbientModuleNameFromSymbolName(s string) (string, bool)
 //go:linkname TryGetClassExtendingExpressionWithTypeArguments github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.TryGetClassExtendingExpressionWithTypeArguments
 func TryGetClassExtendingExpressionWithTypeArguments(node *ast.Node) *ast.ClassLikeDeclaration
-//go:linkname TryGetClassImplementingOrExtendingExpressionWithTypeArguments github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.TryGetClassImplementingOrExtendingExpressionWithTypeArguments
-func TryGetClassImplementingOrExtendingExpressionWithTypeArguments(node *ast.Node) (class *ast.ClassLikeDeclaration, isImplements bool)
+//go:linkname TryGetClassImplementingOrExtendingHeritageClauseElement github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.TryGetClassImplementingOrExtendingHeritageClauseElement
+func TryGetClassImplementingOrExtendingHeritageClauseElement(node *ast.Node) (class *ast.ClassLikeDeclaration, isImplements bool)
 //go:linkname TryGetImportFromModuleSpecifier github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.TryGetImportFromModuleSpecifier
 func TryGetImportFromModuleSpecifier(node *ast.StringLiteralLike) *ast.Node
 //go:linkname TryGetPropertyNameOfBindingOrAssignmentElement github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast.TryGetPropertyNameOfBindingOrAssignmentElement

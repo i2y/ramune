@@ -1,17 +1,22 @@
 package react_plugin
 
 import (
+	_ "embed"
 	"fmt"
 	"regexp"
 	"strings"
-	"unicode"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
+	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
+
+//go:embed jsx_curly_brace_presence__jsx_curly_brace_presence.schema.json
+var schemaJSON_jsx_curly_brace_presence []byte
 
 const (
 	optAlways = "always"
@@ -33,25 +38,20 @@ func defaultOptions_jsx_curly_brace_presence() curlyBraceOptions {
 	}
 }
 
-func parseOptions_jsx_curly_brace_presence(raw any) curlyBraceOptions {
+func parseOptions_jsx_curly_brace_presence(options []any) curlyBraceOptions {
 	opts := defaultOptions_jsx_curly_brace_presence()
-	if raw == nil {
+	if len(options) == 0 {
 		return opts
 	}
 	// Upstream accepts EITHER an object OR a bare string at options[0].
-	// `utils.GetOptionsMap` only handles the object case, so we route the
-	// string shorthand here first.
-	if s := utils.GetOptionsString(raw); s != "" {
+	if s, ok := options[0].(string); ok {
 		if s == optAlways || s == optNever || s == optIgnore {
 			opts.props = s
 			opts.children = s
 		}
 		return opts
 	}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
-		return opts
-	}
+	m, _ := options[0].(map[string]interface{})
 	if s, ok := m["props"].(string); ok && (s == optAlways || s == optNever || s == optIgnore) {
 		opts.props = s
 	}
@@ -66,7 +66,6 @@ func parseOptions_jsx_curly_brace_presence(raw any) curlyBraceOptions {
 
 var (
 	htmlEntityRegex     = regexp.MustCompile(`&[A-Za-z\d#]+;`)
-	leadingTrailingWS   = regexp.MustCompile(`^\s|\s$`)
 	disallowedJSXChars  = regexp.MustCompile(`[{<>}]`)
 	quoteCharsRegex     = regexp.MustCompile(`['"]`)
 	multilineCommentSeq = regexp.MustCompile(`/\*`)
@@ -86,7 +85,7 @@ func containsLineTerminators(s string) bool {
 func containsHTMLEntity(s string) bool { return htmlEntityRegex.MatchString(s) }
 
 func containsOnlyHTMLEntities(s string) bool {
-	return strings.TrimSpace(htmlEntityRegex.ReplaceAllString(s, "")) == ""
+	return ecmascript.StringTrim(htmlEntityRegex.ReplaceAllString(s, "")) == ""
 }
 
 func containsDisallowedJSXChars(s string) bool { return disallowedJSXChars.MatchString(s) }
@@ -97,15 +96,15 @@ func containsMultilineCommentMarker(s string) bool {
 }
 
 func isLineBreak(s string) bool {
-	return containsLineTerminators(s) && strings.TrimSpace(s) == ""
+	return containsLineTerminators(s) && ecmascript.StringTrim(s) == ""
 }
 
 func isAllWhitespace(s string) bool {
-	return strings.TrimSpace(s) == ""
+	return ecmascript.StringTrim(s) == ""
 }
 
 func isStringWithTrailingWhitespaces(s string) bool {
-	return leadingTrailingWS.MatchString(s)
+	return s != ecmascript.StringTrim(s)
 }
 
 // jsStringify mirrors `JSON.stringify(s)` for the limited subset of strings
@@ -171,7 +170,7 @@ func wrapJsxTextWithCurlyBraces(rawText string) string {
 	}
 	lines := strings.Split(rawText, "\n")
 	for i, line := range lines {
-		if strings.TrimSpace(line) == "" {
+		if ecmascript.StringTrim(line) == "" {
 			continue
 		}
 		firstCharIdx := indexFirstNonSpace(line)
@@ -198,11 +197,7 @@ func indexFirstNonSpace(s string) int {
 }
 
 func isJsRegexWhitespace(r rune) bool {
-	switch r {
-	case ' ', '\t', '\n', '\r', '\v', '\f', '\u00A0', '\uFEFF':
-		return true
-	}
-	return unicode.Is(unicode.Zs, r)
+	return ecmascript.IsWhiteSpaceOrLineTerminator(r)
 }
 
 func escapeBackslashes(s string) string {
@@ -319,7 +314,7 @@ func jsxExpressionHasComments(text string, je *ast.Node) bool {
 }
 
 func stringLiteralRawText(text string, node *ast.Node) string {
-	return text[node.Pos():node.End()]
+	return text[scanner.SkipTrivia(text, node.Pos()):node.End()]
 }
 
 func jsxTextRawText(text string, node *ast.Node) string {
@@ -427,15 +422,15 @@ var JsxCurlyBracePresenceRule = BuildRule_jsx_curly_brace_presence("react/jsx-cu
 // original quoting when the inner text holds a double quote.
 func BuildRule_jsx_curly_brace_presence(name string) rule.Rule {
 	return rule.Rule{
-		Name: name,
-		Run:  makeRun(),
+		Name:   name,
+		Schema: rule.NewSchema(schemaJSON_jsx_curly_brace_presence),
+		Run:    makeRun(),
 	}
 }
 
 func makeRun() func(rule.RuleContext, []any) rule.RuleListeners {
-	return func(ctx rule.RuleContext, _raw []any) rule.RuleListeners {
-		raw := rule.LegacyUnwrapOptions(_raw)
-		opts := parseOptions_jsx_curly_brace_presence(raw)
+	return func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_jsx_curly_brace_presence(options)
 		text := ctx.SourceFile.Text()
 
 		unnecessaryMsg := rule.RuleMessage{
@@ -454,70 +449,72 @@ func makeRun() func(rule.RuleContext, []any) rule.RuleListeners {
 			if je == nil {
 				return
 			}
-			// Skip ParenthesizedExpression so `{('foo')}` and `{(<Foo />)}`
-			// classify (and emit replacement text) based on their inner
-			// content, matching upstream's ESTree-flattened view.
-			expr := ast.SkipParentheses(je.Expression)
-			parent := jsxExpr.Parent
-			parentIsAttribute := parent != nil && parent.Kind == ast.KindJsxAttribute
+			ctx.ReportNodeWithDeferredFixes(jsxExpr, unnecessaryMsg, func() []rule.RuleFix {
+				// Skip ParenthesizedExpression so `{('foo')}` and `{(<Foo />)}`
+				// classify (and emit replacement text) based on their inner
+				// content, matching upstream's ESTree-flattened view.
+				expr := ast.SkipParentheses(je.Expression)
+				parent := jsxExpr.Parent
+				parentIsAttribute := parent != nil && parent.Kind == ast.KindJsxAttribute
 
-			var replacement string
-			switch {
-			case isJSXLike_jsx_curly_brace_presence(expr):
-				replacement = utils.TrimmedNodeText(ctx.SourceFile, expr)
-			case parentIsAttribute:
-				switch expr.Kind {
-				case ast.KindNoSubstitutionTemplateLiteral:
-					ntl := expr.AsNoSubstitutionTemplateLiteral()
-					rawText := ntl.RawText
-					if rawText == "" {
-						// tsgo may not populate RawText for substitution-free
-						// templates; fall back to source-text slicing.
-						src := utils.TrimmedNodeText(ctx.SourceFile, expr)
-						if len(src) >= 2 && src[0] == '`' && src[len(src)-1] == '`' {
-							rawText = src[1 : len(src)-1]
-						} else {
-							rawText = ntl.Text
+				var replacement string
+				switch {
+				case isJSXLike_jsx_curly_brace_presence(expr):
+					replacement = utils.TrimmedNodeText(ctx.SourceFile, expr)
+				case parentIsAttribute:
+					switch expr.Kind {
+					case ast.KindNoSubstitutionTemplateLiteral:
+						ntl := expr.AsNoSubstitutionTemplateLiteral()
+						rawText := ntl.RawText
+						if rawText == "" {
+							// tsgo may not populate RawText for substitution-free
+							// templates; fall back to source-text slicing.
+							src := utils.TrimmedNodeText(ctx.SourceFile, expr)
+							if len(src) >= 2 && src[0] == '`' && src[len(src)-1] == '`' {
+								rawText = src[1 : len(src)-1]
+							} else {
+								rawText = ntl.Text
+							}
 						}
-					}
-					replacement = `"` + rawText + `"`
-				case ast.KindStringLiteral:
-					rawWithQuotes := stringLiteralRawText(text, expr)
-					inner := trimQuotes(rawWithQuotes)
-					// Preserve the original quoting when the inner text holds a
-					// double quote; otherwise re-wrap in double quotes.
-					if strings.Contains(inner, `"`) {
-						replacement = rawWithQuotes
-					} else {
-						replacement = `"` + inner + `"`
+						replacement = `"` + rawText + `"`
+					case ast.KindStringLiteral:
+						rawWithQuotes := stringLiteralRawText(text, expr)
+						inner := trimQuotes(rawWithQuotes)
+						// Preserve the original quoting when the inner text holds a
+						// double quote; otherwise re-wrap in double quotes.
+						if strings.Contains(inner, `"`) {
+							replacement = rawWithQuotes
+						} else {
+							replacement = `"` + inner + `"`
+						}
+					default:
+						replacement = utils.TrimmedNodeText(ctx.SourceFile, expr)
 					}
 				default:
-					replacement = utils.TrimmedNodeText(ctx.SourceFile, expr)
+					switch expr.Kind {
+					case ast.KindNoSubstitutionTemplateLiteral:
+						// Use cooked text (matches upstream's
+						// `quasis[0].value.cooked`).
+						replacement = expr.AsNoSubstitutionTemplateLiteral().Text
+					case ast.KindStringLiteral:
+						replacement = expr.AsStringLiteral().Text
+					default:
+						replacement = utils.TrimmedNodeText(ctx.SourceFile, expr)
+					}
 				}
-			default:
-				switch expr.Kind {
-				case ast.KindNoSubstitutionTemplateLiteral:
-					// Use cooked text (matches upstream's
-					// `quasis[0].value.cooked`).
-					replacement = expr.AsNoSubstitutionTemplateLiteral().Text
-				case ast.KindStringLiteral:
-					replacement = expr.AsStringLiteral().Text
-				default:
-					replacement = utils.TrimmedNodeText(ctx.SourceFile, expr)
-				}
-			}
 
-			ctx.ReportNodeWithFixes(jsxExpr, unnecessaryMsg,
-				rule.RuleFixReplace(ctx.SourceFile, jsxExpr, replacement))
+				return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, jsxExpr, replacement)}
+			})
 		}
 
 		// reportMissingCurlyOnLiteral — wraps the literal in `{"…"}` for
 		// attribute initializers and uses line-aware wrapping for JsxText.
 		reportMissingCurlyOnLiteral := func(literal *ast.Node) {
 			if isJSXLike_jsx_curly_brace_presence(literal) {
-				inner := utils.TrimmedNodeText(ctx.SourceFile, literal)
-				ctx.ReportNodeWithFixes(literal, missingMsg,
-					rule.RuleFixReplace(ctx.SourceFile, literal, "{"+inner+"}"))
+				ctx.ReportNodeWithDeferredFixes(literal, missingMsg, func() []rule.RuleFix {
+					inner := utils.TrimmedNodeText(ctx.SourceFile, literal)
+					return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, literal, "{"+inner+"}")}
+				})
 				return
 			}
 
@@ -545,24 +542,25 @@ func makeRun() func(rule.RuleContext, []any) rule.RuleListeners {
 				return
 			}
 
-			var replacement string
 			if parentIsAttribute {
-				inner := trimQuotes(rawWithDelimiters)
-				escaped := escapeDoubleQuotes(escapeBackslashes(inner))
-				replacement = `{"` + escaped + `"}`
-				ctx.ReportNodeWithFixes(literal, missingMsg,
-					rule.RuleFixReplace(ctx.SourceFile, literal, replacement))
+				ctx.ReportNodeWithDeferredFixes(literal, missingMsg, func() []rule.RuleFix {
+					inner := trimQuotes(rawWithDelimiters)
+					escaped := escapeDoubleQuotes(escapeBackslashes(inner))
+					replacement := `{"` + escaped + `"}`
+					return []rule.RuleFix{rule.RuleFixReplace(ctx.SourceFile, literal, replacement)}
+				})
 				return
 			}
-			replacement = wrapJsxTextWithCurlyBraces(rawWithDelimiters)
 			// JsxText leading whitespace/newlines are trivia for the TS
 			// scanner, so the default `TrimNodeTextRange` skips them — both
 			// the report range and the fix range need to span the raw
 			// `[Pos, End)` to match upstream (which uses the JSXText node's
 			// own range, not a trivia-skipped one).
 			rawRange := core.NewTextRange(literal.Pos(), literal.End())
-			ctx.ReportRangeWithFixes(rawRange, missingMsg,
-				rule.RuleFixReplaceRange(rawRange, replacement))
+			ctx.ReportRangeWithDeferredFixes(rawRange, missingMsg, func() []rule.RuleFix {
+				replacement := wrapJsxTextWithCurlyBraces(rawWithDelimiters)
+				return []rule.RuleFix{rule.RuleFixReplaceRange(rawRange, replacement)}
+			})
 		}
 
 		areRuleConditionsSatisfied := func(parent *ast.Node, condition string) bool {

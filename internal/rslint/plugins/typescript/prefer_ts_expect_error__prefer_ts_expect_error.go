@@ -6,7 +6,6 @@ import (
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
 
 const tsIgnoreDirective = "@ts-ignore"
@@ -107,24 +106,28 @@ func findTsIgnoreDirective(commentText string, kind ast.Kind) (int, int, bool) {
 }
 
 var PreferTsExpectErrorRule = rule.CreateRule(rule.Rule{
-	Name: "prefer-ts-expect-error",
+	Name:   "prefer-ts-expect-error",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		fullText := ctx.SourceFile.Text()
-		utils.ForEachComment(ctx.SourceFile.AsNode(), func(comment *ast.CommentRange) {
+		if !strings.Contains(fullText, tsIgnoreDirective) {
+			return rule.RuleListeners{}
+		}
+		for _, comment := range ctx.Comments.All() {
 			if comment == nil {
-				return
+				continue
 			}
 			commentText := fullText[comment.Pos():comment.End()]
 			start, end, ok := findTsIgnoreDirective(commentText, comment.Kind)
 			if !ok {
-				return
+				continue
 			}
 
 			fixRange := core.NewTextRange(comment.Pos()+start, comment.Pos()+end)
 			fix := rule.RuleFixReplaceRange(fixRange, tsExpectErrorDirective)
 			commentRange := core.NewTextRange(comment.Pos(), comment.End())
 			ctx.ReportRangeWithFixes(commentRange, buildPreferExpectErrorMessage(), fix)
-		}, ctx.SourceFile)
+		}
 
 		return rule.RuleListeners{}
 	},

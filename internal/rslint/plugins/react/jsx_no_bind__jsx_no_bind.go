@@ -1,11 +1,15 @@
 package react_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed jsx_no_bind__jsx_no_bind.schema.json
+var schemaJSON_jsx_no_bind []byte
 
 // Violation kinds correspond to ESLint messageIds. The `bindExpression` kind
 // (ES `::` proposal) is omitted because TypeScript does not parse it.
@@ -38,31 +42,21 @@ type options_jsx_no_bind struct {
 	ignoreDOMComponents bool
 }
 
-func parseOptions_jsx_no_bind(raw any) options_jsx_no_bind {
+func parseOptions_jsx_no_bind(raw []any) options_jsx_no_bind {
 	opts := options_jsx_no_bind{}
-	optsMap := utils.GetOptionsMap(raw)
-	if optsMap == nil {
+	if len(raw) == 0 {
 		return opts
 	}
-	if v, ok := optsMap["allowArrowFunctions"].(bool); ok {
-		opts.allowArrowFunctions = v
-	}
-	if v, ok := optsMap["allowBind"].(bool); ok {
-		opts.allowBind = v
-	}
-	if v, ok := optsMap["allowFunctions"].(bool); ok {
-		opts.allowFunctions = v
-	}
-	if v, ok := optsMap["ignoreRefs"].(bool); ok {
-		opts.ignoreRefs = v
-	}
-	if v, ok := optsMap["ignoreDOMComponents"].(bool); ok {
-		opts.ignoreDOMComponents = v
-	}
+	optsMap, _ := raw[0].(map[string]interface{})
+	opts.allowArrowFunctions, _ = optsMap["allowArrowFunctions"].(bool)
+	opts.allowBind, _ = optsMap["allowBind"].(bool)
+	opts.allowFunctions, _ = optsMap["allowFunctions"].(bool)
+	opts.ignoreRefs, _ = optsMap["ignoreRefs"].(bool)
+	opts.ignoreDOMComponents, _ = optsMap["ignoreDOMComponents"].(bool)
 	return opts
 }
 
-func message(id string) rule.RuleMessage {
+func message_jsx_no_bind(id string) rule.RuleMessage {
 	var desc string
 	switch id {
 	case kindBindCall:
@@ -76,10 +70,10 @@ func message(id string) rule.RuleMessage {
 }
 
 var JsxNoBindRule = rule.Rule{
-	Name: "react/jsx-no-bind",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
-		opts := parseOptions_jsx_no_bind(rawOptions)
+	Name:   "react/jsx-no-bind",
+	Schema: rule.NewSchema(schemaJSON_jsx_no_bind),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_jsx_no_bind(options)
 
 		// blockVariableNameSets tracks, per enclosing Block (keyed by node
 		// position), the names of const-bound variables and local function
@@ -150,7 +144,7 @@ var JsxNoBindRule = rule.Rule{
 			}
 			for _, violationType := range violationOrder {
 				if sets[violationType][name] {
-					ctx.ReportNode(attrNode, message(violationType))
+					ctx.ReportNode(attrNode, message_jsx_no_bind(violationType))
 					return true
 				}
 			}
@@ -246,7 +240,7 @@ var JsxNoBindRule = rule.Rule{
 					return
 				}
 				if violation := getNodeViolationType(expr); violation != "" {
-					ctx.ReportNode(node, message(violation))
+					ctx.ReportNode(node, message_jsx_no_bind(violation))
 				}
 			},
 		}

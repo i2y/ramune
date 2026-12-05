@@ -33,10 +33,10 @@ import (
 )
 
 type PrinterOptions struct {
-	RemoveComments bool
-	NewLine        core.NewLineKind
-	// OmitTrailingSemicolon         bool
-	NoEmitHelpers bool
+	RemoveComments        bool
+	NewLine               core.NewLineKind
+	OmitTrailingSemicolon bool
+	NoEmitHelpers         bool
 	// Module                        core.ModuleKind
 	// ModuleResolution              core.ModuleResolutionKind
 	Target                      core.ScriptTarget
@@ -56,6 +56,9 @@ type PrintHandlers struct {
 	// A hook used by the Printer when generating unique names to avoid collisions with
 	// globally defined names that exist outside of the current source file.
 	HasGlobalName func(name string) bool
+	// MapSourcePosition composes source-map positions before they reach the generator.
+	// Returning ok=false emits a generated-only mapping.
+	MapSourcePosition func(source sourcemap.Source, pos int) (mappedSource sourcemap.Source, mappedPos int, ok bool)
 
 	// !!!
 	////// A hook used by the Printer to provide notifications prior to emitting a node. A
@@ -1094,7 +1097,19 @@ func (p *Printer) emitTemplateMiddleTail(node *ast.TemplateMiddleOrTail) {
 // Snippet Elements
 //
 
-// !!! Snippet elements
+func (p *Printer) emitSnippetNode(node *ast.Node, snippetElement *SnippetElement) {
+	switch snippetElement.Kind {
+	case SnippetKindTabStop:
+		p.emitTabStop(node, snippetElement)
+	default:
+		panic(fmt.Sprintf("Unhandled snippet element kind: %v", snippetElement.Kind))
+	}
+}
+
+func (p *Printer) emitTabStop(node *ast.Node, snippetElement *SnippetElement) {
+	debug.Assert(node.Kind == ast.KindEmptyStatement, "Snippet tab stops can only be emitted on empty statements")
+	p.writer.RawWrite(fmt.Sprintf("$%d", snippetElement.Order))
+}
 
 //
 // Names
@@ -1196,7 +1211,7 @@ func (p *Printer) emitQualifiedName(node *ast.QualifiedName) {
 	state := p.enterNode(node.AsNode())
 	p.emitEntityName(node.Left)
 	p.writePunctuation(".")
-	p.emitIdentifierName(node.Right.AsIdentifier())
+	p.emitMemberName(node.Right)
 	p.exitNode(node.AsNode(), state)
 }
 
@@ -2166,9 +2181,11 @@ func (p *Printer) emitMappedType(node *ast.MappedTypeNode) {
 			p.writePunctuation("?")
 		}
 	}
-	p.writePunctuation(":")
-	p.writeSpace()
-	p.emitTypeNodeOutsideExtends(node.Type)
+	if node.Type != nil {
+		p.writePunctuation(":")
+		p.writeSpace()
+		p.emitTypeNodeOutsideExtends(node.Type)
+	}
 	p.writeTrailingSemicolon()
 	if node.Members != nil {
 		if len(node.Members.Nodes) > 0 {
@@ -2970,10 +2987,6 @@ func (p *Printer) emitExpressionWithTypeArguments(node *ast.ExpressionWithTypeAr
 	p.emitExpression(node.Expression, ast.OperatorPrecedenceMember)
 	p.emitTypeArguments(node.AsNode(), node.TypeArguments)
 	p.exitNode(node.AsNode(), state)
-}
-
-func (p *Printer) emitExpressionWithTypeArgumentsNode(node *ast.ExpressionWithTypeArgumentsNode) {
-	p.emitExpressionWithTypeArguments(node.AsExpressionWithTypeArguments())
 }
 
 func (p *Printer) emitAsExpression(node *ast.AsExpression) {
@@ -3829,6 +3842,12 @@ func (p *Printer) emitModuleDeclaration(node *ast.ModuleDeclaration) {
 		p.emitNestedModuleName(module.Name())
 		body = module.Body
 	}
+	if node.Attributes != nil {
+		p.writeSpace()
+		p.writeKeyword("with")
+		p.writeSpace()
+		p.emitTypeNode(node.Attributes, ast.TypePrecedenceNonArray)
+	}
 	if body == nil {
 		p.writeTrailingSemicolon()
 	} else {
@@ -4138,6 +4157,11 @@ func (p *Printer) emitEmbeddedStatement(parentNode *ast.Node, node *ast.Statemen
 }
 
 func (p *Printer) emitStatement(node *ast.Statement) {
+	if snippetElement := p.emitContext.SnippetElement(node); snippetElement != nil {
+		p.emitSnippetNode(node, snippetElement)
+		return
+	}
+
 	switch node.Kind {
 	// Statements
 	case ast.KindBlock:
@@ -4480,8 +4504,19 @@ func (p *Printer) emitHeritageClause(node *ast.HeritageClause) {
 	p.writeSpace()
 	p.emitToken(node.Token, node.Pos(), WriteKindKeyword, node.AsNode())
 	p.writeSpace()
-	p.emitList((*Printer).emitExpressionWithTypeArgumentsNode, node.AsNode(), node.Types, LFHeritageClauseTypes)
+	p.emitList((*Printer).emitHeritageClauseElement, node.AsNode(), node.Types, LFHeritageClauseTypes)
 	p.exitNode(node.AsNode(), state)
+}
+
+func (p *Printer) emitHeritageClauseElement(node *ast.HeritageClauseElement) {
+	switch node.Kind {
+	case ast.KindExpressionWithTypeArguments:
+		p.emitExpressionWithTypeArguments(node.AsExpressionWithTypeArguments())
+	case ast.KindTypeReference:
+		p.emitTypeReference(node.AsTypeReferenceNode())
+	default:
+		panic(fmt.Sprintf("unhandled HeritageClauseElement: %v", node.Kind))
+	}
 }
 
 func (p *Printer) emitHeritageClauseNode(node *ast.HeritageClauseNode) {
@@ -5059,6 +5094,9 @@ func (p *Printer) Write(node *ast.Node, sourceFile *ast.SourceFile, writer EmitT
 	p.sourceMapLineCharCache = nil
 
 	p.setSourceFile(sourceFile)
+	if p.Options.OmitTrailingSemicolon {
+		writer = getTrailingSemicolonDeferringWriter(writer)
+	}
 	p.writer = writer
 	p.writer.Clear()
 	if sourceFile != nil {
@@ -5808,11 +5846,38 @@ func (p *Printer) emitPos(pos int) {
 		return
 	}
 
-	sourceLine, sourceCharacter := p.sourceMapLineCharCache.getLineAndCharacter(pos)
+	source := p.sourceMapSource
+	sourceIndex := p.sourceMapSourceIndex
+	lineCharCache := p.sourceMapLineCharCache
+	if p.MapSourcePosition != nil {
+		mappedSource, mappedPos, ok := p.MapSourcePosition(source, pos)
+		if !ok {
+			if err := p.sourceMapGenerator.AddGeneratedMapping(p.writer.GetLine(), p.writer.GetColumn()); err != nil {
+				panic(err)
+			}
+			return
+		}
+		pos = mappedPos
+		if mappedSource != source {
+			savedSource := p.sourceMapSource
+			savedSourceIndex := p.sourceMapSourceIndex
+			savedSourceIsJson := p.sourceMapSourceIsJson
+			savedLineCharCache := p.sourceMapLineCharCache
+			p.setSourceMapSource(mappedSource)
+			sourceIndex = p.sourceMapSourceIndex
+			lineCharCache = p.sourceMapLineCharCache
+			p.sourceMapSource = savedSource
+			p.sourceMapSourceIndex = savedSourceIndex
+			p.sourceMapSourceIsJson = savedSourceIsJson
+			p.sourceMapLineCharCache = savedLineCharCache
+		}
+	}
+
+	sourceLine, sourceCharacter := lineCharCache.getLineAndCharacter(pos)
 	if err := p.sourceMapGenerator.AddSourceMapping(
 		p.writer.GetLine(),
 		p.writer.GetColumn(),
-		p.sourceMapSourceIndex,
+		sourceIndex,
 		sourceLine,
 		sourceCharacter,
 	); err != nil {
@@ -6081,7 +6146,7 @@ func (p *Printer) generateName(name *ast.MemberName) {
 // Returns a value indicating whether a name is unique globally or within the current file.
 func (p *Printer) isFileLevelUniqueNameInCurrentFile(name string, _ bool) bool {
 	if p.currentSourceFile != nil {
-		return IsFileLevelUniqueName(p.currentSourceFile, name, p.HasGlobalName)
+		return p.emitContext.IsFileLevelUniqueName(p.currentSourceFile, name, p.HasGlobalName)
 	} else {
 		return true
 	}

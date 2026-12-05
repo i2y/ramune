@@ -3,108 +3,27 @@ package jest
 import (
 	"slices"
 
-	"github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
+	jestUtils "github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	shared "github.com/i2y/ramune/internal/rslint/utils/test_framework/rules"
 )
 
-// Message Builder
-
-func buildMultipleTestTitleMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "multipleTestTitle",
-		Description: "Test title is used multiple times in the same describe block",
-	}
-}
-
-func buildMultipleDescribeTitleMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "multipleDescribeTitle",
-		Description: "Describe block title is used multiple times in the same describe block",
-	}
-}
-
-type titleLayer struct {
-	describeTitles map[string]struct{}
-	testTitles     map[string]struct{}
-}
-
-func newTitleLayer() *titleLayer {
-	return &titleLayer{
-		describeTitles: make(map[string]struct{}),
-		testTitles:     make(map[string]struct{}),
-	}
-}
-
-func staticJestTitleValue(arg *ast.Node) (string, bool) {
-	if arg == nil {
-		return "", false
-	}
-	switch arg.Kind {
-	case ast.KindStringLiteral:
-		return arg.AsStringLiteral().Text, true
-	case ast.KindNoSubstitutionTemplateLiteral:
-		return arg.AsNoSubstitutionTemplateLiteral().Text, true
-	default:
-		return "", false
-	}
-}
-
-var NoIdenticalTitleRule = rule.Rule{
+var NoIdenticalTitleRule = shared.NewRule_no_identical_title(shared.Config_no_identical_title{
 	Name: "jest/no-identical-title",
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		contexts := []*titleLayer{newTitleLayer()}
-
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				jestFn := utils.ParseJestFnCall(node, ctx)
-				if jestFn == nil {
-					return
+	Prepare: func(ctx rule.RuleContext) shared.Runtime_no_identical_title {
+		analysis := jestUtils.GetJestCallAnalysis(ctx)
+		return shared.Runtime_no_identical_title{
+			Parse: func(node *ast.Node) *shared.ParsedCall_no_identical_title {
+				parsed := analysis.ParseFnCall(node)
+				if parsed == nil {
+					return nil
 				}
-
-				cur := contexts[len(contexts)-1]
-				if jestFn.Kind == utils.JestFnTypeDescribe {
-					contexts = append(contexts, newTitleLayer())
-				}
-
-				if slices.Contains(jestFn.Members, "each") {
-					return
-				}
-
-				callExpr := node.AsCallExpression()
-				if callExpr == nil || callExpr.Arguments == nil || len(callExpr.Arguments.Nodes) < 1 {
-					return
-				}
-				arg0 := callExpr.Arguments.Nodes[0]
-				title, ok := staticJestTitleValue(arg0)
-				if !ok {
-					return
-				}
-
-				if jestFn.Kind == utils.JestFnTypeTest {
-					if _, ok := cur.testTitles[title]; ok {
-						ctx.ReportNode(arg0, buildMultipleTestTitleMessage())
-					}
-					cur.testTitles[title] = struct{}{}
-				}
-
-				if jestFn.Kind != utils.JestFnTypeDescribe {
-					return
-				}
-				if _, ok := cur.describeTitles[title]; ok {
-					ctx.ReportNode(arg0, buildMultipleDescribeTitleMessage())
-				}
-
-				cur.describeTitles[title] = struct{}{}
-			},
-			rule.ListenerOnExit(ast.KindCallExpression): func(node *ast.Node) {
-				if !utils.IsTypeOfJestFnCall(node, ctx, utils.JestFnTypeDescribe) {
-					return
-				}
-				if len(contexts) > 1 {
-					contexts = contexts[:len(contexts)-1]
+				return &shared.ParsedCall_no_identical_title{
+					Call:          &parsed.ParsedCall,
+					Parameterized: slices.Contains(parsed.Members, "each"),
 				}
 			},
 		}
 	},
-}
+})

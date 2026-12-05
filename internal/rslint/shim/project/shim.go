@@ -4,9 +4,10 @@
 package project
 
 import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast"
+import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/collections"
+import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/contentmapper"
 import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/core"
-import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/ls/autoimport"
-import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/ls/lsutil"
+import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/lsp/lsproto"
 import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/project"
 import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/project/logging"
 import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath"
@@ -14,11 +15,16 @@ import "github.com/zeebo/xxh3"
 import _ "unsafe"
 
 type APISnapshotRequest = project.APISnapshotRequest
+type APIState = project.APIState
 type ATAStateChange = project.ATAStateChange
 type CheckerPoolOptions = project.CheckerPoolOptions
 type Client = project.Client
 type ConfigFileRegistry = project.ConfigFileRegistry
+type ContentMappedParseCache = project.ContentMappedParseCache
+type ContentMappedParseCacheKey = project.ContentMappedParseCacheKey
+type ContentMapperContributions = project.ContentMapperContributions
 type CreateProgramResult = project.CreateProgramResult
+var ErrNoProjectForUnknownScriptKind = project.ErrNoProjectForUnknownScriptKind
 type ExtendedConfigCache = project.ExtendedConfigCache
 type ExtendedConfigCacheEntry = project.ExtendedConfigCacheEntry
 type ExtendedConfigParseArgs = project.ExtendedConfigParseArgs
@@ -40,10 +46,12 @@ const KindConfigured = project.KindConfigured
 const KindInferred = project.KindInferred
 //go:linkname NewConfiguredProject github.com/i2y/ramune/internal/rslint/tsgo_pinned/project.NewConfiguredProject
 func NewConfiguredProject(configFileName string, configFilePath tspath.Path, builder *project.ProjectCollectionBuilder, logger *logging.LogTree) *project.Project
+//go:linkname NewContentMappedParseCache github.com/i2y/ramune/internal/rslint/tsgo_pinned/project.NewContentMappedParseCache
+func NewContentMappedParseCache(options project.RefCountCacheOptions) *project.ContentMappedParseCache
 //go:linkname NewExtendedConfigCache github.com/i2y/ramune/internal/rslint/tsgo_pinned/project.NewExtendedConfigCache
 func NewExtendedConfigCache() *project.ExtendedConfigCache
 //go:linkname NewInferredProject github.com/i2y/ramune/internal/rslint/tsgo_pinned/project.NewInferredProject
-func NewInferredProject(currentDirectory string, compilerOptions *core.CompilerOptions, rootFileNames []string, builder *project.ProjectCollectionBuilder, logger *logging.LogTree) *project.Project
+func NewInferredProject(currentDirectory string, compilerOptions *core.CompilerOptions, rootFileNames []string, projectReferences []*core.ProjectReference, contentMappers []*contentmapper.Mapper, builder *project.ProjectCollectionBuilder, logger *logging.LogTree) *project.Project
 //go:linkname NewParseCache github.com/i2y/ramune/internal/rslint/tsgo_pinned/project.NewParseCache
 func NewParseCache(options project.RefCountCacheOptions) *project.ParseCache
 //go:linkname NewParseCacheKey github.com/i2y/ramune/internal/rslint/tsgo_pinned/project.NewParseCacheKey
@@ -52,8 +60,13 @@ func NewParseCacheKey(options ast.SourceFileParseOptions, hash xxh3.Uint128, scr
 func NewProject(configFileName string, kind project.Kind, currentDirectory string, builder *project.ProjectCollectionBuilder, logger *logging.LogTree) *project.Project
 //go:linkname NewSession github.com/i2y/ramune/internal/rslint/tsgo_pinned/project.NewSession
 func NewSession(init *project.SessionInit) *project.Session
-//go:linkname NewSnapshot github.com/i2y/ramune/internal/rslint/tsgo_pinned/project.NewSnapshot
-func NewSnapshot(id uint64, fs *project.SnapshotFS, sessionOptions *project.SessionOptions, configFileRegistry *project.ConfigFileRegistry, compilerOptionsForInferredProjects *core.CompilerOptions, userPreferences lsutil.UserPreferences, autoImports *autoimport.Registry, autoImportsWatch *project.WatchedFiles[map[tspath.Path]string], toPath func(fileName string) tspath.Path) *project.Snapshot
+//go:linkname NewSnapshotHost github.com/i2y/ramune/internal/rslint/tsgo_pinned/project.NewSnapshotHost
+func NewSnapshotHost(init *project.SessionInit) *project.SnapshotHost
+func NewWatchedFiles[T any](name string, watchKind lsproto.WatchKind, hasRelativePatternCapability bool, computeGlobPatterns func(input T) project.PatternsAndIgnored) *project.WatchedFiles[T] {
+	return project.NewWatchedFiles[T](name, watchKind, hasRelativePatternCapability, computeGlobPatterns)
+}
+//go:linkname NewWatchedFilesForPaths github.com/i2y/ramune/internal/rslint/tsgo_pinned/project.NewWatchedFilesForPaths
+func NewWatchedFilesForPaths(name string, watchKind lsproto.WatchKind, hasRelativePatternCapability bool, workspaceDirectory string, currentDirectory string, useCaseSensitiveFileNames bool) *project.WatchedFiles[[]string]
 type Overlay = project.Overlay
 type OwnerCache[K comparable, V, LoadArgs any] = project.OwnerCache[K,V,LoadArgs]
 type ParseCache = project.ParseCache
@@ -81,10 +94,13 @@ type SessionOptions = project.SessionOptions
 type Snapshot = project.Snapshot
 type SnapshotChange = project.SnapshotChange
 type SnapshotFS = project.SnapshotFS
+type SnapshotHost = project.SnapshotHost
 type TestConfigEntry = project.TestConfigEntry
 type TestConfigFileNamesEntry = project.TestConfigFileNamesEntry
 type UpdateReason = project.UpdateReason
 const UpdateReasonDidChangeCompilerOptionsForInferredProjects = project.UpdateReasonDidChangeCompilerOptionsForInferredProjects
+const UpdateReasonDidChangeConfigFile = project.UpdateReasonDidChangeConfigFile
+const UpdateReasonDidChangeContentMapperContributions = project.UpdateReasonDidChangeContentMapperContributions
 const UpdateReasonDidCloseFile = project.UpdateReasonDidCloseFile
 const UpdateReasonDidOpenFile = project.UpdateReasonDidOpenFile
 const UpdateReasonIdleCleanDiskCache = project.UpdateReasonIdleCleanDiskCache
@@ -98,3 +114,7 @@ const UpdateReasonUnknown = project.UpdateReasonUnknown
 type WatchedFiles[T any] = project.WatchedFiles[T]
 type WatcherID = project.WatcherID
 type Watchers = project.Watchers
+//go:linkname CreateResolutionLookupGlobMapper github.com/i2y/ramune/internal/rslint/tsgo_pinned/project.createResolutionLookupGlobMapper
+func CreateResolutionLookupGlobMapper(workspaceDirectory string, libDirectory string, currentDirectory string, useCaseSensitiveFileNames bool) func(data *collections.SyncSet[tspath.Path]) project.PatternsAndIgnored
+//go:linkname FileSystemWatcherGlobString github.com/i2y/ramune/internal/rslint/tsgo_pinned/project.fileSystemWatcherGlobString
+func FileSystemWatcherGlobString(w *lsproto.FileSystemWatcher) string

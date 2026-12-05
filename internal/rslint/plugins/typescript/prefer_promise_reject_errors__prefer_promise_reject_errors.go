@@ -1,11 +1,16 @@
 package typescript
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed prefer_promise_reject_errors__prefer_promise_reject_errors.schema.json
+var schemaJSON_prefer_promise_reject_errors []byte
 
 func buildRejectAnErrorMessage() rule.RuleMessage {
 	return rule.RuleMessage{
@@ -15,46 +20,52 @@ func buildRejectAnErrorMessage() rule.RuleMessage {
 }
 
 type PreferPromiseRejectErrorsOptions struct {
-	AllowEmptyReject     *bool
-	AllowThrowingAny     *bool
-	AllowThrowingUnknown *bool
+	AllowEmptyReject     bool
+	AllowThrowingAny     bool
+	AllowThrowingUnknown bool
+}
+
+func parseOptions_prefer_promise_reject_errors(options []any) PreferPromiseRejectErrorsOptions {
+	opts := PreferPromiseRejectErrorsOptions{}
+	if len(options) == 0 {
+		return opts
+	}
+	optsMap, _ := options[0].(map[string]any)
+	if value, ok := optsMap["allowEmptyReject"].(bool); ok {
+		opts.AllowEmptyReject = value
+	}
+	if value, ok := optsMap["allowThrowingAny"].(bool); ok {
+		opts.AllowThrowingAny = value
+	}
+	if value, ok := optsMap["allowThrowingUnknown"].(bool); ok {
+		opts.AllowThrowingUnknown = value
+	}
+	return opts
 }
 
 var PreferPromiseRejectErrorsRule = rule.CreateRule(rule.Rule{
 	Name:             "prefer-promise-reject-errors",
+	Schema:           rule.NewSchema(schemaJSON_prefer_promise_reject_errors),
 	RequiresTypeInfo: true,
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
-		opts, ok := options.(PreferPromiseRejectErrorsOptions)
-		if !ok {
-			opts = PreferPromiseRejectErrorsOptions{}
-		}
-		if opts.AllowEmptyReject == nil {
-			opts.AllowEmptyReject = utils.Ref(false)
-		}
-		if opts.AllowThrowingAny == nil {
-			opts.AllowThrowingAny = utils.Ref(false)
-		}
-		if opts.AllowThrowingUnknown == nil {
-			opts.AllowThrowingUnknown = utils.Ref(false)
-		}
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_prefer_promise_reject_errors(options)
 
 		checkRejectCall := func(callExpression *ast.CallExpression) {
 			if len(callExpression.Arguments.Nodes) != 0 {
 				argument := callExpression.Arguments.Nodes[0]
 				t := ctx.TypeChecker.GetTypeAtLocation(argument)
 
-				if *opts.AllowThrowingAny && utils.IsTypeAnyType(t) {
+				if opts.AllowThrowingAny && utils.IsTypeAnyType(t) {
 					return
 				}
-				if *opts.AllowThrowingUnknown && utils.IsTypeUnknownType(t) {
+				if opts.AllowThrowingUnknown && utils.IsTypeUnknownType(t) {
 					return
 				}
 
-				if utils.IsErrorLike(ctx.Program, ctx.TypeChecker, t) || utils.IsReadonlyErrorLike(ctx.Program, ctx.TypeChecker, t) {
+				if utils.IsErrorLike(ctx.Program(), ctx.TypeChecker, t) || utils.IsReadonlyErrorLike(ctx.Program(), ctx.TypeChecker, t) {
 					return
 				}
-			} else if *opts.AllowEmptyReject {
+			} else if opts.AllowEmptyReject {
 				return
 			}
 			ctx.ReportNode(&callExpression.Node, buildRejectAnErrorMessage())
@@ -62,7 +73,7 @@ var PreferPromiseRejectErrorsRule = rule.CreateRule(rule.Rule{
 
 		typeAtLocationIsLikePromise := func(node *ast.Node) bool {
 			t := ctx.TypeChecker.GetTypeAtLocation(node)
-			return (utils.IsPromiseConstructorLike(ctx.Program, ctx.TypeChecker, t) || utils.IsPromiseLike(ctx.Program, ctx.TypeChecker, t))
+			return (utils.IsPromiseConstructorLike(ctx.Program(), ctx.TypeChecker, t) || utils.IsPromiseLike(ctx.Program(), ctx.TypeChecker, t))
 		}
 
 		return rule.RuleListeners{
@@ -90,28 +101,44 @@ var PreferPromiseRejectErrorsRule = rule.CreateRule(rule.Rule{
 						return
 					}
 
-					parentNode := symbol.ValueDeclaration.Parent
+					parentNode := param.Parent
 					if !ast.IsFunctionExpression(parentNode) && !ast.IsArrowFunction(parentNode) {
 						return
 					}
 
 					params := parentNode.Parameters()
-					if len(params) < 2 || params[1] != param {
+					if len(params) < 2 {
 						return
 					}
 
-					for {
-						parentNode = parentNode.Parent
-						if ast.IsParenthesizedExpression(parentNode) {
-							continue
-						}
-						if !ast.IsNewExpression(parentNode) {
-							return
-						}
-						break
+					rejectParam := params[1].AsParameterDeclaration()
+					// Upstream only tracks an identifier parameter, not an assignment
+					// pattern, rest element, or destructuring pattern.
+					if !ast.IsIdentifier(rejectParam.Name()) || rejectParam.Initializer != nil || rejectParam.DotDotDotToken != nil {
+						return
+					}
+					// The resolved call symbol identifies this executor's parameter,
+					// but TypeScript can give duplicate parameters separate symbols.
+					// Within that same executor, equal parameter names share a JS
+					// binding even when ValueDeclaration selects the first parameter.
+					if !ast.IsIdentifier(param.Name()) || param.Name().Text() != rejectParam.Name().Text() {
+						return
 					}
 
-					if !utils.IsPromiseConstructorLike(ctx.Program, ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(parentNode.Expression())) {
+					executor := parentNode
+					parentNode = parentNode.Parent
+					for parentNode != nil && ast.IsParenthesizedExpression(parentNode) {
+						parentNode = parentNode.Parent
+					}
+					if parentNode == nil || !ast.IsNewExpression(parentNode) {
+						return
+					}
+					arguments := parentNode.AsNewExpression().Arguments
+					if arguments == nil || len(arguments.Nodes) == 0 || ast.SkipParentheses(arguments.Nodes[0]) != executor {
+						return
+					}
+
+					if !utils.IsPromiseConstructorLike(ctx.Program(), ctx.TypeChecker, ctx.TypeChecker.GetTypeAtLocation(parentNode.Expression())) {
 						return
 					}
 

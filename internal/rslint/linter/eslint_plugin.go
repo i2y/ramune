@@ -1,18 +1,21 @@
 package linter
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
+	"github.com/i2y/ramune/internal/rslint/languages/js/estree"
 	"github.com/i2y/ramune/internal/rslint/rule"
+	"github.com/i2y/ramune/internal/rslint/utils"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -31,38 +34,67 @@ type EslintPluginRuleConfig struct {
 }
 
 type EslintPluginLintFile struct {
-	Path            string         `json:"path"`
-	Text            *string        `json:"text,omitempty"`
-	ConfigKey       string         `json:"configKey"`
-	LanguageOptions map[string]any `json:"languageOptions,omitempty"`
-	Settings        map[string]any `json:"settings,omitempty"`
+	Path            string                        `json:"path"`
+	Frame           []byte                        `json:"frame,omitempty"`
+	FrameAttachment *uint32                       `json:"frameAttachment,omitempty"`
+	ConfigKey       string                        `json:"configKey"`
+	LanguageOptions map[string]any                `json:"languageOptions,omitempty"`
+	Settings        map[string]any                `json:"settings,omitempty"`
+	TypeServices    *EslintPluginFileTypeServices `json:"typeServices,omitempty"`
 }
 
 type EslintPluginLintRequest struct {
-	Generation      string                            `json:"generation,omitempty"`
-	Files           []EslintPluginLintFile            `json:"files"`
-	Rules           map[string]EslintPluginRuleConfig `json:"rules"`
-	Fix             bool                              `json:"fix"`
-	SuggestionsMode string                            `json:"suggestionsMode"`
+	RetiredTypeServices []string                          `json:"retiredTypeServices,omitempty"`
+	Generation          string                            `json:"generation,omitempty"`
+	Files               []EslintPluginLintFile            `json:"files"`
+	Rules               map[string]EslintPluginRuleConfig `json:"rules"`
+	CollectFixes        bool                              `json:"collectFixes"`
+	SuggestionsMode     string                            `json:"suggestionsMode"`
+	CollectTiming       bool                              `json:"collectTiming,omitempty"`
+}
+
+// WithFrameAttachments moves the immutable binary frames into the existing IPC
+// attachment channel. LSP serializes the same frames inline as base64 instead.
+// It preserves the request and does not own storage or transport lifetimes.
+func (req EslintPluginLintRequest) WithFrameAttachments() (EslintPluginLintRequest, [][]byte) {
+	files := make([]EslintPluginLintFile, len(req.Files))
+	frames := make([][]byte, 0, len(req.Files))
+	for i, file := range req.Files {
+		files[i] = file
+		index := uint32(len(frames))
+		frames = append(frames, file.Frame)
+		files[i].Frame = nil
+		files[i].FrameAttachment = &index
+	}
+	req.Files = files
+	return req, frames
 }
 
 // SuggestionsMode values for EslintPluginLintRequest.SuggestionsMode — the wire
 // contract the Node worker interprets. "eager" materializes each suggestion's
-// fix (the CLI/LSP --fix path applies them like fixes); "off" records only the
-// suggestion descriptors without running their fixers.
+// fix for consumers such as Node API and LSP code actions; suggestions are never
+// applied by the autofix pipeline. "off" records only their descriptors without
+// running their fixers.
 const (
 	SuggestionsModeOff   = "off"
 	SuggestionsModeEager = "eager"
 )
 
 type EslintPluginFix struct {
-	Range [2]int `json:"range"`
-	Text  string `json:"text"`
+	Range [2]int                `json:"range"`
+	Text  string                `json:"text"`
+	Parts []EslintPluginFixPart `json:"parts,omitempty"`
+}
+
+type EslintPluginFixPart struct {
+	SourceRange *[2]int `json:"sourceRange,omitempty"`
+	Text        string  `json:"text,omitempty"`
 }
 
 type EslintPluginSuggestion struct {
 	MessageId string            `json:"messageId,omitempty"`
 	Desc      string            `json:"desc,omitempty"`
+	Data      map[string]string `json:"data,omitempty"`
 	Fixes     []EslintPluginFix `json:"fixes"`
 }
 
@@ -87,76 +119,215 @@ type EslintPluginFileResult struct {
 	ParseError  string                   `json:"parseError,omitempty"`
 	Cancelled   bool                     `json:"cancelled"`
 	RuleErrors  []EslintPluginRuleError  `json:"ruleErrors,omitempty"`
+	RuleTimes   map[string]float64       `json:"ruleTimes,omitempty"`
 }
 
 type EslintPluginLintResult struct {
 	Results []EslintPluginFileResult `json:"results"`
 }
 
-// EslintPluginDispatcher sends one batch reverse-request to the Node host
-// and returns its result. The CLI implements it over the generic IPC
+// EslintPluginDispatcher opens an output/dispatch scope for each request to the Node host
+// and returns its result. It must honor ctx and return after cancellation.
+// Concurrent pipeline work joins dispatch before ending its producer lease;
+// source-only detached inputs need no generation borrow; typed work retains
+// an explicit semantic lease. The CLI uses the generic IPC
 // channel; the LSP server over an `rslint/pluginLint` request.
-type EslintPluginDispatcher func(ctx context.Context, req EslintPluginLintRequest) (*EslintPluginLintResult, error)
-
-// EslintPluginFileInput is one file's plugin-lint input as the caller
-// (CLI/LSP) assembles it before dispatch.
-type EslintPluginFileInput struct {
-	Path string
-	// Text is the overlay source SENT TO THE WORKER on the wire. The LSP sets
-	// it to the unsaved-buffer content; the CLI leaves it nil so the worker
-	// reads disk itself (avoids the ~60MB structuredClone of shipping every
-	// file's text across the worker_threads boundary).
-	Text *string
-	// SourceFile is the frame Go REBUILDS diagnostics against (Go-local; never
-	// sent on the wire). The CLI sets it to the ts-go *ast.SourceFile the native
-	// pass already loaded (decoded + BOM-stripped), so Go reuses that frame
-	// instead of re-reading/re-decoding the file — and plugin diagnostics share
-	// the exact frame as native ones. nil for the LSP, which rebuilds against
-	// the overlay Text (the worker linted that same string).
-	SourceFile      ast.SourceFileLike
-	ConfigKey       string
-	LanguageOptions map[string]any
-	Settings        map[string]any
-	// Rules are the plugin rules (IsEslintPluginRule) configured for this
-	// file, carrying Name / Options / Severity.
-	Rules []ConfiguredRule
+// Dispatch borrows owned frames until return, or consumes allocator-owned frames
+// during publication. Callers do not inspect frames after entering Dispatch.
+// A dispatcher retaining owned bytes after return must copy them. Already frozen
+// input frames keep their independent ownership.
+type EslintPluginDispatcher interface {
+	OpenBatch(ctx context.Context) (*EslintPluginBatch, error)
 }
 
-// BuildEslintPluginFileInput assembles one file's plugin-lint input from its
-// enabled rules + per-file languageOptions/settings. Shared by the CLI and LSP
-// hosts (F1): both filter the IsEslintPluginRule subset and assemble the input;
-// it returns ok=false when the file has no plugin rules (caller skips dispatch).
-// The caller supplies the frame: sourceFile (CLI — the native ts-go SourceFile)
-// or text (LSP — the overlay the worker lints); see EslintPluginFileInput.
-func BuildEslintPluginFileInput(filePath, configKey string, rules []ConfiguredRule, languageOptions, settings map[string]any, text *string, sourceFile ast.SourceFileLike) (EslintPluginFileInput, bool) {
-	var pluginRules []ConfiguredRule
-	for _, r := range rules {
-		if r.IsEslintPluginRule {
-			pluginRules = append(pluginRules, r)
-		}
+// EslintPluginBatch owns the output borrow for one projection window. A nil
+// Allocate uses the scheduler's owned output cache (for inline/LSP transport).
+// Discard rolls back a failed encoding's last allocation. Release runs exactly
+// once on every path; a provider may end producer access earlier at publication.
+// Storage providers know bytes and requests, never native AST or ESTree schema.
+type EslintPluginBatch struct {
+	Allocate func(int) []byte
+	Discard  func([]byte)
+	Dispatch EslintPluginDispatchFunc
+	Release  func()
+}
+
+// EslintPluginDispatchFunc is the owned-frame adapter used by inline/LSP hosts.
+type EslintPluginDispatchFunc func(context.Context, EslintPluginLintRequest) (*EslintPluginLintResult, error)
+
+func (f EslintPluginDispatchFunc) OpenBatch(ctx context.Context) (*EslintPluginBatch, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if len(pluginRules) == 0 {
-		return EslintPluginFileInput{}, false
+	if f == nil {
+		return nil, errors.New("plugin dispatcher is nil")
 	}
+	return &EslintPluginBatch{Dispatch: f}, nil
+}
+
+var errPluginWindowFull = errors.New("plugin ESTree window is full")
+
+// EslintPluginFileInput is the linter's generation-local representation of one
+// plugin-lint input before wire batching.
+type EslintPluginFileInput struct {
+	Path string
+	// Text is the complete generation snapshot, including its original BOM.
+	// It stays Go-local for projection validation and detached diagnostics.
+	Text *string
+	// SourceFile is the exact Program syntax root. Projection consumes this
+	// borrow before dispatch; detached work freezes Frame and drops it earlier.
+	SourceFile *ast.SourceFile
+	// DiagnosticSource carries the existing native/plugin diagnostic identity.
+	// Read-only observations use the source's independent text projection;
+	// fix planning keeps the original frame until text validation completes.
+	DiagnosticSource ast.SourceFileLike
+	// Frame owns detached syntax bytes; FrameError freezes a projection failure.
+	Frame               []byte
+	FrameError          string
+	ConfigKey           string
+	LanguageOptions     map[string]any
+	Settings            map[string]any
+	TypeServicesEnabled bool
+	TypeServices        *EslintPluginFileTypeServices
+	// Rules are the plugin rules (IsEslintPluginRule) configured for this
+	// file, carrying Name / Options / Severity.
+	Rules []rule.ConfiguredRule
+}
+
+// buildEslintPluginFileInput adds file-specific defaults and routing to an
+// already prepared plugin projection. It never selects or copies rules.
+func buildEslintPluginFileInput(filePath, configKey string, rules *preparedRuleSet, languageOptions, settings map[string]any, text *string, sourceFile *ast.SourceFile) EslintPluginFileInput {
+	_, _, normalizedLanguageOptions := rule.ResolveLanguageDefaults(filePath, rules.pluginLanguageOptions)
+	effectiveLanguageOptions := make(map[string]any, len(languageOptions)+2)
+	for name, value := range languageOptions {
+		effectiveLanguageOptions[name] = value
+	}
+	effectiveLanguageOptions["ecmaVersion"] = normalizedLanguageOptions.EffectiveECMAVersion()
+	effectiveLanguageOptions["sourceType"] = normalizedLanguageOptions.EffectiveSourceType()
 	return EslintPluginFileInput{
 		Path:            filePath,
 		Text:            text,
 		SourceFile:      sourceFile,
 		ConfigKey:       configKey,
-		LanguageOptions: languageOptions,
+		LanguageOptions: effectiveLanguageOptions,
 		Settings:        settings,
-		Rules:           pluginRules,
-	}, true
+		Rules:           rules.plugins,
+	}
 }
 
-// eslintPluginShutdownSentinel is the ONLY benign parseError the worker emits:
-// a graceful pool teardown (pool.shutdown()) racing an in-flight task. Every
-// other parseError means the file did NOT finish linting — the native parser
-// (oxc) recovers from syntax errors and returns a best-effort AST instead of a
-// parseError, so a parseError is never an ordinary syntax error but always an
-// abnormal worker failure (fs read, size guard, panic, normalize, crash,
-// configKey miss) that must surface.
+// EslintPluginFileConfig is the config projection required to dispatch one
+// prepared lint target to a third-party plugin host. Integrations resolve it
+// from their own config ownership model, keeping the linter independent from
+// config package types and transport-specific routing identities.
+type EslintPluginFileConfig struct {
+	TypeServices    bool
+	ConfigKey       string
+	LanguageOptions map[string]any
+	Settings        map[string]any
+}
+
+// EslintPluginFileConfigResolver resolves the plugin-facing config projection
+// for one Program source path.
+type EslintPluginFileConfigResolver func(filePath string) EslintPluginFileConfig
+
+// BuildEslintPluginFileInputs projects third-party plugin inputs from the same
+// prepared file/rule plan consumed by native linting. Pure-native targets do
+// not invoke resolveConfig.
+func BuildEslintPluginFileInputs(
+	plan *LintPlan,
+	resolveConfig EslintPluginFileConfigResolver,
+) []EslintPluginFileInput {
+	if plan == nil {
+		return nil
+	}
+	var inputs []EslintPluginFileInput
+	for _, programPlan := range plan.programs {
+		for _, filePlan := range programPlan.files {
+			if filePlan.rules == nil || len(filePlan.rules.plugins) == 0 {
+				continue
+			}
+			filePath := filePlan.file.FileName()
+			var fileConfig EslintPluginFileConfig
+			if resolveConfig != nil {
+				fileConfig = resolveConfig(filePath)
+			}
+			input := buildEslintPluginFileInput(
+				filePath,
+				fileConfig.ConfigKey,
+				filePlan.rules,
+				fileConfig.LanguageOptions,
+				fileConfig.Settings,
+				nil,
+				filePlan.file,
+			)
+			input.TypeServicesEnabled = fileConfig.TypeServices
+			inputs = append(inputs, input)
+		}
+	}
+	return inputs
+}
+
+// eslintPluginShutdownSentinel is the sole benign worker failure during a
+// graceful pool teardown. Input/decoder failures are never syntax recovery and
+// must remain visible through the existing plugin failure policy.
 const eslintPluginShutdownSentinel = "shutdown"
+
+// Keep pluginWindowFiles * dispatchConcurrency() coordinated with
+// desiredAdaptiveWorkers in worker-pool.ts and pluginWindowBytes aligned with
+// ipc.MemorySlotSize so each normal window claims a single shared-memory slot.
+const (
+	pluginWindowFiles      = 32
+	pluginHeavyWindowFiles = 8
+	pluginGiantWindowFiles = 3
+	pluginHeavyFileBytes   = 48 << 10
+	pluginGiantFileBytes   = 160 << 10
+	pluginWindowBytes      = 8 << 20
+)
+
+func pluginInputSortBytes(f EslintPluginFileInput) int {
+	if f.Text != nil {
+		return len(*f.Text)
+	}
+	if f.SourceFile != nil {
+		return len(f.SourceFile.Text())
+	}
+	return len(f.Frame)
+}
+
+func pluginBatchWindowCap(sizeBytes int) int {
+	if sizeBytes >= pluginGiantFileBytes {
+		return pluginGiantWindowFiles
+	}
+	if sizeBytes >= pluginHeavyFileBytes {
+		return pluginHeavyWindowFiles
+	}
+	return pluginWindowFiles
+}
+
+func shouldReorderPluginGroup(group []EslintPluginFileInput, uniquePaths bool) bool {
+	shouldReorder := len(group) > pluginWindowFiles
+	if !shouldReorder {
+		for i := range group {
+			if pluginInputSortBytes(group[i]) >= pluginHeavyFileBytes {
+				shouldReorder = true
+				break
+			}
+		}
+	}
+	if !shouldReorder || uniquePaths {
+		return shouldReorder
+	}
+	// Preserve exact legacy result-map tie-breaking if a direct caller passes
+	// duplicate file paths within the same homogeneous rule group.
+	seen := make(map[string]struct{}, len(group))
+	for i := range group {
+		if _, dup := seen[group[i].Path]; dup {
+			return false
+		}
+		seen[group[i].Path] = struct{}{}
+	}
+	return true
+}
 
 // DispatchEslintPluginRules groups files by their rule-config signature and
 // dispatches each homogeneous batch to the Node host as an independent reverse
@@ -183,53 +354,419 @@ func DispatchEslintPluginRules(
 	ctx context.Context,
 	dispatch EslintPluginDispatcher,
 	files []EslintPluginFileInput,
-	fix bool,
+	collectFixes bool,
 	suggestionsMode string,
+	timing *TimingCollector,
 	onDiagnostic DiagnosticHandler,
 ) error {
-	if len(files) == 0 || dispatch == nil {
-		return nil
+	_, err := dispatchEslintPluginRules(
+		ctx,
+		dispatch,
+		slices.Clone(files),
+		collectFixes,
+		suggestionsMode,
+		timing,
+		onDiagnostic,
+	)
+	return err
+}
+
+func dispatchEslintPluginRules(
+	ctx context.Context,
+	dispatch EslintPluginDispatcher,
+	files []EslintPluginFileInput,
+	collectFixes bool,
+	suggestionsMode string,
+	timing *TimingCollector,
+	onDiagnostic DiagnosticHandler,
+) ([]EslintPluginProtocolNotice, error) {
+	return newPluginDispatchResources().dispatch(ctx, dispatch, files, collectFixes, suggestionsMode, timing, false, onDiagnostic, nil, nil, nil)
+}
+
+// One observation owns one bounded set of projection and transport windows.
+// Program units share both admission and reusable buffers; splitting loading
+// must never multiply ESTree capacity or Node requests.
+type pluginDispatchResources struct {
+	slots    chan struct{}
+	builders chan *pluginProjectionBuffers
+}
+
+func newPluginDispatchResources() *pluginDispatchResources {
+	limit := dispatchConcurrency()
+	return &pluginDispatchResources{slots: make(chan struct{}, limit), builders: make(chan *pluginProjectionBuffers, limit)}
+}
+
+func releasePluginInputSliceSources(files []EslintPluginFileInput, onSourcesReleased func([]*ast.SourceFile)) {
+	if onSourcesReleased == nil || len(files) == 0 {
+		return
+	}
+	var released []*ast.SourceFile
+	for i := range files {
+		if sf := files[i].SourceFile; sf != nil {
+			if released == nil {
+				released = make([]*ast.SourceFile, 0, len(files)-i)
+			}
+			released = append(released, sf)
+		}
+	}
+	if len(released) > 0 {
+		onSourcesReleased(released)
+		clear(released)
+	}
+}
+
+func (resources *pluginDispatchResources) dispatch(
+	ctx context.Context, dispatch EslintPluginDispatcher, files []EslintPluginFileInput,
+	collectFixes bool, suggestionsMode string, timing *TimingCollector, uniquePaths bool, onDiagnostic DiagnosticHandler,
+	onBatch func(pluginBatchRange), onFailure pluginFileFailureHandler, onDispatched func(EslintPluginLintRequest),
+) ([]EslintPluginProtocolNotice, error) {
+	return resources.dispatchWithSourceRelease(
+		ctx, dispatch, files, collectFixes, suggestionsMode, timing, uniquePaths,
+		onDiagnostic, onBatch, onFailure, onDispatched, nil,
+	)
+}
+
+func (resources *pluginDispatchResources) dispatchWithSourceRelease(
+	ctx context.Context, dispatch EslintPluginDispatcher, files []EslintPluginFileInput,
+	collectFixes bool, suggestionsMode string, timing *TimingCollector, uniquePaths bool, onDiagnostic DiagnosticHandler,
+	onBatch func(pluginBatchRange), onFailure pluginFileFailureHandler, onDispatched func(EslintPluginLintRequest),
+	onSourcesReleased func([]*ast.SourceFile),
+) ([]EslintPluginProtocolNotice, error) {
+	if resources == nil {
+		resources = newPluginDispatchResources()
 	}
 
-	batches := groupEslintPluginFiles(files)
-	batchDiags := make([][]rule.RuleDiagnostic, len(batches))
+	// Internal pipeline tasks transfer ownership of these private input slots.
+	// Exported dispatch helpers clone the caller's slice before entering here.
+	defer clear(files)
+	if len(files) == 0 || dispatch == nil {
+		releasePluginInputSliceSources(files, onSourcesReleased)
+		return nil, nil
+	}
+
+	type scheduledPluginFile struct {
+		input EslintPluginFileInput
+		slot  int
+		size  int
+	}
+	type groupMeta struct {
+		key        string
+		fileStart  int
+		fileEnd    int
+		batchStart int
+		batchEnd   int
+	}
+
+	// Split lightweight input slices before entering the concurrency limit.
+	// Within multi-window or heavy-file groups, dispatch largest ASTs first (LPT)
+	// with smaller windows on heavy files to prevent end-of-run stragglers and
+	// batch-level head-of-line blocking, while storing per-file outputs into
+	// original file slots so diagnostics/notices publish in 100% input order.
+	fileDiags := make([][]rule.RuleDiagnostic, len(files))
+	fileNotices := make([][]EslintPluginProtocolNotice, len(files))
+	var batches [][]EslintPluginFileInput
+	var batchSlots [][]int
+	var batchMinSlot []int
+	var groupMetas []groupMeta
+	nextFileSlot := 0
+	parallelDispatch := cap(resources.slots) > 1
+	for _, group := range groupEslintPluginFiles(files) {
+		key := eslintPluginBatchKey(group[0])
+		fileStart := nextFileSlot
+		fileEnd := fileStart + len(group)
+		nextFileSlot = fileEnd
+		batchStart := len(batches)
+		if parallelDispatch && len(group) > 1 && shouldReorderPluginGroup(group, uniquePaths) {
+			items := make([]scheduledPluginFile, len(group))
+			for pos := range group {
+				items[pos] = scheduledPluginFile{
+					input: group[pos],
+					slot:  fileStart + pos,
+					size:  pluginInputSortBytes(group[pos]),
+				}
+			}
+			clear(group)
+			slices.SortStableFunc(items, func(a, b scheduledPluginFile) int {
+				return cmp.Compare(b.size, a.size)
+			})
+			for start := 0; start < len(items); {
+				winCap := pluginBatchWindowCap(items[start].size)
+				end := min(start+winCap, len(items))
+				bInputs := make([]EslintPluginFileInput, end-start)
+				bSlots := make([]int, end-start)
+				minOrig := items[start].slot
+				for k := start; k < end; k++ {
+					bInputs[k-start] = items[k].input
+					bSlots[k-start] = items[k].slot
+					if items[k].slot < minOrig {
+						minOrig = items[k].slot
+					}
+					items[k] = scheduledPluginFile{}
+				}
+				batches = append(batches, bInputs)
+				batchSlots = append(batchSlots, bSlots)
+				batchMinSlot = append(batchMinSlot, minOrig)
+				start = end
+			}
+		} else {
+			for start := 0; start < len(group); start += pluginWindowFiles {
+				end := min(start+pluginWindowFiles, len(group))
+				bSlots := make([]int, end-start)
+				for pos := start; pos < end; pos++ {
+					bSlots[pos-start] = fileStart + pos
+				}
+				batches = append(batches, group[start:end])
+				batchSlots = append(batchSlots, bSlots)
+				batchMinSlot = append(batchMinSlot, fileStart+start)
+			}
+		}
+		groupMetas = append(groupMetas, groupMeta{
+			key:        key,
+			fileStart:  fileStart,
+			fileEnd:    fileEnd,
+			batchStart: batchStart,
+			batchEnd:   len(batches),
+		})
+	}
+	clear(files)
 	batchErrs := make([]error, len(batches))
 
 	var g errgroup.Group
-	g.SetLimit(dispatchConcurrency())
 	for i, batch := range batches {
+		slots := batchSlots[i]
+		select {
+		case resources.slots <- struct{}{}:
+		case <-ctx.Done():
+			releasePluginInputSliceSources(batch, onSourcesReleased)
+			for _, f := range batch {
+				onFailure.incomplete(f)
+			}
+			batchErrs[i] = ctx.Err()
+			clear(batch)
+			continue
+		}
 		g.Go(func() error {
-			// Each batch writes only its own slot, so concurrent batches share
-			// no state; diagnostics are emitted serially after Wait.
-			batchErrs[i] = dispatchOneBatch(ctx, dispatch, batch, fix, suggestionsMode,
-				func(d rule.RuleDiagnostic) { batchDiags[i] = append(batchDiags[i], d) })
+			defer func() { <-resources.slots }()
+			// Each file owns a unique slot in fileDiags / fileNotices, so
+			// concurrent batches share no state; diagnostics are emitted
+			// serially in exact original group & file order after Wait.
+			batchErrs[i] = dispatchOneBatchWithSlots(
+				ctx,
+				dispatch,
+				batch,
+				slots,
+				resources.builders,
+				collectFixes,
+				suggestionsMode,
+				timing,
+				func(slot int, d rule.RuleDiagnostic) {
+					fileDiags[slot] = append(fileDiags[slot], d)
+				},
+				func(slot int, notice EslintPluginProtocolNotice) {
+					fileNotices[slot] = append(fileNotices[slot], notice)
+				},
+				onFailure,
+				onDispatched,
+				onSourcesReleased,
+			)
 			return nil
 		})
 	}
 	_ = g.Wait()
 
-	for _, diags := range batchDiags {
-		for _, d := range diags {
-			onDiagnostic(d)
-		}
-	}
-	// A real (non-cancellation) error outranks a cooperative cancel: with batches
-	// running concurrently, a later batch's genuine transport failure must not be
-	// masked by an earlier batch's context.Canceled (a superseded file). Fall
-	// back to a Canceled only when every failing batch was canceled.
+	var notices []EslintPluginProtocolNotice
+	diagnosticCount := 0
+	var firstRealErr error
 	var canceledErr error
-	for _, batchErr := range batchErrs {
-		if batchErr == nil {
-			continue
+	batchOrder := make([]int, 0, 16)
+	for _, gm := range groupMetas {
+		diagStart := diagnosticCount
+		noticeStart := len(notices)
+		for slot := gm.fileStart; slot < gm.fileEnd; slot++ {
+			for _, d := range fileDiags[slot] {
+				onDiagnostic(d)
+			}
+			diagnosticCount += len(fileDiags[slot])
+			notices = append(notices, fileNotices[slot]...)
 		}
-		if !errors.Is(batchErr, context.Canceled) {
-			return batchErr
+		batchOrder = batchOrder[:0]
+		for b := gm.batchStart; b < gm.batchEnd; b++ {
+			batchOrder = append(batchOrder, b)
 		}
-		if canceledErr == nil {
-			canceledErr = batchErr
+		if len(batchOrder) > 1 {
+			slices.SortFunc(batchOrder, func(a, b int) int {
+				return cmp.Compare(batchMinSlot[a], batchMinSlot[b])
+			})
+		}
+		var groupErr error
+		for _, b := range batchOrder {
+			groupErr = preferPluginError(groupErr, batchErrs[b])
+		}
+		if groupErr != nil {
+			if !errors.Is(groupErr, context.Canceled) {
+				if firstRealErr == nil {
+					firstRealErr = groupErr
+				}
+			} else if canceledErr == nil {
+				canceledErr = groupErr
+			}
+		}
+		if onBatch != nil {
+			onBatch(pluginBatchRange{
+				key:             gm.key,
+				diagnosticStart: diagStart,
+				diagnosticEnd:   diagnosticCount,
+				noticeStart:     noticeStart,
+				noticeEnd:       len(notices),
+				err:             groupErr,
+			})
 		}
 	}
-	return canceledErr
+	if firstRealErr != nil {
+		return notices, firstRealErr
+	}
+	return notices, canceledErr
+}
+
+// EslintPluginProtocolNoticeKind identifies an unexpected or incomplete
+// plugin result. Integrations decide how to present these notices.
+type EslintPluginProtocolNoticeKind uint8
+
+const (
+	EslintPluginMissingFileResult EslintPluginProtocolNoticeKind = iota
+	EslintPluginUnconfiguredDiagnostic
+	EslintPluginTypeServiceRetirementFailed
+)
+
+// EslintPluginProtocolNotice describes a recoverable plugin response anomaly.
+// The diagnostic stream remains usable, so notices are deliberately separate
+// from DispatchError and its failure policy.
+type EslintPluginProtocolNotice struct {
+	Kind     EslintPluginProtocolNoticeKind
+	FilePath string
+	RuleName string
+	Err      error
+}
+
+// EslintPluginDispatchOutcome is the result of one plugin dispatch.
+// DispatchError is retained for surface logging. A non-cancellation failure
+// also contributes a synthetic error diagnostic so it cannot produce a false
+// successful lint result.
+type EslintPluginDispatchOutcome struct {
+	batches       []pluginBatchRange
+	failurePath   string
+	fileFailures  pluginFileFailures
+	Diagnostics   []rule.RuleDiagnostic
+	Notices       []EslintPluginProtocolNotice
+	DispatchError error
+}
+
+// DispatchEslintPluginRulesAsync is the lower-level asynchronous dispatch
+// primitive. RunPipeline owns its scheduling relative to native lint in
+// product entrypoints.
+func DispatchEslintPluginRulesAsync(
+	ctx context.Context,
+	dispatch EslintPluginDispatcher,
+	inputs []EslintPluginFileInput,
+	collectFixes bool,
+	suggestionsMode string,
+	timing *TimingCollector,
+) <-chan EslintPluginDispatchOutcome {
+	ch := make(chan EslintPluginDispatchOutcome, 1)
+	go func() {
+		outcome := DispatchEslintPluginRulesWithOutcome(
+			ctx,
+			dispatch,
+			inputs,
+			collectFixes,
+			suggestionsMode,
+			timing,
+		)
+		ch <- outcome
+	}()
+	return ch
+}
+
+// DispatchEslintPluginRulesWithOutcome dispatches plugin rules and collects
+// their diagnostics into a structured result. RunPipeline applies product
+// scheduling and failure policy around this lower-level operation.
+func DispatchEslintPluginRulesWithOutcome(
+	ctx context.Context,
+	dispatch EslintPluginDispatcher,
+	inputs []EslintPluginFileInput,
+	collectFixes bool,
+	suggestionsMode string,
+	timing *TimingCollector,
+) EslintPluginDispatchOutcome {
+	var diagnostics []rule.RuleDiagnostic
+	notices, err := dispatchEslintPluginRules(
+		ctx,
+		dispatch,
+		slices.Clone(inputs),
+		collectFixes,
+		suggestionsMode,
+		timing,
+		func(diagnostic rule.RuleDiagnostic) {
+			diagnostics = append(diagnostics, diagnostic)
+		},
+	)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		diagnostics = append(diagnostics, NewEslintPluginErrorDiagnostic(
+			eslintPluginDispatchFailurePath(inputs),
+			"rslint/plugin-lint-error",
+			"ESLint plugin lint dispatch failed: "+err.Error(),
+		))
+	}
+	return EslintPluginDispatchOutcome{
+		Diagnostics:   diagnostics,
+		Notices:       notices,
+		DispatchError: err,
+	}
+}
+
+func eslintPluginDispatchFailurePath(inputs []EslintPluginFileInput) string {
+	if len(inputs) > 0 {
+		return inputs[0].Path
+	}
+	return ""
+}
+
+// The scheduler owns output reuse; the language encoder owns only scratch.
+// Both caches are bounded separately and contain no Program references.
+type pluginProjectionBuffers struct {
+	syntax         estree.Builder
+	output         [][]byte
+	outputCapacity int
+}
+
+func (b *pluginProjectionBuffers) reset() {
+	b.syntax.Reset()
+	for index := range b.output {
+		b.output[index] = b.output[index][:0]
+	}
+}
+
+// Pack frames in stable blocks with a bounded total capacity. Growing storage
+// never copies completed frames or invalidates their views. Overflow is owned.
+func (b *pluginProjectionBuffers) allocate(size int) []byte {
+	const limit = 4 << 20
+	previous := 0
+	for index, block := range b.output {
+		start := len(block)
+		if size <= cap(block)-start {
+			b.output[index] = block[:start+size]
+			return b.output[index][start : start+size : start+size]
+		}
+		previous = max(previous, cap(block))
+	}
+	if size > limit-b.outputCapacity {
+		return make([]byte, size)
+	}
+	capacity := min(limit-b.outputCapacity, max(size, 2*previous, 64<<10))
+	block := make([]byte, size, capacity)
+	b.output = append(b.output, block)
+	b.outputCapacity += capacity
+	return block[:size:size]
 }
 
 // dispatchOneBatch sends one batch's reverse request and rebuilds its
@@ -240,39 +777,292 @@ func dispatchOneBatch(
 	ctx context.Context,
 	dispatch EslintPluginDispatcher,
 	batch []EslintPluginFileInput,
-	fix bool,
+	builders chan *pluginProjectionBuffers,
+	collectFixes bool,
 	suggestionsMode string,
+	timing *TimingCollector,
 	onDiagnostic DiagnosticHandler,
+	onNotice func(EslintPluginProtocolNotice),
+	onFailure pluginFileFailureHandler,
+	onDispatched func(EslintPluginLintRequest),
+) error {
+	var onSlotDiagnostic func(int, rule.RuleDiagnostic)
+	if onDiagnostic != nil {
+		onSlotDiagnostic = func(_ int, d rule.RuleDiagnostic) { onDiagnostic(d) }
+	}
+	var onSlotNotice func(int, EslintPluginProtocolNotice)
+	if onNotice != nil {
+		onSlotNotice = func(_ int, n EslintPluginProtocolNotice) { onNotice(n) }
+	}
+	return dispatchOneBatchWithSlots(
+		ctx,
+		dispatch,
+		batch,
+		nil,
+		builders,
+		collectFixes,
+		suggestionsMode,
+		timing,
+		onSlotDiagnostic,
+		onSlotNotice,
+		onFailure,
+		onDispatched,
+		nil,
+	)
+}
+
+func dispatchOneBatchWithSlots(
+	ctx context.Context,
+	dispatch EslintPluginDispatcher,
+	batch []EslintPluginFileInput,
+	slots []int,
+	builders chan *pluginProjectionBuffers,
+	collectFixes bool,
+	suggestionsMode string,
+	timing *TimingCollector,
+	onDiagnostic func(int, rule.RuleDiagnostic),
+	onNotice func(int, EslintPluginProtocolNotice),
+	onFailure pluginFileFailureHandler,
+	onDispatched func(EslintPluginLintRequest),
+	onSourcesReleased func([]*ast.SourceFile),
 ) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("eslint-plugin dispatch panicked: %v", r)
+	var projected []*ast.SourceFile
+	flushProjected := func() {
+		if len(projected) > 0 {
+			onSourcesReleased(projected)
+			clear(projected)
+			projected = nil
 		}
+	}
+	defer func() {
+		flushProjected()
+		releasePluginInputSliceSources(batch, onSourcesReleased)
+		clear(batch)
 	}()
-	req := buildEslintPluginRequest(batch, fix, suggestionsMode)
-	res, dispatchErr := dispatch(ctx, req)
-	if dispatchErr != nil {
-		return dispatchErr
+	defer recoverPluginDispatchPanic(&err)
+	// Output buffers stay exclusive until dispatch returns, including errors
+	// and cancellation. No publication/reader lifetime enters the encoder.
+	var builder *pluginProjectionBuffers
+	releaseBuilder := func() {
+		if builder != nil {
+			builder.reset()
+			select {
+			case builders <- builder:
+			default:
+			}
+			builder = nil
+		}
 	}
-	if res == nil {
-		return nil
+	defer releaseBuilder()
+	var output *EslintPluginBatch
+	releaseOutput := func() {
+		current := output
+		output = nil
+		if current != nil && current.Release != nil {
+			current.Release()
+		}
 	}
-	return applyEslintPluginResults(batch, res, onDiagnostic)
+	defer releaseOutput()
+	var windowCanceledErr error
+	for offset := 0; offset < len(batch); {
+		if err := ctx.Err(); err != nil {
+			for _, f := range batch[offset:] {
+				onFailure.incomplete(f)
+			}
+			return err
+		}
+		var outputErr error
+		output, outputErr = dispatch.OpenBatch(ctx)
+		if outputErr != nil {
+			for _, f := range batch[offset:] {
+				onFailure.incomplete(f)
+			}
+			return outputErr
+		}
+		if output == nil || output.Dispatch == nil {
+			for _, f := range batch[offset:] {
+				onFailure.incomplete(f)
+			}
+			return errors.New("plugin dispatcher returned an invalid batch")
+		}
+		window := make([]EslintPluginFileInput, 0, min(pluginWindowFiles, len(batch)-offset))
+		var windowSlots []int
+		if slots != nil {
+			windowSlots = make([]int, 0, min(pluginWindowFiles, len(batch)-offset))
+		}
+		bytes := 0
+		for offset < len(batch) && len(window) < pluginWindowFiles {
+			input := batch[offset]
+			if input.Frame != nil && len(window) > 0 && bytes+len(input.Frame) > pluginWindowBytes {
+				break
+			}
+			if input.Frame != nil && output.Allocate != nil {
+				data := output.Allocate(len(input.Frame))
+				copy(data, input.Frame)
+				input.Frame = data
+			}
+			if input.DiagnosticSource == nil && input.SourceFile != nil {
+				input.DiagnosticSource = input.SourceFile
+			}
+			if input.Frame == nil && input.FrameError == "" {
+				if builder == nil {
+					select {
+					case builder = <-builders:
+					default:
+						builder = new(pluginProjectionBuffers)
+					}
+				}
+				var allocated []byte
+				frame, projectErr := projectPluginFrame(ctx, &builder.syntax, &input, func(size int) []byte {
+					if len(window) > 0 && bytes+size > pluginWindowBytes {
+						panic(errPluginWindowFull)
+					}
+					if output.Allocate != nil {
+						allocated = output.Allocate(size)
+						return allocated
+					}
+					return builder.allocate(size)
+				})
+				if projectErr != nil {
+					if allocated != nil && output.Discard != nil {
+						output.Discard(allocated)
+					}
+					// The frame was sized before allocation. Leave this input untouched
+					// and rebuild it in the next window; no transport lease crosses windows.
+					if errors.Is(projectErr, errPluginWindowFull) {
+						break
+					}
+					if ctx.Err() != nil {
+						for _, f := range window {
+							onFailure.incomplete(f)
+						}
+						for _, f := range batch[offset:] {
+							onFailure.incomplete(f)
+						}
+						return ctx.Err()
+					}
+					input.FrameError = projectErr.Error()
+				} else {
+					input.Frame = frame
+				}
+			}
+			// Projection has consumed the syntax borrow. Metadata keeps only its
+			// diagnostic frame; no original input slot pins completed ASTs.
+			if onSourcesReleased != nil && input.SourceFile != nil {
+				if projected == nil {
+					projected = make([]*ast.SourceFile, 0, min(pluginWindowFiles, len(batch)-offset))
+				}
+				projected = append(projected, input.SourceFile)
+			}
+			input.SourceFile = nil
+			batch[offset] = EslintPluginFileInput{}
+			if slots != nil {
+				windowSlots = append(windowSlots, slots[offset])
+			}
+			if input.FrameError != "" {
+				window = append(window, input)
+				offset++
+				continue
+			}
+			window = append(window, input)
+			bytes += len(input.Frame)
+			offset++
+		}
+		flushProjected()
+		if len(window) == 0 {
+			releaseOutput()
+			continue
+		}
+		ready := make([]EslintPluginFileInput, 0, len(window))
+		failed := make([]EslintPluginFileInput, 0)
+		var failedSlots []int
+		failures := &EslintPluginLintResult{}
+		for wIdx, input := range window {
+			if input.FrameError != "" {
+				failed = append(failed, input)
+				if windowSlots != nil {
+					failedSlots = append(failedSlots, windowSlots[wIdx])
+				}
+				failures.Results = append(failures.Results, EslintPluginFileResult{FilePath: input.Path, ParseError: input.FrameError})
+			} else {
+				ready = append(ready, input)
+			}
+		}
+		if len(ready) == 0 {
+			releaseOutput()
+			if err := applyEslintPluginResultsWithSlots(window, windowSlots, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
+				return err
+			}
+			continue
+		}
+		req := buildEslintPluginRequest(ready, collectFixes, suggestionsMode, timing != nil)
+		// Results use source/rule metadata. Drop their frame references and
+		// oversized scratch buffers before dispatch. Owned output remains borrowed
+		// until return; shared publication consumes the producer's byte access.
+		for index := range window {
+			window[index].Frame = nil
+		}
+		for index := range ready {
+			ready[index].Frame = nil
+		}
+		if builder != nil {
+			builder.reset()
+		}
+		if onDispatched != nil {
+			onDispatched(req)
+		}
+		res, dispatchErr := output.Dispatch(ctx, req)
+		releaseOutput()
+		releaseBuilder()
+		if dispatchErr != nil {
+			if err := applyEslintPluginResultsWithSlots(failed, failedSlots, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
+				return err
+			}
+			for _, f := range ready {
+				onFailure.incomplete(f)
+			}
+			for _, f := range batch[offset:] {
+				onFailure.incomplete(f)
+			}
+			return dispatchErr
+		}
+		if res != nil {
+			failures.Results = append(failures.Results, res.Results...)
+		}
+		if err := applyEslintPluginResultsWithSlots(window, windowSlots, failures, timing, onDiagnostic, onNotice, onFailure); err != nil {
+			if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+				windowCanceledErr = err
+				continue
+			}
+			return err
+		}
+	}
+	return windowCanceledErr
+}
+
+func recoverPluginDispatchPanic(err *error) {
+	if r := recover(); r != nil {
+		if cause, ok := r.(error); ok {
+			*err = fmt.Errorf("eslint-plugin dispatch panicked: %w", cause)
+		} else {
+			*err = fmt.Errorf("eslint-plugin dispatch panicked: %v", r)
+		}
+	}
 }
 
 // dispatchConcurrency bounds how many plugin-lint batches are dispatched
-// concurrently. The Node worker pool has up to 8 workers (capped at the core
-// count; see worker-pool.ts), so to keep it saturated the in-flight batch count
-// must at least match that worker count; a small buffer on top lets a freed
-// worker pick up the next batch's tasks from the shared queue without idling
-// during the Go↔Node round trip between batches. Capping it keeps a heavily
-// fragmented file set from dispatching every batch's reverse request at once —
-// note this bounds concurrent batches, NOT the tasks inside one batch (a single
-// huge batch still enqueues all its tasks together, bounded by the batch itself).
+// concurrently. The Node worker pool defaults to up to 6 workers (capped at the
+// core count; see worker-pool.ts), so to keep it saturated the in-flight batch
+// count must at least match that worker count; a 1-batch buffer on top lets a
+// freed worker pick up the next batch's tasks from the shared queue without
+// idling during the Go↔Node round trip between batches. Capping it keeps a
+// heavily fragmented file set from dispatching every batch's reverse request at
+// once — Each bounded file window is one batch. Byte-heavy windows may make
+// smaller sequential requests while retaining this same concurrency slot.
 func dispatchConcurrency() int {
-	const poolWorkers = 8 // mirrors the Node worker pool cap (worker-pool.ts)
-	const roundTripBuffer = 2
-	n := runtime.NumCPU()
+	const poolWorkers = 6 // mirrors the default Node worker pool cap (worker-pool.ts)
+	const roundTripBuffer = 1
+	n := max(1, runtime.GOMAXPROCS(0))
 	if n > poolWorkers {
 		n = poolWorkers
 	}
@@ -326,7 +1116,7 @@ func eslintPluginBatchKey(f EslintPluginFileInput) string {
 	return string(b)
 }
 
-func buildEslintPluginRequest(batch []EslintPluginFileInput, fix bool, suggestionsMode string) EslintPluginLintRequest {
+func buildEslintPluginRequest(batch []EslintPluginFileInput, collectFixes bool, suggestionsMode string, collectTiming bool) EslintPluginLintRequest {
 	rules := map[string]EslintPluginRuleConfig{}
 	for _, r := range batch[0].Rules {
 		rules[r.Name] = EslintPluginRuleConfig{Options: r.Options}
@@ -335,62 +1125,85 @@ func buildEslintPluginRequest(batch []EslintPluginFileInput, fix bool, suggestio
 	for _, f := range batch {
 		wireFiles = append(wireFiles, EslintPluginLintFile{
 			Path:            f.Path,
-			Text:            f.Text,
+			Frame:           f.Frame[:len(f.Frame):len(f.Frame)],
 			ConfigKey:       f.ConfigKey,
 			LanguageOptions: f.LanguageOptions,
 			Settings:        f.Settings,
+			TypeServices:    f.TypeServices,
 		})
 	}
 	return EslintPluginLintRequest{
 		Files:           wireFiles,
 		Rules:           rules,
-		Fix:             fix,
+		CollectFixes:    collectFixes,
 		SuggestionsMode: suggestionsMode,
+		CollectTiming:   collectTiming,
 	}
 }
 
-func applyEslintPluginResults(batch []EslintPluginFileInput, res *EslintPluginLintResult, onDiagnostic DiagnosticHandler) error {
+func applyEslintPluginResultsWithSlots(
+	batch []EslintPluginFileInput,
+	slots []int,
+	res *EslintPluginLintResult,
+	timing *TimingCollector,
+	onDiagnostic func(int, rule.RuleDiagnostic),
+	onNotice func(int, EslintPluginProtocolNotice),
+	onFailure pluginFileFailureHandler,
+) error {
 	byPath := map[string]*EslintPluginFileResult{}
 	for i := range res.Results {
 		byPath[res.Results[i].FilePath] = &res.Results[i]
 	}
-	for _, f := range batch {
+	var canceledErr error
+	for idx, f := range batch {
+		slot := idx
+		if idx < len(slots) {
+			slot = slots[idx]
+		}
 		fr, ok := byPath[f.Path]
 		if !ok {
-			fmt.Fprintf(os.Stderr, "rslint: plugin-lint returned no result for %q\n", f.Path)
+			if onNotice != nil {
+				onNotice(slot, EslintPluginProtocolNotice{
+					Kind:     EslintPluginMissingFileResult,
+					FilePath: f.Path,
+				})
+			}
+			onFailure.incomplete(f)
 			continue
 		}
 		if fr.Cancelled {
-			return context.Canceled
+			onFailure.incomplete(f)
+			canceledErr = context.Canceled
+			continue
+		}
+		if timing != nil && len(fr.RuleTimes) > 0 {
+			timing.addFileRuleTimesMS(fr.FilePath, fr.RuleTimes)
 		}
 
+		tsf, ok := eslintPluginSourceFile(f)
+		if !ok || fr.ParseError != "" {
+			onFailure.incomplete(f)
+			if onDiagnostic != nil {
+				if !ok {
+					onDiagnostic(slot, makeEslintPluginErrorDiagnostic(f.Path, newTextSourceFile(""),
+						"rslint/plugin-lint-error", "ESLint plugin lint failed: no source frame for "+f.Path))
+				} else if fr.ParseError != eslintPluginShutdownSentinel {
+					onDiagnostic(slot, makeEslintPluginErrorDiagnostic(f.Path, tsf,
+						"rslint/plugin-lint-error", "ESLint plugin lint failed: "+fr.ParseError))
+				}
+			}
+			continue
+		}
 		sevByRule := map[string]rule.DiagnosticSeverity{}
 		for _, cr := range f.Rules {
 			sevByRule[cr.Name] = cr.Severity
 		}
-		tsf, ok := eslintPluginSourceFile(f)
-		if !ok {
-			// No frame to rebuild against (neither a native SourceFile nor an
-			// overlay was provided) — shouldn't happen; surface rather than
-			// collapse every diagnostic to offset 0.
-			onDiagnostic(makeEslintPluginErrorDiagnostic(f.Path, newTextSourceFile(""),
-				"rslint/plugin-lint-error", "ESLint plugin lint failed: no source frame for "+f.Path))
-			continue
-		}
 		text := tsf.Text()
-		// The worker computes every offset against the BOM-STRIPPED source (it
-		// slices a leading BOM before parsing). When the rebuild frame KEEPS a
-		// leading BOM — the LSP overlay, whose frame must match the BOM-inclusive
-		// editor document + native diagnostics + the with-BOM content source.fix-
-		// All splices into — shift every worker offset past the BOM into this
-		// frame. The CLI frame (ts-go SourceFile) is already BOM-stripped, so the
-		// shift is 0 there.
-		bomShift := 0
-		if strings.HasPrefix(text, utf8BOM) {
-			bomShift = len(utf8BOM)
-		}
+		// The worker computes every offset against the BOM-stripped source (it
+		// slices a leading BOM before parsing), which is the one coordinate
+		// space rslint uses as well — see eslintPluginSourceFile. So worker
+		// offsets land in this frame as they stand.
 		clamp := func(p int) int {
-			p += bomShift
 			if p < 0 {
 				return 0
 			}
@@ -400,32 +1213,26 @@ func applyEslintPluginResults(batch []EslintPluginFileInput, res *EslintPluginLi
 			return p
 		}
 
-		// Surface every worker failure. oxc recovers from syntax errors and
-		// returns a best-effort AST, so a parseError is never an ordinary
-		// syntax error — it is always an abnormal failure (fs read, size guard,
-		// panic, normalize, worker crash, configKey miss) that must affect the
-		// exit code and be visible. The sole benign value is the "shutdown"
-		// sentinel (graceful pool teardown racing a task).
-		if fr.ParseError != "" {
-			if fr.ParseError != eslintPluginShutdownSentinel {
-				onDiagnostic(makeEslintPluginErrorDiagnostic(f.Path, tsf,
-					"rslint/plugin-lint-error", "ESLint plugin lint failed: "+fr.ParseError))
-			}
-			continue
-		}
+		unknownRule := false
 		// Rule throws are authoritative — the editor never renders stderr,
 		// so surface each as a visible diagnostic.
+		var failedRules []string
 		for _, re := range fr.RuleErrors {
-			onDiagnostic(makeEslintPluginErrorDiagnostic(f.Path, tsf, re.Rule,
-				"rule error: "+re.Message))
+			if onFailure != nil {
+				if severity, known := sevByRule[re.Rule]; !known {
+					unknownRule = true
+				} else if severity == rule.SeverityError && !slices.Contains(failedRules, re.Rule) {
+					failedRules = append(failedRules, re.Rule)
+				}
+			}
+			if onDiagnostic != nil {
+				onDiagnostic(slot, makeEslintPluginErrorDiagnostic(f.Path, tsf, re.Rule,
+					"rule error: "+re.Message))
+			}
 		}
 
 		for _, d := range fr.Diagnostics {
 			sev, known := sevByRule[d.RuleName]
-			if !known {
-				sev = rule.SeverityError
-				fmt.Fprintf(os.Stderr, "rslint: plugin diagnostic for unconfigured rule %q in %q\n", d.RuleName, f.Path)
-			}
 			start := clamp(d.StartPos)
 			end := clamp(d.EndPos)
 			if end < start {
@@ -438,55 +1245,65 @@ func applyEslintPluginResults(batch []EslintPluginFileInput, res *EslintPluginLi
 				SourceFile:  tsf,
 				FilePath:    f.Path,
 				Severity:    sev,
-				FixesPtr:    rebuildEslintPluginFixes(d.Fixes, clamp),
-				Suggestions: rebuildEslintPluginSuggestions(d.Suggestions, clamp),
+				FixesPtr:    rebuildEslintPluginFixes(d.Fixes, text, clamp),
+				Suggestions: rebuildEslintPluginSuggestions(d.Suggestions, text, clamp),
 			}
-			onDiagnostic(rd)
+			if !known {
+				unknownRule = true
+				if onNotice != nil {
+					onNotice(slot, EslintPluginProtocolNotice{Kind: EslintPluginUnconfiguredDiagnostic, FilePath: f.Path, RuleName: d.RuleName})
+				}
+				rd.Severity = rule.SeverityError
+				// The worker may have claimed the name of a completed native rule.
+				rd.Origin = rule.DiagnosticOriginPluginFailure
+			}
+			if onDiagnostic != nil {
+				onDiagnostic(slot, rd)
+			}
+		}
+		if unknownRule {
+			// A mislabeled finding leaves the configured plugin counts ambiguous.
+			onFailure.incomplete(f)
+		} else if len(failedRules) != 0 {
+			onFailure(f.Path, PluginFileFailure{Rules: failedRules})
 		}
 	}
-	return nil
+	return canceledErr
 }
 
-// eslintPluginSourceFile returns the frame Go rebuilds plugin diagnostics
-// against, whose byte offsets must match the worker's wire offsets.
-//
-//   - CLI: f.SourceFile is the ts-go *ast.SourceFile the native pass already
-//     loaded — decoded and BOM-stripped by ts-go's vfs. For well-formed UTF-8
-//     its byte frame is identical to the worker's readFileSync('utf8') frame, so
-//     Go reuses it directly: no disk re-read, no re-decode, and plugin
-//     diagnostics share the exact frame as native ones. The two frames diverge
-//     only where ts-go and the worker decode bytes differently: UTF-16-encoded
-//     files (ts-go transcodes UTF-16→UTF-8; the worker reads utf8) and
-//     byte-malformed UTF-8 (ts-go keeps the raw bytes; the worker substitutes
-//     U+FFFD). On those rare CLI-disk inputs a plugin offset after the
-//     divergence can be byte-shifted (the clamp keeps it in-bounds — never a
-//     panic). The LSP path is immune: it ships req.text and rebuilds against
-//     that identical string.
-//   - LSP: f.Text is the overlay string the worker linted, kept VERBATIM
-//     (including any leading BOM). The LSP editor document and the native
-//     diagnostics are BOM-inclusive (ts-go's scanner treats a leading BOM as
-//     whitespace but keeps it in the text with inclusive positions), and
-//     source.fixAll splices into the with-BOM overlay \u2014 so the plugin frame must
-//     keep the BOM too. The worker reports BOM-stripped offsets (it slices the
-//     BOM before parsing); applyEslintPluginResults shifts them back past the
-//     BOM into this frame (see bomShift).
-//
-// ok=false only if the caller supplied neither (defensive).
+type pluginFileFailureHandler func(path string, failure PluginFileFailure)
+
+func (report pluginFileFailureHandler) incomplete(file EslintPluginFileInput) {
+	if report == nil {
+		return
+	}
+	failure := PluginFileFailure{FileIncomplete: true}
+	for _, configured := range file.Rules {
+		if configured.Severity == rule.SeverityError {
+			failure.Rules = append(failure.Rules, configured.Name)
+		}
+	}
+	report(file.Path, failure)
+}
+
+// Diagnostics use the same BOM-stripped source that was frozen in the frame.
+// Joined work can use its leased SourceFile; detached work owns only the text.
 func eslintPluginSourceFile(f EslintPluginFileInput) (ast.SourceFileLike, bool) {
+	if f.DiagnosticSource != nil {
+		return f.DiagnosticSource, true
+	}
 	if f.SourceFile != nil {
 		return f.SourceFile, true
 	}
 	if f.Text != nil {
-		return newTextSourceFile(*f.Text), true
+		return newTextSourceFile(strings.TrimPrefix(*f.Text, utils.BOM)), true
 	}
 	return nil, false
 }
 
-// utf8BOM is the UTF-8 encoding of U+FEFF (bytes EF BB BF).
-const utf8BOM = "\ufeff"
-
 func makeEslintPluginErrorDiagnostic(path string, sf ast.SourceFileLike, ruleName, msg string) rule.RuleDiagnostic {
 	return rule.RuleDiagnostic{
+		Origin:     rule.DiagnosticOriginPluginFailure,
 		RuleName:   ruleName,
 		Range:      core.NewTextRange(0, 0),
 		Message:    rule.RuleMessage{Description: msg},
@@ -505,23 +1322,40 @@ func NewEslintPluginErrorDiagnostic(path, ruleName, msg string) rule.RuleDiagnos
 	return makeEslintPluginErrorDiagnostic(path, newTextSourceFile(""), ruleName, msg)
 }
 
-func rebuildEslintPluginFixes(fixes []EslintPluginFix, clamp func(int) int) *[]rule.RuleFix {
+func rebuildEslintPluginFixes(fixes []EslintPluginFix, source string, clamp func(int) int) *[]rule.RuleFix {
 	if len(fixes) == 0 {
 		return nil
 	}
 	out := make([]rule.RuleFix, 0, len(fixes))
 	for _, fx := range fixes {
-		start := clamp(fx.Range[0])
-		end := clamp(fx.Range[1])
-		if end < start {
-			end = start
-		}
-		out = append(out, rule.RuleFix{Text: fx.Text, Range: core.NewTextRange(start, end)})
+		out = append(out, rebuildEslintPluginFix(fx, source, clamp))
 	}
 	return &out
 }
 
-func rebuildEslintPluginSuggestions(suggestions []EslintPluginSuggestion, clamp func(int) int) *[]rule.RuleSuggestion {
+func rebuildEslintPluginFix(fix EslintPluginFix, source string, clamp func(int) int) rule.RuleFix {
+	start := clamp(fix.Range[0])
+	end := max(start, clamp(fix.Range[1]))
+	var text string
+	if len(fix.Parts) > 0 {
+		// A merged fix remains atomic, but its untouched gaps must come from
+		// the frozen source: JSON text cannot preserve arbitrary source bytes.
+		var builder strings.Builder
+		for _, part := range fix.Parts {
+			if part.SourceRange != nil {
+				builder.WriteString(source[part.SourceRange[0]:part.SourceRange[1]])
+			} else {
+				builder.WriteString(part.Text)
+			}
+		}
+		text = builder.String()
+	} else {
+		text = fix.Text
+	}
+	return rule.RuleFix{Text: text, Range: core.NewTextRange(start, end)}
+}
+
+func rebuildEslintPluginSuggestions(suggestions []EslintPluginSuggestion, source string, clamp func(int) int) *[]rule.RuleSuggestion {
 	if len(suggestions) == 0 {
 		return nil
 	}
@@ -529,17 +1363,34 @@ func rebuildEslintPluginSuggestions(suggestions []EslintPluginSuggestion, clamp 
 	for _, s := range suggestions {
 		fixes := []rule.RuleFix{}
 		for _, fx := range s.Fixes {
-			start := clamp(fx.Range[0])
-			end := clamp(fx.Range[1])
-			if end < start {
-				end = start
-			}
-			fixes = append(fixes, rule.RuleFix{Text: fx.Text, Range: core.NewTextRange(start, end)})
+			fixes = append(fixes, rebuildEslintPluginFix(fx, source, clamp))
 		}
 		out = append(out, rule.RuleSuggestion{
-			Message:  rule.RuleMessage{Id: s.MessageId, Description: s.Desc},
+			Message:  rule.RuleMessage{Id: s.MessageId, Description: s.Desc, Data: s.Data},
 			FixesArr: fixes,
 		})
 	}
 	return &out
+}
+
+func (input *EslintPluginFileInput) pluginSourceType() string {
+	if sourceType, _ := input.LanguageOptions["sourceType"].(string); sourceType != "" {
+		return sourceType
+	}
+	return "module"
+}
+
+func projectPluginFrame(ctx context.Context, builder *estree.Builder, input *EslintPluginFileInput, allocate func(int) []byte) ([]byte, error) {
+	if input.SourceFile == nil {
+		return nil, errors.New("plugin ESTree projection requires the Program SourceFile")
+	}
+	if input.Text == nil {
+		return nil, errors.New("plugin ESTree projection requires the source snapshot")
+	}
+	text := *input.Text
+	hasBOM := strings.HasPrefix(text, "\ufeff")
+	if strings.TrimPrefix(text, "\ufeff") != input.SourceFile.Text() {
+		return nil, errors.New("plugin source snapshot does not match Program syntax")
+	}
+	return builder.BuildInto(ctx, input.SourceFile, estree.Options{SourceType: input.pluginSourceType(), HasBOM: hasBOM}, allocate)
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/ls/lsutil"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/lsp/lsproto"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/module"
+	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/spanmap"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath"
 )
 
@@ -30,6 +31,37 @@ type RenameInfo struct {
 	NewFileName           string
 }
 
+type mappedRenameEdit struct {
+	uri  lsproto.DocumentUri
+	edit *lsproto.TextEdit
+}
+
+type renameEditKey struct {
+	uri       lsproto.DocumentUri
+	textRange lsproto.Range
+}
+
+func deduplicateRenameEdits(mappedEdits []mappedRenameEdit) (map[lsproto.DocumentUri][]*lsproto.TextEdit, bool) {
+	editTexts := make(map[renameEditKey]string)
+	uniqueEdits := make([]mappedRenameEdit, 0, len(mappedEdits))
+	for _, mappedEdit := range mappedEdits {
+		key := renameEditKey{uri: mappedEdit.uri, textRange: mappedEdit.edit.Range}
+		if existingText, ok := editTexts[key]; ok {
+			if existingText != mappedEdit.edit.NewText {
+				return nil, false
+			}
+			continue
+		}
+		editTexts[key] = mappedEdit.edit.NewText
+		uniqueEdits = append(uniqueEdits, mappedEdit)
+	}
+	changes := make(map[lsproto.DocumentUri][]*lsproto.TextEdit)
+	for _, mappedEdit := range uniqueEdits {
+		changes[mappedEdit.uri] = append(changes[mappedEdit.uri], mappedEdit.edit)
+	}
+	return changes, true
+}
+
 func (l *LanguageService) ProvideRename(ctx context.Context, params *lsproto.RenameParams, orchestrator CrossProjectOrchestrator) (lsproto.WorkspaceEditOrNull, error) {
 	return handleCrossProject(
 		l,
@@ -41,19 +73,24 @@ func (l *LanguageService) ProvideRename(ctx context.Context, params *lsproto.Ren
 		true,  /*isRename*/
 		false, /*implementations*/
 		symbolEntryTransformOptions{},
+		nil, /*defaultProjectData*/
 	)
 }
 
 func (l *LanguageService) GetRenameInfo(ctx context.Context, newName string, documentURI lsproto.DocumentUri, position lsproto.Position) RenameInfo {
 	program, sourceFile := l.getProgramAndFile(documentURI)
-	pos := int(l.converters.LineAndCharacterToPosition(sourceFile, position))
-
-	node := astnav.GetTouchingPropertyName(sourceFile, pos)
-	node = getAdjustedLocation(node, true /*forRename*/, sourceFile)
-
-	if nodeIsEligibleForRename(node) {
-		if renameInfo, ok := l.getRenameInfoForNode(ctx, newName, node, sourceFile, program); ok {
-			return renameInfo
+	positions := lsconv.FromLSPPositionForSourceFile(l.converters, sourceFile, position, spanmap.FeatureRename)
+	for _, mapped := range positions {
+		if !mapped.Fidelity.IsExact() {
+			continue
+		}
+		sourceFile := mapped.Script
+		node := astnav.GetTouchingPropertyName(sourceFile, int(mapped.Position))
+		node = getAdjustedLocation(node, true /*forRename*/, sourceFile)
+		if nodeIsEligibleForRename(node) {
+			if renameInfo, ok := l.getRenameInfoForNode(ctx, newName, node, sourceFile, program); ok {
+				return renameInfo
+			}
 		}
 	}
 	return getRenameInfoError(ctx, diagnostics.You_cannot_rename_this_element)
@@ -75,28 +112,57 @@ func (l *LanguageService) symbolAndEntriesToRename(ctx context.Context, params *
 	}
 
 	entries := core.FlatMap(data.SymbolsAndEntries, func(s *SymbolAndEntries) []*ReferenceEntry { return s.references })
-	changes := make(map[lsproto.DocumentUri][]*lsproto.TextEdit)
+	var mappedEdits []mappedRenameEdit
 	ch, done := program.GetTypeChecker(ctx)
 	defer done()
 
 	quotePreference := lsutil.GetQuotePreference(sourceFile, l.UserPreferences())
+	useAliasesForRename := l.UserPreferences().UseAliasesForRename.IsTrueOrUnknown()
 
 	for _, entry := range entries {
 		uri := l.getFileNameOfEntry(entry)
 		if l.UserPreferences().AllowRenameOfImportPath != core.TSTrue && entry.node != nil && ast.IsStringLiteralLike(entry.node) && ast.TryGetImportFromModuleSpecifier(entry.node) != nil {
 			continue
 		}
-		textEdit := &lsproto.TextEdit{
-			Range:   l.getRangeOfEntry(entry),
-			NewText: l.getTextForRename(data.OriginalNode, entry, params.NewName, ch, quotePreference),
+		rng, ok := l.renameEditRange(entry)
+		if !ok {
+			// The occurrence lies outside a verbatim span of a content-mapped file, so it cannot be
+			// written back to the original text. Skip it and keep renaming the remaining occurrences.
+			continue
 		}
-		changes[uri] = append(changes[uri], textEdit)
+		textEdit := &lsproto.TextEdit{
+			Range:   rng,
+			NewText: l.getTextForRename(data.OriginalNode, entry, params.NewName, ch, quotePreference, useAliasesForRename),
+		}
+		mappedEdits = append(mappedEdits, mappedRenameEdit{uri: uri, edit: textEdit})
+	}
+	changes, ok := deduplicateRenameEdits(mappedEdits)
+	if !ok {
+		return lsproto.WorkspaceEditOrNull{}, nil
 	}
 	return lsproto.WorkspaceEditOrNull{
 		WorkspaceEdit: &lsproto.WorkspaceEdit{
 			Changes: &changes,
 		},
 	}, nil
+}
+
+// renameEditRange returns the LSP range at which a rename occurrence should be edited. For occurrences in
+// content-mapped files it maps the transformed range strictly, returning ok=false when the occurrence is
+// not fully within a single verbatim span, so the caller can skip an edit that cannot be applied to the
+// original text.
+func (l *LanguageService) renameEditRange(entry *ReferenceEntry) (lsproto.Range, bool) {
+	l.resolveEntry(entry)
+	if entry.node == nil {
+		location, fidelity := l.sourceFileRangeToLSPLocation(entry.sourceFile, *entry.textRange)
+		return location.Range, fidelity.IsExact()
+	}
+	sourceFile := ast.GetSourceFileOfNode(entry.node)
+	if sourceFile == nil || sourceFile.SpanMap() == nil {
+		return l.getRangeOfEntry(entry), true
+	}
+	lspRange, fidelity := l.converters.ToLSPRange(sourceFile, *entry.textRange)
+	return lspRange, fidelity.IsExact()
 }
 
 // getRenameInfoForNode performs detailed validation for a rename operation on a specific node.
@@ -142,6 +208,9 @@ func (l *LanguageService) getRenameInfoForNode(ctx context.Context, newName stri
 }
 
 func nodeIsEligibleForRename(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
 	switch node.Kind {
 	case ast.KindIdentifier,
 		ast.KindPrivateIdentifier,
@@ -186,7 +255,7 @@ func isDefinedInLibraryFile(program *compiler.Program, declaration *ast.Node) bo
 // wouldRenameInOtherNodeModules checks if renaming the symbol would affect node_modules.
 func wouldRenameInOtherNodeModules(originalFile *ast.SourceFile, symbol *ast.Symbol, ch *checker.Checker, preferences lsutil.UserPreferences) *diagnostics.Message {
 	sym := symbol
-	if !preferences.UseAliasesForRename.IsTrue() && sym.Flags&ast.SymbolFlagsAlias != 0 {
+	if !preferences.UseAliasesForRename.IsTrueOrUnknown() && sym.Flags&ast.SymbolFlagsAlias != 0 {
 		importSpecifier := core.Find(sym.Declarations, ast.IsImportSpecifier)
 		if importSpecifier != nil && importSpecifier.AsImportSpecifier().PropertyName == nil {
 			sym = ch.GetAliasedSymbol(sym)
@@ -262,13 +331,17 @@ func (l *LanguageService) getRenameInfoForModule(ctx context.Context, newName st
 
 	// Span should only be the last component of the path. + 1 to account for the quote character.
 	indexAfterLastSlash := strings.LastIndex(specifier.Text(), "/") + 1
-	start := specifier.Pos() + 1 + indexAfterLastSlash
+	start := astnav.GetStartOfNode(specifier, sourceFile, false /*includeJSDoc*/) + 1 + indexAfterLastSlash
 	length := len(specifier.Text()) - indexAfterLastSlash
 
+	triggerSpan, fidelity := l.converters.ToLSPRange(sourceFile, core.NewTextRange(start, start+length))
+	if !fidelity.IsExact() {
+		return RenameInfo{}, false
+	}
 	return RenameInfo{
 		CanRename:    true,
 		DisplayName:  specifier.Text()[indexAfterLastSlash:],
-		TriggerSpan:  l.converters.ToLSPRange(sourceFile, core.NewTextRange(start, start+length)),
+		TriggerSpan:  triggerSpan,
 		FileToRename: displayName,
 		NewFileName:  newFileName,
 	}, true
@@ -293,8 +366,8 @@ func (l *LanguageService) getNewFileNameForModuleRename(oldPath, specifierText, 
 	return newPath
 }
 
-func (l *LanguageService) getTextForRename(originalNode *ast.Node, entry *ReferenceEntry, newText string, ch *checker.Checker, quotePreference lsutil.QuotePreference) string {
-	if entry.kind != entryKindRange && (ast.IsIdentifier(originalNode) || ast.IsStringLiteralLike(originalNode)) {
+func (l *LanguageService) getTextForRename(originalNode *ast.Node, entry *ReferenceEntry, newText string, ch *checker.Checker, quotePreference lsutil.QuotePreference, useAliasesForRename bool) string {
+	if useAliasesForRename && entry.kind != entryKindRange && (ast.IsIdentifier(originalNode) || ast.IsStringLiteralLike(originalNode)) {
 		node := ast.GetReparsedNodeForNode(entry.node)
 		kind := entry.kind
 		parent := node.Parent
@@ -370,9 +443,13 @@ func getRenameInfoSuccess(node *ast.Node, sourceFile *ast.SourceFile, displayNam
 		start++
 		end--
 	}
+	triggerSpan, fidelity := converters.ToLSPRange(sourceFile, core.NewTextRange(start, end))
+	if !fidelity.IsExact() {
+		return RenameInfo{CanRename: false}
+	}
 	return RenameInfo{
 		CanRename:   true,
 		DisplayName: displayName,
-		TriggerSpan: converters.ToLSPRange(sourceFile, core.NewTextRange(start, end)),
+		TriggerSpan: triggerSpan,
 	}
 }

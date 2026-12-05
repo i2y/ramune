@@ -1,6 +1,7 @@
 package import_plugin
 
 import (
+	_ "embed"
 	"fmt"
 	"strings"
 
@@ -8,7 +9,11 @@ import (
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	rslint_utils "github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/modules"
 )
+
+//go:embed namespace__namespace.schema.json
+var schemaJSON_namespace []byte
 
 type ruleOptions_namespace struct {
 	allowComputed bool
@@ -18,9 +23,10 @@ type ruleOptions_namespace struct {
 //
 // See: https://github.com/import-js/eslint-plugin-import/blob/main/src/rules/namespace.js
 var NamespaceRule = rule.Rule{
-	Name: "import/namespace",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:                 "import/namespace",
+	RequiresCrossFileAST: true,
+	Schema:               rule.NewSchema(schemaJSON_namespace),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_namespace(options)
 		namespaces := collectNamespaces(ctx)
 
@@ -31,6 +37,7 @@ var NamespaceRule = rule.Rule{
 		return rule.RuleListeners{
 			ast.KindPropertyAccessExpression: checkAccess,
 			ast.KindElementAccessExpression:  checkAccess,
+			ast.KindQualifiedName:            checkAccess,
 			ast.KindVariableDeclaration: func(node *ast.Node) {
 				checkNamespaceDestructuring(ctx, namespaces, node)
 			},
@@ -41,13 +48,13 @@ var NamespaceRule = rule.Rule{
 	},
 }
 
-func parseOptions_namespace(options any) ruleOptions_namespace {
+func parseOptions_namespace(options []any) ruleOptions_namespace {
 	opts := ruleOptions_namespace{}
-	if optsMap := rslint_utils.GetOptionsMap(options); optsMap != nil {
-		if allowComputed, ok := optsMap["allowComputed"].(bool); ok {
-			opts.allowComputed = allowComputed
-		}
+	if len(options) == 0 {
+		return opts
 	}
+	optsMap, _ := options[0].(map[string]interface{})
+	opts.allowComputed, _ = optsMap["allowComputed"].(bool)
 	return opts
 }
 
@@ -73,8 +80,11 @@ func processImportDeclaration(ctx rule.RuleContext, namespaces map[string]*impor
 	if importDecl == nil || importDecl.ImportClause == nil {
 		return
 	}
+	if !importNeedsNamespaceMap(ctx, importDecl) {
+		return
+	}
 
-	imports, ok := import_utils.GetExportMap(ctx, importDecl.ModuleSpecifier)
+	imports, ok := import_utils.GetExportMap(ctx, modules.SourceFromSpecifier(importDecl.ModuleSpecifier))
 	if !ok {
 		return
 	}
@@ -125,6 +135,34 @@ func processImportDeclaration(ctx rule.RuleContext, namespaces map[string]*impor
 	}
 }
 
+func importNeedsNamespaceMap(ctx rule.RuleContext, declaration *ast.ImportDeclaration) bool {
+	clause := declaration.ImportClause.AsImportClause()
+	// Even an unused namespace import can report noExports.
+	if clause.NamedBindings != nil && clause.NamedBindings.Kind == ast.KindNamespaceImport {
+		return true
+	}
+	names := import_utils.MemberReceiverNames(ctx)
+	source := modules.SourceFromSpecifier(declaration.ModuleSpecifier)
+	if clause.Name() != nil && names[clause.Name().Text()] && import_utils.MayHaveNamespaceExport(ctx, source, defaultExportName) {
+		return true
+	}
+	if clause.NamedBindings != nil && clause.NamedBindings.Kind == ast.KindNamedImports {
+		named := clause.NamedBindings.AsNamedImports()
+		if named.Elements == nil {
+			return false
+		}
+		for _, node := range named.Elements.Nodes {
+			if node == nil || node.Kind != ast.KindImportSpecifier || node.Name() == nil || !names[node.Name().Text()] {
+				continue
+			}
+			if name, ok := importSpecifierImportedName(node.AsImportSpecifier()); ok && import_utils.MayHaveNamespaceExport(ctx, source, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func importSpecifierImportedName(specifier *ast.ImportSpecifier) (string, bool) {
 	if specifier == nil {
 		return "", false
@@ -148,7 +186,7 @@ func checkNamespaceExport(ctx rule.RuleContext, namespaceExport *ast.Node) {
 		return
 	}
 
-	imports, ok := import_utils.GetExportMap(ctx, exportDecl.ModuleSpecifier)
+	imports, ok := import_utils.GetExportMap(ctx, modules.SourceFromSpecifier(exportDecl.ModuleSpecifier))
 	if !ok || imports.Size() > 0 {
 		return
 	}
@@ -232,8 +270,12 @@ func checkNamespaceAccess(ctx rule.RuleContext, namespaces map[string]*import_ut
 		return
 	}
 
-	object := ast.SkipParentheses(rslint_utils.AccessExpressionObject(access))
-	if object == nil || object.Kind != ast.KindIdentifier {
+	object, _ := rslint_utils.MemberExpressionParts(access)
+	if object == nil {
+		return
+	}
+	object = ast.SkipParentheses(object)
+	if object.Kind != ast.KindIdentifier {
 		return
 	}
 
@@ -255,7 +297,13 @@ func checkNamespaceAccess(ctx rule.RuleContext, namespaces map[string]*import_ut
 
 func validateNamespaceAccess(ctx rule.RuleContext, opts ruleOptions_namespace, access *ast.Node, namespace *import_utils.ExportMap, namePath []string, rootName string) {
 	current := access
-	for namespace != nil && current != nil && ast.IsAccessExpression(current) {
+	for namespace != nil && current != nil {
+		// Only heritage qualified names have ESTree MemberExpression
+		// semantics. Ordinary type names and type queries are excluded.
+		object, property := rslint_utils.MemberExpressionParts(current)
+		if object == nil {
+			return
+		}
 		if current.Kind == ast.KindElementAccessExpression {
 			argument := current.AsElementAccessExpression().ArgumentExpression
 			if !opts.allowComputed && argument != nil {
@@ -264,7 +312,6 @@ func validateNamespaceAccess(ctx rule.RuleContext, opts ruleOptions_namespace, a
 			return
 		}
 
-		property := current.AsPropertyAccessExpression().Name()
 		if property == nil {
 			return
 		}
@@ -286,10 +333,8 @@ func validateNamespaceAccess(ctx rule.RuleContext, opts ruleOptions_namespace, a
 		if parent != nil && parent.Kind == ast.KindParenthesizedExpression {
 			parent = ast.WalkUpParenthesizedExpressions(parent)
 		}
-		if parent == nil || !ast.IsAccessExpression(parent) {
-			return
-		}
-		if ast.SkipParentheses(rslint_utils.AccessExpressionObject(parent)) != current {
+		parentObject, _ := rslint_utils.MemberExpressionParts(parent)
+		if parentObject == nil || ast.SkipParentheses(parentObject) != current {
 			return
 		}
 		current = parent

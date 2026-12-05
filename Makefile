@@ -45,6 +45,7 @@ test:
 	go test -run "^TestHTTPCreateServer" -count=1 -timeout 60s .
 	go test -run "^TestWorker" -count=1 -timeout 60s .
 	go test -run "^Test[^DWHP]|^TestPool|^TestPerm|^TestProcess" -count=1 -timeout 120s .
+	go test -count=1 -timeout 300s ./cmd/ramune-toolchain
 
 test-goja:
 	go test -tags goja -count=1 -timeout 120s .
@@ -104,6 +105,7 @@ sync-tsgo-pinned:
 
 sync-rslint:
 	git submodule update --init --depth 1 third_party/rslint
+	git -C third_party/rslint submodule update --init --depth 1 typescript-go
 	./scripts/sync-rslint.sh
 
 sync: sync-tsgo sync-tsgo-pinned sync-rslint

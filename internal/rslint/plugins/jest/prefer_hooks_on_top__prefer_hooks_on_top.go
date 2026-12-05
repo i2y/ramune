@@ -1,36 +1,24 @@
 package jest
 
 import (
-	"github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
+	jestUtils "github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	shared "github.com/i2y/ramune/internal/rslint/utils/test_framework/rules"
 )
 
-func buildNoHookOnTopMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "noHookOnTop",
-		Description: "Hooks should come before test cases",
-	}
-}
-
-var PreferHooksOnTopRule = rule.Rule{
+var PreferHooksOnTopRule = shared.NewRule_prefer_hooks_on_top(shared.Config_prefer_hooks_on_top{
 	Name: "jest/prefer-hooks-on-top",
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		hooksContext := []bool{false}
-
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				if utils.IsTypeOfJestFnCall(node, ctx, utils.JestFnTypeTest) {
-					hooksContext[len(hooksContext)-1] = true
+	Prepare: func(ctx rule.RuleContext) shared.Runtime_prefer_hooks_on_top {
+		analysis := jestUtils.GetJestCallAnalysis(ctx)
+		return shared.Runtime_prefer_hooks_on_top{
+			Parse: func(node *ast.Node) *shared.ParsedCall_prefer_hooks_on_top {
+				parsed := analysis.ParseFnCall(node)
+				if parsed == nil {
+					return nil
 				}
-				if hooksContext[len(hooksContext)-1] && utils.IsTypeOfJestFnCall(node, ctx, utils.JestFnTypeHook) {
-					ctx.ReportNode(node, buildNoHookOnTopMessage())
-				}
-				hooksContext = append(hooksContext, false)
-			},
-			rule.ListenerOnExit(ast.KindCallExpression): func(node *ast.Node) {
-				hooksContext = hooksContext[:len(hooksContext)-1]
+				return &parsed.ParsedCall
 			},
 		}
 	},
-}
+})

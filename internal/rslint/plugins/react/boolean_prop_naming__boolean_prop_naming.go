@@ -1,22 +1,29 @@
 package react_plugin
 
 import (
+	_ "embed"
 	"regexp"
-	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
+	esregexp "github.com/i2y/ramune/internal/rslint/utils/ecmascript/regexp"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
 
+//go:embed boolean_prop_naming__boolean_prop_naming.schema.json
+var schemaJSON_boolean_prop_naming []byte
+
 var BooleanPropNamingRule = rule.Rule{
-	Name: "react/boolean-prop-naming",
-	Run:  runRule_boolean_prop_naming,
+	Name:   "react/boolean-prop-naming",
+	Schema: rule.NewSchema(schemaJSON_boolean_prop_naming),
+	Run:    runRule_boolean_prop_naming,
 }
 
 type ruleOptions_boolean_prop_naming struct {
-	rule           *regexp.Regexp
+	rule           *esregexp.RegExp
 	rulePattern    string
 	propTypeNames  map[string]bool
 	customMessage  string
@@ -26,28 +33,31 @@ type ruleOptions_boolean_prop_naming struct {
 // parseOptions extracts the rule's options from rslint's weakly-typed input.
 //
 // Mirrors upstream's behavior at the boundary:
-//   - missing / non-object options → all defaults; rule is a no-op (rule is
-//     gated by an explicit `rule` regex below).
+//   - no options at all → `rulePattern` stays empty and the rule is a no-op
+//     (it is gated by an explicit `rule` regex below). An options object,
+//     even `{}`, is different: the schema's `rule` default is filled into it
+//     before the rule runs, the way ajv's `useDefaults` does for ESLint, so
+//     the rule gates on that default pattern instead.
 //   - missing `propTypeNames` → defaults to `["bool"]`.
 //   - empty `propTypeNames` array (`[]`) → user explicitly cleared the
 //     allow-list, so no PropTypes-style identifier counts as a boolean
 //     marker. TS `: boolean` annotations remain checked because they go
-//     through the `tsCheck` path independent of `propTypeNames`. Upstream
-//     would have its loader reject this via `minItems: 1`; rslint can't
-//     refuse the config so we honor user intent over loader behavior.
+//     through the `tsCheck` path independent of `propTypeNames`. A config
+//     never reaches this: the schema's `minItems: 1` rejects it first, the
+//     way upstream's does.
 //   - `rule` is read as a string. An empty string ("") is preserved and
-//     produces a no-op (matching upstream's `config.rule ? ... : null`).
-func parseOptions_boolean_prop_naming(input any) ruleOptions_boolean_prop_naming {
+//     produces a no-op (matching upstream's `config.rule ? ... : null`), but
+//     the schema's `minLength: 1` rejects an explicit "", so that only
+//     happens when a caller bypasses validation.
+func parseOptions_boolean_prop_naming(input []any) ruleOptions_boolean_prop_naming {
 	opts := ruleOptions_boolean_prop_naming{
 		propTypeNames: map[string]bool{"bool": true},
 	}
-	optsMap := utils.GetOptionsMap(input)
-	if optsMap == nil {
+	if len(input) == 0 {
 		return opts
 	}
-	if pat, ok := optsMap["rule"].(string); ok {
-		opts.rulePattern = pat
-	}
+	optsMap, _ := input[0].(map[string]interface{})
+	opts.rulePattern, _ = optsMap["rule"].(string)
 	if names, ok := optsMap["propTypeNames"].([]interface{}); ok {
 		set := map[string]bool{}
 		for _, n := range names {
@@ -58,12 +68,8 @@ func parseOptions_boolean_prop_naming(input any) ruleOptions_boolean_prop_naming
 		// Even when set is empty, swap it in — caller cleared the list.
 		opts.propTypeNames = set
 	}
-	if msg, ok := optsMap["message"].(string); ok {
-		opts.customMessage = msg
-	}
-	if v, ok := optsMap["validateNested"].(bool); ok {
-		opts.validateNested = v
-	}
+	opts.customMessage, _ = optsMap["message"].(string)
+	opts.validateNested, _ = optsMap["validateNested"].(bool)
 	return opts
 }
 
@@ -77,7 +83,7 @@ var templatePlaceholder = regexp.MustCompile(`\{\{([^{}]+?)\}\}`)
 func renderTemplate(tmpl string, data map[string]string) string {
 	return templatePlaceholder.ReplaceAllStringFunc(tmpl, func(match string) string {
 		m := templatePlaceholder.FindStringSubmatch(match)
-		key := strings.TrimSpace(m[1])
+		key := ecmascript.StringTrim(m[1])
 		if v, ok := data[key]; ok {
 			return v
 		}
@@ -97,15 +103,14 @@ func renderTemplate(tmpl string, data map[string]string) string {
 // single-level lookup for unresolvable references).
 const resolveDepth = 8
 
-func runRule_boolean_prop_naming(ctx rule.RuleContext, _input []any) rule.RuleListeners {
-	input := rule.LegacyUnwrapOptions(_input)
-	opts := parseOptions_boolean_prop_naming(input)
+func runRule_boolean_prop_naming(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	opts := parseOptions_boolean_prop_naming(options)
 	// Upstream: `const rule = config.rule ? new RegExp(config.rule) : null;`
 	// followed by `if (!rule) return;` in every listener.
 	if opts.rulePattern == "" {
 		return rule.RuleListeners{}
 	}
-	re, err := regexp.Compile(opts.rulePattern)
+	re, err := esregexp.Compile(opts.rulePattern, "")
 	if err != nil {
 		// Upstream throws (`new RegExp(...)`) on a malformed pattern,
 		// blowing up the whole lint run. We choose to silently degrade so
@@ -119,6 +124,7 @@ func runRule_boolean_prop_naming(ctx rule.RuleContext, _input []any) rule.RuleLi
 	createClass := reactutil.GetReactCreateClass(ctx.Settings)
 	propWrappers := reactutil.GetPropWrapperFunctions(ctx.Settings)
 	componentWrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+	scopes := scopeAnalysis.For(ctx)
 
 	// reportedSet protects against a single PropertySignature / property
 	// being reported twice when both `static propTypes = {...}` and `props:
@@ -207,7 +213,7 @@ func runRule_boolean_prop_naming(ctx rule.RuleContext, _input []any) rule.RuleLi
 				}
 			}
 		case ast.KindFunctionDeclaration:
-			if reactutil.IsStatelessReactComponent(n, pragma) {
+			if reactutil.IsStatelessReactComponent(n, pragma, scopes) {
 				if name := reactutil.BindingIdentifierName(n); name != "" {
 					componentsByName[name] = true
 				}
@@ -244,7 +250,7 @@ func runRule_boolean_prop_naming(ctx rule.RuleContext, _input []any) rule.RuleLi
 			// reactutil helper. We unwrap the chain and validate the
 			// innermost function's first param type annotation.
 			if init.Kind == ast.KindCallExpression {
-				inner := unwrapComponentWrapperChain(init, componentWrappers)
+				inner := unwrapComponentWrapperChain(init, componentWrappers, scopes)
 				if inner != nil {
 					componentsByName[nameNode.AsIdentifier().Text] = true
 					if pt := reactutil.FirstParamType(inner); pt != nil {
@@ -262,7 +268,7 @@ func runRule_boolean_prop_naming(ctx rule.RuleContext, _input []any) rule.RuleLi
 				break
 			}
 			isComp := false
-			if reactutil.IsStatelessReactComponent(init, pragma) {
+			if reactutil.IsStatelessReactComponent(init, pragma, scopes) {
 				isComp = true
 			} else if fcArg != nil {
 				// Trust an explicit `React.FC<Props>` / `<Props>`
@@ -290,10 +296,10 @@ func runRule_boolean_prop_naming(ctx rule.RuleContext, _input []any) rule.RuleLi
 
 	for _, c := range fnComponents {
 		if c.paramType != nil {
-			validateTypeNode(c.paramType, typeAliasMap, opts, report, resolveDepth)
+			validateTypeNode_boolean_prop_naming(c.paramType, typeAliasMap, opts, report, resolveDepth)
 		}
 		if c.fcTypeArg != nil {
-			validateTypeNode(c.fcTypeArg, typeAliasMap, opts, report, resolveDepth)
+			validateTypeNode_boolean_prop_naming(c.fcTypeArg, typeAliasMap, opts, report, resolveDepth)
 		}
 	}
 
@@ -330,7 +336,7 @@ func runRule_boolean_prop_naming(ctx rule.RuleContext, _input []any) rule.RuleLi
 				}
 			}
 			if pd.Type != nil {
-				validateTypeNode(pd.Type, typeAliasMap, opts, report, resolveDepth)
+				validateTypeNode_boolean_prop_naming(pd.Type, typeAliasMap, opts, report, resolveDepth)
 			}
 		},
 
@@ -498,7 +504,7 @@ func flattenTypeIntoMap(m map[string][]*ast.Node, name string, typeNode *ast.Nod
 // Intersection / union / parenthesized wrappers are descended into. Inline
 // TypeLiterals are validated directly. Anything else (primitive keyword,
 // function type, generic with a non-resolvable name) is ignored.
-func validateTypeNode(typeNode *ast.Node, typeAliasMap map[string][]*ast.Node, opts ruleOptions_boolean_prop_naming, report func(*ast.Node, string), depth int) {
+func validateTypeNode_boolean_prop_naming(typeNode *ast.Node, typeAliasMap map[string][]*ast.Node, opts ruleOptions_boolean_prop_naming, report func(*ast.Node, string), depth int) {
 	if typeNode == nil || depth <= 0 {
 		return
 	}
@@ -525,21 +531,20 @@ func validateTypeNode(typeNode *ast.Node, typeAliasMap map[string][]*ast.Node, o
 					continue
 				}
 				for _, t := range clause.Types.Nodes {
-					// Each entry is ExpressionWithTypeArguments;
-					// resolve via its expression as a type-name lookup.
-					if t.Kind != ast.KindExpressionWithTypeArguments {
+					// Interface heritage entries are type references.
+					if t.Kind != ast.KindTypeReference {
 						continue
 					}
-					expr := t.AsExpressionWithTypeArguments()
-					if expr == nil {
+					ref := t.AsTypeReferenceNode()
+					if ref == nil {
 						continue
 					}
-					name := reactutil.EntityNameRightmost(expr.Expression)
+					name := reactutil.EntityNameRightmost(ref.TypeName)
 					if name == nil {
 						continue
 					}
 					for _, target := range typeAliasMap[name.AsIdentifier().Text] {
-						validateTypeNode(target, typeAliasMap, opts, report, depth-1)
+						validateTypeNode_boolean_prop_naming(target, typeAliasMap, opts, report, depth-1)
 					}
 				}
 			}
@@ -551,17 +556,17 @@ func validateTypeNode(typeNode *ast.Node, typeAliasMap map[string][]*ast.Node, o
 			return
 		}
 		for _, t := range typeAliasMap[nameIdent.AsIdentifier().Text] {
-			validateTypeNode(t, typeAliasMap, opts, report, depth-1)
+			validateTypeNode_boolean_prop_naming(t, typeAliasMap, opts, report, depth-1)
 		}
 	case ast.KindParenthesizedType:
-		validateTypeNode(typeNode.AsParenthesizedTypeNode().Type, typeAliasMap, opts, report, depth-1)
+		validateTypeNode_boolean_prop_naming(typeNode.AsParenthesizedTypeNode().Type, typeAliasMap, opts, report, depth-1)
 	case ast.KindIntersectionType:
 		for _, t := range typeNode.AsIntersectionTypeNode().Types.Nodes {
-			validateTypeNode(t, typeAliasMap, opts, report, depth-1)
+			validateTypeNode_boolean_prop_naming(t, typeAliasMap, opts, report, depth-1)
 		}
 	case ast.KindUnionType:
 		for _, t := range typeNode.AsUnionTypeNode().Types.Nodes {
-			validateTypeNode(t, typeAliasMap, opts, report, depth-1)
+			validateTypeNode_boolean_prop_naming(t, typeAliasMap, opts, report, depth-1)
 		}
 	}
 }
@@ -592,7 +597,7 @@ func validateMembers(members []*ast.Node, opts ruleOptions_boolean_prop_naming, 
 		if !ok || name == "" {
 			continue
 		}
-		if !opts.rule.MatchString(name) {
+		if !opts.rule.TestOrTimeout(name) {
 			report(m, name)
 		}
 	}
@@ -661,7 +666,7 @@ func validateObjectLiteralProps(obj *ast.Node, opts ruleOptions_boolean_prop_nam
 		if !ok || name == "" {
 			continue
 		}
-		if !opts.rule.MatchString(name) {
+		if !opts.rule.TestOrTimeout(name) {
 			report(prop, name)
 		}
 	}
@@ -746,7 +751,11 @@ func firstTypeArgumentOfType(typeNode *ast.Node) *ast.Node {
 //
 // The chain depth is implicitly bounded by the source file's nesting
 // depth, but we cap at 16 hops as a defensive guard.
-func unwrapComponentWrapperChain(call *ast.Node, wrappers []reactutil.ComponentWrapperEntry) *ast.Node {
+func unwrapComponentWrapperChain(
+	call *ast.Node,
+	wrappers []reactutil.ComponentWrapperEntry,
+	scopes scopeAnalysis.Provider,
+) *ast.Node {
 	for range 16 {
 		if call == nil || call.Kind != ast.KindCallExpression {
 			return nil
@@ -758,7 +767,7 @@ func unwrapComponentWrapperChain(call *ast.Node, wrappers []reactutil.ComponentW
 		first := reactutil.SkipExpressionWrappers(args.Nodes[0])
 		// `MatchesAnyComponentWrapper` requires the inner `fn` for its
 		// first-arg sanity check; we already have it as `first`.
-		if !reactutil.MatchesAnyComponentWrapper(call, first, wrappers) {
+		if !reactutil.MatchesAnyComponentWrapper(call, first, wrappers, scopes) {
 			return nil
 		}
 		switch first.Kind {

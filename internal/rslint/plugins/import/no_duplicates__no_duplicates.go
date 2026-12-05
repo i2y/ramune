@@ -1,46 +1,47 @@
 package import_plugin
 
 import (
-	"fmt"
+	_ "embed"
 	"slices"
 	"strings"
 
-	"github.com/i2y/ramune/internal/rslint/plugins/import/utils"
+	"github.com/i2y/ramune/internal/rslint/program"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
+	"github.com/i2y/ramune/internal/rslint/shim/module"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
+	"github.com/i2y/ramune/internal/rslint/shim/tspath"
 	rslintUtils "github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
+	"github.com/i2y/ramune/internal/rslint/utils/moduleresolver"
+	"github.com/i2y/ramune/internal/rslint/utils/modules"
 )
+
+//go:embed no_duplicates__no_duplicates.schema.json
+var schemaJSON_no_duplicates []byte
 
 type ruleOptions_no_duplicates struct {
 	considerQueryString bool
 	preferInline        bool
 }
 
-func parseOptions_no_duplicates(options any) ruleOptions_no_duplicates {
+func parseOptions_no_duplicates(options []any) ruleOptions_no_duplicates {
 	opts := ruleOptions_no_duplicates{}
-	optsMap := rslintUtils.GetOptionsMap(options)
-	if optsMap != nil {
-		if v, ok := optsMap["considerQueryString"]; ok {
-			if b, ok := v.(bool); ok {
-				opts.considerQueryString = b
-			}
-		}
-		if v, ok := optsMap["prefer-inline"]; ok {
-			if b, ok := v.(bool); ok {
-				opts.preferInline = b
-			}
-		}
+	if len(options) == 0 {
+		return opts
 	}
+	optsMap, _ := options[0].(map[string]interface{})
+	opts.considerQueryString, _ = optsMap["considerQueryString"].(bool)
+	opts.preferInline, _ = optsMap["prefer-inline"].(bool)
 	return opts
 }
 
 // See: https://github.com/import-js/eslint-plugin-import/blob/main/docs/rules/no-duplicates.md
 var NoDuplicatesRule = rule.Rule{
-	Name: "import/no-duplicates",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "import/no-duplicates",
+	Schema: rule.NewSchema(schemaJSON_no_duplicates),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_no_duplicates(options)
 
 		sourceFile := ctx.SourceFile
@@ -49,54 +50,59 @@ var NoDuplicatesRule = rule.Rule{
 		}
 
 		sourceText := sourceFile.Text()
+		resolver := importResolver{
+			ctx:        ctx,
+			opts:       opts,
+			sourceText: sourceText,
+		}
 
 		// ESLint groups imports by parent scope (n.parent), so imports inside
 		// `declare module` blocks are checked independently from top-level imports.
-		// We replicate this by processing each scope's statements separately.
-		processScope(ctx, sourceFile.Statements.Nodes, opts, sourceText)
-
-		// Recursively process imports inside `declare module` / `declare namespace` blocks.
-		walkModuleDeclarations(ctx, sourceFile.Statements.Nodes, opts, sourceText)
+		// processScope recursively handles those independent statement lists.
+		processScope(&resolver, sourceFile.Statements.Nodes)
 
 		return rule.RuleListeners{}
 	},
 }
 
-// walkModuleDeclarations recursively finds ModuleDeclaration nodes and processes
-// their body statements as independent scopes.
-func walkModuleDeclarations(ctx rule.RuleContext, statements []*ast.Node, opts ruleOptions_no_duplicates, sourceText string) {
-	for _, stmt := range statements {
-		if stmt.Kind != ast.KindModuleDeclaration {
-			continue
-		}
-		body := stmt.AsModuleDeclaration().Body
-		if body == nil {
-			continue
-		}
-		// ModuleDeclaration body can be a ModuleBlock or another ModuleDeclaration (nested namespaces).
-		switch body.Kind {
-		case ast.KindModuleBlock:
-			blockStatements := body.AsModuleBlock().Statements
-			if blockStatements != nil && len(blockStatements.Nodes) > 0 {
-				processScope(ctx, blockStatements.Nodes, opts, sourceText)
-				walkModuleDeclarations(ctx, blockStatements.Nodes, opts, sourceText)
-			}
-		case ast.KindModuleDeclaration:
-			// `declare module A.B { ... }` nests as ModuleDeclaration → ModuleDeclaration → ModuleBlock
-			walkModuleDeclarations(ctx, []*ast.Node{body}, opts, sourceText)
-		}
-	}
+type importCategory uint8
+
+const (
+	valueImport importCategory = iota
+	namespaceImport
+	defaultTypeImport
+	namedTypeImport
+	importCategoryCount
+)
+
+type importMap struct {
+	entries map[string]importEntry_no_duplicates
+	groups  []duplicateGroup
+}
+
+type importEntry_no_duplicates struct {
+	first      *ast.Node
+	groupIndex int // one-based index into importMap.groups; zero means unique
+}
+
+type duplicateGroup struct {
+	module string
+	first  *ast.Node
+	rest   []*ast.Node
 }
 
 // processScope collects and checks duplicate imports within a single scope (statement list).
-func processScope(ctx rule.RuleContext, statements []*ast.Node, opts ruleOptions_no_duplicates, sourceText string) {
-	// Four maps mirror the ESLint rule's import categorization.
-	imported := make(map[string][]*ast.Node)
-	nsImported := make(map[string][]*ast.Node)
-	defaultTypesImported := make(map[string][]*ast.Node)
-	namedTypesImported := make(map[string][]*ast.Node)
+func processScope(resolver *importResolver, statements []*ast.Node) {
+	// The four categories mirror the ESLint rule's import maps. Maps are
+	// allocated lazily because most scopes use only one category (or none).
+	var imports [importCategoryCount]importMap
+	var moduleDeclarations []*ast.Node
 
 	for _, stmt := range statements {
+		if stmt.Kind == ast.KindModuleDeclaration {
+			moduleDeclarations = append(moduleDeclarations, stmt)
+			continue
+		}
 		if stmt.Kind != ast.KindImportDeclaration {
 			continue
 		}
@@ -106,19 +112,64 @@ func processScope(ctx rule.RuleContext, statements []*ast.Node, opts ruleOptions
 			continue
 		}
 
-		resolvedPath := resolveImportPath(importDecl.ModuleSpecifier, ctx, opts, sourceText)
-		if resolvedPath == "" {
+		resolved := resolver.resolve(importDecl)
+		if resolved.path == "" {
 			continue
 		}
 
-		importMap := getImportMap(importDecl, opts, imported, nsImported, defaultTypesImported, namedTypesImported)
-		importMap[resolvedPath] = append(importMap[resolvedPath], stmt)
+		category := getImportCategory(importDecl, resolver.opts)
+		importMap := &imports[category]
+		if importMap.entries == nil {
+			importMap.entries = make(map[string]importEntry_no_duplicates)
+		}
+
+		attributes := modules.SourceFromSpecifier(importDecl.ModuleSpecifier).Attributes()
+		identity := resolved.path + "\x00" + resolved.resourceSuffix + "\x00" + resolved.typePath + "\x00" + attributes.Key()
+		entry, exists := importMap.entries[identity]
+		if !exists {
+			importMap.entries[identity] = importEntry_no_duplicates{first: stmt}
+			continue
+		}
+		if entry.groupIndex == 0 {
+			importMap.groups = append(importMap.groups, duplicateGroup{
+				module: resolved.path,
+				first:  entry.first,
+				rest:   []*ast.Node{stmt},
+			})
+			entry.groupIndex = len(importMap.groups)
+			importMap.entries[identity] = entry
+			continue
+		}
+		group := &importMap.groups[entry.groupIndex-1]
+		group.rest = append(group.rest, stmt)
 	}
 
-	checkImports(ctx, imported, sourceText, opts)
-	checkImports(ctx, nsImported, sourceText, opts)
-	checkImports(ctx, defaultTypesImported, sourceText, opts)
-	checkImports(ctx, namedTypesImported, sourceText, opts)
+	for i := range imports {
+		checkImports(resolver, imports[i])
+	}
+
+	for _, declaration := range moduleDeclarations {
+		processModuleDeclaration(resolver, declaration)
+	}
+}
+
+// processModuleDeclaration follows dotted namespace declarations until their
+// module block, then processes that block as its own import scope.
+func processModuleDeclaration(resolver *importResolver, declaration *ast.Node) {
+	body := declaration.AsModuleDeclaration().Body
+	if body == nil {
+		return
+	}
+	switch body.Kind {
+	case ast.KindModuleBlock:
+		blockStatements := body.AsModuleBlock().Statements
+		if blockStatements != nil && len(blockStatements.Nodes) > 0 {
+			processScope(resolver, blockStatements.Nodes)
+		}
+	case ast.KindModuleDeclaration:
+		// `declare module A.B { ... }` nests as ModuleDeclaration → ModuleDeclaration → ModuleBlock.
+		processModuleDeclaration(resolver, body)
+	}
 }
 
 // getModuleSpecifierText returns the string content of a module specifier node.
@@ -149,53 +200,231 @@ func getModuleSpecifierText(moduleSpecifier *ast.Node, sourceText string) string
 	return raw
 }
 
-// resolveImportPath resolves the module specifier to a canonical path for grouping.
-// When considerQueryString is true, query strings are preserved so that
-// `./mod?a` and `./mod?b` are treated as different modules.
-// When false (default), query strings are stripped for comparison.
-func resolveImportPath(moduleSpecifier *ast.Node, ctx rule.RuleContext, opts ruleOptions_no_duplicates, sourceText string) string {
-	if moduleSpecifier == nil || !ast.IsStringLiteralLike(moduleSpecifier) {
-		return ""
-	}
-
-	sourcePath := getModuleSpecifierText(moduleSpecifier, sourceText)
-
-	if opts.considerQueryString {
-		idx := strings.Index(sourcePath, "?")
-		if idx >= 0 {
-			query := sourcePath[idx:]
-			if resolved, ok := utils.Resolve(moduleSpecifier, ctx); ok && resolved != "" {
-				return resolved + query
-			}
-			return sourcePath[:idx] + query
-		}
-	}
-
-	if resolved, ok := utils.Resolve(moduleSpecifier, ctx); ok && resolved != "" {
-		return resolved
-	}
-
-	// Strip query strings when not considering them, so `./bar?a` and `./bar?b`
-	// map to the same key.
-	if !opts.considerQueryString {
-		if idx := strings.Index(sourcePath, "?"); idx >= 0 {
-			return sourcePath[:idx]
-		}
-	}
-	return sourcePath
+type moduleIdentity struct {
+	path           string
+	typePath       string
+	resourceSuffix string
 }
 
-// getImportMap determines which import map an ImportDeclaration should be routed to,
-// mirroring the ESLint rule's `getImportMap` function.
-func getImportMap(
-	importDecl *ast.ImportDeclaration,
-	opts ruleOptions_no_duplicates,
-	imported, nsImported, defaultTypesImported, namedTypesImported map[string][]*ast.Node,
-) map[string][]*ast.Node {
+type importResolver struct {
+	ctx            rule.RuleContext
+	opts           ruleOptions_no_duplicates
+	sourceText     string
+	normalMode     core.ResolutionMode
+	hasNormalMode  bool
+	commentsKnown  bool
+	hasComments    bool
+	commentFactory *ast.NodeFactory
+	pathAliases    *moduleresolver.PathAliasResolver
+}
+
+type runtimeOptionsKey struct{ mode core.ResolutionMode }
+
+func runtimeResolutionOptions(p *program.Program, mode core.ResolutionMode) *moduleresolver.PreparedOptions {
+	return program.Cached(p, runtimeOptionsKey{mode}, func() *moduleresolver.PreparedOptions {
+		options := p.Options().Clone()
+		options.NoDtsResolution = core.TSTrue
+		runtimeOptions := moduleresolver.Options{
+			Conditions: module.GetConditions(options, mode), NodeExports: true,
+			PreserveSymlinks: options.PreserveSymlinks == core.TSTrue,
+		}
+		if mode == core.ResolutionModeCommonJS {
+			// require's extensionless lookup accepts .js, .json and .node;
+			// .mjs and .cjs need an explicit extension.
+			runtimeOptions.Extensions = []string{".js", ".json", ".node"}
+			runtimeOptions.LiteralPaths = true
+		}
+		return moduleresolver.PrepareOptions(runtimeOptions)
+	})
+}
+
+// resolve groups imports by their runtime path and any distinct type target.
+func (r *importResolver) resolve(importDecl *ast.ImportDeclaration) moduleIdentity {
+	moduleSpecifier := importDecl.ModuleSpecifier
+	if moduleSpecifier == nil || !ast.IsStringLiteralLike(moduleSpecifier) {
+		return moduleIdentity{}
+	}
+
+	sourcePath, query, hasQuery := strings.Cut(getModuleSpecifierText(moduleSpecifier, r.sourceText), "?")
+	identity := moduleIdentity{path: sourcePath}
+	// On POSIX a backslash can name a different file. TypeScript's separator
+	// normalization cannot prove equivalence for these authored requests.
+	posixBackslash := strings.ContainsRune(sourcePath, '\\') && tspath.GetRootLength(r.ctx.Program().CurrentDirectory()) == 1
+	if !posixBackslash {
+		resolvedPath, mode := r.compilerTarget(importDecl, sourcePath)
+		if resolved, ok := r.resolveExistingFile(sourcePath); ok {
+			identity.path = resolved
+		} else if resolved, ok := r.resolveModule(importDecl, sourcePath, resolvedPath, mode); ok {
+			identity = resolved
+		}
+		// Equal runtime targets can expose different type targets, including
+		// through local symlinks. Both must agree before imports can be merged.
+		if resolvedPath != "" {
+			typePath := r.canonicalPath(resolvedPath)
+			if typePath != identity.path {
+				identity.typePath = typePath
+			}
+		}
+	}
+	if r.opts.considerQueryString && hasQuery {
+		identity.path += "?" + query
+	}
+	return identity
+}
+
+// TypeScript substitutes .ts for .js even when both files exist. An existing
+// file named by the import is a stronger identity than its type-checking target.
+func (r *importResolver) resolveExistingFile(sourcePath string) (string, bool) {
+	if !r.ctx.Program().IsValid() || !tspath.IsExternalModuleNameRelative(sourcePath) {
+		return "", false
+	}
+	fileName := r.physicalPath(r.ctx.SourceFile.FileName())
+	filePath := tspath.ResolvePath(tspath.GetDirectoryPath(fileName), sourcePath)
+	if !r.ctx.Program().FileExists(filePath) {
+		return "", false
+	}
+	return r.canonicalPath(filePath), true
+}
+
+func (r *importResolver) canonicalPath(filePath string) string {
+	return tspath.GetCanonicalFileName(r.physicalPath(filePath), r.ctx.Program().FS().UseCaseSensitiveFileNames())
+}
+
+func (r *importResolver) physicalPath(filePath string) string {
+	program := r.ctx.Program()
+	if program.Options().PreserveSymlinks != core.TSTrue {
+		if realPath := program.FS().Realpath(filePath); realPath != "" {
+			filePath = realPath
+		}
+	}
+	return filePath
+}
+
+// A compiler-only alias can also select the .ts side of a .js/.ts pair. In
+// that case its resolved path does not prove runtime equivalence: retain the
+// authored request instead of merging it into an explicit file import.
+func (r *importResolver) hasRuntimeSibling(resolvedPath string) bool {
+	extension := tspath.TryGetExtensionFromPath(resolvedPath)
+	var runtimeExtensions []string
+	switch extension {
+	case tspath.ExtensionTs, tspath.ExtensionTsx, tspath.ExtensionDts:
+		runtimeExtensions = []string{tspath.ExtensionJs, tspath.ExtensionJsx}
+	case tspath.ExtensionMts, tspath.ExtensionDmts:
+		runtimeExtensions = []string{tspath.ExtensionMjs}
+	case tspath.ExtensionCts, tspath.ExtensionDcts:
+		runtimeExtensions = []string{tspath.ExtensionCjs}
+	default:
+		return false
+	}
+	stem := strings.TrimSuffix(resolvedPath, extension)
+	for _, runtimeExtension := range runtimeExtensions {
+		if r.ctx.Program().FileExists(stem + runtimeExtension) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *importResolver) hasPathAlias(importDecl *ast.ImportDeclaration, sourcePath string) bool {
+	if r.pathAliases == nil {
+		r.pathAliases = moduleresolver.NewPathAliasResolver(r.ctx.Program())
+	}
+	return r.pathAliases.HasAliasAt(r.ctx.SourceFile, sourcePath, modules.SourceFromSpecifier(importDecl.ModuleSpecifier))
+}
+
+func (r *importResolver) compilerTarget(importDecl *ast.ImportDeclaration, sourcePath string) (string, core.ResolutionMode) {
+	program := r.ctx.Program()
+	if !program.IsValid() {
+		return "", core.ModuleKindNone
+	}
+	moduleSpecifier := importDecl.ModuleSpecifier
+
+	// Ordinary imports share a mode; type-only declarations can override it.
+	mode := r.normalMode
+	hasOverride := false
+	if importDecl.ImportClause != nil && importDecl.ImportClause.AsImportClause().IsTypeOnly() && importDecl.Attributes != nil {
+		mode, hasOverride = importDecl.Attributes.GetResolutionModeOverride(nil)
+	}
+	if !hasOverride && !r.hasNormalMode {
+		mode = program.GetModeForUsageLocation(r.ctx.SourceFile, moduleSpecifier)
+		r.normalMode = mode
+		r.hasNormalMode = true
+	}
+
+	source := modules.SourceFromSpecifier(moduleSpecifier)
+	resolvedPath := program.GetResolvedModulePath(r.ctx.SourceFile, source, mode)
+	if sourcePath != moduleSpecifier.Text() {
+		// Query handling belongs to the grouping key, including when another
+		// request without the query already has a cached type target.
+		if resolved, _, ok := program.ResolveModuleNameAt(r.ctx.SourceFile, sourcePath, source); ok {
+			resolvedPath = resolved
+		}
+	}
+	return resolvedPath, mode
+}
+
+func (r *importResolver) resolveModule(importDecl *ast.ImportDeclaration, sourcePath, resolvedPath string, mode core.ResolutionMode) (moduleIdentity, bool) {
+	program := r.ctx.Program()
+	if !program.IsValid() {
+		return moduleIdentity{}, false
+	}
+	fileName := r.physicalPath(r.ctx.SourceFile.FileName())
+	relative := tspath.IsExternalModuleNameRelative(sourcePath)
+	if !relative && !r.hasPathAlias(importDecl, sourcePath) || relative && mode == core.ResolutionModeCommonJS {
+		// Package entry points can share declarations while loading distinct
+		// runtime files. Use the existing resolver without the automatic types
+		// condition, retaining the request's import/require and custom conditions.
+		resolved := runtimeResolutionOptions(program, mode).Resolve(program, sourcePath, fileName)
+		if resolved.Path != "" {
+			identity := moduleIdentity{path: r.canonicalPath(resolved.Path)}
+			if mode != core.ResolutionModeCommonJS {
+				// Export-target URL suffixes select ESM instances independently of
+				// considerQueryString, which controls the authored request only.
+				identity.resourceSuffix = resolved.ResourceSuffix
+			}
+			return identity, true
+		}
+	}
+
+	// A symlinked importer can run from a different directory than the one
+	// used by the compiler cache. That cache cannot prove runtime identity.
+	if tspath.GetDirectoryPath(fileName) != r.physicalPath(tspath.GetDirectoryPath(r.ctx.SourceFile.FileName())) {
+		return moduleIdentity{}, false
+	}
+
+	if resolvedPath == "" {
+		return moduleIdentity{}, false
+	}
+	// A declaration alone does not identify the file a value import loads.
+	if tspath.IsDeclarationFileName(resolvedPath) && !modules.SourceFromSpecifier(importDecl.ModuleSpecifier).TypeOnly() {
+		return moduleIdentity{}, false
+	}
+	if r.hasRuntimeSibling(resolvedPath) {
+		return moduleIdentity{}, false
+	}
+	return moduleIdentity{path: r.canonicalPath(resolvedPath)}, true
+}
+
+func (r *importResolver) hasProblematicComments(node *ast.Node) bool {
+	if !r.commentsKnown {
+		r.commentsKnown = true
+		r.hasComments = strings.Contains(r.sourceText, "//") || strings.Contains(r.sourceText, "/*")
+	}
+	if !r.hasComments {
+		return false
+	}
+	if r.commentFactory == nil {
+		r.commentFactory = &ast.NodeFactory{}
+	}
+	return hasProblematicComments(node, r.sourceText, r.ctx.SourceFile, r.commentFactory)
+}
+
+// getImportCategory mirrors the ESLint rule's `getImportMap` routing.
+func getImportCategory(importDecl *ast.ImportDeclaration, opts ruleOptions_no_duplicates) importCategory {
 	clause := importDecl.ImportClause
 	if clause == nil {
 		// Side-effect-only import: `import './foo'`
-		return imported
+		return valueImport
 	}
 
 	importClause := clause.AsImportClause()
@@ -204,21 +433,21 @@ func getImportMap(
 		// `import type X from ...` → defaultTypesImported
 		// `import type {X} from ...` → namedTypesImported
 		if importClause.Name() != nil && importClause.NamedBindings == nil {
-			return defaultTypesImported
+			return defaultTypeImport
 		}
-		return namedTypesImported
+		return namedTypeImport
 	}
 
 	// `import { type x } from './foo'` → namedTypesImported (when not prefer-inline)
 	if !opts.preferInline && hasInlineTypeSpecifiers(importClause) {
-		return namedTypesImported
+		return namedTypeImport
 	}
 
 	if importClause.NamedBindings != nil && ast.IsNamespaceImport(importClause.NamedBindings) {
-		return nsImported
+		return namespaceImport
 	}
 
-	return imported
+	return valueImport
 }
 
 // hasInlineTypeSpecifiers checks if any import specifier has the inline `type` modifier
@@ -238,6 +467,34 @@ func hasInlineTypeSpecifiers(clause *ast.ImportClause) bool {
 		}
 	}
 	return false
+}
+
+// hasValueSpecifier checks if any named specifier lacks the inline `type` modifier.
+func hasValueSpecifier(clause *ast.ImportClause) bool {
+	if clause.NamedBindings == nil || clause.NamedBindings.Kind != ast.KindNamedImports {
+		return false
+	}
+	namedImports := clause.NamedBindings.AsNamedImports()
+	if namedImports.Elements == nil {
+		return false
+	}
+	for _, elem := range namedImports.Elements.Nodes {
+		if spec := elem.AsImportSpecifier(); spec != nil && !spec.IsTypeOnly {
+			return true
+		}
+	}
+	return false
+}
+
+// hasValueBinding returns true if an import that is not `import type` binds a
+// default or a named specifier without the inline `type` modifier.
+func hasValueBinding(node *ast.Node) bool {
+	importDecl := node.AsImportDeclaration()
+	if importDecl.ImportClause == nil {
+		return false
+	}
+	clause := importDecl.ImportClause.AsImportClause()
+	return clause.Name() != nil || hasValueSpecifier(clause)
 }
 
 // hasNamedSpecifiers returns true if the import has non-default, non-namespace specifiers
@@ -290,132 +547,163 @@ func isTypeOnlyImport(node *ast.Node) bool {
 func makeMessage_no_duplicates(module string) rule.RuleMessage {
 	return rule.RuleMessage{
 		Id:          "noDuplicates",
-		Description: fmt.Sprintf("'%s' imported multiple times.", module),
+		Description: "'" + module + "' imported multiple times.",
 	}
 }
 
 // checkImports reports errors for every module that has more than one import.
 // The autofix (if applicable) is attached to the first import; all others get plain reports.
 // Groups are reported in document order (by position of first import in each group).
-func checkImports(ctx rule.RuleContext, importMap map[string][]*ast.Node, text string, opts ruleOptions_no_duplicates) {
-	// Collect groups that have duplicates.
-	type group struct {
-		module string
-		nodes  []*ast.Node
-	}
-	var groups []group
-	for module, nodes := range importMap {
-		if len(nodes) > 1 {
-			groups = append(groups, group{module, nodes})
-		}
-	}
-
+func checkImports(resolver *importResolver, imports importMap) {
 	// Sort by position of the first import to ensure deterministic, document-order output.
-	slices.SortFunc(groups, func(a, b group) int {
-		return a.nodes[0].Pos() - b.nodes[0].Pos()
+	slices.SortFunc(imports.groups, func(a, b duplicateGroup) int {
+		return a.first.Pos() - b.first.Pos()
 	})
 
-	for _, g := range groups {
+	for _, g := range imports.groups {
 		msg := makeMessage_no_duplicates(g.module)
-		first := g.nodes[0]
-		rest := g.nodes[1:]
 
-		fixes := getFix(ctx, first, rest, text, opts)
+		firstSource := g.first.AsImportDeclaration().ModuleSpecifier
+		resolver.ctx.ReportNodeWithDeferredFixes(firstSource, msg, func() []rule.RuleFix {
+			return getFix(resolver, g.first, g.rest)
+		})
 
-		firstSource := first.AsImportDeclaration().ModuleSpecifier
-		if fixes != nil {
-			ctx.ReportNodeWithFixes(firstSource, msg, fixes...)
-		} else {
-			ctx.ReportNode(firstSource, msg)
-		}
-
-		for _, node := range rest {
-			ctx.ReportNode(node.AsImportDeclaration().ModuleSpecifier, msg)
+		for _, node := range g.rest {
+			resolver.ctx.ReportNode(node.AsImportDeclaration().ModuleSpecifier, msg)
 		}
 	}
 }
 
 type specifierInfo struct {
-	importNode  *ast.Node
-	identifiers []string // raw identifier text segments split by ","
-	isEmpty     bool     // true when braces contain no actual specifiers (e.g., `import {} from ...`)
+	importNode    *ast.Node
+	elements      []*ast.Node // named specifiers; empty for `import {} from ...`
+	openBrace     int
+	closeBrace    int
+	trailingComma bool
+}
+
+// specifierKey describes what a named specifier binds. Two specifiers with the
+// same local name are merged only when their keys are equal.
+type specifierKey struct {
+	imported string
+	typeOnly bool
+}
+
+func newSpecifierKey(spec *ast.ImportSpecifier, importTypeOnly bool) specifierKey {
+	imported := spec.Name()
+	if spec.PropertyName != nil {
+		imported = spec.PropertyName
+	}
+	return specifierKey{imported: imported.Text(), typeOnly: importTypeOnly || spec.IsTypeOnly}
 }
 
 // getFix builds autofix operations to merge duplicate imports into the first one.
 // Returns nil when autofix is not possible (comments, namespace imports, conflicting defaults).
-func getFix(ctx rule.RuleContext, first *ast.Node, rest []*ast.Node, text string, opts ruleOptions_no_duplicates) []rule.RuleFix {
-	sourceFile := ctx.SourceFile
+func getFix(resolver *importResolver, first *ast.Node, rest []*ast.Node) []rule.RuleFix {
+	text := resolver.sourceText
+	opts := resolver.opts
 
 	// Bail: first import has comments or is a namespace import.
-	if hasProblematicComments(first, text, sourceFile) || hasNamespaceImport(first) {
+	if hasNamespaceImport(first) || resolver.hasProblematicComments(first) {
 		return nil
 	}
 
 	// Bail: multiple different default import names (user must choose which to keep).
-	defaultNames := make(map[string]bool)
-	if name := getDefaultImportName(first); name != "" {
-		defaultNames[name] = true
-	}
+	firstDefaultName := getDefaultImportName(first)
+	defaultImportName := firstDefaultName
+	addedDefaultIsValue := false
 	for _, node := range rest {
 		if name := getDefaultImportName(node); name != "" {
-			defaultNames[name] = true
-		}
-	}
-	if len(defaultNames) > 1 {
-		return nil
-	}
-
-	// Skip rest nodes with comments or namespace imports — they can't be auto-merged.
-	var restWithoutComments []*ast.Node
-	for _, node := range rest {
-		if !hasProblematicComments(node, text, sourceFile) && !hasNamespaceImport(node) {
-			restWithoutComments = append(restWithoutComments, node)
+			if defaultImportName != "" && name != defaultImportName {
+				return nil
+			}
+			defaultImportName = name
+			if !isTypeOnlyImport(node) {
+				addedDefaultIsValue = true
+			}
 		}
 	}
 
-	// Collect specifier text from each mergeable rest import that has named bindings.
+	// Collect named specifiers and removable side-effect/default imports in one
+	// pass. Imports with comments or namespace bindings stay untouched.
 	var specifiers []specifierInfo
-	for _, node := range restWithoutComments {
+	var unnecessaryImports []*ast.Node
+	var sideEffectImports []*ast.Node
+	mergesNonTypeOnly := false
+	mergesValueBinding := false
+	for _, node := range rest {
+		if hasNamespaceImport(node) || resolver.hasProblematicComments(node) {
+			continue
+		}
+
 		importDecl := node.AsImportDeclaration()
 		if importDecl.ImportClause == nil {
+			sideEffectImports = append(sideEffectImports, node)
 			continue
 		}
 		clause := importDecl.ImportClause.AsImportClause()
 		if clause.NamedBindings == nil || clause.NamedBindings.Kind != ast.KindNamedImports {
+			unnecessaryImports = append(unnecessaryImports, node)
 			continue
 		}
 
 		openBrace, closeBrace := findBraces(node, text)
 		if openBrace < 0 || closeBrace < 0 {
-			continue
-		}
-
-		specifiers = append(specifiers, specifierInfo{
-			importNode:  node,
-			identifiers: strings.Split(text[openBrace+1:closeBrace], ","),
-			isEmpty:     !hasNamedSpecifiers(node),
-		})
-	}
-
-	// Unnecessary imports: no named specifiers, no namespace — pure side-effect or redundant default.
-	var unnecessaryImports []*ast.Node
-	for _, node := range restWithoutComments {
-		if hasNamedSpecifiers(node) || hasNamespaceImport(node) {
-			continue
-		}
-		isSpecifier := false
-		for _, s := range specifiers {
-			if s.importNode == node {
-				isSpecifier = true
-				break
+			namedImports := clause.NamedBindings.AsNamedImports()
+			if namedImports.Elements == nil || len(namedImports.Elements.Nodes) == 0 {
+				unnecessaryImports = append(unnecessaryImports, node)
 			}
+			continue
 		}
-		if !isSpecifier {
-			unnecessaryImports = append(unnecessaryImports, node)
+
+		namedImports := clause.NamedBindings.AsNamedImports()
+		if !clause.IsTypeOnly() {
+			mergesNonTypeOnly = true
+			mergesValueBinding = mergesValueBinding || hasValueSpecifier(clause)
 		}
+		info := specifierInfo{importNode: node, openBrace: openBrace, closeBrace: closeBrace}
+		if namedImports.Elements != nil {
+			info.elements = namedImports.Elements.Nodes
+			info.trailingComma = namedImports.Elements.HasTrailingComma()
+		}
+		specifiers = append(specifiers, info)
 	}
 
-	shouldAddDefault := getDefaultImportName(first) == "" && len(defaultNames) == 1
+	shouldAddDefault := firstDefaultName == "" && defaultImportName != ""
+	if shouldAddDefault {
+		// A type-only default cannot share a statement with other bindings
+		// without rewriting it to `type default as X`.
+		if !addedDefaultIsValue {
+			return nil
+		}
+		mergesNonTypeOnly = true
+		mergesValueBinding = true
+	}
+
+	firstTypeOnly := isTypeOnlyImport(first)
+	if firstTypeOnly && firstDefaultName != "" && (len(specifiers) > 0 || mergesNonTypeOnly) {
+		return nil
+	}
+
+	// `import type` erases every binding, so merged imports that are not
+	// type-only need the inline form, with `type` on each type-only specifier.
+	convertFirst := firstTypeOnly && (opts.preferInline && len(specifiers) > 0 || mergesNonTypeOnly)
+	targetInline := !firstTypeOnly || convertFirst
+
+	// A bare import is the only form TypeScript always keeps for its side
+	// effects. Without a value binding the merged import can be elided, so
+	// a bare import is neither removed nor turned into a named import.
+	firstIsBare := first.AsImportDeclaration().ImportClause == nil
+	targetHasValue := mergesValueBinding || !firstTypeOnly && hasValueBinding(first)
+	if !targetHasValue {
+		if firstIsBare {
+			specifiers = nil
+		} else {
+			sideEffectImports = nil
+		}
+	}
+	unnecessaryImports = append(unnecessaryImports, sideEffectImports...)
+
 	shouldAddSpecifiers := len(specifiers) > 0
 	shouldRemoveUnnecessary := len(unnecessaryImports) > 0
 
@@ -423,27 +711,20 @@ func getFix(ctx rule.RuleContext, first *ast.Node, rest []*ast.Node, text string
 		return nil
 	}
 
-	// --- Build merged specifier text, deduplicating identifiers ---
+	// --- Build merged specifier text, deduplicating by local name ---
 
 	firstOpenBrace, firstCloseBrace := findBraces(first, text)
 	firstHasTrailingComma := false
 	firstIsEmpty := !hasNamedSpecifiers(first)
 
-	existingIdentifiers := make(map[string]bool)
-	if firstOpenBrace >= 0 && firstCloseBrace >= 0 && !firstIsEmpty {
-		for _, id := range strings.Split(text[firstOpenBrace+1:firstCloseBrace], ",") {
-			if trimmed := strings.TrimSpace(id); trimmed != "" {
-				existingIdentifiers[trimmed] = true
-			}
+	seen := make(map[string]specifierKey)
+	if !firstIsEmpty {
+		elements := first.AsImportDeclaration().ImportClause.AsImportClause().NamedBindings.AsNamedImports().Elements
+		firstHasTrailingComma = elements.HasTrailingComma()
+		for _, elem := range elements.Nodes {
+			spec := elem.AsImportSpecifier()
+			seen[spec.Name().Text()] = newSpecifierKey(spec, firstTypeOnly)
 		}
-		trimmedInside := strings.TrimRight(text[firstOpenBrace+1:firstCloseBrace], " \t\n\r")
-		firstHasTrailingComma = strings.HasSuffix(trimmedInside, ",")
-	}
-
-	// Snapshot of first import's specifiers before merge (for prefer-inline conversion).
-	firstSpecifierNames := make(map[string]bool, len(existingIdentifiers))
-	for k := range existingIdentifiers {
-		firstSpecifierNames[k] = true
 	}
 
 	// Build specifiersText following ESLint's reduce pattern:
@@ -451,44 +732,53 @@ func getFix(ctx rule.RuleContext, first *ast.Node, rest []*ast.Node, text string
 	var specBuf strings.Builder
 	needsComma := !firstHasTrailingComma && !firstIsEmpty
 
-	for _, spec := range specifiers {
-		isTypeSpec := isTypeOnlyImport(spec.importNode)
+	for _, info := range specifiers {
+		typeOnly := isTypeOnlyImport(info.importNode)
 
-		// Build text for this specifier's identifiers, deduplicating.
-		var specTextBuf strings.Builder
-		for _, id := range spec.identifiers {
-			trimmed := strings.TrimSpace(id)
-			if trimmed == "" || existingIdentifiers[trimmed] {
+		// Copy each specifier's source text up to the comma that follows it, so
+		// comments, string-literal names and layout survive the merge.
+		for i, elem := range info.elements {
+			spec := elem.AsImportSpecifier()
+			key := newSpecifierKey(spec, typeOnly)
+			localName := spec.Name().Text()
+			if existing, ok := seen[localName]; ok {
+				if existing != key {
+					// One local name bound to different imports does not compile.
+					return nil
+				}
 				continue
 			}
-			existingIdentifiers[trimmed] = true
+			seen[localName] = key
 
-			curWithType := id
-			if opts.preferInline && isTypeSpec {
-				curWithType = "type " + trimmed
+			start := elem.Pos()
+			end := info.closeBrace
+			tail := ""
+			if i+1 < len(info.elements) {
+				end = info.elements[i+1].Pos() - 1
+			} else if info.trailingComma {
+				// Drop the trailing comma but keep the comments after it.
+				end = scanner.SkipTrivia(text, elem.End())
+				tail = text[end+1 : info.closeBrace]
 			}
 
-			if specTextBuf.Len() > 0 {
-				specTextBuf.WriteString(",")
+			if needsComma {
+				specBuf.WriteByte(',')
 			}
-			specTextBuf.WriteString(curWithType)
-		}
-
-		specText := specTextBuf.String()
-		if specText == "" {
-			if !spec.isEmpty {
-				needsComma = true
+			specStart := scanner.SkipTrivia(text, start)
+			specBuf.WriteString(text[start:specStart])
+			if targetInline && typeOnly {
+				specBuf.WriteString("type ")
 			}
-			continue
-		}
-
-		if needsComma && !spec.isEmpty {
-			specBuf.WriteString(",")
-		}
-		specBuf.WriteString(specText)
-
-		if !spec.isEmpty {
+			specBuf.WriteString(text[specStart:end])
+			specBuf.WriteString(tail)
 			needsComma = true
+		}
+
+		if len(info.elements) == 0 {
+			if inner := text[info.openBrace+1 : info.closeBrace]; ecmascript.StringTrim(inner) != "" {
+				// Keep comments from empty braces, as upstream does for `import {/*c*/}`.
+				specBuf.WriteString(inner)
+			}
 		}
 	}
 
@@ -496,47 +786,39 @@ func getFix(ctx rule.RuleContext, first *ast.Node, rest []*ast.Node, text string
 
 	// --- Build fix operations ---
 
-	var fixes []rule.RuleFix
 	firstDecl := first.AsImportDeclaration()
+	fixCapacity := len(specifiers) + len(unnecessaryImports) + 2
+	if convertFirst && firstDecl.ImportClause != nil {
+		bindings := firstDecl.ImportClause.AsImportClause().NamedBindings
+		if bindings != nil && bindings.Kind == ast.KindNamedImports && bindings.AsNamedImports().Elements != nil {
+			fixCapacity += len(bindings.AsNamedImports().Elements.Nodes)
+		}
+	}
+	fixes := make([]rule.RuleFix, 0, fixCapacity)
 	firstTrimmedPos := scanner.SkipTrivia(text, first.Pos())
 	importKeywordEnd := firstTrimmedPos + len("import")
 
-	// prefer-inline: convert `import type {a}` → `import {type a}`.
-	if shouldAddSpecifiers && opts.preferInline && isTypeOnlyImport(first) {
+	// Convert `import type {a}` → `import {type a}`.
+	if convertFirst {
 		// Remove the `type` keyword after `import`.
 		if typeRange := findTypeKeyword(first, text); typeRange.Pos() >= 0 {
 			fixes = append(fixes, rule.RuleFix{Range: typeRange, Text: ""})
 		}
-		// Prefix each existing specifier in the first import with `type`.
+		// Prefix each existing specifier in the first import with `type`,
+		// before its property name when it is aliased (`type a as b`).
 		if firstOpenBrace >= 0 && firstCloseBrace >= 0 {
 			clause := firstDecl.ImportClause.AsImportClause()
 			if clause.NamedBindings != nil && clause.NamedBindings.Kind == ast.KindNamedImports {
 				for _, elem := range clause.NamedBindings.AsNamedImports().Elements.Nodes {
-					spec := elem.AsImportSpecifier()
-					if spec != nil && !spec.IsTypeOnly {
-						nameNode := spec.Name()
-						if nameNode != nil {
-							nameText := nameNode.AsIdentifier().Text
-							if firstSpecifierNames[nameText] {
-								trimmedNamePos := scanner.SkipTrivia(text, nameNode.Pos())
-								fixes = append(fixes, rule.RuleFix{
-									Range: core.NewTextRange(trimmedNamePos, nameNode.End()),
-									Text:  "type " + nameText,
-								})
-							}
-						}
+					if spec := elem.AsImportSpecifier(); spec != nil && !spec.IsTypeOnly {
+						specPos := scanner.SkipTrivia(text, elem.Pos())
+						fixes = append(fixes, rule.RuleFix{
+							Range: core.NewTextRange(specPos, specPos),
+							Text:  "type ",
+						})
 					}
 				}
 			}
-		}
-	}
-
-	// Determine the default import name to add (if any).
-	var defaultImportName string
-	if shouldAddDefault {
-		for name := range defaultNames {
-			defaultImportName = name
-			break
 		}
 	}
 
@@ -546,19 +828,19 @@ func getFix(ctx rule.RuleContext, first *ast.Node, rest []*ast.Node, text string
 		// `import './foo'` → `import def, {...} from './foo'`
 		fixes = append(fixes, rule.RuleFix{
 			Range: core.NewTextRange(importKeywordEnd, importKeywordEnd),
-			Text:  fmt.Sprintf(" %s, {%s} from", defaultImportName, specifiersText),
+			Text:  " " + defaultImportName + ", {" + specifiersText + "} from",
 		})
 	case shouldAddDefault && firstOpenBrace < 0 && !shouldAddSpecifiers:
 		// `import './foo'` → `import def from './foo'`
 		fixes = append(fixes, rule.RuleFix{
 			Range: core.NewTextRange(importKeywordEnd, importKeywordEnd),
-			Text:  fmt.Sprintf(" %s from", defaultImportName),
+			Text:  " " + defaultImportName + " from",
 		})
 	case shouldAddDefault && firstOpenBrace >= 0:
 		// `import {...} from './foo'` → `import def, {...} from './foo'`
 		fixes = append(fixes, rule.RuleFix{
 			Range: core.NewTextRange(importKeywordEnd, importKeywordEnd),
-			Text:  fmt.Sprintf(" %s,", defaultImportName),
+			Text:  " " + defaultImportName + ",",
 		})
 		if shouldAddSpecifiers {
 			fixes = append(fixes, rule.RuleFix{
@@ -572,13 +854,13 @@ func getFix(ctx rule.RuleContext, first *ast.Node, rest []*ast.Node, text string
 			defName := firstDecl.ImportClause.AsImportClause().Name()
 			fixes = append(fixes, rule.RuleFix{
 				Range: core.NewTextRange(defName.End(), defName.End()),
-				Text:  fmt.Sprintf(", {%s}", specifiersText),
+				Text:  ", {" + specifiersText + "}",
 			})
 		} else {
 			// `import './foo'` → `import {...} from './foo'`
 			fixes = append(fixes, rule.RuleFix{
 				Range: core.NewTextRange(importKeywordEnd, importKeywordEnd),
-				Text:  fmt.Sprintf(" {%s} from", specifiersText),
+				Text:  " {" + specifiersText + "} from",
 			})
 		}
 	case !shouldAddDefault && firstOpenBrace >= 0 && shouldAddSpecifiers:
@@ -690,21 +972,20 @@ func findTypeKeyword(node *ast.Node, text string) core.TextRange {
 // hasProblematicComments returns true when comments near the import make autofix risky.
 // This mirrors ESLint's hasProblematicComments: it checks before, after, and inside
 // the import (but outside the `{ ... }` specifier list).
-func hasProblematicComments(node *ast.Node, text string, sourceFile *ast.SourceFile) bool {
-	return hasCommentBefore(node, text, sourceFile) ||
-		hasCommentAfter(node, text, sourceFile) ||
+func hasProblematicComments(node *ast.Node, text string, sourceFile *ast.SourceFile, factory *ast.NodeFactory) bool {
+	return hasCommentBefore(node, text, sourceFile, factory) ||
+		hasCommentAfter(node, text, sourceFile, factory) ||
 		hasCommentInsideNonSpecifiers(node, text, sourceFile)
 }
 
 // hasCommentBefore returns true if a leading comment ends on the line before or
 // the same line as the import starts.
-func hasCommentBefore(node *ast.Node, text string, sourceFile *ast.SourceFile) bool {
+func hasCommentBefore(node *ast.Node, text string, sourceFile *ast.SourceFile, factory *ast.NodeFactory) bool {
 	lineStarts := sourceFile.ECMALineMap()
 	trimmedPos := scanner.SkipTrivia(text, node.Pos())
 	nodeLine := scanner.ComputeLineOfPosition(lineStarts, trimmedPos)
 
-	nodeFactory := &ast.NodeFactory{}
-	for commentRange := range scanner.GetLeadingCommentRanges(nodeFactory, text, node.Pos()) {
+	for commentRange := range scanner.GetLeadingCommentRanges(factory, text, node.Pos()) {
 		if scanner.ComputeLineOfPosition(lineStarts, commentRange.End()) >= nodeLine-1 {
 			return true
 		}
@@ -714,12 +995,11 @@ func hasCommentBefore(node *ast.Node, text string, sourceFile *ast.SourceFile) b
 
 // hasCommentAfter returns true if a trailing comment starts on the same line
 // as the import ends.
-func hasCommentAfter(node *ast.Node, text string, sourceFile *ast.SourceFile) bool {
+func hasCommentAfter(node *ast.Node, text string, sourceFile *ast.SourceFile, factory *ast.NodeFactory) bool {
 	lineStarts := sourceFile.ECMALineMap()
 	nodeEndLine := scanner.ComputeLineOfPosition(lineStarts, node.End())
 
-	nodeFactory := &ast.NodeFactory{}
-	for commentRange := range scanner.GetTrailingCommentRanges(nodeFactory, text, node.End()) {
+	for commentRange := range scanner.GetTrailingCommentRanges(factory, text, node.End()) {
 		if scanner.ComputeLineOfPosition(lineStarts, commentRange.Pos()) == nodeEndLine {
 			return true
 		}

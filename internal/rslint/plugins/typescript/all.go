@@ -81,6 +81,7 @@ func GetAllRules() []rule.Rule {
 		NoUnnecessaryTypeAssertionRule,
 		NoUnnecessaryTypeConstraintRule,
 		NoUnnecessaryTypeConversionRule,
+		NoUnnecessaryTypeParametersRule,
 		NoUnsafeArgumentRule,
 		NoUnsafeAssignmentRule,
 		NoUnsafeCallRule,
@@ -116,10 +117,7 @@ func GetAllRules() []rule.Rule {
 		PreferOptionalChainRule,
 		PreferPromiseRejectErrorsRule,
 		PreferReadonlyRule,
-		// TODO: prefer-readonly-parameter-types needs complete implementation for proper type checking
-		// Temporarily disabled until the isReadonlyType function is fully implemented with proper
-		// detection of readonly arrays, readonly objects, function types, and other edge cases
-		// prefer_readonly_parameter_types.PreferReadonlyParameterTypesRule,
+		PreferReadonlyParameterTypesRule,
 		PreferReduceTypeParameterRule,
 		PreferRegExpExecRule,
 		PreferReturnThisTypeRule,

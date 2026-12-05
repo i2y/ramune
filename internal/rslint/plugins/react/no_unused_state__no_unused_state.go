@@ -14,7 +14,7 @@ import (
 // the text, for StringLiterals returns the text, for NumericLiterals returns
 // the string representation, for NoSubstitutionTemplateLiterals returns the
 // raw text. Returns "" for everything else.
-func getName(node *ast.Node) string {
+func getName_no_unused_state(node *ast.Node) string {
 	if node == nil {
 		return ""
 	}
@@ -156,7 +156,7 @@ func (ci *classInfo_no_unused_state) addUsedStateField(node *ast.Node) {
 	if ci == nil || ci.abandoned {
 		return
 	}
-	name := getName(node)
+	name := getName_no_unused_state(node)
 	if name != "" {
 		ci.usedFields[name] = true
 	}
@@ -396,9 +396,9 @@ func (ci *classInfo_no_unused_state) handleAssignment(left, right *ast.Node) {
 				// Check if the property name is "state"
 				propName := ""
 				if be.PropertyName != nil {
-					propName = getName(be.PropertyName)
+					propName = getName_no_unused_state(be.PropertyName)
 				} else {
-					propName = getName(be.Name())
+					propName = getName_no_unused_state(be.Name())
 				}
 				if propName != "state" {
 					continue
@@ -407,7 +407,7 @@ func (ci *classInfo_no_unused_state) handleAssignment(left, right *ast.Node) {
 				if localName == nil {
 					continue
 				}
-				nameStr := getName(localName)
+				nameStr := getName_no_unused_state(localName)
 				if nameStr != "" && ci.aliases != nil {
 					// const { state: aliasName } = this
 					ci.aliases[nameStr] = true
@@ -902,7 +902,8 @@ func processElementAccess(ci *classInfo_no_unused_state, node *ast.Node) {
 }
 
 var NoUnusedStateRule = rule.Rule{
-	Name: "react/no-unused-state",
+	Name:   "react/no-unused-state",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		pragma := reactutil.GetReactPragma(ctx.Settings)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)

@@ -6,6 +6,7 @@ import (
 	import_utils "github.com/i2y/ramune/internal/rslint/plugins/import/utils"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/utils/modules"
 )
 
 // DefaultRule ensures a default export is present when a module is imported
@@ -13,7 +14,9 @@ import (
 //
 // See: https://github.com/import-js/eslint-plugin-import/blob/main/src/rules/default.js
 var DefaultRule = rule.Rule{
-	Name: "import/default",
+	Name:                 "import/default",
+	RequiresCrossFileAST: true,
+	Schema:               rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		checkDefault := func(node *ast.Node) {
 			importDecl := node.AsImportDeclaration()
@@ -26,7 +29,8 @@ var DefaultRule = rule.Rule{
 				return
 			}
 
-			hasDefault, ok := import_utils.HasDefaultExport(ctx, importDecl.ModuleSpecifier)
+			source := modules.SourceFromSpecifier(importDecl.ModuleSpecifier)
+			hasDefault, ok := import_utils.HasDefaultExport(ctx, source)
 			if !ok || hasDefault {
 				return
 			}

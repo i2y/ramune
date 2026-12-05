@@ -4,42 +4,12 @@ import (
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
+	"github.com/i2y/ramune/internal/rslint/utils"
 )
 
-// hasOwnQuestionDotToken checks if a node has its own ?. token (not inherited through chain).
-func hasOwnQuestionDotToken(node *ast.Node) bool {
-	switch node.Kind {
-	case ast.KindPropertyAccessExpression:
-		return node.AsPropertyAccessExpression().QuestionDotToken != nil
-	case ast.KindElementAccessExpression:
-		return node.AsElementAccessExpression().QuestionDotToken != nil
-	case ast.KindCallExpression:
-		return node.AsCallExpression().QuestionDotToken != nil
-	}
-	return false
-}
-
-// walkUpParens walks up through ParenthesizedExpression nodes to find the effective parent.
-func walkUpParens(node *ast.Node) *ast.Node {
-	current := node.Parent
-	for current != nil && current.Kind == ast.KindParenthesizedExpression {
-		current = current.Parent
-	}
-	return current
-}
-
-// walkUpParensFromNode walks up from a node through ParenthesizedExpression nodes,
-// returning the outermost ParenthesizedExpression or the node itself.
-func walkUpParensFromNode(node *ast.Node) *ast.Node {
-	current := node
-	for current.Parent != nil && current.Parent.Kind == ast.KindParenthesizedExpression {
-		current = current.Parent
-	}
-	return current
-}
-
 var NoExtraNonNullAssertionRule = rule.CreateRule(rule.Rule{
-	Name: "no-extra-non-null-assertion",
+	Name:   "no-extra-non-null-assertion",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		msg := rule.RuleMessage{
 			Id:          "noExtraNonNullAssertion",
@@ -47,22 +17,24 @@ var NoExtraNonNullAssertionRule = rule.CreateRule(rule.Rule{
 		}
 
 		reportExtraNonNull := func(node *ast.Node) {
-			expression := node.AsNonNullExpression().Expression
-			s := scanner.GetScannerForSourceFile(ctx.SourceFile, expression.End())
-			fix := rule.RuleFixRemoveRange(s.TokenRange())
-			ctx.ReportNodeWithFixes(node, msg, fix)
+			// A parsed NonNullExpression ends immediately after its `!`, so the
+			// fix needs neither token lookup nor any surrounding trivia.
+			fixRange := node.Loc.WithPos(node.End() - 1)
+			reportRange := node.Loc.WithPos(scanner.SkipTrivia(ctx.SourceFile.Text(), node.Pos()))
+			ctx.ReportRangeWithDeferredFixes(reportRange, msg, func() []rule.RuleFix {
+				return []rule.RuleFix{rule.RuleFixRemoveRange(fixRange)}
+			})
 		}
 
 		return rule.RuleListeners{
 			ast.KindNonNullExpression: func(node *ast.Node) {
-				// Walk up through parens to find the effective parent
-				effectiveParent := walkUpParens(node)
-				if effectiveParent == nil {
+				// Keep the outermost parentheses as the child seen by the
+				// containing expression, matching ESTree's transparent parens.
+				wrappedNode := utils.OutermostParenthesizedExpression(node)
+				if wrappedNode == nil || wrappedNode.Parent == nil {
 					return
 				}
-
-				// The node wrapped in parens (what the effective parent sees as child)
-				wrappedNode := walkUpParensFromNode(node)
+				effectiveParent := wrappedNode.Parent
 
 				// Case 1: TSNonNullExpression > TSNonNullExpression (e.g., foo!! or (foo!)!)
 				if effectiveParent.Kind == ast.KindNonNullExpression {
@@ -78,7 +50,8 @@ var NoExtraNonNullAssertionRule = rule.CreateRule(rule.Rule{
 					effectiveParent.Kind == ast.KindCallExpression
 
 				if isOptionalChainParent {
-					if hasOwnQuestionDotToken(effectiveParent) && effectiveParent.Expression() == wrappedNode {
+					if ast.IsOptionalChainRoot(effectiveParent) &&
+						effectiveParent.Expression() == wrappedNode {
 						reportExtraNonNull(node)
 						return
 					}

@@ -39,6 +39,10 @@ func (p *Parser) addTransformedReparse(newNode *ast.Node, old *ast.Node) *ast.No
 }
 
 func (p *Parser) checkNonIdentifierName(name *ast.Node) *ast.Node {
+	// Handles the case of anonymous functions
+	if name == nil {
+		return nil
+	}
 	if ast.IsIdentifier(name) && !scanner.IsValidIdentifier(name.AsIdentifier().Text) {
 		errLoc := name.Loc
 		if errLoc.Len() == 0 { // missing name, emit error on the character before the missing name node
@@ -523,7 +527,14 @@ func (p *Parser) reparseHosted(tag *ast.Node, parent *ast.Node, jsDoc *ast.Node)
 			parent = parent.Expression()
 		}
 		switch parent.Kind {
-		case ast.KindPropertyDeclaration, ast.KindMethodDeclaration, ast.KindConstructor, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindBinaryExpression:
+		case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
+			// In object literals these aren't class-like members, so JSDoc modifiers like @override
+			// or @readonly aren't real modifiers there; reparsing them produces spurious grammar errors (#4437).
+			if p.parsingContexts&(1<<PCObjectLiteralMembers) != 0 {
+				return
+			}
+			fallthrough
+		case ast.KindPropertyDeclaration, ast.KindConstructor, ast.KindBinaryExpression:
 			var keyword ast.Kind
 			switch tag.Kind {
 			case ast.KindJSDocReadonlyTag:
@@ -734,7 +745,7 @@ func (p *Parser) wrapInJSDocNamespace(fullName *ast.Node, statement *ast.Node, n
 	if nested {
 		modifiers = p.createExportModifier(fullName)
 	}
-	result := p.factory.NewModuleDeclaration(modifiers, ast.KindNamespaceKeyword, p.addDeepCloneReparse(fullName.Name()), block)
+	result := p.factory.NewModuleDeclaration(modifiers, ast.KindNamespaceKeyword, p.addDeepCloneReparse(fullName.Name()), nil, block)
 	p.finishReparsedNode(result, fullName)
 	p.reparsedClones = append(p.reparsedClones, result)
 	return result

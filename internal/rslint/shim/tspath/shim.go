@@ -58,6 +58,9 @@ var ExtensionsNotSupportingExtensionlessResolution = tspath.ExtensionsNotSupport
 func FileExtensionIs(path string, extension string) bool
 //go:linkname FileExtensionIsOneOf github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.FileExtensionIsOneOf
 func FileExtensionIsOneOf(path string, extensions []string) bool
+func ForEachAncestorDirectory[T any](directory string, callback func(directory string) (result T, stop bool)) (result T, ok bool) {
+	return tspath.ForEachAncestorDirectory[T](directory, callback)
+}
 //go:linkname GetAnyExtensionFromPath github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.GetAnyExtensionFromPath
 func GetAnyExtensionFromPath(path string, extensions []string, ignoreCase bool) string
 //go:linkname GetBaseFileName github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.GetBaseFileName
@@ -74,6 +77,8 @@ func GetDeclarationFileExtension(fileName string) string
 func GetDirectoryPath(path string) string
 //go:linkname GetEncodedRootLength github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.GetEncodedRootLength
 func GetEncodedRootLength(path string) int
+//go:linkname GetLongestExtensionFromPath github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.GetLongestExtensionFromPath
+func GetLongestExtensionFromPath(path string, extensions []string, ignoreCase bool) string
 //go:linkname GetNormalizedAbsolutePath github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.GetNormalizedAbsolutePath
 func GetNormalizedAbsolutePath(fileName string, currentDirectory string) string
 //go:linkname GetNormalizedAbsolutePathWithoutRoot github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.GetNormalizedAbsolutePathWithoutRoot
@@ -131,6 +136,8 @@ type Path = tspath.Path
 func PathIsAbsolute(path string) bool
 //go:linkname PathIsRelative github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.PathIsRelative
 func PathIsRelative(path string) bool
+//go:linkname RemoveAnyFileExtension github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.RemoveAnyFileExtension
+func RemoveAnyFileExtension(path string) string
 //go:linkname RemoveExtension github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.RemoveExtension
 func RemoveExtension(path string, extension string) string
 //go:linkname RemoveFileExtension github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.RemoveFileExtension
@@ -159,6 +166,8 @@ var SupportedTSImplementationExtensions = tspath.SupportedTSImplementationExtens
 func ToFileNameLowerCase(fileName string) string
 //go:linkname ToPath github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.ToPath
 func ToPath(fileName string, basePath string, useCaseSensitiveFileNames bool) tspath.Path
+//go:linkname TrimFilePathPrefix github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.TrimFilePathPrefix
+func TrimFilePathPrefix(path string, prefix string, useCaseSensitiveFileNames bool) (string, bool)
 //go:linkname TryExtractTSExtension github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.TryExtractTSExtension
 func TryExtractTSExtension(fileName string) string
 //go:linkname TryGetExtensionFromPath github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath.TryGetExtensionFromPath

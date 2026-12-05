@@ -1,0 +1,28 @@
+package core
+
+import (
+	"regexp"
+
+	"github.com/i2y/ramune/internal/rslint/rule"
+	"github.com/i2y/ramune/internal/rslint/shim/ast"
+)
+
+// https://eslint.org/docs/latest/rules/no-template-curly-in-string
+var NoTemplateCurlyInStringRule = rule.Rule{
+	Name:   "no-template-curly-in-string",
+	Schema: rule.EmptyArraySchema,
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		regex := regexp.MustCompile(`\$\{[^}]+\}`)
+		return rule.RuleListeners{
+			ast.KindStringLiteral: func(node *ast.Node) {
+				expr := node.AsStringLiteral()
+				if regex.MatchString(expr.Text) {
+					ctx.ReportNode(node, rule.RuleMessage{
+						Id:          "unexpectedTemplateExpression",
+						Description: "Unexpected template string expression.",
+					})
+				}
+			},
+		}
+	},
+}

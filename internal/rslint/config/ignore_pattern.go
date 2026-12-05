@@ -3,8 +3,115 @@ package config
 import (
 	"strings"
 
-	"github.com/bmatcuk/doublestar/v4"
+	"github.com/i2y/ramune/internal/rslint/shim/tspath"
+	"github.com/i2y/ramune/internal/rslint/shim/vfs"
+	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+// GlobalIgnoreMatcher is the config-candidate discovery view of authored
+// global-ignore policy. It shares the private config-target resolver and policy
+// with TargetMatcher, while exposing only the operations candidate discovery
+// needs. Callers supply lexical paths plus an optional canonical fallback.
+type GlobalIgnoreMatcher struct {
+	resolver *configTargetResolver
+}
+
+func NewGlobalIgnoreMatcher(config RslintConfig, configDir string, fsys vfs.FS) GlobalIgnoreMatcher {
+	return GlobalIgnoreMatcher{
+		resolver: newConfigTargetResolver(config, configDir, fsys),
+	}
+}
+
+// NewGlobalIgnoreMatcherWithPathSpaces reuses authored bases already frozen by
+// the config discovery transaction.
+func NewGlobalIgnoreMatcherWithPathSpaces(config RslintConfig, configDir string, fsys vfs.FS, spaces *PathSpaceSnapshot) (GlobalIgnoreMatcher, error) {
+	matcher, err := NewTargetMatcherWithPathSpaces(config, configDir, fsys, spaces, nil)
+	return GlobalIgnoreMatcher{resolver: matcher.resolver}, err
+}
+
+// BlocksDirectory reports whether global ignores form an absolute traversal
+// boundary at directory.
+func (matcher GlobalIgnoreMatcher) BlocksDirectory(directory string, canonicalDirectory string) bool {
+	return matcher.resolver != nil && matcher.resolver.blocksDirectory(directory, canonicalDirectory)
+}
+
+// CanPruneDirectory also recognizes file covers with no reachable authored
+// negation. Git sources cannot override authored exclusions beneath them.
+func (matcher GlobalIgnoreMatcher) CanPruneDirectory(directory string, canonicalDirectory string) bool {
+	return matcher.resolver != nil && matcher.resolver.canPruneDirectory(directory, canonicalDirectory)
+}
+
+// ReopensDirectoryNode reports whether the ordered authored global-ignore
+// patterns leave directory itself re-included. A pattern must match the current
+// node: `!dir`, `!dir/`, and `!dir/**` reopen dir, while `!dir/**/*` and
+// `!dir/file.ts` do not. Descendant patterns can still reopen a matching child.
+//
+// Positive authored directory blocks remain absolute under rslint's existing
+// semantics and are checked by BlocksDirectory before callers consult this
+// method.
+func (matcher GlobalIgnoreMatcher) ReopensDirectoryNode(directory string, canonicalDirectory string) bool {
+	return matcher.resolver != nil && matcher.resolver.reopensDirectory(directory, canonicalDirectory)
+}
+
+// MayReopenGitDescendants keeps source collection conservative when an
+// authored file negation can make the target walker enter a Git-ignored tree.
+// It does not authorize loading a hidden config module or reading hidden Git
+// sources; those retain their separate directory-node and raw cursor gates.
+func (matcher GlobalIgnoreMatcher) MayReopenGitDescendants(directory string, canonicalDirectory string) bool {
+	if matcher.resolver == nil || matcher.BlocksDirectory(directory, canonicalDirectory) {
+		return false
+	}
+	resolver := matcher.resolver
+	target, matches := resolver.resolvePathSpaces(directory, canonicalDirectory, true)
+	for _, index := range resolver.globalEntryIndexes {
+		entry := resolver.entries[index]
+		if entry.configArrayBaseIndex >= 0 {
+			relation := resolver.entryDirectoryRelation(entry, matches, target)
+			if relation == scopedDirectoryOutside {
+				continue
+			}
+			if relation == scopedDirectoryDescendantsOnly {
+				for _, group := range entry.ignorePatternGroups {
+					if len(group.negationReach.prefixes) > 0 {
+						return true
+					}
+				}
+				continue
+			}
+		}
+		_, atBase := resolver.configTargetMatchWithinBase(&matches[entry.baseIndex])
+		for _, group := range entry.ignorePatternGroups {
+			// Every negation in this base can reach one of its descendants.
+			if atBase && len(group.negationReach.prefixes) > 0 {
+				return true
+			}
+			relative, ok := targetPathForPatternGroup(&matches[entry.baseIndex], group.patterns)
+			if ok && group.negationReach.overlaps(relative) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IgnoresFile reports whether global ignores exclude a frozen config candidate.
+func (matcher GlobalIgnoreMatcher) IgnoresFile(file PathIdentity) bool {
+	if matcher.resolver == nil {
+		return false
+	}
+	target, matches := matcher.resolver.resolvePathSpacesWithCanonicalParent(file.Path, file.CanonicalPath, file.CanonicalParentPath, false)
+	return matcher.resolver.globallyIgnores(target, matches, false)
+}
+
+// ReopensGitignoredFile applies authored global ignores to an initially blocked
+// file. Keeping a directory walk open for a possible exception is not admission.
+func (matcher GlobalIgnoreMatcher) ReopensGitignoredFile(file PathIdentity) bool {
+	if matcher.resolver == nil {
+		return false
+	}
+	target, matches := matcher.resolver.resolvePathSpacesWithCanonicalParent(file.Path, file.CanonicalPath, file.CanonicalParentPath, false)
+	return !matcher.resolver.globallyIgnores(target, matches, true)
+}
 
 // dirKind classifies an ignore pattern by how it bears on DIRECTORY decisions.
 // It is derived once at parse time, replacing the per-call suffix-sniffing the
@@ -32,13 +139,20 @@ const (
 //   - Kind: the directory role (see dirKind), classified once here instead of
 //     by suffix inspection at each call site.
 //
-// Glob is the normalized, `!`-stripped matcher fed to doublestar — byte-for-byte
-// the same string the old []string pipeline matched against, so file-level
-// matching (isFileIgnored) is unchanged.
+// Glob is the normalized, `!`-stripped matcher fed to doublestar. For collected
+// Git rules, its prefix ending at GitNodeGlobEnd is the original path-node
+// matcher and the complete Glob is its conservative subtree projection. Keeping
+// both views in one string avoids doubling the hot IgnorePattern's string
+// headers. GitDirectoryOnly and GitContentsOnly retain the two Git-only roles.
 type IgnorePattern struct {
-	Glob    string
-	Negated bool
-	Kind    dirKind
+	Glob             string
+	GitNodeGlobEnd   int
+	Negated          bool
+	Kind             dirKind
+	CaseInsensitive  bool
+	GitPattern       bool
+	GitDirectoryOnly bool
+	GitContentsOnly  bool
 }
 
 // ParseIgnorePattern parses one raw ignore string (user config or a
@@ -90,7 +204,7 @@ func ParseIgnorePattern(raw string) IgnorePattern {
 
 // ParseIgnorePatterns parses a list of raw ignore strings. Prefer parsing once
 // per ignore set (it is fixed for a config / walk) and reusing the result — the
-// directory walks (DiscoverGapFiles, the gitignore scan) hoist it out of their
+// directory walks (lint-target discovery and the gitignore scan) hoist it out of their
 // loops. The per-file GetConfigForFile path re-derives it, which is no costlier
 // than the pre-refactor code (that normalized every pattern inside each matcher
 // per file); centralizing the normalization here folds that work into one pass.
@@ -109,34 +223,379 @@ func ParseIgnorePatterns(raw []string) []IgnorePattern {
 // re-includes), aligned with ESLint v10. Matches only the cwd-relative path —
 // never the absolute path — so `**/`-prefixed patterns can't hit system dirs.
 func isFileIgnored(filePath string, patterns []IgnorePattern, cwd string) bool {
-	if cwd == "" {
-		return isFileIgnoredSimple(filePath, patterns)
-	}
-	normalizedPath := normalizePath(filePath, cwd)
-	unixPath := strings.ReplaceAll(normalizedPath, "\\", "/")
+	matchPath := newFileMatchPath(filePath, cwd)
+	return matchPath.isIgnored(patterns)
+}
 
-	ignored := false
-	for _, p := range patterns {
-		matched := matchGlob(p.Glob, normalizedPath)
+func (path *fileMatchPath) isIgnored(patterns []IgnorePattern) bool {
+	return path.applyIgnorePatterns(patterns, false)
+}
+
+// applyIgnorePatterns applies one ordered pattern segment on top of an
+// existing ignore state. This is used when a flat config contains global
+// ignore entries authored from different base directories: each segment gets
+// its own target-relative path, while later matches still override earlier
+// segments exactly as one flat ordered list would.
+func (path *fileMatchPath) applyIgnorePatterns(patterns []IgnorePattern, ignored bool) bool {
+	if len(patterns) == 0 {
+		return ignored
+	}
+	normalizedPath, unixPath := path.normalizedPaths()
+	if path.cwd != "" && pathEscapesCwd(unixPath) && hasCaseInsensitivePattern(patterns) {
+		// On Windows and case-insensitive macOS volumes, callers may supply a
+		// canonical path whose drive/share or directory casing differs from
+		// cwd. A case-sensitive relative conversion then manufactures ../ even
+		// though both paths name the same tree. Re-resolve only on that uncommon
+		// fallback so the normal hot path pays no extra pattern scan.
+		normalizedPath = normalizePathWithCaseSensitivity(path.original, path.cwd, false)
+		unixPath = strings.ReplaceAll(normalizedPath, "\\", "/")
+	}
+	return applyFileIgnorePatternsNormalized(normalizedPath, unixPath, patterns, ignored)
+}
+
+// applyIgnorePatternGroup evaluates one pre-grouped segment against a single
+// target coordinate. Collected Git rules share one path-state evaluation;
+// authored rules retain their ordered last-match-wins behavior.
+func applyIgnorePatternGroup(
+	patterns []IgnorePattern,
+	normalizedPath string,
+	unixPath string,
+	ignored bool,
+) bool {
+	if len(patterns) == 0 {
+		return ignored
+	}
+	if patterns[0].GitPattern {
+		gitState := newGitIgnorePathState(unixPath)
+		groupIgnored := gitState.evaluate(patterns)
+		if gitState.matched {
+			return groupIgnored
+		}
+		return ignored
+	}
+	for index := range patterns {
+		pattern := patterns[index]
+		matched := ignorePatternMatches(pattern, normalizedPath)
 		if !matched && unixPath != normalizedPath {
-			matched = matchGlob(p.Glob, unixPath)
+			matched = ignorePatternMatches(pattern, unixPath)
 		}
 		if matched {
-			ignored = !p.Negated
+			ignored = !pattern.Negated
 		}
 	}
 	return ignored
 }
 
-// isFileIgnoredSimple is the cwd-unavailable fallback (matches the raw path).
-func isFileIgnoredSimple(filePath string, patterns []IgnorePattern) bool {
-	ignored := false
-	for _, p := range patterns {
-		if matched, err := doublestar.Match(p.Glob, filePath); err == nil && matched {
-			ignored = !p.Negated
+func (path *fileMatchPath) pathsForPatternGroup(patterns []IgnorePattern) (string, string, bool) {
+	normalizedPath, unixPath := path.normalizedPaths()
+	if path.cwd != "" && pathEscapesCwd(unixPath) && hasCaseInsensitivePattern(patterns) {
+		normalizedPath = normalizePathWithCaseSensitivity(path.original, path.cwd, false)
+		unixPath = strings.ReplaceAll(normalizedPath, "\\", "/")
+	}
+	return normalizedPath, unixPath, true
+}
+
+func pathEscapesCwd(path string) bool {
+	return path == ".." ||
+		strings.HasPrefix(path, "../") ||
+		tspath.PathIsAbsolute(path)
+}
+
+func hasCaseInsensitivePattern(patterns []IgnorePattern) bool {
+	for _, pattern := range patterns {
+		if pattern.CaseInsensitive {
+			return true
 		}
 	}
+	return false
+}
+
+// ignorePatternMatches reports whether path matches pattern.Glob, applying the
+// case fold for case-insensitive patterns.
+func ignorePatternMatches(pattern IgnorePattern, path string) bool {
+	glob := pattern.Glob
+	if pattern.CaseInsensitive {
+		glob = strings.ToLower(glob)
+		path = strings.ToLower(path)
+	}
+	return utils.MatchGlob(glob, path)
+}
+
+// isFileIgnoredSimple is the cwd-unavailable fallback (matches the raw path).
+func isFileIgnoredSimple(filePath string, patterns []IgnorePattern) bool {
+	return isFileIgnoredNormalized(filePath, strings.ReplaceAll(filePath, "\\", "/"), patterns)
+}
+
+func isFileIgnoredNormalized(path string, unixPath string, patterns []IgnorePattern) bool {
+	return applyFileIgnorePatternsNormalized(path, unixPath, patterns, false)
+}
+
+func applyFileIgnorePatternsNormalized(path string, unixPath string, patterns []IgnorePattern, ignored bool) bool {
+	for index := 0; index < len(patterns); {
+		p := patterns[index]
+		if p.GitPattern {
+			end := index + 1
+			for end < len(patterns) && patterns[end].GitPattern {
+				end++
+			}
+			gitState := newGitIgnorePathState(unixPath)
+			groupIgnored := gitState.evaluate(patterns[index:end])
+			if gitState.matched {
+				ignored = groupIgnored
+			}
+			index = end
+			continue
+		}
+		matched := ignorePatternMatches(p, path)
+		if !matched && unixPath != path {
+			matched = ignorePatternMatches(p, unixPath)
+		}
+		if matched {
+			ignored = !p.Negated
+		}
+		index++
+	}
 	return ignored
+}
+
+// gitIgnorePathState evaluates a contiguous group of collected Git rules
+// against every concrete node on one target path. Rules are visited in reverse:
+// the first match for a node is its final Git decision. A negation resolves only
+// the node it actually matches; an unresolved parent can therefore still be
+// ignored by an earlier positive rule. This is the Git distinction erased by
+// the historical !dir/**/* projection.
+//
+// Authored config patterns are evaluated after the complete Git group and may
+// still intentionally override its final decision as a separate config layer.
+type gitIgnorePathState struct {
+	path                   string
+	lowerPath              string
+	fileDepth              int
+	minimumDepth           int
+	unresolved             int
+	resolvedDepths         uint64
+	resolvedDepthsOverflow []bool
+	matched                bool
+}
+
+func newGitIgnorePathState(path string) gitIgnorePathState {
+	path = strings.Trim(path, "/")
+	if path == "." {
+		path = ""
+	} else if strings.HasPrefix(path, "./") ||
+		strings.Contains(path, "//") ||
+		strings.Contains(path, "/./") ||
+		strings.HasSuffix(path, "/.") {
+		// The normal path enters through normalizePath and never needs this
+		// branch. Keep the cwd-less fallback equivalent to the former
+		// component builder for redundant separators and "." components.
+		parts := strings.Split(path, "/")
+		filtered := parts[:0]
+		for _, part := range parts {
+			if part != "" && part != "." {
+				filtered = append(filtered, part)
+			}
+		}
+		path = strings.Join(filtered, "/")
+	}
+	depth := -1
+	if path != "" {
+		depth = strings.Count(path, "/")
+	}
+	return gitIgnorePathState{
+		path:       path,
+		fileDepth:  depth,
+		unresolved: depth + 1,
+	}
+}
+
+func (state *gitIgnorePathState) evaluate(patterns []IgnorePattern) bool {
+	for index := len(patterns) - 1; index >= 0 && state.unresolved > 0; index-- {
+		if state.apply(&patterns[index]) {
+			return true
+		}
+	}
+	return false
+}
+
+// apply reports whether pattern is the final positive decision for any still
+// unresolved path node. That is enough to ignore the target immediately:
+// reverse traversal guarantees no earlier rule can override that node.
+func (state *gitIgnorePathState) apply(pattern *IgnorePattern) bool {
+	if state.fileDepth < 0 {
+		return false
+	}
+	path := state.path
+	if pattern.CaseInsensitive {
+		if state.lowerPath == "" {
+			state.lowerPath = strings.ToLower(path)
+		}
+		path = state.lowerPath
+	}
+
+	if basenameGlob, ok := gitIgnoreRootBasenameGlob(pattern); ok {
+		return state.applyRootBasename(pattern, path, basenameGlob)
+	}
+
+	// A non-directory-only rule may name the target file itself. Its subtree
+	// projection separately tells us whether any ancestor can match.
+	if !pattern.GitDirectoryOnly &&
+		!state.depthResolved(state.fileDepth) &&
+		gitIgnorePatternMatchesNode(pattern, path) {
+		if state.applyDepth(state.fileDepth, pattern.Negated) {
+			return true
+		}
+		if state.unresolved == 0 {
+			return false
+		}
+	}
+
+	// Glob is the node pattern's conservative subtree projection. One match
+	// against the complete target cheaply rejects the overwhelmingly common
+	// case where this rule cannot name any ancestor.
+	if !utils.MatchGlob(pattern.Glob, path) {
+		return false
+	}
+
+	end := strings.LastIndexByte(path, '/')
+	for depth := state.fileDepth - 1; depth >= 0 && end >= 0; depth-- {
+		node := path[:end]
+		if !state.depthResolved(depth) &&
+			gitIgnorePatternMatchesNode(pattern, node) {
+			if state.applyDepth(depth, pattern.Negated) {
+				return true
+			}
+			if state.unresolved == 0 {
+				return false
+			}
+		}
+		end = strings.LastIndexByte(node, '/')
+	}
+	return false
+}
+
+// gitIgnoreRootBasenameGlob recognizes the dominant .gitignore shape:
+// an unrooted, single-component rule from the config root. Matching its small
+// basename glob against path components avoids repeatedly running a **/ glob
+// over growing full-path prefixes. A rooted "/**/name" rule has the same
+// config-root semantics and is safe to take through this path too.
+func gitIgnoreRootBasenameGlob(pattern *IgnorePattern) (string, bool) {
+	const prefix = "**/"
+	nodeGlob := gitIgnoreNodeGlob(pattern)
+	if !strings.HasPrefix(nodeGlob, prefix) ||
+		strings.HasSuffix(nodeGlob, "/**") {
+		return "", false
+	}
+	glob := strings.TrimPrefix(nodeGlob, prefix)
+	return glob, glob != "" && !strings.Contains(glob, "/")
+}
+
+func (state *gitIgnorePathState) applyRootBasename(pattern *IgnorePattern, path string, glob string) bool {
+	var end int
+	depth := state.fileDepth
+	if pattern.GitDirectoryOnly {
+		end = strings.LastIndexByte(path, '/')
+		depth--
+	} else {
+		start := strings.LastIndexByte(path, '/') + 1
+		if !state.depthResolved(depth) &&
+			utils.MatchGlob(glob, path[start:]) {
+			if state.applyDepth(depth, pattern.Negated) {
+				return true
+			}
+			if state.unresolved == 0 {
+				return false
+			}
+		}
+		end = start - 1
+		depth--
+	}
+	if end < 0 {
+		return false
+	}
+
+	// A literal component is common enough to avoid both doublestar and glob
+	// matching entirely. Wildcard components first use the subtree projection
+	// to reject non-matches, then inspect only the candidate's ancestors.
+	literal := !strings.ContainsAny(glob, "*?[{")
+	if !literal && !utils.MatchGlob(pattern.Glob, path) {
+		return false
+	}
+	for depth >= 0 && state.unresolved > 0 {
+		start := strings.LastIndexByte(path[:end], '/') + 1
+		component := path[start:end]
+		if !state.depthResolved(depth) &&
+			((literal && component == glob) || (!literal && utils.MatchGlob(glob, component))) {
+			if state.applyDepth(depth, pattern.Negated) {
+				return true
+			}
+		}
+		if start == 0 {
+			break
+		}
+		end = start - 1
+		depth--
+	}
+	return false
+}
+
+func (state *gitIgnorePathState) applyDepth(depth int, negated bool) bool {
+	// A source can decide descendants, never its containing directory or
+	// ancestors. Both the basename fast path and general matcher share this gate.
+	if depth < state.minimumDepth {
+		return false
+	}
+	state.matched = true
+	if !negated {
+		return true
+	}
+	state.resolveDepth(depth)
+	return false
+}
+
+func (state *gitIgnorePathState) depthResolved(depth int) bool {
+	if depth < 64 {
+		return state.resolvedDepths&(uint64(1)<<uint(depth)) != 0
+	}
+	index := depth - 64
+	return index < len(state.resolvedDepthsOverflow) &&
+		state.resolvedDepthsOverflow[index]
+}
+
+func (state *gitIgnorePathState) resolveDepth(depth int) {
+	if state.depthResolved(depth) {
+		return
+	}
+	state.unresolved--
+	if depth < 64 {
+		state.resolvedDepths |= uint64(1) << uint(depth)
+		return
+	}
+	index := depth - 64
+	if index >= len(state.resolvedDepthsOverflow) {
+		state.resolvedDepthsOverflow = append(
+			state.resolvedDepthsOverflow,
+			make([]bool, index-len(state.resolvedDepthsOverflow)+1)...,
+		)
+	}
+	state.resolvedDepthsOverflow[index] = true
+}
+
+func gitIgnorePatternMatchesNode(pattern *IgnorePattern, path string) bool {
+	if pattern.GitContentsOnly {
+		// Glob is NodeGlob with a required final component (/**/*), which
+		// expresses Git's true trailing-/** semantics without ambiguity when
+		// an earlier doublestar can match the same complete path.
+		return utils.MatchGlob(pattern.Glob, path)
+	}
+	return utils.MatchGlob(gitIgnoreNodeGlob(pattern), path)
+}
+
+func gitIgnoreNodeGlob(pattern *IgnorePattern) string {
+	if pattern.GitNodeGlobEnd <= 0 || pattern.GitNodeGlobEnd > len(pattern.Glob) {
+		return ""
+	}
+	return pattern.Glob[:pattern.GitNodeGlobEnd]
 }
 
 // isDirAbsolutelyBlocked reports whether dirPath (or an ancestor segment) is
@@ -145,18 +604,28 @@ func isFileIgnoredSimple(filePath string, patterns []IgnorePattern) bool {
 // `!` and file-level patterns are excluded by Kind. Shared by GetConfigForFile
 // (lint) and canPruneDir (walk).
 func isDirAbsolutelyBlocked(dirPath string, patterns []IgnorePattern) bool {
+	var candidates []string
+	firstPattern := true
 	for i := range patterns {
 		p := patterns[i]
 		if p.Negated || p.Kind != dirAbsoluteBlock {
 			continue
 		}
-		if matchGlob(p.Glob, dirPath) || matchGlob(p.Glob, dirPath+"/x") {
-			return true
+		// Preserve the allocation-free early-match path for the common single
+		// pattern case. Build reusable candidates only when another positive
+		// directory pattern would otherwise repeat every synthetic `/x` value.
+		if firstPattern {
+			firstPattern = false
+			if directoryPatternAbsolutelyBlocks(p, dirPath) {
+				return true
+			}
+			continue
 		}
-		segments := strings.Split(dirPath, "/")
-		for j := 1; j < len(segments); j++ {
-			partial := strings.Join(segments[:j], "/")
-			if matchGlob(p.Glob, partial) || matchGlob(p.Glob, partial+"/x") {
+		if candidates == nil {
+			candidates = directoryBlockCandidates(dirPath, 0)
+		}
+		for _, candidate := range candidates {
+			if ignorePatternMatches(p, candidate) {
 				return true
 			}
 		}
@@ -164,13 +633,78 @@ func isDirAbsolutelyBlocked(dirPath string, patterns []IgnorePattern) bool {
 	return false
 }
 
+func directoryPatternAbsolutelyBlocks(pattern IgnorePattern, dirPath string) bool {
+	if ignorePatternMatches(pattern, dirPath) || ignorePatternMatches(pattern, dirPath+"/x") {
+		return true
+	}
+	for slash := strings.IndexByte(dirPath, '/'); slash >= 0; {
+		partial := dirPath[:slash]
+		if ignorePatternMatches(pattern, partial) || ignorePatternMatches(pattern, partial+"/x") {
+			return true
+		}
+		next := strings.IndexByte(dirPath[slash+1:], '/')
+		if next < 0 {
+			break
+		}
+		slash += next + 1
+	}
+	return false
+}
+
+// isDirAbsolutelyBlockedAboveFloor applies the existing matcher with an
+// exclusive lower bound for ancestor candidates. It is used only when an
+// entry's base is above its ConfigArray root.
+func isDirAbsolutelyBlockedAboveFloor(
+	dirPath string,
+	patterns []IgnorePattern,
+	minimumDepth int,
+) bool {
+	var candidates []string
+	for i := range patterns {
+		pattern := patterns[i]
+		if pattern.Negated || pattern.Kind != dirAbsoluteBlock {
+			continue
+		}
+		if candidates == nil {
+			candidates = directoryBlockCandidates(dirPath, minimumDepth)
+		}
+		for _, candidate := range candidates {
+			if ignorePatternMatches(pattern, candidate) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func directoryBlockCandidates(dirPath string, minimumDepth int) []string {
+	candidates := make([]string, 0, 2+2*strings.Count(dirPath, "/"))
+	if 1+strings.Count(dirPath, "/") > minimumDepth {
+		candidates = append(candidates, dirPath, dirPath+"/x")
+	}
+	depth := 1
+	for slash := strings.IndexByte(dirPath, '/'); slash >= 0; {
+		if depth > minimumDepth {
+			partial := dirPath[:slash]
+			candidates = append(candidates, partial, partial+"/x")
+		}
+		next := strings.IndexByte(dirPath[slash+1:], '/')
+		if next < 0 {
+			break
+		}
+		slash += next + 1
+		depth++
+	}
+	return candidates
+}
+
 // canPruneDir reports whether a directory walk may skip dirPath entirely. It is
-// the single, negation-aware directory-prune predicate for the gap-file walk.
+// the single, negation-aware directory-prune predicate for lint-target walks.
 // The pre-refactor walk pruned only absolutely-blocked directories
 // (isDirPathBlocked); canPruneDir keeps that and ADDS pruning of gitignore
 // file-level covers (dir/**/*). Sound: prunes only when every descendant file
 // would be rejected by the linter's own ignore decision (directory block OR
-// isFileIgnored), so the gap-file set is unchanged.
+// isFileIgnored), so the lint-target set is unchanged.
 //
 //	absolute block (dir/**) → prune, ignoring `!` (ESLint absolute semantics)
 //	file-level cover (dir/**/*) → prune ONLY if no `!` reaches into the subtree
@@ -187,7 +721,7 @@ func canPruneDir(dirPath string, patterns []IgnorePattern, neg negReach) bool {
 			continue
 		}
 		// File-level `X/**/*` never matches the bare directory; probe `dir/x`.
-		if matchGlob(p.Glob, dirPath+"/x") {
+		if ignorePatternMatches(p, dirPath+"/x") {
 			return true
 		}
 	}
@@ -203,10 +737,12 @@ type negReach struct {
 
 // negPrefix is one negation's reach: unrooted means "any depth" (conservatively
 // blocks all file-level pruning); literal is the leading wildcard-free path of a
-// rooted negation, used for subtree-overlap checks.
+// rooted negation, used for subtree-overlap checks. caseInsensitive keeps that
+// prefix anchored while applying the same case fold as final gitignore matching.
 type negPrefix struct {
-	unrooted bool
-	literal  string
+	unrooted        bool
+	literal         string
+	caseInsensitive bool
 }
 
 // buildNegReach extracts negation reaches from a parsed ignore set. Patterns
@@ -223,7 +759,10 @@ func buildNegReach(patterns []IgnorePattern) negReach {
 		// for those, and we mark them unrooted to conservatively disable
 		// file-level pruning.
 		if lit := literalSegmentPrefix(p.Glob); lit != "" {
-			out = append(out, negPrefix{literal: lit})
+			out = append(out, negPrefix{
+				literal:         lit,
+				caseInsensitive: p.CaseInsensitive,
+			})
 		} else {
 			out = append(out, negPrefix{unrooted: true})
 		}
@@ -235,7 +774,13 @@ func buildNegReach(patterns []IgnorePattern) negReach {
 // subtree (so the directory must not be pruned).
 func (n negReach) overlaps(dirPath string) bool {
 	for _, np := range n.prefixes {
-		if np.unrooted || segPrefixEither(np.literal, dirPath) {
+		literal := np.literal
+		candidate := dirPath
+		if np.caseInsensitive {
+			literal = strings.ToLower(literal)
+			candidate = strings.ToLower(candidate)
+		}
+		if np.unrooted || segPrefixEither(literal, candidate) {
 			return true
 		}
 	}

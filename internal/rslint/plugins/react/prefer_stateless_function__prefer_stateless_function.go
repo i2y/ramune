@@ -1,6 +1,7 @@
 package react_plugin
 
 import (
+	_ "embed"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
@@ -11,18 +12,19 @@ import (
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
 
+//go:embed prefer_stateless_function__prefer_stateless_function.schema.json
+var schemaJSON_prefer_stateless_function []byte
+
 // Options carries the user-supplied options for this rule.
 type Options_prefer_stateless_function struct {
 	IgnorePureComponents bool
 }
 
-func parseOptions_prefer_stateless_function(options any) Options_prefer_stateless_function {
+func parseOptions_prefer_stateless_function(options []any) Options_prefer_stateless_function {
 	opts := Options_prefer_stateless_function{}
-	optsMap := utils.GetOptionsMap(options)
-	if optsMap != nil {
-		if v, ok := optsMap["ignorePureComponents"].(bool); ok {
-			opts.IgnorePureComponents = v
-		}
+	if len(options) > 0 {
+		optsMap, _ := options[0].(map[string]interface{})
+		opts.IgnorePureComponents, _ = optsMap["ignorePureComponents"].(bool)
 	}
 	return opts
 }
@@ -960,9 +962,9 @@ func analyzeES5Object(obj *ast.Node, flags *componentFlags, pragma, createClass 
 }
 
 var PreferStatelessFunctionRule = rule.Rule{
-	Name: "react/prefer-stateless-function",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "react/prefer-stateless-function",
+	Schema: rule.NewSchema(schemaJSON_prefer_stateless_function),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_prefer_stateless_function(options)
 		pragma := reactutil.GetReactPragma(ctx.Settings)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)

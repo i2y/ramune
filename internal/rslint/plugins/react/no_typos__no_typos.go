@@ -1,11 +1,10 @@
 package react_plugin
 
 import (
-	"strings"
-
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
 // propTypesNames is the set of valid PropTypes.* property names, mirroring
@@ -61,8 +60,9 @@ var lifecycleInstance = []string{
 var lifecycleStatic = []string{"getDerivedStateFromProps"}
 
 var NoTyposRule = rule.Rule{
-	Name: "react/no-typos",
-	Run:  runRule_no_typos,
+	Name:   "react/no-typos",
+	Schema: rule.EmptyArraySchema,
+	Run:    runRule_no_typos,
 }
 
 func runRule_no_typos(ctx rule.RuleContext, options []any) rule.RuleListeners {
@@ -97,7 +97,7 @@ func runRule_no_typos(ctx rule.RuleContext, options []any) rule.RuleListeners {
 				}
 			}
 		case ast.KindFunctionDeclaration:
-			if functionReturnsJSX(n) {
+			if functionReturnsJSX_no_typos(n) {
 				if nm := n.Name(); nm != nil && nm.Kind == ast.KindIdentifier {
 					componentsByName[nm.AsIdentifier().Text] = true
 				}
@@ -115,7 +115,7 @@ func runRule_no_typos(ctx rule.RuleContext, options []any) rule.RuleListeners {
 					componentsByName[name] = true
 				}
 			case ast.KindFunctionExpression, ast.KindArrowFunction:
-				if functionReturnsJSX(init) {
+				if functionReturnsJSX_no_typos(init) {
 					componentsByName[name] = true
 				}
 			}
@@ -303,9 +303,9 @@ func runRule_no_typos(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if propertyName == "propTypes" || propertyName == "contextTypes" || propertyName == "childContextTypes" {
 			checkValidPropObject(value)
 		}
-		lower := strings.ToLower(propertyName)
+		lower := ecmascript.StringToLowerCase(propertyName)
 		for _, canonical := range staticClassProperties {
-			if strings.ToLower(canonical) != lower || canonical == propertyName {
+			if ecmascript.StringToLowerCase(canonical) != lower || canonical == propertyName {
 				continue
 			}
 			messageId := "typoPropDeclaration"
@@ -351,13 +351,13 @@ func runRule_no_typos(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if nodeKeyName == "" {
 			return
 		}
-		lowerKey := strings.ToLower(nodeKeyName)
+		lowerKey := ecmascript.StringToLowerCase(nodeKeyName)
 
 		// staticLifecycleMethod: declared non-static but name matches a static
 		// lifecycle method (case-insensitively).
 		if !isStatic {
 			for _, method := range lifecycleStatic {
-				if strings.ToLower(method) == lowerKey {
+				if ecmascript.StringToLowerCase(method) == lowerKey {
 					ctx.ReportNode(member, rule.RuleMessage{
 						Id:          "staticLifecycleMethod",
 						Description: "Lifecycle method should be static: " + nodeKeyName,
@@ -370,7 +370,7 @@ func runRule_no_typos(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		// typoLifecycleMethod: name case-insensitively matches a known
 		// lifecycle method (instance or static) but casing differs.
 		for _, method := range lifecycleInstance {
-			if strings.ToLower(method) == lowerKey && method != nodeKeyName {
+			if ecmascript.StringToLowerCase(method) == lowerKey && method != nodeKeyName {
 				ctx.ReportNode(member, rule.RuleMessage{
 					Id:          "typoLifecycleMethod",
 					Description: "Typo in component lifecycle method declaration: " + nodeKeyName + " should be " + method,
@@ -379,7 +379,7 @@ func runRule_no_typos(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			}
 		}
 		for _, method := range lifecycleStatic {
-			if strings.ToLower(method) == lowerKey && method != nodeKeyName {
+			if ecmascript.StringToLowerCase(method) == lowerKey && method != nodeKeyName {
 				ctx.ReportNode(member, rule.RuleMessage{
 					Id:          "typoLifecycleMethod",
 					Description: "Typo in component lifecycle method declaration: " + nodeKeyName + " should be " + method,
@@ -442,10 +442,10 @@ func runRule_no_typos(ctx rule.RuleContext, options []any) rule.RuleListeners {
 			if propertyName == nil || propertyName.Kind != ast.KindIdentifier {
 				return
 			}
-			lower := strings.ToLower(propertyName.AsIdentifier().Text)
+			lower := ecmascript.StringToLowerCase(propertyName.AsIdentifier().Text)
 			anyMatch := false
 			for _, canonical := range staticClassProperties {
-				if strings.ToLower(canonical) == lower {
+				if ecmascript.StringToLowerCase(canonical) == lower {
 					anyMatch = true
 					break
 				}
@@ -628,7 +628,7 @@ func propertyValueNode(prop *ast.Node) *ast.Node {
 // JSX element / fragment in a position that a `return <...>` would produce —
 // either as the arrow-expression body or inside a return statement in the
 // block body. Nested functions are not descended into.
-func functionReturnsJSX(fn *ast.Node) bool {
+func functionReturnsJSX_no_typos(fn *ast.Node) bool {
 	if fn == nil {
 		return false
 	}
@@ -731,7 +731,7 @@ func hasJSDocExtendsReactComponent(classNode *ast.Node) bool {
 			if aug == nil || aug.ClassName == nil {
 				continue
 			}
-			if jsDocTypeRefMatchesComponent(aug.ClassName) {
+			if jsDocTypeRefMatchesComponent_no_typos(aug.ClassName) {
 				return true
 			}
 		}
@@ -742,7 +742,7 @@ func hasJSDocExtendsReactComponent(classNode *ast.Node) bool {
 // jsDocTypeRefMatchesComponent recognizes `Component` / `PureComponent` and
 // `<any>.Component` / `<any>.PureComponent` shapes inside a JSDoc @extends /
 // @augments tag's type reference.
-func jsDocTypeRefMatchesComponent(node *ast.Node) bool {
+func jsDocTypeRefMatchesComponent_no_typos(node *ast.Node) bool {
 	if node == nil {
 		return false
 	}
@@ -751,7 +751,7 @@ func jsDocTypeRefMatchesComponent(node *ast.Node) bool {
 		t := node.AsIdentifier().Text
 		return t == "Component" || t == "PureComponent"
 	case ast.KindExpressionWithTypeArguments:
-		return jsDocTypeRefMatchesComponent(node.AsExpressionWithTypeArguments().Expression)
+		return jsDocTypeRefMatchesComponent_no_typos(node.AsExpressionWithTypeArguments().Expression)
 	case ast.KindPropertyAccessExpression:
 		pa := node.AsPropertyAccessExpression()
 		name := pa.Name()

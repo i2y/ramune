@@ -1,78 +1,56 @@
 package typescript
 
 import (
-	"regexp"
+	_ "embed"
 
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/utils"
+	esregexp "github.com/i2y/ramune/internal/rslint/utils/ecmascript/regexp"
 )
+
+//go:embed no_var_requires__no_var_requires.schema.json
+var schemaJSON_no_var_requires []byte
 
 type Options_no_var_requires struct {
 	Allow []string `json:"allow"`
 }
 
-var NoVarRequiresRule = rule.CreateRule(rule.Rule{
-	Name: "no-var-requires",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
-		opts := &Options_no_var_requires{}
-		if options != nil {
-			if optMap, ok := options.(map[string]interface{}); ok {
-				if allowList, exists := optMap["allow"]; exists {
-					if allowSlice, ok := allowList.([]interface{}); ok {
-						for _, item := range allowSlice {
-							if str, ok := item.(string); ok {
-								opts.Allow = append(opts.Allow, str)
-							}
-						}
-					} else if allowStrSlice, ok := allowList.([]string); ok {
-						opts.Allow = allowStrSlice
-					}
-				}
-			} else if o, ok := options.(*Options_no_var_requires); ok {
-				opts = o
+func parseOptions_no_var_requires(options []any) *Options_no_var_requires {
+	opts := &Options_no_var_requires{}
+	if len(options) == 0 {
+		return opts
+	}
+	optMap, _ := options[0].(map[string]interface{})
+	if allowSlice, ok := optMap["allow"].([]interface{}); ok {
+		for _, item := range allowSlice {
+			if str, ok := item.(string); ok {
+				opts.Allow = append(opts.Allow, str)
 			}
 		}
+	}
+	return opts
+}
+
+var NoVarRequiresRule = rule.CreateRule(rule.Rule{
+	Name:   "no-var-requires",
+	Schema: rule.NewSchema(schemaJSON_no_var_requires),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_no_var_requires(options)
 
 		// Compile allow patterns into regexes
-		var allowPatterns []*regexp.Regexp
+		var allowPatterns []*esregexp.RegExp
 		for _, pattern := range opts.Allow {
-			if re, err := regexp.Compile(pattern); err == nil {
+			if re, err := esregexp.Compile(pattern, "u"); err == nil {
 				allowPatterns = append(allowPatterns, re)
 			}
 		}
 
 		isImportPathAllowed := func(importPath string) bool {
 			for _, pattern := range allowPatterns {
-				if pattern.MatchString(importPath) {
+				if pattern.TestOrTimeout(importPath) {
 					return true
 				}
-			}
-			return false
-		}
-
-		isStringOrTemplateLiteral := func(node *ast.Node) bool {
-			if node == nil {
-				return false
-			}
-			if node.Kind == ast.KindStringLiteral {
-				return true
-			}
-			if node.Kind == ast.KindTemplateExpression || node.Kind == ast.KindNoSubstitutionTemplateLiteral {
-				return true
-			}
-			return false
-		}
-
-		// Helper to check if a node or any of its ancestors is a variable declaration
-		isInVariableDeclaration := func(node *ast.Node) bool {
-			current := node
-			for current != nil {
-				if current.Kind == ast.KindVariableDeclaration ||
-					current.Kind == ast.KindVariableDeclarationList {
-					return true
-				}
-				current = current.Parent
 			}
 			return false
 		}
@@ -80,81 +58,43 @@ var NoVarRequiresRule = rule.CreateRule(rule.Rule{
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				callExpr := node.AsCallExpression()
-				if callExpr == nil {
+				callee := ast.SkipParentheses(callExpr.Expression)
+				if callee == nil || callee.Kind != ast.KindIdentifier || callee.Text() != "require" {
 					return
 				}
 
-				// Check if this is a require() call
-				callee := callExpr.Expression
-				if callee == nil || callee.Kind != ast.KindIdentifier {
-					return
-				}
-
-				identifier := callee.AsIdentifier()
-				if identifier == nil || identifier.Text != "require" {
-					return
-				}
-
-				// Check if require is a local variable (not the global require)
-				symbol := identifier.Symbol()
-				if symbol != nil && len(symbol.Declarations) > 0 {
-					// This is a local require variable, not the global one
-					return
-				}
-
-				// Check arguments for allow patterns
-				args := callExpr.Arguments
-				if args != nil && len(args.Nodes) > 0 && isStringOrTemplateLiteral(args.Nodes[0]) {
-					// Get string value from argument
-					arg := args.Nodes[0]
-					var argValue string
-					if arg.Kind == ast.KindStringLiteral {
-						stringLiteral := arg.AsStringLiteral()
-						if stringLiteral != nil {
-							// Remove quotes from the text
-							text := stringLiteral.Text
-							if len(text) >= 2 && ((text[0] == '"' && text[len(text)-1] == '"') ||
-								(text[0] == '\'' && text[len(text)-1] == '\'')) {
-								argValue = text[1 : len(text)-1]
-							} else {
-								argValue = text
-							}
-						}
-					}
-					if argValue != "" && isImportPathAllowed(argValue) {
+				// Only literal strings and templates without substitutions are
+				// static here. Their AST text is already decoded, including an
+				// empty string; parentheses are transparent in the upstream AST.
+				if args := callExpr.Arguments; args != nil && len(args.Nodes) > 0 {
+					arg := ast.SkipParentheses(args.Nodes[0])
+					if value, ok := utils.GetStaticStringLiteralValue(arg); ok && isImportPathAllowed(value) {
 						return
 					}
 				}
 
-				// Get the parent, handling optional chaining
+				// ESTree omits parentheses. Match the immediate semantic parent,
+				// rather than treating every descendant of a variable as an import.
 				parent := node.Parent
-				if parent != nil && parent.Kind == ast.KindPropertyAccessExpression {
-					// This handles optional chaining like require?.('foo')
+				for parent != nil && parent.Kind == ast.KindParenthesizedExpression {
 					parent = parent.Parent
 				}
-
 				if parent == nil {
 					return
 				}
-
-				// Check if this is part of a TypeScript import statement
-				// import foo = require('foo') is allowed
-				if parent.Kind == ast.KindImportEqualsDeclaration {
-					return
-				}
-
-				// Standalone require() calls are allowed
-				if parent.Kind == ast.KindExpressionStatement {
-					return
-				}
-
-				// Check if require is used in contexts that are not allowed
-				if isInVariableDeclaration(node) ||
-					parent.Kind == ast.KindCallExpression ||
-					parent.Kind == ast.KindPropertyAccessExpression ||
-					parent.Kind == ast.KindNewExpression ||
-					parent.Kind == ast.KindAsExpression ||
-					parent.Kind == ast.KindTypeAssertionExpression {
+				switch parent.Kind {
+				case ast.KindCallExpression, ast.KindPropertyAccessExpression,
+					ast.KindElementAccessExpression, ast.KindNewExpression,
+					ast.KindAsExpression, ast.KindTypeAssertionExpression,
+					ast.KindVariableDeclaration:
+					// findVariable in typescript-eslint counts identifiers in
+					// both type and value spaces. Keep lookup lexical to this
+					// file so ambient globals from other files never hide reports.
+					symbol := ctx.Refs.ResolveInFileWithMeaning(callee,
+						ast.SymbolFlagsValue|ast.SymbolFlagsType|ast.SymbolFlagsNamespace|ast.SymbolFlagsAlias)
+					if symbol != nil && len(symbol.Declarations) > 0 {
+						return
+					}
 					ctx.ReportNode(node, rule.RuleMessage{
 						Description: "Require statement not part of import statement.",
 						Id:          "noVarReqs",

@@ -1,8 +1,11 @@
 package typescript
 
 import (
+	"strings"
+
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 )
 
@@ -13,127 +16,122 @@ func useLiteralMessage() rule.RuleMessage {
 	}
 }
 
+func sourceMayUseArrayConstructor(sourceFile *ast.SourceFile) bool {
+	// Stay conservative for direct callers without a parsed source file.
+	if sourceFile == nil || sourceFile.AsNode().Kind != ast.KindSourceFile {
+		return true
+	}
+	text := sourceFile.Text()
+	// Leave Unicode decoding to the compiler's normalized-name cache. Check
+	// escapes first so repeated escaped names do not cause a failed substring
+	// search for the literal spelling on every run.
+	if strings.Contains(text, `\u`) {
+		return sourceFile.HasIdentifier("Array")
+	}
+	// Plain spellings need no AST-wide name index. Comments, strings and longer
+	// names can keep the listeners, which still check the actual callee.
+	return strings.Contains(text, "Array")
+}
+
+func buildArrayConstructorFixes(
+	sourceText string,
+	node *ast.Node,
+	args *ast.NodeList,
+	reportRange core.TextRange,
+) []rule.RuleFix {
+	if args == nil {
+		return []rule.RuleFix{rule.RuleFixReplaceRange(reportRange, "[]")}
+	}
+
+	closeParenPos := node.End() - 1
+	if args.Pos() < reportRange.Pos() ||
+		closeParenPos < args.Pos() ||
+		closeParenPos >= len(sourceText) ||
+		sourceText[closeParenPos] != ')' {
+		// Keep malformed/recovery ASTs safe and preserve the rule's previous
+		// fallback for a missing closing parenthesis.
+		return []rule.RuleFix{rule.RuleFixReplaceRange(reportRange, "[]")}
+	}
+
+	// Replace only the call boundaries. The argument text, including comments,
+	// whitespace, and trailing commas, stays in place without another scan or a
+	// copy into a replacement string.
+	return []rule.RuleFix{
+		rule.RuleFixReplaceRange(core.NewTextRange(reportRange.Pos(), args.Pos()), "["),
+		rule.RuleFixReplaceRange(core.NewTextRange(closeParenPos, node.End()), "]"),
+	}
+}
+
+// Keep listener construction outside Run so the context captured by check
+// does not escape on files rejected by the identifier fast path.
+func noArrayConstructorListeners(ctx rule.RuleContext) rule.RuleListeners {
+	check := func(node *ast.Node) {
+		var callee *ast.Node
+		var args *ast.NodeList
+		var typeArgs *ast.NodeList
+
+		switch node.Kind {
+		case ast.KindCallExpression:
+			callExpr := node.AsCallExpression()
+			callee = callExpr.Expression
+			args = callExpr.Arguments
+			typeArgs = callExpr.TypeArguments
+		case ast.KindNewExpression:
+			newExpr := node.AsNewExpression()
+			callee = newExpr.Expression
+			args = newExpr.Arguments
+			typeArgs = newExpr.TypeArguments
+		default:
+			return
+		}
+
+		// These exceptions do not depend on the callee. Check them before
+		// unwrapping parentheses or inspecting the identifier, including the
+		// upstream exception for a single spread argument.
+		if (args != nil && len(args.Nodes) == 1) ||
+			(typeArgs != nil && len(typeArgs.Nodes) > 0) {
+			return
+		}
+
+		// ESTree does not expose grouping parentheses around a callee. Match
+		// that behavior without unwrapping TypeScript-only outer expressions
+		// such as non-null or `as` expressions.
+		if callee == nil {
+			return
+		}
+		if callee.Kind == ast.KindParenthesizedExpression {
+			callee = ast.SkipParentheses(callee)
+		}
+
+		// Check if callee is an Identifier named "Array"
+		if callee.Kind != ast.KindIdentifier {
+			return
+		}
+		identifier := callee.AsIdentifier()
+		if identifier.Text != "Array" {
+			return
+		}
+
+		sourceText := ctx.SourceFile.Text()
+		reportRange := core.NewTextRange(scanner.SkipTrivia(sourceText, node.Pos()), node.End())
+		ctx.ReportRangeWithDeferredFixes(reportRange, useLiteralMessage(), func() []rule.RuleFix {
+			return buildArrayConstructorFixes(sourceText, node, args, reportRange)
+		})
+	}
+
+	return rule.RuleListeners{
+		ast.KindCallExpression: check,
+		ast.KindNewExpression:  check,
+	}
+}
+
 var NoArrayConstructorRule = rule.CreateRule(rule.Rule{
-	Name: "no-array-constructor",
+	Name:   "no-array-constructor",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		// getArgumentsText extracts the text between opening and closing parentheses
-		// Returns empty string if no parentheses found (e.g., "new Array;")
-		getArgumentsText := func(node *ast.Node) string {
-			text := ctx.SourceFile.Text()
-
-			// Get callee end position to start scanning from
-			var callee *ast.Node
-			var typeArgs *ast.NodeList
-			switch node.Kind {
-			case ast.KindCallExpression:
-				callExpr := node.AsCallExpression()
-				callee = callExpr.Expression
-				typeArgs = callExpr.TypeArguments
-			case ast.KindNewExpression:
-				newExpr := node.AsNewExpression()
-				callee = newExpr.Expression
-				typeArgs = newExpr.TypeArguments
-			default:
-				return ""
-			}
-
-			// Start scanning from after callee or after type arguments if present
-			scanStart := callee.End()
-			if typeArgs != nil && len(typeArgs.Nodes) > 0 {
-				scanStart = typeArgs.End()
-			}
-
-			// Use scanner to find the opening and closing parens
-			// Track paren depth to handle nested parens like Array((x), y) or Array(foo(), bar())
-			s := scanner.GetScannerForSourceFile(ctx.SourceFile, scanStart)
-			openParenEnd := -1
-			closeParenStart := -1
-			parenDepth := 0
-
-			for s.TokenStart() < node.End() {
-				if s.Token() == ast.KindOpenParenToken {
-					if openParenEnd == -1 {
-						// Only capture the first open paren position
-						openParenEnd = s.TokenEnd()
-					}
-					parenDepth++
-				} else if s.Token() == ast.KindCloseParenToken {
-					parenDepth--
-					if parenDepth == 0 {
-						// This is the matching close paren for the first open paren
-						closeParenStart = s.TokenStart()
-						break
-					}
-				}
-				s.Scan()
-			}
-
-			// No parentheses found (e.g., "new Array;")
-			if openParenEnd == -1 || closeParenStart == -1 {
-				return ""
-			}
-
-			// Return the text between open and close parens
-			return text[openParenEnd:closeParenStart]
+		if !sourceMayUseArrayConstructor(ctx.SourceFile) {
+			return nil
 		}
-
-		check := func(node *ast.Node) {
-			var callee *ast.Node
-			var args *ast.NodeList
-			var typeArgs *ast.NodeList
-
-			switch node.Kind {
-			case ast.KindCallExpression:
-				callExpr := node.AsCallExpression()
-				callee = callExpr.Expression
-				args = callExpr.Arguments
-				typeArgs = callExpr.TypeArguments
-			case ast.KindNewExpression:
-				newExpr := node.AsNewExpression()
-				callee = newExpr.Expression
-				args = newExpr.Arguments
-				typeArgs = newExpr.TypeArguments
-			default:
-				return
-			}
-
-			// Check if callee is an Identifier named "Array"
-			if callee == nil || callee.Kind != ast.KindIdentifier {
-				return
-			}
-			identifier := callee.AsIdentifier()
-			if identifier.Text != "Array" {
-				return
-			}
-
-			// Skip if there are type arguments (e.g., Array<Foo>())
-			if typeArgs != nil && len(typeArgs.Nodes) > 0 {
-				return
-			}
-
-			// Skip if there's exactly 1 argument (e.g., Array(5))
-			argCount := 0
-			if args != nil {
-				argCount = len(args.Nodes)
-			}
-			if argCount == 1 {
-				return
-			}
-
-			// Report with fix
-			argsText := getArgumentsText(node)
-			replacement := "[" + argsText + "]"
-
-			ctx.ReportNodeWithFixes(
-				node,
-				useLiteralMessage(),
-				rule.RuleFixReplace(ctx.SourceFile, node, replacement),
-			)
-		}
-
-		return rule.RuleListeners{
-			ast.KindCallExpression: check,
-			ast.KindNewExpression:  check,
-		}
+		return noArrayConstructorListeners(ctx)
 	},
 })

@@ -1,8 +1,8 @@
 package typescript
 
 import (
+	_ "embed"
 	"strings"
-	"unicode"
 
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
@@ -10,6 +10,9 @@ import (
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed explicit_member_accessibility__explicit_member_accessibility.schema.json
+var schemaJSON_explicit_member_accessibility []byte
 
 type accessibilityLevel string
 
@@ -33,21 +36,23 @@ type options_explicit_member_accessibility struct {
 	overrides          overrides
 }
 
-func parseOptions_explicit_member_accessibility(rawOpts any) options_explicit_member_accessibility {
+func parseOptions_explicit_member_accessibility(rawOpts []any) options_explicit_member_accessibility {
 	opts := options_explicit_member_accessibility{
-		accessibility:      levelExplicit,
-		ignoredMethodNames: map[string]bool{},
+		accessibility: levelExplicit,
 	}
-	optsMap := utils.GetOptionsMap(rawOpts)
-	if optsMap == nil {
+	if len(rawOpts) == 0 {
 		return opts
 	}
+	optsMap, _ := rawOpts[0].(map[string]interface{})
 	if v, ok := optsMap["accessibility"].(string); ok {
 		opts.accessibility = accessibilityLevel(v)
 	}
 	if v, ok := optsMap["ignoredMethodNames"].([]interface{}); ok {
 		for _, n := range v {
 			if s, ok := n.(string); ok {
+				if opts.ignoredMethodNames == nil {
+					opts.ignoredMethodNames = make(map[string]bool, len(v))
+				}
 				opts.ignoredMethodNames[s] = true
 			}
 		}
@@ -102,29 +107,30 @@ func buildAddExplicitAccessibilityMessage(accessibility string) rule.RuleMessage
 
 // requiresQuoting reports whether the given name must be quoted to be a valid
 // JavaScript property identifier (e.g. contains spaces or special chars).
-// Mirrors the upstream `requiresQuoting` in @typescript-eslint/type-utils.
+// Mirrors the upstream `requiresQuoting` in @typescript-eslint/type-utils,
+// which asks the TypeScript compiler — `ts.isIdentifierStart` and
+// `ts.isIdentifierPart` — so this asks tsgo's scanner rather than deciding
+// what a letter is on its own.
 func requiresQuoting_explicit_member_accessibility(s string) bool {
 	if s == "" {
 		return true
 	}
-	runes := []rune(s)
-	if !isIdentifierStart(runes[0]) {
-		return true
-	}
-	for _, r := range runes[1:] {
-		if !isIdentifierPart(r) {
+	for index, r := range s {
+		// Upstream reads one UTF-16 code unit at a time, and neither half of a
+		// surrogate pair is an identifier character, so a name holding one has
+		// to be quoted.
+		if r > 0xFFFF {
+			return true
+		}
+		if index == 0 {
+			if !scanner.IsIdentifierStart(r) {
+				return true
+			}
+		} else if !scanner.IsIdentifierPart(r) {
 			return true
 		}
 	}
 	return false
-}
-
-func isIdentifierStart(r rune) bool {
-	return r == '$' || r == '_' || unicode.IsLetter(r)
-}
-
-func isIdentifierPart(r rune) bool {
-	return isIdentifierStart(r) || unicode.IsDigit(r)
 }
 
 // getMemberName returns the diagnostic-friendly member name, matching upstream
@@ -190,7 +196,12 @@ func memberHeadStart(sf *ast.SourceFile, node *ast.Node) int {
 	mods := node.Modifiers()
 	if mods != nil {
 		var lastDecoratorEnd = -1
+		hasJSDocModifier := false
 		for _, m := range mods.Nodes {
+			if utils.IsJSDocSyntaxNode(m) {
+				hasJSDocModifier = true
+				continue
+			}
 			if m.Kind == ast.KindDecorator {
 				lastDecoratorEnd = m.End()
 				continue
@@ -199,6 +210,9 @@ func memberHeadStart(sf *ast.SourceFile, node *ast.Node) int {
 		}
 		if lastDecoratorEnd >= 0 {
 			return scanner.SkipTrivia(sf.Text(), lastDecoratorEnd)
+		}
+		if hasJSDocModifier {
+			return scanner.SkipTrivia(sf.Text(), node.Pos())
 		}
 	}
 	return utils.TrimNodeTextRange(sf, node).Pos()
@@ -212,9 +226,13 @@ func methodOrPropertyHeadEnd(sf *ast.SourceFile, node *ast.Node) int {
 		// Compute position of the `constructor` keyword: it is the next token
 		// after any modifiers. Then add the length of the keyword.
 		text := sf.Text()
-		ctorStart := utils.TrimNodeTextRange(sf, node).Pos()
-		if mods := node.Modifiers(); mods != nil && len(mods.Nodes) > 0 {
-			ctorStart = scanner.SkipTrivia(text, mods.Nodes[len(mods.Nodes)-1].End())
+		ctorStart := memberHeadStart(sf, node)
+		if mods := node.Modifiers(); mods != nil {
+			for _, modifier := range mods.Nodes {
+				if !utils.IsJSDocSyntaxNode(modifier) {
+					ctorStart = scanner.SkipTrivia(text, modifier.End())
+				}
+			}
 		}
 		return ctorStart + len("constructor")
 	}
@@ -225,60 +243,54 @@ func methodOrPropertyHeadEnd(sf *ast.SourceFile, node *ast.Node) int {
 }
 
 // findPublicKeyword locates the `public` modifier on a class member or parameter
-// property and returns its keyword range, plus the range that an autofix should
-// remove (keyword + trailing whitespace, stopping at the first comment).
-func findPublicKeyword(sf *ast.SourceFile, node *ast.Node) (kwRange, removeRange core.TextRange, ok bool) {
+// property and returns its keyword range and source end. The latter lets the
+// autofix range remain deferred until a consumer requests fixes.
+func findPublicKeyword(sf *ast.SourceFile, node *ast.Node) (kwRange core.TextRange, keywordEnd int, ok bool) {
 	mods := node.Modifiers()
 	if mods == nil {
-		return core.TextRange{}, core.TextRange{}, false
+		return core.TextRange{}, 0, false
 	}
 	for _, m := range mods.Nodes {
-		if m.Kind != ast.KindPublicKeyword {
+		if utils.IsJSDocSyntaxNode(m) || m.Kind != ast.KindPublicKeyword {
 			continue
 		}
-		kwRange = utils.TrimNodeTextRange(sf, m)
-		text := sf.Text()
-		end := m.End()
-		for end < len(text) {
-			c := text[end]
-			if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-				end++
-				continue
-			}
-			break
-		}
-		removeRange = core.NewTextRange(kwRange.Pos(), end)
-		return kwRange, removeRange, true
+		return utils.TrimNodeTextRange(sf, m), m.End(), true
 	}
-	return core.TextRange{}, core.TextRange{}, false
+	return core.TextRange{}, 0, false
 }
 
-// accessibilityOf returns the explicit accessibility keyword on a node ("public",
-// "private", or "protected"), or "" when no accessibility modifier is present.
-// Uses HasSyntacticModifier — same convention as the rest of the plugin
-// (parameter_properties.go, member_ordering.go, etc.) — instead of walking the
-// modifier list manually.
-func accessibilityOf(node *ast.Node) string {
-	if ast.HasSyntacticModifier(node, ast.ModifierFlagsPublic) {
+func publicRemovalRange(sf *ast.SourceFile, kwRange core.TextRange, keywordEnd int) core.TextRange {
+	text := sf.Text()
+	end := keywordEnd
+	for end < len(text) {
+		c := text[end]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			end++
+			continue
+		}
+		break
+	}
+	return core.NewTextRange(kwRange.Pos(), end)
+}
+
+// accessibilityOf returns the explicit accessibility keyword represented by
+// modifier flags, or "" when no accessibility modifier is present.
+func accessibilityOf(flags ast.ModifierFlags) string {
+	if flags&ast.ModifierFlagsPublic != 0 {
 		return "public"
 	}
-	if ast.HasSyntacticModifier(node, ast.ModifierFlagsPrivate) {
+	if flags&ast.ModifierFlagsPrivate != 0 {
 		return "private"
 	}
-	if ast.HasSyntacticModifier(node, ast.ModifierFlagsProtected) {
+	if flags&ast.ModifierFlagsProtected != 0 {
 		return "protected"
 	}
 	return ""
 }
 
-func hasReadonlyModifier(node *ast.Node) bool {
-	return ast.HasSyntacticModifier(node, ast.ModifierFlagsReadonly)
-}
-
 // missingAccessibilitySuggestions returns the three "Add 'public/private/protected' "
-// suggestion fixes for a member or parameter-property node.
-func missingAccessibilitySuggestions(sf *ast.SourceFile, node *ast.Node) []rule.RuleSuggestion {
-	insertPos := memberHeadStart(sf, node)
+// suggestion fixes at a previously resolved member-head position.
+func missingAccessibilitySuggestions(insertPos int) []rule.RuleSuggestion {
 	insertRange := core.NewTextRange(insertPos, insertPos)
 	build := func(accessibility string) rule.RuleSuggestion {
 		return rule.RuleSuggestion{
@@ -318,9 +330,9 @@ func isClassMember(node *ast.Node) bool {
 }
 
 var ExplicitMemberAccessibilityRule = rule.CreateRule(rule.Rule{
-	Name: "explicit-member-accessibility",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "explicit-member-accessibility",
+	Schema: rule.NewSchema(schemaJSON_explicit_member_accessibility),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_explicit_member_accessibility(rawOptions)
 		sf := ctx.SourceFile
 
@@ -330,18 +342,13 @@ var ExplicitMemberAccessibilityRule = rule.CreateRule(rule.Rule{
 		methodCheck := resolveCheck(baseCheck, opts.overrides.methods)
 		propCheck := resolveCheck(baseCheck, opts.overrides.properties)
 		paramPropCheck := resolveCheck(baseCheck, opts.overrides.parameterProperties)
+		if ctorCheck == levelOff && accessorCheck == levelOff && methodCheck == levelOff &&
+			propCheck == levelOff && paramPropCheck == levelOff {
+			return nil
+		}
 
 		checkMethod := func(node *ast.Node) {
-			if !isClassMember(node) {
-				return
-			}
-			nameNode := node.Name()
-			if nameNode != nil && nameNode.Kind == ast.KindPrivateIdentifier {
-				return
-			}
-
 			var check accessibilityLevel
-			nodeType := memberNodeType(node.Kind)
 			switch node.Kind {
 			case ast.KindMethodDeclaration:
 				check = methodCheck
@@ -352,38 +359,9 @@ var ExplicitMemberAccessibilityRule = rule.CreateRule(rule.Rule{
 			default:
 				check = methodCheck
 			}
-
-			methodName := getMemberName_explicit_member_accessibility(sf, node)
-			if check == levelOff || opts.ignoredMethodNames[methodName] {
+			if check == levelOff {
 				return
 			}
-
-			accessibility := accessibilityOf(node)
-
-			if check == levelNoPublic && accessibility == "public" {
-				kwRange, removeRange, ok := findPublicKeyword(sf, node)
-				if !ok {
-					return
-				}
-				ctx.ReportRangeWithFixes(
-					kwRange,
-					buildUnwantedPublicAccessibilityMessage(nodeType, methodName),
-					rule.RuleFixRemoveRange(removeRange),
-				)
-				return
-			}
-			if check == levelExplicit && accessibility == "" {
-				start := memberHeadStart(sf, node)
-				end := methodOrPropertyHeadEnd(sf, node)
-				ctx.ReportRangeWithSuggestions(
-					core.NewTextRange(start, end),
-					buildMissingAccessibilityMessage(nodeType, methodName),
-					missingAccessibilitySuggestions(sf, node)...,
-				)
-			}
-		}
-
-		checkProperty := func(node *ast.Node) {
 			if !isClassMember(node) {
 				return
 			}
@@ -392,44 +370,118 @@ var ExplicitMemberAccessibilityRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			nodeType := "class property"
-			propertyName := getMemberName_explicit_member_accessibility(sf, node)
-			accessibility := accessibilityOf(node)
+			accessibility := accessibilityOf(utils.ESTreeModifierFlags(node))
+			switch check {
+			case levelNoPublic:
+				if accessibility != "public" {
+					return
+				}
+			case levelExplicit:
+				if accessibility != "" {
+					return
+				}
+			default:
+				return
+			}
+			methodName := getMemberName_explicit_member_accessibility(sf, node)
+			if opts.ignoredMethodNames[methodName] {
+				return
+			}
+			nodeType := memberNodeType(node.Kind)
 
-			if propCheck == levelNoPublic && accessibility == "public" {
-				kwRange, removeRange, ok := findPublicKeyword(sf, node)
+			if check == levelNoPublic {
+				kwRange, keywordEnd, ok := findPublicKeyword(sf, node)
 				if !ok {
 					return
 				}
-				ctx.ReportRangeWithFixes(
+				ctx.ReportRangeWithDeferredFixes(
 					kwRange,
-					buildUnwantedPublicAccessibilityMessage(nodeType, propertyName),
-					rule.RuleFixRemoveRange(removeRange),
+					buildUnwantedPublicAccessibilityMessage(nodeType, methodName),
+					func() []rule.RuleFix {
+						return []rule.RuleFix{rule.RuleFixRemoveRange(publicRemovalRange(sf, kwRange, keywordEnd))}
+					},
 				)
 				return
 			}
-			if propCheck == levelExplicit && accessibility == "" {
-				start := memberHeadStart(sf, node)
-				end := methodOrPropertyHeadEnd(sf, node)
-				ctx.ReportRangeWithSuggestions(
-					core.NewTextRange(start, end),
-					buildMissingAccessibilityMessage(nodeType, propertyName),
-					missingAccessibilitySuggestions(sf, node)...,
-				)
+			start := memberHeadStart(sf, node)
+			end := methodOrPropertyHeadEnd(sf, node)
+			ctx.ReportRangeWithDeferredSuggestions(
+				core.NewTextRange(start, end),
+				buildMissingAccessibilityMessage(nodeType, methodName),
+				func() []rule.RuleSuggestion {
+					return missingAccessibilitySuggestions(start)
+				},
+			)
+		}
+
+		checkProperty := func(node *ast.Node) {
+			if propCheck == levelOff {
+				return
 			}
+			if !isClassMember(node) {
+				return
+			}
+			nameNode := node.Name()
+			if nameNode != nil && nameNode.Kind == ast.KindPrivateIdentifier {
+				return
+			}
+
+			accessibility := accessibilityOf(utils.ESTreeModifierFlags(node))
+			switch propCheck {
+			case levelNoPublic:
+				if accessibility != "public" {
+					return
+				}
+			case levelExplicit:
+				if accessibility != "" {
+					return
+				}
+			default:
+				return
+			}
+			propertyName := getMemberName_explicit_member_accessibility(sf, node)
+			const nodeType = "class property"
+
+			if propCheck == levelNoPublic {
+				kwRange, keywordEnd, ok := findPublicKeyword(sf, node)
+				if !ok {
+					return
+				}
+				ctx.ReportRangeWithDeferredFixes(
+					kwRange,
+					buildUnwantedPublicAccessibilityMessage(nodeType, propertyName),
+					func() []rule.RuleFix {
+						return []rule.RuleFix{rule.RuleFixRemoveRange(publicRemovalRange(sf, kwRange, keywordEnd))}
+					},
+				)
+				return
+			}
+			start := memberHeadStart(sf, node)
+			end := methodOrPropertyHeadEnd(sf, node)
+			ctx.ReportRangeWithDeferredSuggestions(
+				core.NewTextRange(start, end),
+				buildMissingAccessibilityMessage(nodeType, propertyName),
+				func() []rule.RuleSuggestion {
+					return missingAccessibilitySuggestions(start)
+				},
+			)
 		}
 
 		checkParameterProperty := func(node *ast.Node) {
-			if node.Parent == nil || !ast.IsParameterPropertyDeclaration(node, node.Parent) {
+			if paramPropCheck == levelOff || node.Parent == nil || node.Parent.Kind != ast.KindConstructor {
+				return
+			}
+			modifierFlags := node.ModifierFlags()
+			if modifierFlags&ast.ModifierFlagsParameterPropertyModifier == 0 {
 				return
 			}
 			paramName := node.Name()
 			if paramName == nil || paramName.Kind != ast.KindIdentifier {
 				return
 			}
-			nodeType := "parameter property"
+			const nodeType = "parameter property"
 			nodeName := paramName.AsIdentifier().Text
-			accessibility := accessibilityOf(node)
+			accessibility := accessibilityOf(modifierFlags)
 
 			switch paramPropCheck {
 			case levelExplicit:
@@ -438,37 +490,51 @@ var ExplicitMemberAccessibilityRule = rule.CreateRule(rule.Rule{
 				}
 				start := memberHeadStart(sf, node)
 				end := paramName.End()
-				ctx.ReportRangeWithSuggestions(
+				ctx.ReportRangeWithDeferredSuggestions(
 					core.NewTextRange(start, end),
 					buildMissingAccessibilityMessage(nodeType, nodeName),
-					missingAccessibilitySuggestions(sf, node)...,
+					func() []rule.RuleSuggestion {
+						return missingAccessibilitySuggestions(start)
+					},
 				)
 			case levelNoPublic:
 				// Upstream only flags `public readonly` parameter properties under
 				// no-public. A bare `public x` parameter would lose its parameter-
 				// property semantics if `public` were removed, so it is left alone.
-				if accessibility != "public" || !hasReadonlyModifier(node) {
+				if accessibility != "public" || modifierFlags&ast.ModifierFlagsReadonly == 0 {
 					return
 				}
-				kwRange, removeRange, ok := findPublicKeyword(sf, node)
+				kwRange, keywordEnd, ok := findPublicKeyword(sf, node)
 				if !ok {
 					return
 				}
-				ctx.ReportRangeWithFixes(
+				ctx.ReportRangeWithDeferredFixes(
 					kwRange,
 					buildUnwantedPublicAccessibilityMessage(nodeType, nodeName),
-					rule.RuleFixRemoveRange(removeRange),
+					func() []rule.RuleFix {
+						return []rule.RuleFix{rule.RuleFixRemoveRange(publicRemovalRange(sf, kwRange, keywordEnd))}
+					},
 				)
 			}
 		}
 
-		return rule.RuleListeners{
-			ast.KindMethodDeclaration:   checkMethod,
-			ast.KindConstructor:         checkMethod,
-			ast.KindGetAccessor:         checkMethod,
-			ast.KindSetAccessor:         checkMethod,
-			ast.KindPropertyDeclaration: checkProperty,
-			ast.KindParameter:           checkParameterProperty,
+		listeners := make(rule.RuleListeners, 6)
+		if methodCheck != levelOff {
+			listeners[ast.KindMethodDeclaration] = checkMethod
 		}
+		if ctorCheck != levelOff {
+			listeners[ast.KindConstructor] = checkMethod
+		}
+		if accessorCheck != levelOff {
+			listeners[ast.KindGetAccessor] = checkMethod
+			listeners[ast.KindSetAccessor] = checkMethod
+		}
+		if propCheck != levelOff {
+			listeners[ast.KindPropertyDeclaration] = checkProperty
+		}
+		if paramPropCheck != levelOff {
+			listeners[ast.KindParameter] = checkParameterProperty
+		}
+		return listeners
 	},
 })

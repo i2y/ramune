@@ -3,26 +3,26 @@ package linter
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/shim/compiler"
-	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 	"github.com/i2y/ramune/internal/rslint/shim/tspath"
+	"github.com/i2y/ramune/internal/rslint/program"
 	"github.com/i2y/ramune/internal/rslint/rule"
 )
 
 // typeCheckRequest bundles the inputs for runTypeCheckAcrossPrograms.
 type typeCheckRequest struct {
-	Programs       []*compiler.Program
-	Skip           []bool // parallel to Programs; nil → check all
+	Programs       []*program.Program
 	SingleThreaded bool
-	OnDiagnostic   DiagnosticHandler
+	ProjectSources bool
 }
 
 // runTypeCheckAcrossPrograms runs program-scoped semantic diagnostics
-// against every program except those explicitly opted out.
+// against every Program that exposes that capability. The source construction
+// strategy remains private; the linter schedules only the capability it needs.
 //
 // Aggregates diagnostics via collectNoEmitDiagnostics, which mirrors
 // compiler.GetDiagnosticsOfAnyProgram(file=nil) but enforces tsc --noEmit
@@ -34,29 +34,68 @@ type typeCheckRequest struct {
 //
 // Cross-program dedupe: shared declaration files (typical with project
 // references and pulled-in node_modules .d.ts) appear in multiple programs.
-// We dedupe on canonical (filePath, code, pos, end, final message), including
-// message chains and related information.
+// Each collected diagnostic freezes its canonical (filePath, code, pos, end,
+// final message) key, including message chains and related information, for
+// deduplication by the caller.
 //
-// req.OnDiagnostic must be non-nil and safe to call from multiple
-// goroutines concurrently — RunLinter is responsible for that contract.
-func runTypeCheckAcrossPrograms(req typeCheckRequest) {
+// req.Programs is a private slice transferred by lintExecution. Each slot is
+// consumed before dispatch; diagnostics, not Programs, survive the phase.
+func runTypeCheckAcrossPrograms(req typeCheckRequest) [][]collectedTypeCheckDiagnostic {
+	defer clear(req.Programs)
 	collected := make([][]collectedTypeCheckDiagnostic, len(req.Programs))
-	wg := core.NewWorkGroup(req.SingleThreaded)
+	var indices []int
 	for i, prog := range req.Programs {
-		if i < len(req.Skip) && req.Skip[i] {
-			continue
+		if prog != nil && prog.CanProvideProgramDiagnostics() {
+			indices = append(indices, i)
+		} else {
+			req.Programs[i] = nil
 		}
-		programIndex := i
-		program := prog
+	}
+	if !req.SingleThreaded && len(indices) > 1 {
+		budget := max(1, runtime.GOMAXPROCS(0))
+		memBudget, maxPrograms := effectiveSchedulingLimits(budget)
+		estimates := make([]int, len(indices))
+		weights := make([]int, len(indices))
+		totalShards, totalWeight := 0, 0
+		for slot, progIndex := range indices {
+			prog := req.Programs[progIndex]
+			checkers := programCheckerHint(prog)
+			estimates[slot] = checkers
+			weights[slot] = estimateProgramMemoryWeight(true, loadedProgramWeightFiles(prog), 0, checkers)
+			totalShards += estimates[slot]
+			totalWeight += weights[slot]
+		}
+		if len(indices) > maxPrograms || totalShards > budget || totalWeight > memBudget {
+			runWithWeightedProgramAdmission(
+				estimates,
+				weights,
+				budget,
+				maxPrograms,
+				memBudget,
+				func(slot int, _ *programReservation) {
+					progIndex := indices[slot]
+					prog := req.Programs[progIndex]
+					req.Programs[progIndex] = nil
+					collected[progIndex] = runTypeCheckForProgram(prog, req.ProjectSources)
+				},
+			)
+			return collected
+		}
+	}
+	wg := newLintWorkGroup(req.SingleThreaded)
+	for _, progIndex := range indices {
+		programIndex := progIndex
+		program := req.Programs[programIndex]
+		req.Programs[programIndex] = nil
 		wg.Queue(func() {
-			collected[programIndex] = runTypeCheckForProgram(program)
+			collected[programIndex] = runTypeCheckForProgram(program, req.ProjectSources)
 		})
 	}
 	wg.RunAndWait()
 
 	// Program diagnostics are computed in parallel above, but survivor choice
 	// follows stable Program input order rather than goroutine completion order.
-	emitDeduplicatedTypeCheckDiagnostics(collected, req.OnDiagnostic)
+	return collected
 }
 
 func emitDeduplicatedTypeCheckDiagnostics(collected [][]collectedTypeCheckDiagnostic, onDiagnostic DiagnosticHandler) {
@@ -77,9 +116,9 @@ type collectedTypeCheckDiagnostic struct {
 	ruleDiagnostic rule.RuleDiagnostic
 }
 
-func runTypeCheckForProgram(prog *compiler.Program) []collectedTypeCheckDiagnostic {
+func runTypeCheckForProgram(prog *program.Program, projectSources bool) []collectedTypeCheckDiagnostic {
 	ctx := context.Background()
-	diags := collectNoEmitDiagnostics(ctx, prog)
+	diags := prog.NoEmitDiagnostics(ctx)
 	collected := make([]collectedTypeCheckDiagnostic, 0, len(diags))
 
 	for _, d := range diags {
@@ -105,19 +144,13 @@ func runTypeCheckForProgram(prog *compiler.Program) []collectedTypeCheckDiagnost
 		// type-check is meant to be a transparent passthrough of tsc.
 
 		message := flattenDiagnosticMessage(d)
-		loc := d.Loc()
+		diagnostic := newTypeScriptDiagnostic(file, d, message)
+		if projectSources {
+			diagnostic.SourceFile = diagnosticTextSource(file)
+		}
 		collected = append(collected, collectedTypeCheckDiagnostic{
-			key: typeCheckDedupeKeyForDiagnostic(prog, d),
-			ruleDiagnostic: rule.RuleDiagnostic{
-				RuleName:     fmt.Sprintf("TypeScript(TS%d)", d.Code()),
-				Range:        loc,
-				Message:      rule.RuleMessage{Description: message},
-				SourceFile:   file,
-				FilePath:     file.FileName(),
-				Severity:     rule.SeverityError,
-				Origin:       rule.DiagnosticOriginTypeScript,
-				PreFormatted: true,
-			},
+			key:            typeCheckDedupeKeyForDiagnostic(prog, d),
+			ruleDiagnostic: diagnostic,
 		})
 	}
 	return collected
@@ -131,7 +164,7 @@ type typeCheckDedupeKey struct {
 	message string
 }
 
-func typeCheckDedupeKeyForDiagnostic(prog *compiler.Program, d *ast.Diagnostic) typeCheckDedupeKey {
+func typeCheckDedupeKeyForDiagnostic(prog *program.Program, d *ast.Diagnostic) typeCheckDedupeKey {
 	loc := d.Loc()
 	return typeCheckDedupeKey{
 		path:    typeCheckFilesystemPathID(prog, d.File().FileName()),
@@ -142,13 +175,13 @@ func typeCheckDedupeKeyForDiagnostic(prog *compiler.Program, d *ast.Diagnostic) 
 	}
 }
 
-func typeCheckFilesystemPathID(prog *compiler.Program, filePath string) string {
+func typeCheckFilesystemPathID(prog *program.Program, filePath string) string {
 	filePath = tspath.NormalizePath(filePath)
 	if prog == nil {
 		return filePath
 	}
-	filePath = tspath.GetNormalizedAbsolutePath(filePath, prog.GetCurrentDirectory())
-	fsys := prog.Host().FS()
+	filePath = tspath.GetNormalizedAbsolutePath(filePath, prog.CurrentDirectory())
+	fsys := prog.FS()
 	if fsys != nil {
 		if realPath := fsys.Realpath(filePath); realPath != "" {
 			filePath = tspath.NormalizePath(realPath)
@@ -166,7 +199,7 @@ func flattenDiagnosticMessage(d *ast.Diagnostic) string {
 	})
 }
 
-func flattenDiagnosticMessageForIdentity(prog *compiler.Program, d *ast.Diagnostic) string {
+func flattenDiagnosticMessageForIdentity(prog *program.Program, d *ast.Diagnostic) string {
 	return flattenDiagnosticMessageWithRelatedPath(d, func(file *ast.SourceFile) string {
 		return typeCheckFilesystemPathID(prog, file.FileName())
 	})
@@ -196,107 +229,4 @@ func flattenMessageChain(b *strings.Builder, chain *ast.Diagnostic, level int) {
 	for _, child := range chain.MessageChain() {
 		flattenMessageChain(b, child, level+1)
 	}
-}
-
-// collectNoEmitDiagnostics aggregates program-scoped diagnostics in the
-// same shape as compiler.GetDiagnosticsOfAnyProgram(file=nil) but adjusted
-// to behave as if --noEmit had been on the command line.
-//
-// Why we don't just call GetDiagnosticsOfAnyProgram directly:
-//
-//   - tsc --noEmit injects NoEmit=true at the command-line layer, so when
-//     verifyCompilerOptions runs during program construction it never
-//     produces noEmit-gated option errors (e.g. TS5096 for
-//     allowImportingTsExtensions, TS5055 for output overwriting input).
-//   - rslint cannot inject anything at that layer: it just receives the
-//     user's tsconfig as-is, so those option errors land in the program's
-//     cached programDiagnostics. They are anchored to the tsconfig file
-//     (or have no file at all) — either way, rslint's downstream filters
-//     drop them, so the user never sees them.
-//   - GetDiagnosticsOfAnyProgram short-circuits binding / global / semantic
-//     diagnostic collection whenever config-parsing + syntactic + program
-//     diagnostics exceed the config-parsing baseline. Because rslint
-//     drops the option errors downstream, the user gets neither the
-//     option error nor any of the real semantic errors — silent failure.
-//
-// This function reproduces the GetDiagnosticsOfAnyProgram contract but:
-//
-//  1. Strips diagnostics that would not survive runTypeCheckForProgram's
-//     downstream filters (nil-file and tsconfig-anchored option diagnostics)
-//     before applying the short-circuit. This keeps invisible option errors
-//     from masking real semantic work. File-anchored syntactic / program
-//     errors that do reach the user still short-circuit semantic collection,
-//     matching tsc's behaviour for real pre-semantic errors.
-//  2. Re-applies compiler.FilterNoEmitSemanticDiagnostics over the
-//     semantic diagnostics with NoEmit=true, so emit-only checks
-//     (SkippedOnNoEmit, e.g. __esModule reservation errors) drop out
-//     even when the user's tsconfig leaves NoEmit unset.
-//  3. Collects declaration diagnostics under the noEmit branch, matching
-//     tsc --noEmit's behaviour when GetEmitDeclarations() is set.
-func collectNoEmitDiagnostics(ctx context.Context, prog *compiler.Program) []*ast.Diagnostic {
-	noEmitOpts := prog.Options().Clone()
-	noEmitOpts.NoEmit = core.TSTrue
-	configFilePath := prog.Options().ConfigFilePath
-
-	keep := func(in []*ast.Diagnostic) []*ast.Diagnostic {
-		return filterShortCircuitDiagnostics(in, configFilePath)
-	}
-
-	configDiags := keep(prog.GetConfigFileParsingDiagnostics())
-	baseline := len(configDiags)
-	all := append([]*ast.Diagnostic(nil), configDiags...)
-
-	all = append(all, keep(prog.GetSyntacticDiagnostics(ctx, nil))...)
-	all = append(all, keep(prog.GetProgramDiagnostics())...)
-
-	if len(all) != baseline {
-		return all
-	}
-
-	// Match GetDiagnosticsOfAnyProgram: bind early so its time is tracked
-	// separately; do not aggregate bind diagnostics.
-	prog.GetBindDiagnostics(ctx, nil)
-
-	if prog.Options().ListFilesOnly.IsTrue() {
-		return all
-	}
-
-	all = append(all, prog.GetGlobalDiagnostics(ctx)...)
-	if len(all) == baseline {
-		semantic := compiler.FilterNoEmitSemanticDiagnostics(prog.GetSemanticDiagnostics(ctx, nil), noEmitOpts)
-		all = append(all, semantic...)
-		// Globals can grow once the checker pulls in missing types — re-collect.
-		all = append(all, prog.GetGlobalDiagnostics(ctx)...)
-	}
-	if noEmitOpts.GetEmitDeclarations() && len(all) == baseline {
-		all = append(all, prog.GetDeclarationDiagnostics(ctx, nil)...)
-	}
-	return all
-}
-
-// filterShortCircuitDiagnostics returns the subset of diagnostics that should
-// participate in GetDiagnosticsOfAnyProgram's short-circuit check. We exclude:
-//
-//   - diagnostics with no source file (rslint always drops these downstream),
-//   - diagnostics anchored to the program's tsconfig file (the implicit form
-//     of "fileless" — they record an option-level problem with the tsconfig
-//     itself, not with the user's source code, and rslint --type-check is
-//     defined to mirror tsc --noEmit, which silently suppresses noEmit-gated
-//     option errors when --noEmit is on the command line),
-//
-// Diagnostics anchored to user source files (real syntactic / program errors)
-// flow through unchanged, so they still trip the short-circuit — matching tsc.
-func filterShortCircuitDiagnostics(in []*ast.Diagnostic, configFilePath string) []*ast.Diagnostic {
-	out := make([]*ast.Diagnostic, 0, len(in))
-	for _, d := range in {
-		f := d.File()
-		if f == nil {
-			continue
-		}
-		if configFilePath != "" && f.FileName() == configFilePath {
-			continue
-		}
-		out = append(out, d)
-	}
-	return out
 }

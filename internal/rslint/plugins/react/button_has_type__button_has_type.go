@@ -1,11 +1,17 @@
 package react_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
+
+//go:embed button_has_type__button_has_type.schema.json
+var schemaJSON_button_has_type []byte
 
 type buttonHasTypeOptions struct {
 	button bool
@@ -13,35 +19,30 @@ type buttonHasTypeOptions struct {
 	reset  bool
 }
 
-func parseOptions_button_has_type(opts any) buttonHasTypeOptions {
+func parseOptions_button_has_type(opts []any) buttonHasTypeOptions {
 	cfg := buttonHasTypeOptions{button: true, submit: true, reset: true}
-	optsMap := utils.GetOptionsMap(opts)
-	if optsMap == nil {
+	if len(opts) == 0 {
 		return cfg
 	}
-	if v, ok := optsMap["button"]; ok {
-		if b, ok := v.(bool); ok {
-			cfg.button = b
-		}
+	optsMap, _ := opts[0].(map[string]interface{})
+	if b, ok := optsMap["button"].(bool); ok {
+		cfg.button = b
 	}
-	if v, ok := optsMap["submit"]; ok {
-		if b, ok := v.(bool); ok {
-			cfg.submit = b
-		}
+	if b, ok := optsMap["submit"].(bool); ok {
+		cfg.submit = b
 	}
-	if v, ok := optsMap["reset"]; ok {
-		if b, ok := v.(bool); ok {
-			cfg.reset = b
-		}
+	if b, ok := optsMap["reset"].(bool); ok {
+		cfg.reset = b
 	}
 	return cfg
 }
 
 var ButtonHasTypeRule = rule.Rule{
-	Name: "react/button-has-type",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "react/button-has-type",
+	Schema: rule.NewSchema(schemaJSON_button_has_type),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		cfg := parseOptions_button_has_type(options)
+		scopes := scopeAnalysis.For(ctx)
 
 		reportMissing := func(node *ast.Node) {
 			ctx.ReportNode(node, rule.RuleMessage{
@@ -147,7 +148,7 @@ var ButtonHasTypeRule = rule.Rule{
 			},
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
-				if !reactutil.IsCreateElementCall(call.Expression, reactutil.GetReactPragma(ctx.Settings)) {
+				if !reactutil.IsCreateElementCall(call.Expression, reactutil.GetReactPragma(ctx.Settings), scopes) {
 					return
 				}
 				if call.Arguments == nil || len(call.Arguments.Nodes) < 1 {

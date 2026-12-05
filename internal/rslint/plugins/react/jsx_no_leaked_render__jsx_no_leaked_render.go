@@ -1,6 +1,7 @@
 package react_plugin
 
 import (
+	_ "embed"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
@@ -8,6 +9,9 @@ import (
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed jsx_no_leaked_render__jsx_no_leaked_render.schema.json
+var schemaJSON_jsx_no_leaked_render []byte
 
 const noPotentialLeakedRenderMessage = "Potential leaked value that might cause unintentionally rendered values or rendering crashes"
 
@@ -30,15 +34,13 @@ func defaultOptions_jsx_no_leaked_render() ruleOptions_jsx_no_leaked_render {
 	}
 }
 
-func parseOptions_jsx_no_leaked_render(raw any) ruleOptions_jsx_no_leaked_render {
+func parseOptions_jsx_no_leaked_render(options []any) ruleOptions_jsx_no_leaked_render {
 	opts := defaultOptions_jsx_no_leaked_render()
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(options) == 0 {
 		return opts
 	}
-	if v, ok := m["ignoreAttributes"].(bool); ok {
-		opts.ignoreAttributes = v
-	}
+	m, _ := options[0].(map[string]interface{})
+	opts.ignoreAttributes, _ = m["ignoreAttributes"].(bool)
 	if v, ok := m["validStrategies"].([]interface{}); ok {
 		var strategies []string
 		seen := map[string]bool{}
@@ -73,10 +75,10 @@ func hasStrategy(list []string, s string) bool {
 }
 
 var JsxNoLeakedRenderRule = rule.Rule{
-	Name: "react/jsx-no-leaked-render",
-	Run: func(ctx rule.RuleContext, _raw []any) rule.RuleListeners {
-		raw := rule.LegacyUnwrapOptions(_raw)
-		opts := parseOptions_jsx_no_leaked_render(raw)
+	Name:   "react/jsx-no-leaked-render",
+	Schema: rule.NewSchema(schemaJSON_jsx_no_leaked_render),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_jsx_no_leaked_render(options)
 		var fixStrategy string
 		if len(opts.validStrategies) > 0 {
 			fixStrategy = opts.validStrategies[0]

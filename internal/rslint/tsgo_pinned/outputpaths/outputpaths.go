@@ -1,8 +1,6 @@
 package outputpaths
 
 import (
-	"strings"
-
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/core"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath"
@@ -10,6 +8,7 @@ import (
 
 type OutputPathsHost interface {
 	CommonSourceDirectory() string
+	ContentMapperExtensions() []string
 	GetCurrentDirectory() string
 	UseCaseSensitiveFileNames() bool
 }
@@ -39,7 +38,13 @@ func (o *OutputPaths) DeclarationMapPath() string {
 	return o.declarationMapPath
 }
 
-func GetOutputPathsFor(sourceFile *ast.SourceFile, options *core.CompilerOptions, host OutputPathsHost, forceDtsEmit bool) *OutputPaths {
+type ForceEmitPaths struct {
+	Dts            bool
+	Js             bool
+	DeclarationMap bool
+}
+
+func GetOutputPathsFor(sourceFile *ast.SourceFile, options *core.CompilerOptions, host OutputPathsHost, force ForceEmitPaths) *OutputPaths {
 	ownOutputFilePath := getOwnEmitOutputFilePath(sourceFile.FileName(), options, host, GetOutputExtension(sourceFile.FileName(), options.Jsx))
 	isJsonFile := ast.IsJsonSourceFile(sourceFile)
 	// If json file emits to the same location skip writing it, if emitDeclarationOnly skip writing it
@@ -49,15 +54,15 @@ func GetOutputPathsFor(sourceFile *ast.SourceFile, options *core.CompilerOptions
 			UseCaseSensitiveFileNames: host.UseCaseSensitiveFileNames(),
 		}) == 0
 	paths := &OutputPaths{}
-	if options.EmitDeclarationOnly != core.TSTrue && !isJsonEmittedToSameLocation {
+	if sourceFile.ContentMapper() == "" && (force.Js || options.EmitDeclarationOnly != core.TSTrue) && !isJsonEmittedToSameLocation {
 		paths.jsFilePath = ownOutputFilePath
 		if !ast.IsJsonSourceFile(sourceFile) {
 			paths.sourceMapFilePath = GetSourceMapFilePath(paths.jsFilePath, options)
 		}
 	}
-	if forceDtsEmit || options.GetEmitDeclarations() && !isJsonFile {
+	if force.Dts || options.GetEmitDeclarations() && !isJsonFile {
 		paths.declarationFilePath = GetDeclarationEmitOutputFilePath(sourceFile.FileName(), options, host)
-		if options.GetAreDeclarationMapsEnabled() {
+		if options.GetAreDeclarationMapsEnabled() || force.DeclarationMap && options.DeclarationMap.IsTrue() {
 			paths.declarationMapPath = paths.declarationFilePath + ".map"
 		}
 	}
@@ -66,7 +71,7 @@ func GetOutputPathsFor(sourceFile *ast.SourceFile, options *core.CompilerOptions
 
 func ForEachEmittedFile(host OutputPathsHost, options *core.CompilerOptions, action func(emitFileNames *OutputPaths, sourceFile *ast.SourceFile) bool, sourceFiles []*ast.SourceFile, forceDtsEmit bool) bool {
 	for _, sourceFile := range sourceFiles {
-		if action(GetOutputPathsFor(sourceFile, options, host, forceDtsEmit), sourceFile) {
+		if action(GetOutputPathsFor(sourceFile, options, host, ForceEmitPaths{Dts: forceDtsEmit}), sourceFile) {
 			return true
 		}
 	}
@@ -74,7 +79,7 @@ func ForEachEmittedFile(host OutputPathsHost, options *core.CompilerOptions, act
 }
 
 func GetOutputJSFileName(inputFileName string, options *core.CompilerOptions, host OutputPathsHost) string {
-	if options.EmitDeclarationOnly.IsTrue() {
+	if options.EmitDeclarationOnly.IsTrue() || isContentMappedFileName(inputFileName, host) {
 		return ""
 	}
 	outputFileName := GetOutputJSFileNameWorker(inputFileName, options, host)
@@ -85,7 +90,12 @@ func GetOutputJSFileName(inputFileName string, options *core.CompilerOptions, ho
 		}) != 0 {
 		return outputFileName
 	}
+
 	return ""
+}
+
+func isContentMappedFileName(fileName string, host OutputPathsHost) bool {
+	return tspath.GetLongestExtensionFromPath(fileName, host.ContentMapperExtensions(), !host.UseCaseSensitiveFileNames()) != ""
 }
 
 func GetOutputJSFileNameWorker(inputFileName string, options *core.CompilerOptions, host OutputPathsHost) string {
@@ -100,10 +110,7 @@ func GetOutputDeclarationFileNameWorker(inputFileName string, options *core.Comp
 	if len(dir) == 0 {
 		dir = options.OutDir
 	}
-	return tspath.ChangeExtension(
-		getOutputPathWithoutChangingExtension(inputFileName, dir, host),
-		tspath.GetDeclarationEmitExtensionForPath(inputFileName),
-	)
+	return ChangeToDeclarationExtension(getOutputPathWithoutChangingExtension(inputFileName, dir, host), host)
 }
 
 func GetOutputExtension(fileName string, jsx core.JsxEmit) string {
@@ -135,21 +142,24 @@ func GetDeclarationEmitOutputFilePath(file string, options *core.CompilerOptions
 	} else {
 		path = file
 	}
-	declarationExtension := tspath.GetDeclarationEmitExtensionForPath(path)
-	return tspath.RemoveFileExtension(path) + declarationExtension
+	return ChangeToDeclarationExtension(path, host)
+}
+
+func ChangeToDeclarationExtension(path string, host OutputPathsHost) string {
+	if extension := tspath.GetLongestExtensionFromPath(path, host.ContentMapperExtensions(), false); extension != "" {
+		return tspath.RemoveExtension(path, extension) + ".d" + extension + ".ts"
+	}
+	pathWithoutExtension := tspath.RemoveFileExtension(path)
+	if pathWithoutExtension == path {
+		if extension := tspath.GetAnyExtensionFromPath(path, nil, false); extension != "" {
+			pathWithoutExtension = tspath.RemoveExtension(path, extension)
+		}
+	}
+	return pathWithoutExtension + tspath.GetDeclarationEmitExtensionForPath(path)
 }
 
 func GetSourceFilePathInNewDir(fileName string, newDirPath string, currentDirectory string, commonSourceDirectory string, useCaseSensitiveFileNames bool) string {
-	sourceFilePath := tspath.GetNormalizedAbsolutePath(fileName, currentDirectory)
-	commonSourceDirectory = tspath.EnsureTrailingDirectorySeparator(commonSourceDirectory)
-	isSourceFileInCommonSourceDirectory := tspath.ContainsPath(commonSourceDirectory, sourceFilePath, tspath.ComparePathsOptions{
-		UseCaseSensitiveFileNames: useCaseSensitiveFileNames,
-		CurrentDirectory:          currentDirectory,
-	})
-	if isSourceFileInCommonSourceDirectory {
-		sourceFilePath = sourceFilePath[len(commonSourceDirectory):]
-	}
-	return tspath.CombinePaths(newDirPath, sourceFilePath)
+	return GetSourceFilePathInNewDirWorker(fileName, newDirPath, currentDirectory, commonSourceDirectory, useCaseSensitiveFileNames)
 }
 
 func getOutputPathWithoutChangingExtension(inputFileName string, outputDirectory string, host OutputPathsHost) string {
@@ -164,11 +174,8 @@ func getOutputPathWithoutChangingExtension(inputFileName string, outputDirectory
 
 func GetSourceFilePathInNewDirWorker(fileName string, newDirPath string, currentDirectory string, commonSourceDirectory string, useCaseSensitiveFileNames bool) string {
 	sourceFilePath := tspath.GetNormalizedAbsolutePath(fileName, currentDirectory)
-	commonDir := tspath.GetCanonicalFileName(commonSourceDirectory, useCaseSensitiveFileNames)
-	canonFile := tspath.GetCanonicalFileName(sourceFilePath, useCaseSensitiveFileNames)
-	isSourceFileInCommonSourceDirectory := strings.HasPrefix(canonFile, commonDir)
-	if isSourceFileInCommonSourceDirectory {
-		sourceFilePath = sourceFilePath[len(commonSourceDirectory):]
+	if trimmed, ok := tspath.TrimFilePathPrefix(sourceFilePath, commonSourceDirectory, useCaseSensitiveFileNames); ok {
+		sourceFilePath = trimmed
 	}
 	return tspath.CombinePaths(newDirPath, sourceFilePath)
 }

@@ -26,7 +26,7 @@ func buildUnimplementedTestErrorMessage() rule.RuleMessage {
 	}
 }
 
-func isStringNode_prefer_todo(node *ast.Node) bool {
+func isStringNode(node *ast.Node) bool {
 	if node == nil {
 		return false
 	}
@@ -126,12 +126,14 @@ func buildTodoCallReplacementUnimplemented(ctx rule.RuleContext, callExpr *ast.C
 }
 
 var PreferTodoRule = rule.Rule{
-	Name: "jest/prefer-todo",
+	Name:   "jest/prefer-todo",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		analysis := utils.GetJestCallAnalysis(ctx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				jestFnCall := utils.ParseJestFnCall(node, ctx)
-				if jestFnCall == nil || jestFnCall.Kind != utils.JestFnTypeTest {
+				jestFnCall := analysis.ParseTestCall(node)
+				if jestFnCall == nil {
 					return
 				}
 
@@ -150,7 +152,7 @@ var PreferTodoRule = rule.Rule{
 				}
 
 				title := args[0]
-				if title == nil || !isStringNode_prefer_todo(title) {
+				if title == nil || !isStringNode(title) {
 					return
 				}
 

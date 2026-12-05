@@ -1,11 +1,10 @@
 package typescript
 
 import (
-	"strings"
-
 	"github.com/i2y/ramune/internal/rslint/plugins/typescript/typescriptutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
 // classNames mirrors the upstream `classNames` Set verbatim. Order is
@@ -33,12 +32,12 @@ func buildBannedClassTypeMessage(typeName, preferred string) rule.RuleMessage {
 
 var NoWrapperObjectTypesRule = rule.CreateRule(rule.Rule{
 	Name:             "no-wrapper-object-types",
+	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		// checkBannedTypes mirrors upstream's local `checkBannedTypes` —
-		// `node` is the inner Identifier the rule visits (TypeReference's
-		// TypeName, or ExpressionWithTypeArguments's Expression). `includeFix`
-		// is true only for TSTypeReference, matching upstream's listener wiring.
+		// `node` is the inner TypeName identifier. The compiler also uses
+		// TypeReference for heritage entries, which must not receive the fix.
 		checkBannedTypes := func(node *ast.Node, includeFix bool) {
 			if node == nil || node.Kind != ast.KindIdentifier {
 				return
@@ -50,7 +49,7 @@ var NoWrapperObjectTypesRule = rule.CreateRule(rule.Rule{
 			if !typescriptutil.IsReferenceToGlobalIdentifier(ctx, node) {
 				return
 			}
-			preferred := strings.ToLower(typeName)
+			preferred := ecmascript.StringToLowerCase(typeName)
 			msg := buildBannedClassTypeMessage(typeName, preferred)
 			if includeFix {
 				ctx.ReportNodeWithFixes(node, msg, rule.RuleFixReplace(ctx.SourceFile, node, preferred))
@@ -65,17 +64,7 @@ var NoWrapperObjectTypesRule = rule.CreateRule(rule.Rule{
 				if ref == nil {
 					return
 				}
-				checkBannedTypes(ref.TypeName, true)
-			},
-			ast.KindExpressionWithTypeArguments: func(node *ast.Node) {
-				if !typescriptutil.IsClassImplementsOrInterfaceExtends(node) {
-					return
-				}
-				expr := node.AsExpressionWithTypeArguments()
-				if expr == nil {
-					return
-				}
-				checkBannedTypes(expr.Expression, false)
+				checkBannedTypes(ref.TypeName, !typescriptutil.IsClassImplementsOrInterfaceExtends(node))
 			},
 		}
 	},

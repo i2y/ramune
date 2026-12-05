@@ -28,11 +28,13 @@ func buildErrorSuggestRemoveFocusMessage() rule.RuleMessage {
 }
 
 var NoFocusedTestsRule = rule.Rule{
-	Name: "jest/no-focused-tests",
+	Name:   "jest/no-focused-tests",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				jestFnCall := jestUtils.ParseJestFnCall(node, ctx)
+				jestFnCall := analysis.ParseFnCall(node)
 				if jestFnCall == nil ||
 					(jestFnCall.Kind != jestUtils.JestFnTypeDescribe &&
 						jestFnCall.Kind != jestUtils.JestFnTypeTest) {
@@ -81,20 +83,18 @@ var NoFocusedTestsRule = rule.Rule{
 					})
 					if idx >= 0 {
 						entry := jestFnCall.MemberEntries[idx]
-						startRange := entry.Node.Loc.Pos() - 1
-						endRange := entry.Node.Loc.End()
-						if entry.Node.Kind != ast.KindIdentifier {
-							endRange = entry.Node.End() + 1
+						removalFixes, ok := jestUtils.RemoveMemberAccessorFixes(ctx, &entry)
+						if !ok {
+							ctx.ReportNode(entry.Node, buildErrorFocusedTestMessage())
+							return
 						}
 
 						ctx.ReportNodeWithSuggestions(
 							entry.Node,
 							buildErrorFocusedTestMessage(),
 							rule.RuleSuggestion{
-								Message: buildErrorSuggestRemoveFocusMessage(),
-								FixesArr: []rule.RuleFix{
-									rule.RuleFixRemoveRange(core.NewTextRange(startRange, endRange)),
-								},
+								Message:  buildErrorSuggestRemoveFocusMessage(),
+								FixesArr: removalFixes,
 							},
 						)
 					}

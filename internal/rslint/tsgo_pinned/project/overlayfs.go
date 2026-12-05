@@ -6,9 +6,11 @@ import (
 	"sync"
 
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/core"
+	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/debug"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/ls/lsconv"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/lsp/lsproto"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/sourcemap"
+	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/spanmap"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/vfs"
 	"github.com/zeebo/xxh3"
@@ -141,6 +143,15 @@ func (o *Overlay) Version() int32 {
 func (o *Overlay) Text() string {
 	return o.content
 }
+
+func (o *Overlay) OriginalFileName() string { return o.FileName() }
+
+// SpanMap and OriginalText satisfy lsconv.Script. An overlay holds the editor's raw text (for a
+// content-mapped file, that is the original foreign text, not the transformed output), so it never
+// carries a span map and its original text is its own text.
+func (o *Overlay) SpanMap() *spanmap.SpanMap { return nil }
+
+func (o *Overlay) OriginalText() string { return o.content }
 
 // MatchesDiskText may return false negatives, but never false positives.
 func (o *Overlay) MatchesDiskText() bool {
@@ -323,10 +334,7 @@ func (fs *overlayFS) processChanges(changes []FileChange) (FileChangeSummary, ma
 			continue
 		}
 
-		if events.closeChange != nil {
-			if o == nil {
-				panic("overlay not found for closed file: " + uri)
-			}
+		if events.closeChange != nil && o != nil {
 			result.Closed.Add(uri)
 			delete(newOverlays, path)
 			o = nil
@@ -344,18 +352,18 @@ func (fs *overlayFS) processChanges(changes []FileChange) (FileChangeSummary, ma
 			}
 		}
 
-		if len(events.changes) > 0 {
+		if len(events.changes) > 0 && o != nil {
 			result.Changed.Add(uri)
-			if o == nil {
-				panic("overlay not found for changed file: " + uri)
-			}
 			for _, change := range events.changes {
 				converters := lsconv.NewConverters(fs.positionEncoding, func(fileName string) *lsconv.LSPLineMap {
 					return o.LSPLineMap()
 				})
 				for _, textChange := range change.Changes {
 					if partialChange := textChange.Partial; partialChange != nil {
-						newContent := converters.FromLSPTextChange(o, partialChange).ApplyTo(o.content)
+						ranges := lsconv.FromLSPRange(converters, o, partialChange.Range, spanmap.FeatureAll)
+						debug.Assert(len(ranges) == 1, "expected exactly one range for partial change")
+						textChange := core.TextChange{TextRange: ranges[0].Span, NewText: partialChange.Text}
+						newContent := textChange.ApplyTo(o.content)
 						o = newOverlay(o.fileName, newContent, change.Version, o.kind)
 					} else if wholeChange := textChange.WholeDocument; wholeChange != nil {
 						o = newOverlay(o.fileName, wholeChange.Text, change.Version, o.kind)

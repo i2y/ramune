@@ -1,6 +1,7 @@
 package promise_plugin
 
 import (
+	_ "embed"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/promise/promiseutil"
@@ -8,6 +9,9 @@ import (
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed catch_or_return__catch_or_return.schema.json
+var schemaJSON_catch_or_return []byte
 
 const skipTransparent_catch_or_return = ast.OEKParentheses
 
@@ -18,31 +22,20 @@ type Options_catch_or_return struct {
 	TerminationMethod []string
 }
 
-func parseOptions_catch_or_return(options any) Options_catch_or_return {
+func parseOptions_catch_or_return(options []any) Options_catch_or_return {
 	opts := Options_catch_or_return{TerminationMethod: []string{"catch"}}
-	optsMap := utils.GetOptionsMap(options)
-	if optsMap == nil {
+	if len(options) == 0 {
 		return opts
 	}
-	if v, ok := optsMap["allowThen"].(bool); ok {
-		opts.AllowThen = v
-	}
-	if v, ok := optsMap["allowThenStrict"].(bool); ok {
-		opts.AllowThenStrict = v
-	}
-	if v, ok := optsMap["allowFinally"].(bool); ok {
-		opts.AllowFinally = v
-	}
-	if v, ok := optsMap["terminationMethod"].(string); ok {
+	optsMap, _ := options[0].(map[string]interface{})
+	opts.AllowThen, _ = optsMap["allowThen"].(bool)
+	opts.AllowThenStrict, _ = optsMap["allowThenStrict"].(bool)
+	opts.AllowFinally, _ = optsMap["allowFinally"].(bool)
+	switch v := optsMap["terminationMethod"].(type) {
+	case string:
 		opts.TerminationMethod = []string{v}
-	} else if arr, ok := optsMap["terminationMethod"].([]interface{}); ok {
-		methods := make([]string, 0, len(arr))
-		for _, m := range arr {
-			if s, ok := m.(string); ok {
-				methods = append(methods, s)
-			}
-		}
-		if len(methods) > 0 {
+	case []interface{}:
+		if methods := utils.ToStringSlice(v); methods != nil {
 			opts.TerminationMethod = methods
 		}
 	}
@@ -106,9 +99,9 @@ func isAllowedPromiseTermination(expression *ast.Node, opts Options_catch_or_ret
 }
 
 var CatchOrReturnRule = rule.Rule{
-	Name: "promise/catch-or-return",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "promise/catch-or-return",
+	Schema: rule.NewSchema(schemaJSON_catch_or_return),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_catch_or_return(options)
 		return rule.RuleListeners{
 			ast.KindExpressionStatement: func(node *ast.Node) {

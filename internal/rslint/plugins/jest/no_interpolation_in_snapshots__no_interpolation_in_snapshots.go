@@ -1,0 +1,38 @@
+package jest
+
+import (
+	"github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
+	"github.com/i2y/ramune/internal/rslint/rule"
+	"github.com/i2y/ramune/internal/rslint/shim/ast"
+)
+
+func buildNoInterpolationMessage() rule.RuleMessage {
+	return rule.RuleMessage{
+		Id:          "noInterpolation",
+		Description: "Do not use string interpolation inside of snapshots",
+	}
+}
+
+var NoInterpolationInSnapshotsRule = rule.Rule{
+	Name:   "jest/no-interpolation-in-snapshots",
+	Schema: rule.EmptyArraySchema,
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		analysis := utils.GetJestCallAnalysis(ctx)
+		return rule.RuleListeners{
+			ast.KindCallExpression: func(node *ast.Node) {
+				jestFnCall := analysis.ParseExpectCall(node)
+
+				if jestFnCall == nil ||
+					!utils.INLINE_SNAPSHOT_MATCHERS[jestFnCall.Matcher] {
+					return
+				}
+
+				for _, arg := range node.Arguments() {
+					if arg := ast.SkipParentheses(arg); arg != nil && arg.Kind == ast.KindTemplateExpression {
+						ctx.ReportNode(arg, buildNoInterpolationMessage())
+					}
+				}
+			},
+		}
+	},
+}

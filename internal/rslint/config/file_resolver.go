@@ -1,104 +1,234 @@
 package config
 
 import (
-	"sync"
-
-	"github.com/i2y/ramune/internal/rslint/linter"
+	"github.com/i2y/ramune/internal/rslint/shim/tspath"
+	"github.com/i2y/ramune/internal/rslint/shim/vfs"
+	"github.com/i2y/ramune/internal/rslint/rule"
 )
 
-type cachedMergedConfig struct {
-	value *MergedConfig
+type effectiveConfigPlan struct {
+	mergedConfig *MergedConfig
+	enabledRules []rule.ConfiguredRule
 }
 
-type cachedEnabledRules struct {
-	value []linter.ConfiguredRule
+// ResolvedFileConfig is the immutable result of evaluating one frozen lint
+// target against a flat config. A nil MergedConfig means no config entry
+// selected the target; GloballyIgnored distinguishes the case where linting
+// must be skipped entirely from the case where syntax diagnostics still apply.
+type ResolvedFileConfig struct {
+	MergedConfig    *MergedConfig
+	EnabledRules    []rule.ConfiguredRule
+	GloballyIgnored bool
 }
 
-// FileConfigResolver caches per-file config and rule resolution for one lint
-// run. It is safe for concurrent use by RunLinter workers.
+type configTargetResolution struct {
+	plan            *effectiveConfigPlan
+	globallyIgnored bool
+}
+
+type configTargetCacheKey struct {
+	path                string
+	canonicalPath       string
+	canonicalParentPath string
+}
+
+// FileConfigResolver resolves config and rules for one immutable config root.
+// It interns files with the same exact matched-entry shape for the resolver's
+// lifetime and is safe for concurrent use by native and plugin lint workers.
 type FileConfigResolver struct {
-	config         RslintConfig
-	cwd            string
-	enforcePlugins bool
+	config          RslintConfig
+	configDirectory string
+	catalog         *rule.Catalog
+	targetResolver  *configTargetResolver
+	matchSource     *targetMatchSource
 
-	mu          sync.RWMutex
-	configCache map[string]cachedMergedConfig
-	rulesCache  map[string]cachedEnabledRules
+	filePlans  publishOnceCache[configTargetCacheKey, *configTargetResolution]
+	shapePlans publishOnceCache[configMatchKey, *effectiveConfigPlan]
+	// Compatibility is checked once per discovery matcher, never per file.
+	matchSources publishOnceCache[*targetMatchSource, bool]
 }
 
 // NewFileConfigResolver creates a per-run resolver for one config root.
-func NewFileConfigResolver(config RslintConfig, cwd string, enforcePlugins bool) *FileConfigResolver {
+func NewFileConfigResolver(
+	config RslintConfig,
+	cwd string,
+	catalog *rule.Catalog,
+) *FileConfigResolver {
+	return NewFileConfigResolverWithFS(config, cwd, nil, catalog)
+}
+
+// NewFileConfigResolverWithFS creates a resolver that keeps lexical and
+// canonical target identity together while matching authored path bases.
+func NewFileConfigResolverWithFS(
+	config RslintConfig,
+	cwd string,
+	fsys vfs.FS,
+	catalog *rule.Catalog,
+) *FileConfigResolver {
+	return newFileConfigResolver(
+		config,
+		cwd,
+		catalog,
+		newConfigTargetResolver(config, cwd, fsys),
+	)
+}
+
+// NewFileConfigResolverWithPathSpaces evaluates config against an existing
+// path-space generation. It rejects an incomplete snapshot instead of silently
+// observing the filesystem again.
+func NewFileConfigResolverWithPathSpaces(
+	config RslintConfig,
+	configDirectory string,
+	fsys vfs.FS,
+	pathSpaces *PathSpaceSnapshot,
+	catalog *rule.Catalog,
+	gitPolicy *GitPolicy,
+) (*FileConfigResolver, error) {
+	matcher, err := NewTargetMatcherWithPathSpaces(
+		config,
+		configDirectory,
+		fsys,
+		pathSpaces,
+		gitPolicy,
+	)
+	if err != nil {
+		return nil, err
+	}
+	resolver := newFileConfigResolver(
+		config,
+		configDirectory,
+		catalog,
+		matcher.resolver,
+	)
+	resolver.matchSource = matcher.source
+	return resolver, nil
+}
+
+func newFileConfigResolver(
+	config RslintConfig,
+	configDirectory string,
+	catalog *rule.Catalog,
+	targetResolver *configTargetResolver,
+) *FileConfigResolver {
+	if catalog == nil {
+		panic("rule catalog is required")
+	}
 	return &FileConfigResolver{
-		config:         config,
-		cwd:            cwd,
-		enforcePlugins: enforcePlugins,
-		configCache:    make(map[string]cachedMergedConfig),
-		rulesCache:     make(map[string]cachedEnabledRules),
+		config:          config,
+		configDirectory: configDirectory,
+		catalog:         catalog,
+		targetResolver:  targetResolver,
 	}
 }
 
 // ConfigForFile returns the merged config for filePath, caching nil misses.
+// The returned value is shared immutable resolver state and must be read-only.
 func (r *FileConfigResolver) ConfigForFile(filePath string) *MergedConfig {
-	r.mu.RLock()
-	if cached, ok := r.configCache[filePath]; ok {
-		r.mu.RUnlock()
-		return cached.value
-	}
-	r.mu.RUnlock()
+	return r.ConfigForTarget(filePath, "")
+}
 
-	merged := r.config.GetConfigForFile(filePath, r.cwd)
-
-	r.mu.Lock()
-	if cached, ok := r.configCache[filePath]; ok {
-		r.mu.Unlock()
-		return cached.value
+// ConfigForTarget returns the merged config for one stable lint-target
+// identity. The resolver projects the lexical and canonical paths into every
+// entry's authored path space; callers must not pre-project them to one config
+// directory.
+func (r *FileConfigResolver) ConfigForTarget(filePath string, canonicalPath string) *MergedConfig {
+	plan := r.planForTarget(filePath, canonicalPath)
+	if plan == nil {
+		return nil
 	}
-	r.configCache[filePath] = cachedMergedConfig{value: merged}
-	r.mu.Unlock()
-	return merged
+	return plan.mergedConfig
 }
 
 // EnabledRulesForFile returns cached enabled rules and their merged config.
-// The returned rule slice is shared cache state and must be treated read-only.
-func (r *FileConfigResolver) EnabledRulesForFile(filePath string) ([]linter.ConfiguredRule, *MergedConfig) {
-	r.mu.RLock()
-	if cached, ok := r.rulesCache[filePath]; ok {
-		merged := r.configCache[filePath].value
-		r.mu.RUnlock()
-		return cached.value, merged
-	}
-	r.mu.RUnlock()
-
-	merged := r.ConfigForFile(filePath)
-	enabledRules := GlobalRuleRegistry.GetEnabledRulesForMergedConfig(merged, r.enforcePlugins)
-
-	r.mu.Lock()
-	if cached, ok := r.rulesCache[filePath]; ok {
-		merged = r.configCache[filePath].value
-		r.mu.Unlock()
-		return cached.value, merged
-	}
-	r.rulesCache[filePath] = cachedEnabledRules{value: enabledRules}
-	r.mu.Unlock()
-	return enabledRules, merged
+// Both returned values are shared immutable resolver state and must be read-only.
+func (r *FileConfigResolver) EnabledRulesForFile(filePath string) ([]rule.ConfiguredRule, *MergedConfig) {
+	return r.EnabledRulesForTarget(filePath, "")
 }
 
-// ActiveRulesForFile filters cached enabled rules by the optional type-info set.
-func (r *FileConfigResolver) ActiveRulesForFile(filePath string, typeInfoFiles map[string]struct{}) []linter.ConfiguredRule {
-	activeRules, _ := r.EnabledRulesForFile(filePath)
-	if typeInfoFiles != nil {
-		if _, hasTypeInfo := typeInfoFiles[filePath]; !hasTypeInfo {
-			activeRules = linter.FilterNonTypeAwareRules(activeRules)
+// EnabledRulesForTarget is EnabledRulesForFile with the canonical identity
+// frozen during target discovery.
+func (r *FileConfigResolver) EnabledRulesForTarget(filePath string, canonicalPath string) ([]rule.ConfiguredRule, *MergedConfig) {
+	plan := r.planForTarget(filePath, canonicalPath)
+	if plan == nil {
+		return nil, nil
+	}
+	return plan.enabledRules, plan.mergedConfig
+}
+
+// ResolveTarget evaluates a complete target identity once. Callers that pass
+// a CanonicalParentPath avoid every later filesystem lookup needed to
+// distinguish a leaf symlink from an aliased directory tree.
+func (r *FileConfigResolver) ResolveTarget(
+	target PathIdentity,
+) ResolvedFileConfig {
+	return r.ResolveTargetWithMatch(target, nil)
+}
+
+// ResolveTargetWithMatch reuses a discovery decision only for the same complete
+// target identity, owner and path-space generation with compatible selection
+// inputs. A nil or incompatible match uses ordinary matching. Effective config
+// and rule plans always belong to this resolver's final configuration.
+func (r *FileConfigResolver) ResolveTargetWithMatch(target PathIdentity, match *TargetMatch) ResolvedFileConfig {
+	resolution := r.resolutionForTarget(target, match)
+	if resolution == nil {
+		return ResolvedFileConfig{}
+	}
+	result := ResolvedFileConfig{GloballyIgnored: resolution.globallyIgnored}
+	if resolution.plan != nil {
+		result.MergedConfig = resolution.plan.mergedConfig
+		result.EnabledRules = resolution.plan.enabledRules
+	}
+	return result
+}
+
+func (r *FileConfigResolver) planForFile(filePath string) *effectiveConfigPlan {
+	return r.planForTarget(filePath, "")
+}
+
+func (r *FileConfigResolver) planForTarget(filePath string, canonicalPath string) *effectiveConfigPlan {
+	resolution := r.resolutionForTarget(PathIdentity{
+		Path:          filePath,
+		CanonicalPath: canonicalPath,
+	}, nil)
+	if resolution == nil {
+		return nil
+	}
+	return resolution.plan
+}
+
+func (r *FileConfigResolver) resolutionForTarget(
+	target PathIdentity,
+	match *TargetMatch,
+) *configTargetResolution {
+	key := configTargetCacheKey{
+		path:                tspath.NormalizePath(target.Path),
+		canonicalPath:       tspath.NormalizePath(target.CanonicalPath),
+		canonicalParentPath: tspath.NormalizePath(target.CanonicalParentPath),
+	}
+	return r.filePlans.getOrInit(key, func() *configTargetResolution {
+		identity := PathIdentity{
+			Path:                key.path,
+			CanonicalPath:       key.canonicalPath,
+			CanonicalParentPath: key.canonicalParentPath,
 		}
-	}
-	return activeRules
-}
+		decision, reused := r.reuseTargetMatch(identity, match)
+		if !reused {
+			decision = r.targetResolver.resolveTarget(identity)
+		}
+		resolution := &configTargetResolution{
+			globallyIgnored: decision.globallyIgnored,
+		}
+		if !decision.matched || !decision.selected || decision.globallyIgnored {
+			return resolution
+		}
 
-// ActiveRulesForFileHasTypeInfo filters cached enabled rules by a known type-info flag.
-func (r *FileConfigResolver) ActiveRulesForFileHasTypeInfo(filePath string, hasTypeInfo bool) []linter.ConfiguredRule {
-	activeRules, _ := r.EnabledRulesForFile(filePath)
-	if !hasTypeInfo {
-		activeRules = linter.FilterNonTypeAwareRules(activeRules)
-	}
-	return activeRules
+		resolution.plan = r.shapePlans.getOrInit(decision.key, func() *effectiveConfigPlan {
+			mergedConfig := r.config.mergeConfigEntries(decision.key, r.configDirectory)
+			return &effectiveConfigPlan{
+				mergedConfig: mergedConfig,
+				enabledRules: ConfiguredRules(r.catalog, mergedConfig),
+			}
+		})
+		return resolution
+	})
 }

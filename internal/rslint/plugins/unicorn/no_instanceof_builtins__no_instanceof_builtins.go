@@ -1,14 +1,18 @@
 package unicorn_plugin
 
 import (
+	_ "embed"
 	"fmt"
-	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
+
+//go:embed no_instanceof_builtins__no_instanceof_builtins.schema.json
+var schemaJSON_no_instanceof_builtins []byte
 
 const (
 	messageIDNoInstanceofBuiltins = "no-instanceof-builtins"
@@ -68,7 +72,7 @@ var strictStrategyConstructors = utils.NewSetFromItems(
 	"FinalizationRegistry",
 )
 
-type options struct {
+type options_no_instanceof_builtins struct {
 	useErrorIsError bool
 	strategy        string
 	include         *utils.Set[string]
@@ -77,9 +81,9 @@ type options struct {
 
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v64.0.0/docs/rules/no-instanceof-builtins.md
 var NoInstanceofBuiltinsRule = rule.Rule{
-	Name: "unicorn/no-instanceof-builtins",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "unicorn/no-instanceof-builtins",
+	Schema: rule.NewSchema(schemaJSON_no_instanceof_builtins),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_no_instanceof_builtins(rawOptions)
 
 		return rule.RuleListeners{
@@ -90,7 +94,7 @@ var NoInstanceofBuiltinsRule = rule.Rule{
 	},
 }
 
-func checkBinaryExpression(ctx rule.RuleContext, node *ast.Node, opts options) {
+func checkBinaryExpression(ctx rule.RuleContext, node *ast.Node, opts options_no_instanceof_builtins) {
 	binary := node.AsBinaryExpression()
 	if binary == nil || !ast.IsInstanceOfExpression(node) {
 		return
@@ -140,18 +144,18 @@ func checkBinaryExpression(ctx rule.RuleContext, node *ast.Node, opts options) {
 	}
 }
 
-func parseOptions_no_instanceof_builtins(rawOptions any) options {
-	opts := options{
+func parseOptions_no_instanceof_builtins(rawOptions []any) options_no_instanceof_builtins {
+	opts := options_no_instanceof_builtins{
 		useErrorIsError: false,
 		strategy:        "loose",
 		include:         utils.NewSetFromItems[string](),
 		exclude:         utils.NewSetFromItems[string](),
 	}
 
-	optsMap := utils.GetOptionsMap(rawOptions)
-	if optsMap == nil {
+	if len(rawOptions) == 0 {
 		return opts
 	}
+	optsMap, _ := rawOptions[0].(map[string]any)
 
 	if useErrorIsError, ok := optsMap["useErrorIsError"].(bool); ok {
 		opts.useErrorIsError = useErrorIsError
@@ -165,7 +169,7 @@ func parseOptions_no_instanceof_builtins(rawOptions any) options {
 	return opts
 }
 
-func (opts options) forbids(constructorName string) bool {
+func (opts options_no_instanceof_builtins) forbids(constructorName string) bool {
 	if opts.strategy == "strict" && strictStrategyConstructors.Has(constructorName) {
 		return true
 	}
@@ -207,7 +211,7 @@ func replaceWithTypeOfExpression(sourceFile *ast.SourceFile, binary *ast.BinaryE
 	return []rule.RuleFix{
 		insertAt(leftRange.Pos(), insertBefore),
 		rule.RuleFixReplaceRange(utils.TrimNodeTextRange(sourceFile, binary.OperatorToken), "==="),
-		rule.RuleFixReplaceRange(utils.TrimNodeTextRange(sourceFile, binary.Right), fmt.Sprintf("'%s'", strings.ToLower(constructorName))),
+		rule.RuleFixReplaceRange(utils.TrimNodeTextRange(sourceFile, binary.Right), fmt.Sprintf("'%s'", ecmascript.StringToLowerCase(constructorName))),
 	}
 }
 
@@ -229,7 +233,7 @@ func removeNodeSyntaxAndSpacesBefore(sourceFile *ast.SourceFile, node *ast.Node)
 		}
 		fixes = append(fixes, removeNodeSyntaxAndSpacesBefore(sourceFile, expression)...)
 
-		closeParenEnd := utils.SkipTrailingWhitespace(sourceFile.Text(), nodeRange.Pos(), nodeRange.End())
+		closeParenEnd := ecmascript.SkipTrailingWhitespace(sourceFile.Text(), nodeRange.Pos(), nodeRange.End())
 		if closeParenEnd > nodeRange.Pos() && sourceFile.Text()[closeParenEnd-1] == ')' {
 			fixes = append(fixes, removeRangeAndSpacesBefore(sourceFile, core.NewTextRange(closeParenEnd-1, closeParenEnd)))
 		}
@@ -242,14 +246,14 @@ func removeNodeSyntaxAndSpacesBefore(sourceFile *ast.SourceFile, node *ast.Node)
 func removeRangeAndSpacesBefore(sourceFile *ast.SourceFile, textRange core.TextRange) rule.RuleFix {
 	text := sourceFile.Text()
 	start := textRange.Pos()
-	trimmedStart := utils.SkipTrailingWhitespace(text, 0, start)
+	trimmedStart := ecmascript.SkipTrailingWhitespace(text, 0, start)
 	return rule.RuleFixReplaceRange(
 		textRange.WithPos(trimmedStart),
-		firstLineBreak(text[trimmedStart:start]),
+		firstLineBreak_no_instanceof_builtins(text[trimmedStart:start]),
 	)
 }
 
-func firstLineBreak(text string) string {
+func firstLineBreak_no_instanceof_builtins(text string) string {
 	for index := range len(text) {
 		switch text[index] {
 		case '\r':
@@ -281,7 +285,7 @@ func messageNoInstanceofBuiltins() rule.RuleMessage {
 }
 
 func messageSwitchToTypeOf(constructorName string) rule.RuleMessage {
-	typeName := strings.ToLower(constructorName)
+	typeName := ecmascript.StringToLowerCase(constructorName)
 	return rule.RuleMessage{
 		Id:          messageIDSwitchToTypeOf,
 		Description: fmt.Sprintf("Switch to `typeof … === '%s'`.", typeName),

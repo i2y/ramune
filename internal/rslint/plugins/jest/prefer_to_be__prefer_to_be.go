@@ -1,249 +1,144 @@
 package jest
 
 import (
-	"slices"
-
-	"github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
+	jestUtils "github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
+	internalUtils "github.com/i2y/ramune/internal/rslint/utils"
+	testFramework "github.com/i2y/ramune/internal/rslint/utils/test_framework"
+	shared "github.com/i2y/ramune/internal/rslint/utils/test_framework/rules"
 )
 
-// Message Builders
-
-func buildUseToBeErrorMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "useToBe",
-		Description: "Use `toBe` when expecting primitive literals",
+func message(kind shared.Kind) rule.RuleMessage {
+	switch kind {
+	case shared.KindToBe:
+		return rule.RuleMessage{Id: "useToBe", Description: "Use `toBe` when expecting primitive literals"}
+	case shared.KindNull:
+		return rule.RuleMessage{Id: "useToBeNull", Description: "Use `toBeNull` instead"}
+	case shared.KindNaN:
+		return rule.RuleMessage{Id: "useToBeNaN", Description: "Use `toBeNaN` instead"}
+	case shared.KindUndefined:
+		return rule.RuleMessage{Id: "useToBeUndefined", Description: "Use `toBeUndefined` instead"}
+	case shared.KindDefined:
+		return rule.RuleMessage{Id: "useToBeDefined", Description: "Use `toBeDefined` instead"}
+	default:
+		return rule.RuleMessage{}
 	}
 }
 
-func buildUseToBeUndefinedErrorMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "useToBeUndefined",
-		Description: "Use `toBeUndefined` instead",
+func matcherName(kind shared.Kind) string {
+	switch kind {
+	case shared.KindToBe:
+		return "toBe"
+	case shared.KindNull:
+		return "toBeNull"
+	case shared.KindNaN:
+		return "toBeNaN"
+	case shared.KindUndefined:
+		return "toBeUndefined"
+	case shared.KindDefined:
+		return "toBeDefined"
+	default:
+		return ""
 	}
 }
 
-func buildUseToBeDefinedErrorMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "useToBeDefined",
-		Description: "Use `toBeDefined` instead",
-	}
-}
-
-func buildUseToBeNullErrorMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "useToBeNull",
-		Description: "Use `toBeNull` instead",
-	}
-}
-
-func buildUseToBeNaNErrorMessage() rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "useToBeNaN",
-		Description: "Use `toBeNaN` instead",
-	}
-}
-
-type preferKind uint8
-
-const (
-	preferKindToBe preferKind = iota
-	preferKindNull
-	preferKindNaN
-	preferKindUndefined
-	preferKindDefined
-)
-
-// firstMatcherArgument returns expect(...).matcher(arg0)’s first argument
-// after peeling type assertions; nil if the matcher call has no arguments.
-func firstMatcherArgument(matcherCall *ast.Node) *ast.Node {
-	call := matcherCall.AsCallExpression()
-	if call == nil || call.Arguments == nil || len(call.Arguments.Nodes) == 0 {
+func buildFixes_prefer_to_be(ctx rule.RuleContext, match shared.Match_prefer_to_be) []rule.RuleFix {
+	replacement := matcherName(match.Kind)
+	if replacement == "" {
 		return nil
 	}
-	return utils.UnwrapBasicTypeAssertions(call.Arguments.Nodes[0])
-}
 
-func isNullLiteral(arg *ast.Node) bool {
-	return arg != nil && arg.Kind == ast.KindNullKeyword
-}
-
-func isIdentifier(arg *ast.Node, name string) bool {
-	return arg != nil && arg.Kind == ast.KindIdentifier && arg.AsIdentifier().Text == name
-}
-
-// shouldUseToBe reports whether arg is a primitive literal for which `toBe`
-// is preferred over `toEqual` / `toStrictEqual`. arg must already be
-// unwrapped (see firstMatcherArgument).
-func shouldUseToBe(arg *ast.Node) bool {
-	if arg == nil {
-		return false
+	// NOTE: replaceAccessorFixer keeps an identifier accessor bare, which turns
+	// `expect(x)[toEqual](1)` into a reference to an undeclared `toBe`. A
+	// computed key is quoted instead so the fixed code still runs.
+	renameFix, ok := jestUtils.ReplaceMemberNameFix(
+		ctx,
+		&match.Expect.MatcherEntry,
+		replacement,
+	)
+	if !ok {
+		return nil
 	}
-	if arg.Kind == ast.KindPrefixUnaryExpression {
-		unary := arg.AsPrefixUnaryExpression()
-		if unary.Operator == ast.KindMinusToken {
-			arg = utils.UnwrapBasicTypeAssertions(unary.Operand)
+	fixes := []rule.RuleFix{renameFix}
+
+	arguments := match.Expect.MatcherCall.Arguments()
+	if match.Kind != shared.KindToBe {
+		// NOTE: the dedicated matchers declare no type parameters, so type
+		// arguments written for toBe/toEqual have to go with the value
+		// arguments. Upstream leaves them behind and produces TS2558.
+		if typeArgumentsRange, hasTypeArguments := testFramework.CallTypeArgumentListRange(
+			ctx.SourceFile,
+			match.Expect.MatcherCall,
+		); hasTypeArguments {
+			fixes = append(fixes, rule.RuleFixRemoveRange(typeArgumentsRange))
 		}
 	}
-	if arg == nil {
-		return false
+	if match.Kind != shared.KindToBe && len(arguments) > 0 {
+		argumentsRange, ok := testFramework.CallArgumentListRange(
+			ctx.SourceFile,
+			match.Expect.MatcherCall,
+		)
+		if !ok {
+			return nil
+		}
+		// Match removeExtraArgumentsFixer: keep comments before the first
+		// argument, but remove the arguments, trailing comma and later trivia.
+		argumentsRange = core.NewTextRange(
+			internalUtils.TrimNodeTextRange(ctx.SourceFile, arguments[0]).Pos(),
+			argumentsRange.End(),
+		)
+		fixes = append(fixes, rule.RuleFixRemoveRange(argumentsRange))
 	}
-	switch arg.Kind {
-	case ast.KindStringLiteral,
-		ast.KindNumericLiteral,
-		ast.KindBigIntLiteral,
-		ast.KindTrueKeyword,
-		ast.KindFalseKeyword,
-		ast.KindNullKeyword,
-		ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTemplateExpression:
-		return true
-	default:
-		return false
-	}
-}
 
-func appendRemoveNotModifierFix(fixes []rule.RuleFix, jestFnCall *utils.ParsedJestFnCall) []rule.RuleFix {
-	for _, modEntry := range jestFnCall.ModifierEntries {
-		if modEntry.Name != "not" || modEntry.Node == nil {
-			continue
+	if match.NotEntry != nil {
+		removeFixes, ok := jestUtils.RemoveMemberAccessorFixes(ctx, match.NotEntry)
+		if !ok {
+			return nil
 		}
-		receiver, parent := utils.GetAccessorReceiverAndParent(&modEntry)
-		if receiver == nil || parent == nil {
-			continue
-		}
-		return append(fixes, rule.RuleFixRemoveRange(
-			core.NewTextRange(receiver.End(), parent.End()),
-		))
+		fixes = append(fixes, removeFixes...)
 	}
 	return fixes
 }
 
-// reportPreferToBe emits a diagnostic and an autofix replacing the matcher
-// chain with the canonical equivalent.
-//
-// stripNot removes a leading `.not` / `["not"]` segment when true (e.g.
-// `not.toBe(undefined)` → `toBeDefined()`).
-func reportPreferToBe(ctx rule.RuleContext, kind preferKind, jestFnCall *utils.ParsedJestFnCall, node *ast.Node, stripNot bool) {
-	n := len(jestFnCall.MemberEntries)
-	if n == 0 {
-		return
-	}
-
-	var newMatcher string
-	var msg rule.RuleMessage
-	dropArgs := true
-	switch kind {
-	case preferKindToBe:
-		newMatcher = "toBe"
-		msg = buildUseToBeErrorMessage()
-		dropArgs = false
-	case preferKindNull:
-		newMatcher = "toBeNull"
-		msg = buildUseToBeNullErrorMessage()
-	case preferKindNaN:
-		newMatcher = "toBeNaN"
-		msg = buildUseToBeNaNErrorMessage()
-	case preferKindUndefined:
-		newMatcher = "toBeUndefined"
-		msg = buildUseToBeUndefinedErrorMessage()
-	case preferKindDefined:
-		newMatcher = "toBeDefined"
-		msg = buildUseToBeDefinedErrorMessage()
-	default:
-		return
-	}
-
-	matcherEntry := jestFnCall.MemberEntries[n-1]
-	matcherCall := node.AsCallExpression()
-	if matcherCall == nil {
-		return
-	}
-	matcherExpr := matcherCall.Expression
-	if matcherExpr == nil {
-		return
-	}
-
-	// At most: rename matcher, replace (...)/[], strip `.not`.
-	fixes := make([]rule.RuleFix, 0, 3)
-	switch matcherExpr.Kind {
-	case ast.KindPropertyAccessExpression:
-		fixes = append(fixes, rule.RuleFixReplace(ctx.SourceFile, matcherEntry.Node, newMatcher))
-	case ast.KindElementAccessExpression:
-		fixes = append(fixes, rule.RuleFixReplace(ctx.SourceFile, matcherEntry.Node, "'"+newMatcher+"'"))
-	default:
-		return
-	}
-
-	if dropArgs {
-		fixes = append(fixes, rule.RuleFixReplaceRange(
-			core.NewTextRange(matcherExpr.End(), node.End()),
-			"()",
-		))
-	}
-
-	if stripNot {
-		fixes = appendRemoveNotModifierFix(fixes, jestFnCall)
-	}
-
-	ctx.ReportNodeWithFixes(matcherEntry.Node, msg, fixes...)
-}
-
-var PreferToBeRule = rule.Rule{
-	Name: "jest/prefer-to-be",
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				jestFnCall := utils.ParseJestFnCall(node, ctx)
-				if jestFnCall == nil || jestFnCall.Kind != utils.JestFnTypeExpect {
-					return
-				}
-
-				members := jestFnCall.Members
-				if len(members) == 0 {
-					return
-				}
-
-				matcherName := members[len(members)-1]
-				hasNot := slices.Contains(jestFnCall.Modifiers, "not")
-
-				if hasNot {
-					switch matcherName {
-					case "toBeUndefined":
-						reportPreferToBe(ctx, preferKindDefined, jestFnCall, node, true)
-						return
-					case "toBeDefined":
-						reportPreferToBe(ctx, preferKindUndefined, jestFnCall, node, true)
-						return
-					}
-				}
-
-				if !utils.EQUALITY_METHOD_NAMES[matcherName] {
-					return
-				}
-
-				firstArg := firstMatcherArgument(node)
-				if firstArg == nil {
-					return
-				}
-
-				switch {
-				case isNullLiteral(firstArg):
-					reportPreferToBe(ctx, preferKindNull, jestFnCall, node, false)
-				case isIdentifier(firstArg, "undefined"):
-					if hasNot {
-						reportPreferToBe(ctx, preferKindDefined, jestFnCall, node, true)
-					} else {
-						reportPreferToBe(ctx, preferKindUndefined, jestFnCall, node, false)
-					}
-				case isIdentifier(firstArg, "NaN"):
-					reportPreferToBe(ctx, preferKindNaN, jestFnCall, node, false)
-				case matcherName != "toBe" && shouldUseToBe(firstArg):
-					reportPreferToBe(ctx, preferKindToBe, jestFnCall, node, false)
-				}
-			},
+func hasParenthesizedOptionalChainBoundary(entries []jestUtils.ParsedJestFnMemberEntry) bool {
+	for index := range entries {
+		_, accessor := testFramework.AccessorReceiverAndParent(&entries[index])
+		if accessor == nil || !ast.IsOptionalChain(accessor) {
+			continue
 		}
-	},
+		if parent := accessor.Parent; parent != nil && parent.Kind == ast.KindParenthesizedExpression {
+			return true
+		}
+	}
+	return false
 }
+
+var PreferToBeRule = shared.NewRule_prefer_to_be(shared.Config_prefer_to_be{
+	Name:                   "jest/prefer-to-be",
+	AllowFractionalNumbers: true,
+	Message:                message,
+	Prepare: func(ctx rule.RuleContext) shared.Runtime_prefer_to_be {
+		analysis := jestUtils.GetJestCallAnalysis(ctx)
+		return shared.Runtime_prefer_to_be{Parse: func(node *ast.Node) *shared.ExpectCall_prefer_to_be {
+			parsed := analysis.ParseExpectCall(node)
+			if parsed == nil ||
+				parsed.MatcherEntry == nil ||
+				hasParenthesizedOptionalChainBoundary(parsed.MemberEntries) {
+				return nil
+			}
+			matcherCall := testFramework.InvokedAccessorCall(parsed.MatcherEntry)
+			if matcherCall == nil {
+				return nil
+			}
+			return &shared.ExpectCall_prefer_to_be{
+				Matcher:      parsed.Matcher,
+				MatcherEntry: *parsed.MatcherEntry,
+				MatcherCall:  matcherCall,
+				Modifiers:    parsed.ModifierEntries,
+			}
+		}}
+	},
+	BuildFixes: buildFixes_prefer_to_be,
+})

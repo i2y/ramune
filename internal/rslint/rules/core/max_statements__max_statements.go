@@ -1,0 +1,212 @@
+package core
+
+import (
+	_ "embed"
+	"fmt"
+
+	"github.com/i2y/ramune/internal/rslint/rule"
+	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/utils"
+)
+
+//go:embed max_statements__max_statements.schema.json
+var schemaJSON_max_statements []byte
+
+const defaultMax_max_statements = 10
+
+// MaxStatementsRule enforces a maximum number of statements allowed in
+// function blocks.
+// https://eslint.org/docs/latest/rules/max-statements
+var MaxStatementsRule = rule.Rule{
+	Name:   "max-statements",
+	Schema: rule.NewSchema(schemaJSON_max_statements),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_max_statements(options)
+
+		// stack mirrors upstream's functionStack: one counter per open
+		// function-like / class-static-block code path, incremented by every
+		// nested KindBlock (ESTree BlockStatement) it directly or indirectly
+		// contains.
+		var stack []int
+
+		type topLevelEntry struct {
+			node  *ast.Node
+			count int
+		}
+		var topLevelFunctions []topLevelEntry
+		headLocator := utils.NewFunctionHeadRangeLocator(ctx.SourceFile)
+
+		report := func(node *ast.Node, count int) {
+			if count <= opts.max {
+				return
+			}
+			name := utils.UpperCaseFirstASCII(utils.GetFunctionNameWithKindCore(node))
+			ctx.ReportRange(headLocator.Range(node), rule.RuleMessage{
+				Id: "exceed",
+				Description: fmt.Sprintf(
+					"%s has too many statements (%d). Maximum allowed is %d.",
+					name, count, opts.max,
+				),
+			})
+		}
+
+		// ESLint listens for FunctionDeclaration / FunctionExpression /
+		// ArrowFunctionExpression, which between them cover methods,
+		// constructors, getters, and setters through ESTree's MethodDefinition
+		// wrapper. tsgo represents those function-likes directly, so each kind
+		// is wired individually.
+		startFunc := func(node *ast.Node) {
+			// Overload signatures and abstract/declare members reach this
+			// listener with no body. ESLint never visits them as
+			// FunctionDeclaration/FunctionExpression (they parse as
+			// TSDeclareFunction / body-less MethodDefinition instead), so skip
+			// pushing a frame for parity — and skip popping it in endFunc.
+			if node.Body() == nil {
+				return
+			}
+			stack = append(stack, 0)
+		}
+		endFunc := func(node *ast.Node) {
+			if node.Body() == nil {
+				return
+			}
+			n := len(stack) - 1
+			count := stack[n]
+			stack = stack[:n]
+
+			if opts.ignoreTopLevelFunctions && len(stack) == 0 {
+				topLevelFunctions = append(topLevelFunctions, topLevelEntry{node, count})
+			} else {
+				report(node, count)
+			}
+		}
+
+		// tsgo keeps a class member's decorators and computed name inside the
+		// member node, so ForEachChild walks them while the member's frame is
+		// open. ESTree hangs both off MethodDefinition — a sibling of the
+		// FunctionExpression this rule listens for — so a function written
+		// there is not nested in the member. Hide the member's frame while
+		// traversing that metadata so nesting depth, and with it the
+		// `ignoreTopLevelFunctions` bookkeeping, matches upstream.
+		var hiddenFrames []int
+		hideMemberFrame := func(node *ast.Node) {
+			if !isMemberMetadata_max_statements(node) {
+				return
+			}
+			n := len(stack) - 1
+			hiddenFrames = append(hiddenFrames, stack[n])
+			stack = stack[:n]
+		}
+		restoreMemberFrame := func(node *ast.Node) {
+			if !isMemberMetadata_max_statements(node) {
+				return
+			}
+			n := len(hiddenFrames) - 1
+			stack = append(stack, hiddenFrames[n])
+			hiddenFrames = hiddenFrames[:n]
+		}
+
+		// A class static block always has a body and never reports — it is
+		// tracked only so statements inside it do not leak into the enclosing
+		// function's count.
+		startStaticBlock := func(*ast.Node) {
+			stack = append(stack, 0)
+		}
+		endStaticBlock := func(*ast.Node) {
+			stack = stack[:len(stack)-1]
+		}
+
+		return rule.RuleListeners{
+			ast.KindFunctionDeclaration:                              startFunc,
+			rule.ListenerOnExit(ast.KindFunctionDeclaration):         endFunc,
+			ast.KindFunctionExpression:                               startFunc,
+			rule.ListenerOnExit(ast.KindFunctionExpression):          endFunc,
+			ast.KindArrowFunction:                                    startFunc,
+			rule.ListenerOnExit(ast.KindArrowFunction):               endFunc,
+			ast.KindMethodDeclaration:                                startFunc,
+			rule.ListenerOnExit(ast.KindMethodDeclaration):           endFunc,
+			ast.KindGetAccessor:                                      startFunc,
+			rule.ListenerOnExit(ast.KindGetAccessor):                 endFunc,
+			ast.KindSetAccessor:                                      startFunc,
+			rule.ListenerOnExit(ast.KindSetAccessor):                 endFunc,
+			ast.KindConstructor:                                      startFunc,
+			rule.ListenerOnExit(ast.KindConstructor):                 endFunc,
+			ast.KindClassStaticBlockDeclaration:                      startStaticBlock,
+			rule.ListenerOnExit(ast.KindClassStaticBlockDeclaration): endStaticBlock,
+
+			ast.KindDecorator:                                 hideMemberFrame,
+			rule.ListenerOnExit(ast.KindDecorator):            restoreMemberFrame,
+			ast.KindComputedPropertyName:                      hideMemberFrame,
+			rule.ListenerOnExit(ast.KindComputedPropertyName): restoreMemberFrame,
+
+			// tsgo wraps a class static block's body in a real Block node (not
+			// flattened the way ESTree flattens StaticBlock.body), so counting
+			// every KindBlock's direct statements uniformly reproduces
+			// upstream's countStatements without a StaticBlock special case.
+			ast.KindBlock: func(node *ast.Node) {
+				if len(stack) == 0 {
+					return
+				}
+				block := node.AsBlock()
+				if block == nil || block.Statements == nil {
+					return
+				}
+				stack[len(stack)-1] += len(block.Statements.Nodes)
+			},
+
+			// SourceFile.ForEachChild visits each statement followed by the
+			// EndOfFileToken — using its listener as the "Program:exit"
+			// equivalent guarantees every top-level function has been counted
+			// before we decide whether to report deferred entries.
+			ast.KindEndOfFile: func(*ast.Node) {
+				if len(topLevelFunctions) == 1 {
+					return
+				}
+				for _, entry := range topLevelFunctions {
+					report(entry.node, entry.count)
+				}
+			},
+		}
+	},
+}
+
+// isClassMember reports whether node is one of the function-like kinds that
+// ESTree models as a `MethodDefinition` (or object-literal `Property`) wrapping
+// a `FunctionExpression`, i.e. the kinds whose decorators and computed name
+// live outside the function in upstream's AST.
+func isClassMember(node *ast.Node) bool {
+	switch node.Kind {
+	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindConstructor:
+		return true
+	default:
+		return false
+	}
+}
+
+// isMemberMetadata reports whether node is a decorator or computed name that
+// belongs to a member this rule opened a frame for.
+func isMemberMetadata_max_statements(node *ast.Node) bool {
+	parent := node.Parent
+	return parent != nil && isClassMember(parent) && parent.Body() != nil
+}
+
+type ruleOptions_max_statements struct {
+	max                     int
+	ignoreTopLevelFunctions bool
+}
+
+func parseOptions_max_statements(options []any) ruleOptions_max_statements {
+	opts := ruleOptions_max_statements{max: defaultMax_max_statements}
+	if len(options) == 0 {
+		return opts
+	}
+	opts.max = utils.ResolveLegacyMaxOption(options[0], defaultMax_max_statements)
+	if len(options) < 2 {
+		return opts
+	}
+	m, _ := options[1].(map[string]interface{})
+	if v, ok := m["ignoreTopLevelFunctions"].(bool); ok {
+		opts.ignoreTopLevelFunctions = v
+	}
+	return opts
+}

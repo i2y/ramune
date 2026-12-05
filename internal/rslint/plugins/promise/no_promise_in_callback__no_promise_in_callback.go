@@ -1,11 +1,15 @@
 package promise_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/promise/promiseutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed no_promise_in_callback__no_promise_in_callback.schema.json
+var schemaJSON_no_promise_in_callback []byte
 
 const skipTransparent_no_promise_in_callback = ast.OEKParentheses
 
@@ -13,15 +17,13 @@ type Options_no_promise_in_callback struct {
 	ExemptDeclarations bool
 }
 
-func parseOptions_no_promise_in_callback(options any) Options_no_promise_in_callback {
+func parseOptions_no_promise_in_callback(options []any) Options_no_promise_in_callback {
 	opts := Options_no_promise_in_callback{}
-	optsMap := utils.GetOptionsMap(options)
-	if optsMap == nil {
+	if len(options) == 0 {
 		return opts
 	}
-	if value, ok := optsMap["exemptDeclarations"].(bool); ok {
-		opts.ExemptDeclarations = value
-	}
+	optsMap, _ := options[0].(map[string]interface{})
+	opts.ExemptDeclarations, _ = optsMap["exemptDeclarations"].(bool)
 	return opts
 }
 
@@ -125,9 +127,9 @@ func findCallbackAncestor(node *ast.Node, opts Options_no_promise_in_callback) *
 }
 
 var NoPromiseInCallbackRule = rule.Rule{
-	Name: "promise/no-promise-in-callback",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "promise/no-promise-in-callback",
+	Schema: rule.NewSchema(schemaJSON_no_promise_in_callback),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_no_promise_in_callback(options)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {

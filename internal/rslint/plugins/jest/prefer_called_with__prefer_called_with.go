@@ -1,54 +1,31 @@
 package jest
 
 import (
-	"slices"
-
 	jestUtils "github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	shared "github.com/i2y/ramune/internal/rslint/utils/test_framework/rules"
 )
 
-var preferCalledWithMatcherNames = map[string]bool{
-	"toBeCalled":       true,
-	"toHaveBeenCalled": true,
-}
-
-// Message builder
-
-func buildPreferCalledWithMessage(matcherName string) rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "preferCalledWith",
-		Description: "Prefer " + matcherName + "With(/* expected args */)",
-		Data: map[string]string{
-			"matcherName": matcherName,
-		},
-	}
-}
-
-var PreferCalledWithRule = rule.Rule{
+var PreferCalledWithRule = shared.NewRule_prefer_called_with(shared.Config_prefer_called_with{
 	Name: "jest/prefer-called-with",
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				jestFnCall := jestUtils.ParseJestFnCall(node, ctx)
-				if jestFnCall == nil ||
-					jestFnCall.Kind != jestUtils.JestFnTypeExpect ||
-					slices.Contains(jestFnCall.Modifiers, "not") {
-					return
-				}
-
-				matcherName := jestFnCall.Matcher
-				if !preferCalledWithMatcherNames[matcherName] {
-					return
-				}
-
-				reportNode := node
-				if jestFnCall.MatcherEntry != nil && jestFnCall.MatcherEntry.Node != nil {
-					reportNode = jestFnCall.MatcherEntry.Node
-				}
-
-				ctx.ReportNode(reportNode, buildPreferCalledWithMessage(matcherName))
-			},
-		}
+	Replacements: map[string]string{
+		"toBeCalled":       "toBeCalledWith",
+		"toHaveBeenCalled": "toHaveBeenCalledWith",
 	},
-}
+	Autofix: false,
+	Prepare: func(ctx rule.RuleContext) shared.Runtime_prefer_called_with {
+		analysis := jestUtils.GetJestCallAnalysis(ctx)
+		return shared.Runtime_prefer_called_with{Parse: func(node *ast.Node) *shared.ExpectCall_prefer_called_with {
+			parsed := analysis.ParseExpectCall(node)
+			if parsed == nil {
+				return nil
+			}
+			call := &shared.ExpectCall_prefer_called_with{Matcher: parsed.Matcher, Modifiers: parsed.Modifiers}
+			if parsed.MatcherEntry != nil {
+				call.MatcherEntry = *parsed.MatcherEntry
+			}
+			return call
+		}}
+	},
+})

@@ -1,142 +1,48 @@
 package jest
 
 import (
-	"fmt"
-	"strconv"
-
 	"github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	shared "github.com/i2y/ramune/internal/rslint/utils/test_framework/rules"
 )
 
-const defaultMax_max_expects = 5
-
-type options_max_expects struct {
-	Max int
-}
-
-func parseOptions_max_expects(raw any) options_max_expects {
-	opts := options_max_expects{Max: defaultMax_max_expects}
-	if raw == nil {
-		return opts
-	}
-
-	optArray := rule.NormalizeOptions(raw)
-	if len(optArray) == 0 {
-		return opts
-	}
-
-	optsMap, ok := optArray[0].(map[string]interface{})
-	if !ok {
-		return opts
-	}
-
-	switch v := optsMap["max"].(type) {
-	case float64:
-		if v == float64(int(v)) {
-			opts.Max = int(v)
-		}
-	case int:
-		opts.Max = v
-	case int64:
-		opts.Max = int(v)
-	}
-
-	if opts.Max < 1 {
-		return options_max_expects{Max: defaultMax_max_expects}
-	}
-
-	return opts
-}
-
-func buildExceededMaxAssertionMessage(count, maxAllowed int) rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "exceededMaxAssertion",
-		Description: fmt.Sprintf("Too many assertion calls (%d) - maximum allowed is %d", count, maxAllowed),
-		Data: map[string]string{
-			"count": strconv.Itoa(count),
-			"max":   strconv.Itoa(maxAllowed),
-		},
-	}
-}
-
-func isTestCallbackFunction(fn *ast.Node, ctx rule.RuleContext) bool {
-	parent := fn.Parent
-	for parent != nil && parent.Kind == ast.KindParenthesizedExpression {
-		parent = parent.Parent
-	}
-	if parent == nil || parent.Kind != ast.KindCallExpression {
-		return true
-	}
-	return utils.IsTypeOfJestFnCall(parent, ctx, utils.JestFnTypeTest)
-}
-
-func shouldCountExpectCall(jestFnCall *utils.ParsedJestFnCall) bool {
+// isCountedExpectCall excludes calls through a static `expect` member, such as
+// `expect.hasAssertions()`.
+func isCountedExpectCall(jestFnCall *utils.ParsedJestFnCall) bool {
 	if jestFnCall == nil || jestFnCall.Kind != utils.JestFnTypeExpect {
 		return false
 	}
 
 	headNode := jestFnCall.Head.Local.Node
-	if headNode != nil && utils.IsMemberAccessNode(headNode.Parent) {
-		return false
-	}
-
-	return true
+	return headNode == nil || !utils.IsMemberAccessNode(headNode.Parent)
 }
 
-func maybeResetCountForFunctionLike(node *ast.Node, ctx rule.RuleContext, count *int) {
-	if node.Body() == nil {
-		return
-	}
-	if isTestCallbackFunction(node, ctx) {
-		*count = 0
-	}
-}
-
-var MaxExpectsRule = rule.Rule{
+var MaxExpectsRule = shared.NewRule_max_expects(shared.Config_max_expects{
 	Name: "jest/max-expects",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
-		opts := parseOptions_max_expects(options)
-		count := 0
-
-		maybeResetCount := func(node *ast.Node) {
-			maybeResetCountForFunctionLike(node, ctx, &count)
-		}
-
-		return rule.RuleListeners{
-			ast.KindFunctionExpression:                      maybeResetCount,
-			rule.ListenerOnExit(ast.KindFunctionExpression): maybeResetCount,
-			ast.KindArrowFunction:                           maybeResetCount,
-			rule.ListenerOnExit(ast.KindArrowFunction):      maybeResetCount,
-			ast.KindMethodDeclaration:                       maybeResetCount,
-			rule.ListenerOnExit(ast.KindMethodDeclaration):  maybeResetCount,
-			ast.KindGetAccessor:                             maybeResetCount,
-			rule.ListenerOnExit(ast.KindGetAccessor):        maybeResetCount,
-			ast.KindSetAccessor:                             maybeResetCount,
-			rule.ListenerOnExit(ast.KindSetAccessor):        maybeResetCount,
-			ast.KindConstructor:                             maybeResetCount,
-			rule.ListenerOnExit(ast.KindConstructor):        maybeResetCount,
-			ast.KindCallExpression: func(node *ast.Node) {
-				jestFnCall := utils.ParseJestFnCall(node, ctx)
-				if jestFnCall == nil {
-					return
+	Prepare: func(ctx rule.RuleContext) shared.Runtime_max_expects {
+		analysis := utils.GetJestCallAnalysis(ctx)
+		return shared.Runtime_max_expects{
+			Classify: func(node *ast.Node) shared.CallKind {
+				parsed := analysis.ParseFnCall(node)
+				if parsed == nil {
+					return shared.CallNone
 				}
-
-				if jestFnCall.Kind == utils.JestFnTypeTest {
-					count = 0
-					return
+				switch parsed.Kind {
+				case utils.JestFnTypeTest:
+					return shared.CallTest
+				case utils.JestFnTypeHook:
+					return shared.CallHook
 				}
-
-				if !shouldCountExpectCall(jestFnCall) {
-					return
+				if isCountedExpectCall(parsed) {
+					return shared.CallAssertion
 				}
-
-				count++
-				if count > opts.Max {
-					ctx.ReportNode(node, buildExceededMaxAssertionMessage(count, opts.Max))
-				}
+				return shared.CallNone
 			},
+			TestCallbacks: func() map[*ast.Node]bool {
+				return analysis.Callbacks().Functions
+			},
+			HookCallbacks: analysis.HookCallbacks,
 		}
 	},
-}
+})

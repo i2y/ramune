@@ -1,14 +1,18 @@
 package react_plugin
 
 import (
+	_ "embed"
 	"slices"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/minimatch3"
 )
+
+//go:embed forbid_component_props__forbid_component_props.schema.json
+var schemaJSON_forbid_component_props []byte
 
 const msgPropIsForbidden_forbid_component_props = `Prop "{{prop}}" is forbidden on Components`
 
@@ -18,11 +22,11 @@ const msgPropIsForbidden_forbid_component_props = `Prop "{{prop}}" is forbidden 
 // entries are looked up by exact string equality first.
 type forbidEntry_forbid_component_props struct {
 	key                 string
-	isPattern           bool
+	pattern             *minimatch3.Matcher
 	allowList           []string
-	allowPatternList    []string
+	allowPatternList    []*minimatch3.Matcher
 	disallowList        []string
-	disallowPatternList []string
+	disallowPatternList []*minimatch3.Matcher
 	message             string
 }
 
@@ -31,14 +35,13 @@ type forbidConfig_forbid_component_props struct {
 	ordered []*forbidEntry_forbid_component_props
 }
 
-func parseOptions_forbid_component_props(options any) *forbidConfig_forbid_component_props {
+func parseOptions_forbid_component_props(options []any) *forbidConfig_forbid_component_props {
 	cfg := &forbidConfig_forbid_component_props{byKey: map[string]*forbidEntry_forbid_component_props{}}
 
 	var forbidList []interface{}
-	if optsMap := utils.GetOptionsMap(options); optsMap != nil {
-		if raw, ok := optsMap["forbid"].([]interface{}); ok {
-			forbidList = raw
-		}
+	if len(options) > 0 {
+		optsMap, _ := options[0].(map[string]interface{})
+		forbidList, _ = optsMap["forbid"].([]interface{})
 	}
 	// Upstream falls back to DEFAULTS = ['className', 'style'] when `forbid`
 	// is absent. An explicit empty array (`forbid: []`) keeps an empty list,
@@ -64,18 +67,21 @@ func parseOptions_forbid_component_props(options any) *forbidConfig_forbid_compo
 			if key == "" {
 				continue
 			}
-			e := &forbidEntry_forbid_component_props{key: key, isPattern: propPattern != ""}
+			e := &forbidEntry_forbid_component_props{key: key}
+			if propPattern != "" {
+				e.pattern = minimatch3.New(key, minimatch3.Options{})
+			}
 			if l, ok := v["allowedFor"].([]interface{}); ok {
 				e.allowList = stringSlice_forbid_component_props(l)
 			}
 			if l, ok := v["allowedForPatterns"].([]interface{}); ok {
-				e.allowPatternList = stringSlice_forbid_component_props(l)
+				e.allowPatternList = patternSlice(l)
 			}
 			if l, ok := v["disallowedFor"].([]interface{}); ok {
 				e.disallowList = stringSlice_forbid_component_props(l)
 			}
 			if l, ok := v["disallowedForPatterns"].([]interface{}); ok {
-				e.disallowPatternList = stringSlice_forbid_component_props(l)
+				e.disallowPatternList = patternSlice(l)
 			}
 			if msg, ok := v["message"].(string); ok && msg != "" {
 				e.message = msg
@@ -117,6 +123,14 @@ func stringSlice_forbid_component_props(raw []interface{}) []string {
 	return out
 }
 
+func patternSlice(raw []interface{}) []*minimatch3.Matcher {
+	patterns := make([]*minimatch3.Matcher, 0, len(raw))
+	for _, pattern := range stringSlice_forbid_component_props(raw) {
+		patterns = append(patterns, minimatch3.New(pattern, minimatch3.Options{}))
+	}
+	return patterns
+}
+
 // getPropOptions mirrors upstream `getPropOptions`: direct string-key lookup
 // wins; otherwise the first pattern entry whose key matches the prop wins.
 func (c *forbidConfig_forbid_component_props) getPropOptions(prop string) *forbidEntry_forbid_component_props {
@@ -124,10 +138,10 @@ func (c *forbidConfig_forbid_component_props) getPropOptions(prop string) *forbi
 		return e
 	}
 	for _, e := range c.ordered {
-		if !e.isPattern {
+		if e.pattern == nil {
 			continue
 		}
-		if reactutil.MatchGlob(prop, e.key) {
+		if e.pattern.Match(prop) {
 			return e
 		}
 	}
@@ -150,7 +164,7 @@ func (c *forbidConfig_forbid_component_props) isForbidden(prop, tag string) (for
 		tagForbidden = slices.Contains(opts.disallowList, tag)
 		if !tagForbidden {
 			for _, p := range opts.disallowPatternList {
-				if reactutil.MatchGlob(tag, p) {
+				if p.Match(tag) {
 					tagForbidden = true
 					break
 				}
@@ -164,7 +178,7 @@ func (c *forbidConfig_forbid_component_props) isForbidden(prop, tag string) (for
 		} else {
 			tagForbidden = true
 			for _, p := range opts.allowPatternList {
-				if reactutil.MatchGlob(tag, p) {
+				if p.Match(tag) {
 					tagForbidden = false
 					break
 				}
@@ -283,9 +297,9 @@ func getTagShape(tagName *ast.Node) (tagShape, bool) {
 }
 
 var ForbidComponentPropsRule = rule.Rule{
-	Name: "react/forbid-component-props",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "react/forbid-component-props",
+	Schema: rule.NewSchema(schemaJSON_forbid_component_props),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		cfg := parseOptions_forbid_component_props(options)
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(node *ast.Node) {

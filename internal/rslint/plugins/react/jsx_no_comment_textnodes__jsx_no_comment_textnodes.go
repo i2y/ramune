@@ -2,11 +2,11 @@ package react_plugin
 
 import (
 	"strings"
-	"unicode"
 
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
 // hasCommentLikeLine mirrors ESLint's `/^\s*\/(\/|\*)/m` test. It cannot be
@@ -61,19 +61,15 @@ func indexJsLineTerminator(s string) (int, int) {
 	return -1, 0
 }
 
-// isJsWhitespace matches ECMAScript `\s` minus LineTerminator (handled
-// separately): tab, vertical tab, form feed, space, NBSP (U+00A0), BOM
-// (U+FEFF), and any rune in Unicode category Zs.
+// isJsWhitespace matches ECMAScript `\s` minus LineTerminator, which this
+// rule handles separately.
 func isJsWhitespace(r rune) bool {
-	switch r {
-	case '\t', '\v', '\f', ' ', '\u00A0', '\uFEFF':
-		return true
-	}
-	return unicode.Is(unicode.Zs, r)
+	return ecmascript.IsWhiteSpace(r)
 }
 
 var JsxNoCommentTextnodesRule = rule.Rule{
-	Name: "react/jsx-no-comment-textnodes",
+	Name:   "react/jsx-no-comment-textnodes",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		return rule.RuleListeners{
 			// In tsgo, comment-like source (e.g. `<div>// foo</div>`) is parsed

@@ -1,117 +1,189 @@
 package typescript
 
 import (
+	_ "embed"
+	"slices"
+
+	"github.com/i2y/ramune/internal/rslint/plugins/typescript/typescriptutil"
+	"github.com/i2y/ramune/internal/rslint/program"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/shim/checker"
+	"github.com/i2y/ramune/internal/rslint/utils"
 )
 
+//go:embed restrict_template_expressions__restrict_template_expressions.schema.json
+var schemaJSON_restrict_template_expressions []byte
+
 type RestrictTemplateExpressionsOptions struct {
-	AllowNumber  bool     `json:"allowNumber"`
-	AllowBoolean bool     `json:"allowBoolean"`
-	AllowAny     bool     `json:"allowAny"`
-	AllowNullish bool     `json:"allowNullish"`
-	AllowRegExp  bool     `json:"allowRegExp"`
-	AllowNever   bool     `json:"allowNever"`
-	AllowArray   bool     `json:"allowArray"`
-	Allow        []string `json:"allow"`
+	Allow        []utils.TypeOrValueSpecifier
+	AllowAny     bool
+	AllowArray   bool
+	AllowBoolean bool
+	AllowNever   bool
+	AllowNullish bool
+	AllowNumber  bool
+	AllowRegExp  bool
 }
 
-// RestrictTemplateExpressionsRule implements the restrict-template-expressions rule
-// Enforce template literal expressions to be of string type
+var defaultAllowedTypes = []utils.TypeOrValueSpecifier{{
+	From: utils.TypeOrValueSpecifierFromLib,
+	Name: utils.NameList{"Error", "URL", "URLSearchParams"},
+}}
+
+func parseOptions_restrict_template_expressions(options []any) RestrictTemplateExpressionsOptions {
+	opts := RestrictTemplateExpressionsOptions{
+		Allow:        defaultAllowedTypes,
+		AllowAny:     true,
+		AllowBoolean: true,
+		AllowNullish: true,
+		AllowNumber:  true,
+		AllowRegExp:  true,
+	}
+	if len(options) == 0 {
+		return opts
+	}
+	optsMap, _ := options[0].(map[string]any)
+	if raw, ok := optsMap["allow"]; ok {
+		opts.Allow = utils.ParseTypeOrValueSpecifiers(raw)
+	}
+	if v, ok := optsMap["allowAny"].(bool); ok {
+		opts.AllowAny = v
+	}
+	if v, ok := optsMap["allowArray"].(bool); ok {
+		opts.AllowArray = v
+	}
+	if v, ok := optsMap["allowBoolean"].(bool); ok {
+		opts.AllowBoolean = v
+	}
+	if v, ok := optsMap["allowNever"].(bool); ok {
+		opts.AllowNever = v
+	}
+	if v, ok := optsMap["allowNullish"].(bool); ok {
+		opts.AllowNullish = v
+	}
+	if v, ok := optsMap["allowNumber"].(bool); ok {
+		opts.AllowNumber = v
+	}
+	if v, ok := optsMap["allowRegExp"].(bool); ok {
+		opts.AllowRegExp = v
+	}
+	return opts
+}
+
+func buildInvalidTypeMessage(t string) rule.RuleMessage {
+	return rule.RuleMessage{
+		Id:          "invalidType",
+		Description: "Invalid type \"" + t + "\" of template literal expression.",
+	}
+}
+
+type templateExpressionTypeChecker struct {
+	typeChecker *checker.Checker
+	program     *program.Program
+	options     RestrictTemplateExpressionsOptions
+}
+
+func (c *templateExpressionTypeChecker) isAllowed(innerType *checker.Type, arrayPath []*checker.Type) bool {
+	if innerType == nil {
+		return false
+	}
+	if utils.IsUnionType(innerType) {
+		for _, part := range innerType.Types() {
+			if !c.isAllowed(part, arrayPath) {
+				return false
+			}
+		}
+		return true
+	}
+	if utils.IsIntersectionType(innerType) {
+		for _, part := range innerType.Types() {
+			if c.isAllowed(part, arrayPath) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if utils.IsTypeFlagSet(innerType, checker.TypeFlagsStringLike) {
+		return true
+	}
+
+	// These checks are pure alternatives to the allow list. Checking them first
+	// avoids symbol and declaration work for the common primitive paths.
+	if c.options.AllowAny && utils.IsTypeAnyType(innerType) {
+		return true
+	}
+	if c.options.AllowArray &&
+		(checker.Checker_isArrayType(c.typeChecker, innerType) || checker.IsTupleType(innerType)) {
+		if !slices.Contains(arrayPath, innerType) {
+			if arrayPath == nil {
+				arrayPath = make([]*checker.Type, 0, 4)
+			}
+			if c.isAllowed(
+				utils.GetNumberIndexType(c.typeChecker, innerType),
+				append(arrayPath, innerType),
+			) {
+				return true
+			}
+		}
+	}
+	if c.options.AllowBoolean && utils.IsTypeFlagSet(innerType, checker.TypeFlagsBooleanLike) {
+		return true
+	}
+	if c.options.AllowNullish && utils.IsTypeFlagSet(innerType, checker.TypeFlagsNull|checker.TypeFlagsUndefined) {
+		return true
+	}
+	if c.options.AllowNumber && utils.IsTypeFlagSet(innerType, checker.TypeFlagsNumberLike|checker.TypeFlagsBigIntLike) {
+		return true
+	}
+	if c.options.AllowNever && utils.IsTypeFlagSet(innerType, checker.TypeFlagsNever) {
+		return true
+	}
+
+	if len(c.options.Allow) > 0 && typescriptutil.MatchesTypeOrBaseType(
+		c.typeChecker,
+		innerType,
+		func(candidate *checker.Type) bool {
+			return utils.TypeMatchesSomeSpecifier(candidate, c.options.Allow, nil, c.program)
+		},
+	) {
+		return true
+	}
+	return c.options.AllowRegExp && utils.GetTypeName(c.typeChecker, innerType) == "RegExp"
+}
+
 var RestrictTemplateExpressionsRule = rule.CreateRule(rule.Rule{
 	Name:             "restrict-template-expressions",
 	RequiresTypeInfo: true,
-	Run:              run_restrict_template_expressions,
-})
-
-func run_restrict_template_expressions(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-	options := rule.LegacyUnwrapOptions(_options)
-	opts := RestrictTemplateExpressionsOptions{
-		AllowNumber:  false,
-		AllowBoolean: false,
-		AllowAny:     false,
-		AllowNullish: false,
-		AllowRegExp:  false,
-		AllowNever:   false,
-		AllowArray:   false,
-		Allow:        []string{},
-	}
-
-	// Parse options
-	if options != nil {
-		var optsMap map[string]interface{}
-		var ok bool
-
-		// Handle array format: [{ option: value }]
-		if optArray, isArray := options.([]interface{}); isArray && len(optArray) > 0 {
-			optsMap, ok = optArray[0].(map[string]interface{})
-		} else {
-			// Handle direct object format: { option: value }
-			optsMap, ok = options.(map[string]interface{})
+	Schema:           rule.NewSchema(schemaJSON_restrict_template_expressions),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		typeChecker := templateExpressionTypeChecker{
+			typeChecker: ctx.TypeChecker,
+			program:     ctx.Program(),
+			options:     parseOptions_restrict_template_expressions(options),
 		}
 
-		if ok {
-			if allowNumber, ok := optsMap["allowNumber"].(bool); ok {
-				opts.AllowNumber = allowNumber
-			}
-			if allowBoolean, ok := optsMap["allowBoolean"].(bool); ok {
-				opts.AllowBoolean = allowBoolean
-			}
-			if allowAny, ok := optsMap["allowAny"].(bool); ok {
-				opts.AllowAny = allowAny
-			}
-			if allowNullish, ok := optsMap["allowNullish"].(bool); ok {
-				opts.AllowNullish = allowNullish
-			}
-			if allowRegExp, ok := optsMap["allowRegExp"].(bool); ok {
-				opts.AllowRegExp = allowRegExp
-			}
-			if allowNever, ok := optsMap["allowNever"].(bool); ok {
-				opts.AllowNever = allowNever
-			}
-			if allowArray, ok := optsMap["allowArray"].(bool); ok {
-				opts.AllowArray = allowArray
-			}
-			if allow, ok := optsMap["allow"].([]interface{}); ok {
-				for _, item := range allow {
-					if str, ok := item.(string); ok {
-						opts.Allow = append(opts.Allow, str)
+		return rule.RuleListeners{
+			ast.KindTemplateExpression: func(node *ast.Node) {
+				// don't check tagged template literals
+				if node.Parent != nil && ast.IsTaggedTemplateExpression(node.Parent) {
+					return
+				}
+
+				for _, span := range node.AsTemplateExpression().TemplateSpans.Nodes {
+					expression := span.AsTemplateSpan().Expression
+					expressionType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, expression)
+					// Keep the overwhelmingly common direct-string path out of the
+					// recursive checker.
+					if expressionType != nil && utils.IsTypeFlagSet(expressionType, checker.TypeFlagsStringLike) {
+						continue
+					}
+					if !typeChecker.isAllowed(expressionType, nil) {
+						ctx.ReportNode(expression, buildInvalidTypeMessage(ctx.TypeChecker.TypeToString(expressionType)))
 					}
 				}
-			}
+			},
 		}
-	}
-
-	return rule.RuleListeners{
-		ast.KindTemplateExpression: func(node *ast.Node) {
-			// This rule requires type information
-			if ctx.TypeChecker == nil {
-				return
-			}
-
-			templateExpr := node.AsTemplateExpression()
-			if templateExpr == nil || templateExpr.TemplateSpans == nil {
-				return
-			}
-
-			// Check each template span's expression
-			for _, span := range templateExpr.TemplateSpans.Nodes {
-				templateSpan := span.AsTemplateSpan()
-				if templateSpan == nil || templateSpan.Expression == nil {
-					continue
-				}
-
-				// TODO: Use TypeChecker to check if expression type is allowed
-				// For now, this is a placeholder that will need proper type checking implementation
-				// Example:
-				// typ := ctx.TypeChecker.GetTypeAtLocation(templateSpan.Expression)
-				// if !isAllowedType(typ, opts) {
-				//     ctx.ReportNode(templateSpan.Expression, rule.RuleMessage{
-				//         Id:          "invalidType",
-				//         Description: "Invalid type in template expression",
-				//     })
-				// }
-			}
-		},
-	}
-}
+	},
+})

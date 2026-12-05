@@ -1,0 +1,935 @@
+package utils
+
+import (
+	"io/fs"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/i2y/ramune/internal/rslint/shim/collections"
+	"github.com/i2y/ramune/internal/rslint/shim/core"
+	"github.com/i2y/ramune/internal/rslint/shim/module"
+	"github.com/i2y/ramune/internal/rslint/shim/tspath"
+	"github.com/i2y/ramune/internal/rslint/shim/vfs"
+	"github.com/i2y/ramune/internal/rslint/plugins/node/nodeutil"
+	"github.com/i2y/ramune/internal/rslint/program"
+	"github.com/i2y/ramune/internal/rslint/rule"
+	rslintUtils "github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
+	esregexp "github.com/i2y/ramune/internal/rslint/utils/ecmascript/regexp"
+	"github.com/i2y/ramune/internal/rslint/utils/modules"
+)
+
+// An explicit extension list restricts export inspection; alternate parser
+// extensions also count upstream. Without a list, use the Program's native
+// JavaScript/TypeScript support instead of requiring an ESLint parser setting.
+func exportExtensionAllowed(settings map[string]interface{}, fileName string) bool {
+	if settings["import/extensions"] == nil {
+		return true
+	}
+	extension := tspath.GetAnyExtensionFromPath(fileName, nil, false)
+	if slices.Contains(settingsStringList(settings, "import/extensions"), extension) {
+		return true
+	}
+	parsers, _ := settings["import/parsers"].(map[string]interface{})
+	for parser := range parsers {
+		if slices.Contains(settingsStringList(parsers, parser), extension) {
+			return true
+		}
+	}
+	return false
+}
+
+// FileExtensions combines import/extensions with alternate parser extensions.
+// The default is the upstream JavaScript extension set, not resolver extensions.
+func FileExtensions(settings map[string]interface{}) []string {
+	extensions := settingsStringList(settings, "import/extensions")
+	if settings["import/extensions"] == nil {
+		extensions = []string{".js", ".mjs", ".cjs"}
+	}
+	unique := make([]string, 0, len(extensions))
+	add := func(values []string) {
+		for _, extension := range values {
+			if !slices.Contains(unique, extension) {
+				unique = append(unique, extension)
+			}
+		}
+	}
+	add(extensions)
+	parsers, _ := settings["import/parsers"].(map[string]interface{})
+	for parser := range parsers {
+		add(settingsStringList(parsers, parser))
+	}
+	return unique
+}
+
+// ModuleSettings is the `import/` settings block compiled once per Program
+// generation and configuration. The raw settings are re-read for every
+// reference otherwise, which means recompiling the import/ignore patterns and
+// re-deriving the external module folders each time.
+type ModuleSettings struct {
+	ignore          []*esregexp.RegExp
+	internalRegex   *esregexp.RegExp
+	coreModules     map[string]struct{}
+	externalFolders []string
+	key             string
+	docStyles       []string
+}
+
+// settingsKey identifies one compiled ModuleSettings in the source cache.
+type settingsKey struct {
+	settings string
+}
+
+// SettingsFor returns the compiled `import/` settings of this rule
+// configuration, compiling them on the first rule of the run that asks for
+// them. Only the cache key is derived per call; compiling the settings —
+// notably their regexps — happens inside the build, once per Program and key.
+func SettingsFor(ctx rule.RuleContext) *ModuleSettings {
+	key := compiledModuleSettingsCacheKey(ctx.Settings)
+	settings := ctx.Settings
+	return rule.CachedByProgram(ctx, settingsKey{settings: key}, func() *ModuleSettings {
+		return compileModuleSettings(settings)
+	})
+}
+
+// compileModuleSettings compiles the `import/` settings that decide which
+// references count and which resolved paths are external.
+func compileModuleSettings(settings map[string]interface{}) *ModuleSettings {
+	compiled := &ModuleSettings{
+		externalFolders: externalModuleFolders(settings),
+		key:             moduleSettingsKey(settings),
+		docStyles:       settingsStringList(settings, "import/docstyle"),
+	}
+	if settings["import/docstyle"] == nil {
+		compiled.docStyles = []string{"jsdoc"}
+	}
+	if names := settingsStringList(settings, "import/core-modules"); len(names) != 0 {
+		compiled.coreModules = make(map[string]struct{}, len(names))
+		for _, name := range names {
+			compiled.coreModules[name] = struct{}{}
+		}
+	}
+	for _, pattern := range settingsStringList(settings, "import/ignore") {
+		if expression, err := esregexp.Compile(pattern, ""); err == nil {
+			compiled.ignore = append(compiled.ignore, expression)
+		}
+	}
+	if pattern, ok := settingString(settings, "import/internal-regex"); ok && pattern != "" {
+		if expression, err := esregexp.Compile(pattern, ""); err == nil {
+			compiled.internalRegex = expression
+		}
+	}
+	return compiled
+}
+
+// moduleSettingsKey encodes the settings used by shared module indexes. Every
+// element is quoted so list boundaries survive the encoding. Classification-
+// only settings are intentionally excluded because they do not change those
+// indexes; compiledModuleSettingsCacheKey adds them for SettingsFor's cache.
+func moduleSettingsKey(settings map[string]interface{}) string {
+	var key strings.Builder
+	for _, pattern := range settingsStringList(settings, "import/ignore") {
+		key.WriteString(strconv.Quote(pattern))
+	}
+	key.WriteByte('\x00')
+	for _, style := range settingsStringList(settings, "import/docstyle") {
+		key.WriteString(strconv.Quote(style))
+	}
+	if settings["import/docstyle"] == nil {
+		key.WriteString("default-jsdoc")
+	}
+	key.WriteByte('\x00')
+	for _, folder := range externalModuleFolders(settings) {
+		key.WriteString(strconv.Quote(folder))
+	}
+	return key.String()
+}
+
+func compiledModuleSettingsCacheKey(settings map[string]interface{}) string {
+	var key strings.Builder
+	key.WriteString(moduleSettingsKey(settings))
+	key.WriteByte('\x00')
+	for _, name := range settingsStringList(settings, "import/core-modules") {
+		key.WriteString(strconv.Quote(name))
+	}
+	key.WriteByte('\x00')
+	if pattern, ok := settingString(settings, "import/internal-regex"); ok {
+		key.WriteString(strconv.Quote(pattern))
+	}
+	return key.String()
+}
+
+// Key identifies the settings these were compiled from, for callers that key
+// their own derived state by them.
+func (compiled *ModuleSettings) Key() string {
+	if compiled == nil {
+		return ""
+	}
+	return compiled.key
+}
+
+// IsIgnoredPath reports whether `import/ignore` covers a resolved import
+// target path.
+func (compiled *ModuleSettings) IsIgnoredPath(fileName string) bool {
+	if compiled == nil {
+		return false
+	}
+	for _, expression := range compiled.ignore {
+		if expression.TestOrTimeout(fileName) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsInternalSpecifier reports whether `import/internal-regex` classifies the
+// written module specifier as internal.
+func (compiled *ModuleSettings) IsInternalSpecifier(specifier string) bool {
+	return compiled != nil && compiled.internalRegex != nil && compiled.internalRegex.TestOrTimeout(specifier)
+}
+
+// IsConfiguredCoreModule reports whether the complete written specifier is
+// listed in `import/core-modules`. Upstream resolvers check this exact match
+// before running any configured resolver, so an exact entry takes precedence
+// over filesystem and TypeScript paths resolution.
+func (compiled *ModuleSettings) IsConfiguredCoreModule(specifier string) bool {
+	if compiled == nil {
+		return false
+	}
+	_, configured := compiled.coreModules[specifier]
+	return configured
+}
+
+// IsCoreModuleSpecifier reports whether the specifier's package root is a
+// Node.js builtin or is listed by `import/core-modules`. Resolution remains a
+// caller concern for non-exact subpath specifiers, because a resolved project
+// module can override their lexical classification.
+func (compiled *ModuleSettings) IsCoreModuleSpecifier(specifier string) bool {
+	if specifier == "" {
+		return false
+	}
+	base := baseModuleName(specifier)
+	if modules.IsNodeBuiltin(base) {
+		return true
+	}
+	if compiled == nil {
+		return false
+	}
+	_, configured := compiled.coreModules[base]
+	return configured
+}
+
+// IsBuiltinSpecifier applies importType's builtin classification after
+// resolution. Internal patterns and absolute paths take precedence; a resolved
+// project file also overrides the specifier's lexical core-module classification.
+func (compiled *ModuleSettings) IsBuiltinSpecifier(specifier, resolvedPath string) bool {
+	return resolvedPath == "" && !compiled.IsInternalSpecifier(specifier) &&
+		!nodeutil.IsAbsolutePath(specifier) && compiled.IsCoreModuleSpecifier(specifier)
+}
+
+// IsScopedModuleSpecifier mirrors eslint-plugin-import's lexical scoped-name
+// check. It counts UTF-16 code units, as JavaScript RegExp does without the
+// Unicode flag; this matters for an astral character immediately after `@`.
+func IsScopedModuleSpecifier(specifier string) bool {
+	if len(specifier) < 2 || specifier[0] != '@' {
+		return false
+	}
+
+	afterAt := specifier[1:]
+	slash := strings.IndexByte(afterAt, '/')
+	segment := afterAt
+	if slash >= 0 {
+		segment = afterAt[:slash]
+	}
+	segmentUnits := ecmascript.StringCodeUnitCount(segment)
+	return segmentUnits >= 2 || segmentUnits == 1 && slash >= 0 && slash+1 < len(afterAt) && afterAt[slash+1] != '/'
+}
+
+// IsExternalPath reports whether a resolved path or unresolved bare specifier
+// should be treated as external.
+func (compiled *ModuleSettings) IsExternalPath(specifier string, resolvedPath string) bool {
+	if compiled == nil {
+		return false
+	}
+	for _, folder := range compiled.externalFolders {
+		// Resolving an empty configured folder from the importing package
+		// yields that package root. Together with the outside-package check in
+		// eslint-plugin-import, it classifies every resolved target as external.
+		if folder == "" && resolvedPath != "" {
+			return true
+		}
+		if pathContainsSegment(resolvedPath, folder) {
+			return true
+		}
+	}
+	return specifier != "" && !tspath.IsExternalModuleNameRelative(specifier) && resolvedPath == ""
+}
+
+// IsExternalResolvedImport applies upstream importType's external classification
+// to an already resolved import. Absolute/relative spellings and internal-regex
+// take precedence over package boundaries. Unlike the module graph's workspace
+// policy, upstream also treats bare aliases outside the importing package as
+// external. Keep that distinction here, without changing graph classification.
+func (compiled *ModuleSettings) IsExternalResolvedImport(ctx rule.RuleContext, specifier, resolvedPath string) bool {
+	if resolvedPath == "" || compiled.IsInternalSpecifier(specifier) ||
+		tspath.PathIsRelative(specifier) || nodeutil.IsAbsolutePath(specifier) {
+		return false
+	}
+	packagePath := ctx.Program().NearestPackageJSONDirectory(tspath.GetDirectoryPath(ctx.SourceFile.FileName()))
+	if packagePath == "" {
+		packagePath = ctx.Program().CurrentDirectory()
+	}
+	if relative, err := filepath.Rel(packagePath, resolvedPath); err == nil && strings.HasPrefix(relative, "..") {
+		return true
+	}
+	for _, folder := range compiled.externalFolders {
+		folderPath := tspath.ResolvePath(packagePath, folder)
+		if relative, err := filepath.Rel(folderPath, resolvedPath); err == nil && !strings.HasPrefix(relative, "..") {
+			return true
+		}
+	}
+	return false
+}
+
+// IsExternalModule adds importType's package-name filter and unresolved-module
+// checks to the resolved import policy.
+func (compiled *ModuleSettings) IsExternalModule(ctx rule.RuleContext, specifier, resolvedPath string) bool {
+	if specifier == "" {
+		return false
+	}
+	c := specifier[0]
+	moduleName := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+	if !moduleName && !IsScopedModuleSpecifier(specifier) {
+		return false
+	}
+	if resolvedPath != "" {
+		return compiled.IsExternalResolvedImport(ctx, specifier, resolvedPath)
+	}
+	return !nodeutil.IsAbsolutePath(specifier) && !compiled.IsInternalSpecifier(specifier) && !compiled.IsCoreModuleSpecifier(specifier)
+}
+
+// IsExternalPathFromPackage classifies a resolved target relative to the
+// importing package. Only configured external-module folders make a target
+// external, including hoisted folders above the package. A sibling workspace
+// reached through an alias remains internal.
+func (compiled *ModuleSettings) IsExternalPathFromPackage(packagePath, resolvedPath string, caseSensitive bool) bool {
+	if compiled == nil || resolvedPath == "" {
+		return false
+	}
+	compareOptions := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: caseSensitive}
+	outsidePackage := packagePath != "" && !tspath.ContainsPath(packagePath, resolvedPath, compareOptions)
+	for _, folder := range compiled.externalFolders {
+		folderPath := folder
+		if !tspath.IsRootedDiskPath(folderPath) {
+			if packagePath == "" {
+				if pathContainsSegment(resolvedPath, folderPath) {
+					return true
+				}
+				continue
+			}
+			folderPath = tspath.ResolvePath(packagePath, folderPath)
+		}
+		if tspath.ContainsPath(folderPath, resolvedPath, compareOptions) {
+			return true
+		}
+		if outsidePackage && !tspath.IsRootedDiskPath(folder) && pathContainsSegment(resolvedPath, folder) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExternalResolutionCacheKey identifies the resolution context of one import so
+// self-link re-resolution results can be shared across files within an
+// immutable Program generation. Leave Resolver empty to bypass caching.
+type ExternalResolutionCacheKey struct {
+	Resolver       string
+	SourceDir      string
+	EffectiveDir   string
+	ProjectConfig  string
+	ResolutionMode core.ResolutionMode
+	IsDeclaration  bool
+}
+
+// IsExternalModuleInFolder retains external classification for installed
+// packages whose symlink target resolves outside an external-module folder.
+// The caller first checks the resolved path and the written module-name shape.
+// When a self-link exists and resolvedPath stays inside the importing package,
+// resolveWithFS (if provided) re-runs the active resolver against a view that
+// hides non-self external packages so shadowed or fallback installations stay
+// external regardless of search paths, @types packages, or redirected types.
+func (compiled *ModuleSettings) IsExternalModuleInFolder(
+	sourceProgram *program.Program,
+	packagePath, specifier, resolvedPath string,
+	cacheKey ExternalResolutionCacheKey,
+	resolveWithFS func(vfs.FS) string,
+) bool {
+	if compiled == nil || sourceProgram == nil || sourceProgram.FS() == nil ||
+		packagePath == "" || specifier == "" || resolvedPath == "" {
+		return false
+	}
+	normalizedPackagePath := tspath.GetNormalizedAbsolutePath(packagePath, "")
+	normalizedResolvedPath := tspath.GetNormalizedAbsolutePath(resolvedPath, "")
+	if !tspath.PathIsAbsolute(normalizedPackagePath) || !tspath.PathIsAbsolute(normalizedResolvedPath) {
+		return false
+	}
+	base := baseModuleName(specifier)
+	if !fs.ValidPath(base) || base == "." || strings.ContainsRune(base, '\\') || tspath.PathIsAbsolute(base) {
+		return false
+	}
+	typesBase := ""
+	if !strings.HasPrefix(base, "@types/") {
+		typesBase = module.GetTypesPackageName(base)
+	}
+	fsys := sourceProgram.FS()
+	caseSensitive := fsys.UseCaseSensitiveFileNames()
+	toCanonicalPath := func(path string) tspath.Path {
+		return tspath.Path(tspath.GetCanonicalFileName(rslintUtils.NormalizeAbsoluteDrive(path), caseSensitive))
+	}
+	// Every subpath of one installed package shares the same external-folder
+	// match. Share this filesystem lookup across files, scoped to the immutable
+	// Program generation.
+	entry := program.Cached(sourceProgram, externalModuleKey{compiled.key, normalizedPackagePath, base}, func() externalModuleMatch {
+		var result externalModuleMatch
+		check := func(directory, name string, sawSelfOrEnclosing *bool, recordSelf bool) bool {
+			candidate := tspath.ResolvePath(directory, name)
+			if !fsys.DirectoryExists(candidate) && !fsys.FileExists(candidate) {
+				return false
+			}
+			if result.realPackage == "" {
+				result.realPackage = toCanonicalPath(canonicalDiskPath(fsys, normalizedPackagePath))
+			}
+			target := toCanonicalPath(canonicalDiskPath(fsys, candidate))
+			if target.ContainsPath(result.realPackage) {
+				if recordSelf {
+					*sawSelfOrEnclosing = true
+					result.hasSelfOrEnclosing = true
+				}
+				return false
+			}
+			if !slices.Contains(result.externalTargets, target) {
+				result.externalTargets = append(result.externalTargets, target)
+			}
+			// Stop walking this folder when the nearest hit is already an
+			// external package; after a self-link (or while collecting @types
+			// declaration targets), keep walking ancestors.
+			return recordSelf && !*sawSelfOrEnclosing
+		}
+		for _, folder := range compiled.externalFolders {
+			sawSelfOrEnclosing := false
+			if tspath.IsRootedDiskPath(folder) {
+				check(folder, base, &sawSelfOrEnclosing, true)
+				continue
+			}
+			tspath.ForEachAncestorDirectory(normalizedPackagePath, func(directory string) (struct{}, bool) {
+				return struct{}{}, check(tspath.ResolvePath(directory, folder), base, &sawSelfOrEnclosing, true)
+			})
+		}
+		if result.hasSelfOrEnclosing && typesBase != "" {
+			for _, folder := range compiled.externalFolders {
+				if tspath.IsRootedDiskPath(folder) {
+					check(folder, typesBase, nil, false)
+					continue
+				}
+				tspath.ForEachAncestorDirectory(normalizedPackagePath, func(directory string) (struct{}, bool) {
+					return struct{}{}, check(tspath.ResolvePath(directory, folder), typesBase, nil, false)
+				})
+			}
+		}
+		return result
+	})
+	if !entry.hasSelfOrEnclosing && len(entry.externalTargets) > 0 {
+		return true
+	}
+	// Preserve external classification when the resolver itself returned a path
+	// inside a configured external folder below the package (such as
+	// src/node_modules/lib/index.js, tools/node_modules/lib/extra.js, or
+	// tools/vendor/lib/extra.js) before dereferencing any symlinks.
+	if compiled.hasExternalPackagePath(fsys, normalizedPackagePath, normalizedResolvedPath, base, typesBase, entry.realPackage, caseSensitive, toCanonicalPath) {
+		return true
+	}
+	if !entry.hasSelfOrEnclosing {
+		return false
+	}
+	checkSelf := func() bool {
+		realResolved := toCanonicalPath(canonicalResolvedPath(fsys, normalizedResolvedPath))
+		if !entry.realPackage.ContainsPath(realResolved) {
+			return true
+		}
+		for _, target := range entry.externalTargets {
+			if target.ContainsPath(realResolved) {
+				return true
+			}
+		}
+		if resolveWithFS == nil {
+			return false
+		}
+		hiddenFS := compiled.cachedNonSelfHiddenFS(sourceProgram, fsys, normalizedPackagePath, entry.realPackage, caseSensitive)
+		selfResolved := resolveWithFS(hiddenFS)
+		if selfResolved == "" {
+			return true
+		}
+		normalizedSelfResolved := tspath.GetNormalizedAbsolutePath(selfResolved, "")
+		if !tspath.PathIsAbsolute(normalizedSelfResolved) {
+			return true
+		}
+		return toCanonicalPath(canonicalResolvedPath(fsys, normalizedSelfResolved)) != realResolved
+	}
+	if cacheKey.Resolver != "" {
+		return program.Cached(sourceProgram, selfExternalDecisionKey{
+			settings:     compiled.key,
+			packagePath:  normalizedPackagePath,
+			specifier:    specifier,
+			resolvedPath: normalizedResolvedPath,
+			resolution:   cacheKey,
+		}, checkSelf)
+	}
+	return checkSelf()
+}
+
+type externalModuleKey struct{ settings, packagePath, base string }
+type nonSelfHiddenFSKey struct {
+	settings    string
+	packagePath string
+	realPackage tspath.Path
+}
+type selfExternalDecisionKey struct {
+	settings     string
+	packagePath  string
+	specifier    string
+	resolvedPath string
+	resolution   ExternalResolutionCacheKey
+}
+
+type externalModuleMatch struct {
+	realPackage        tspath.Path
+	hasSelfOrEnclosing bool
+	externalTargets    []tspath.Path
+}
+
+// relativeExternalFolderParts normalizes a relative external-module folder
+// (such as "./node_modules" or "vendor/") via tspath.NormalizePath into
+// canonical path components for segment matching.
+func relativeExternalFolderParts(folder string, caseSensitive bool) []string {
+	if tspath.IsRootedDiskPath(folder) {
+		return nil
+	}
+	normalized := strings.TrimRight(tspath.NormalizePath(folder), "/")
+	if normalized == "" || normalized == "." || normalized == ".." || strings.HasPrefix(normalized, "../") {
+		return nil
+	}
+	return strings.Split(tspath.GetCanonicalFileName(normalized, caseSensitive), "/")
+}
+
+func (compiled *ModuleSettings) hasExternalPackagePath(
+	fsys vfs.FS,
+	normalizedPackagePath, normalizedResolvedPath, base, typesBase string,
+	realPackage tspath.Path,
+	caseSensitive bool,
+	toCanonicalPath func(string) tspath.Path,
+) bool {
+	compareOptions := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: caseSensitive}
+	var rel string
+	if tspath.ContainsPath(normalizedPackagePath, normalizedResolvedPath, compareOptions) {
+		rel = tspath.GetRelativePathFromDirectory(normalizedPackagePath, normalizedResolvedPath, compareOptions)
+	} else {
+		if realPackage == "" {
+			realPackage = toCanonicalPath(canonicalDiskPath(fsys, normalizedPackagePath))
+		}
+		canonicalResolved := toCanonicalPath(normalizedResolvedPath)
+		if !realPackage.ContainsPath(canonicalResolved) {
+			return false
+		}
+		rel = tspath.GetRelativePathFromDirectory(string(realPackage), string(canonicalResolved), tspath.ComparePathsOptions{UseCaseSensitiveFileNames: true})
+	}
+	if rel == "" || rel == "." || strings.HasPrefix(rel, "..") {
+		return false
+	}
+	parts := strings.Split(rel, "/")
+	canonParts := make([]string, len(parts))
+	for i, part := range parts {
+		canonParts[i] = tspath.GetCanonicalFileName(part, caseSensitive)
+	}
+	baseParts := strings.Split(tspath.GetCanonicalFileName(base, caseSensitive), "/")
+	var typesParts []string
+	if typesBase != "" {
+		typesParts = strings.Split(tspath.GetCanonicalFileName(typesBase, caseSensitive), "/")
+	}
+	for _, folder := range compiled.externalFolders {
+		folderParts := relativeExternalFolderParts(folder, caseSensitive)
+		if len(folderParts) == 0 {
+			continue
+		}
+		if hasFolderFollowedByPackage(canonParts, folderParts, baseParts) ||
+			len(typesParts) > 0 && hasFolderFollowedByPackage(canonParts, folderParts, typesParts) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasFolderFollowedByPackage(pathParts, folderParts, pkgParts []string) bool {
+	total := len(folderParts) + len(pkgParts)
+	if len(pathParts) < total {
+		return false
+	}
+	for i := 0; i <= len(pathParts)-total; i++ {
+		if slices.Equal(pathParts[i:i+len(folderParts)], folderParts) &&
+			slices.Equal(pathParts[i+len(folderParts):i+total], pkgParts) {
+			return true
+		}
+	}
+	return false
+}
+
+// nonSelfHiddenFS hides non-self package directories inside configured
+// external-module folders while keeping self-links, enclosing links, and
+// ordinary package files visible. It is concurrency-safe and cached per
+// Program generation without retaining a reference to *program.Program.
+type nonSelfHiddenFS struct {
+	vfs.FS
+	key             nonSelfHiddenFSKey
+	relativeFolders [][]string
+	rootedFolders   []string
+	realPackage     tspath.Path
+	caseSensitive   bool
+	hiddenCache     *collections.SyncMap[string, bool]
+}
+
+func (f *nonSelfHiddenFS) fsCacheKey() any { return f.key }
+
+func (f *nonSelfHiddenFS) withBaseFS(base vfs.FS) vfs.FS {
+	if base == nil || base == f.FS {
+		return f
+	}
+	return &nonSelfHiddenFS{
+		FS:              base,
+		key:             f.key,
+		relativeFolders: f.relativeFolders,
+		rootedFolders:   f.rootedFolders,
+		realPackage:     f.realPackage,
+		caseSensitive:   f.caseSensitive,
+		hiddenCache:     f.hiddenCache,
+	}
+}
+
+func (compiled *ModuleSettings) cachedNonSelfHiddenFS(sourceProgram *program.Program, fsys vfs.FS, packagePath string, realPackage tspath.Path, caseSensitive bool) *nonSelfHiddenFS {
+	key := nonSelfHiddenFSKey{settings: compiled.key, packagePath: packagePath, realPackage: realPackage}
+	return program.Cached(sourceProgram, key, func() *nonSelfHiddenFS {
+		var relativeFolders [][]string
+		var rootedFolders []string
+		addRooted := func(folder string) {
+			norm := tspath.GetNormalizedAbsolutePath(folder, "")
+			if norm == "" || slices.Contains(rootedFolders, norm) {
+				return
+			}
+			rootedFolders = append(rootedFolders, norm)
+			if realNorm := canonicalDiskPath(fsys, norm); realNorm != "" && !slices.Contains(rootedFolders, realNorm) {
+				rootedFolders = append(rootedFolders, realNorm)
+			}
+		}
+		compareOptions := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: caseSensitive}
+		var realPackageDir string
+		for _, folder := range compiled.externalFolders {
+			if tspath.IsRootedDiskPath(folder) {
+				addRooted(folder)
+				continue
+			}
+			if parts := relativeExternalFolderParts(folder, caseSensitive); len(parts) > 0 {
+				relativeFolders = append(relativeFolders, parts)
+				tspath.ForEachAncestorDirectory(packagePath, func(directory string) (struct{}, bool) {
+					candidate := tspath.ResolvePath(directory, folder)
+					if !fsys.DirectoryExists(candidate) {
+						return struct{}{}, false
+					}
+					realTarget := canonicalDiskPath(fsys, candidate)
+					if realTarget == "" || tspath.ComparePaths(realTarget, candidate, compareOptions) == 0 {
+						return struct{}{}, false
+					}
+					realDir := canonicalDiskPath(fsys, directory)
+					if realDir != "" && tspath.ComparePaths(realDir, directory, compareOptions) != 0 {
+						rel := tspath.GetRelativePathFromDirectory(realDir, realTarget, compareOptions)
+						logicalTarget := tspath.ResolvePath(directory, rel)
+						if tspath.ComparePaths(logicalTarget, candidate, compareOptions) == 0 {
+							return struct{}{}, false
+						}
+						addRooted(logicalTarget)
+					}
+					addRooted(realTarget)
+					return struct{}{}, false
+				})
+				continue
+			}
+			normalized := strings.TrimRight(tspath.NormalizePath(folder), "/")
+			if normalized == ".." || strings.HasPrefix(normalized, "../") {
+				tspath.ForEachAncestorDirectory(packagePath, func(directory string) (struct{}, bool) {
+					addRooted(tspath.ResolvePath(directory, normalized))
+					return struct{}{}, false
+				})
+				if realPackageDir == "" {
+					realPackageDir = canonicalDiskPath(fsys, packagePath)
+				}
+				if realPackageDir != "" && realPackageDir != packagePath {
+					tspath.ForEachAncestorDirectory(realPackageDir, func(directory string) (struct{}, bool) {
+						addRooted(tspath.ResolvePath(directory, normalized))
+						return struct{}{}, false
+					})
+				}
+			}
+		}
+		return &nonSelfHiddenFS{
+			FS:              fsys,
+			key:             key,
+			relativeFolders: relativeFolders,
+			rootedFolders:   rootedFolders,
+			realPackage:     realPackage,
+			caseSensitive:   caseSensitive,
+			hiddenCache:     new(collections.SyncMap[string, bool]),
+		}
+	})
+}
+
+func (f *nonSelfHiddenFS) FileExists(path string) bool {
+	if f.isHidden(path) {
+		return false
+	}
+	return f.FS.FileExists(path)
+}
+
+func (f *nonSelfHiddenFS) DirectoryExists(path string) bool {
+	if f.isHidden(path) {
+		return false
+	}
+	return f.FS.DirectoryExists(path)
+}
+
+func (f *nonSelfHiddenFS) ReadFile(path string) (string, bool) {
+	if f.isHidden(path) {
+		return "", false
+	}
+	return f.FS.ReadFile(path)
+}
+
+func (f *nonSelfHiddenFS) Stat(path string) vfs.FileInfo {
+	if f.isHidden(path) {
+		return nil
+	}
+	return f.FS.Stat(path)
+}
+
+func (f *nonSelfHiddenFS) GetAccessibleEntries(path string) vfs.Entries {
+	if f.isHidden(path) {
+		return vfs.Entries{}
+	}
+	return f.FS.GetAccessibleEntries(path)
+}
+
+func (f *nonSelfHiddenFS) isHidden(path string) bool {
+	normalized := tspath.GetNormalizedAbsolutePath(path, "")
+	if !tspath.PathIsAbsolute(normalized) {
+		return false
+	}
+	compareOptions := tspath.ComparePathsOptions{UseCaseSensitiveFileNames: f.caseSensitive}
+	for _, folderNorm := range f.rootedFolders {
+		if !tspath.ContainsPath(folderNorm, normalized, compareOptions) {
+			continue
+		}
+		rel := tspath.GetRelativePathFromDirectory(folderNorm, normalized, compareOptions)
+		if rel == "" || rel == "." || strings.HasPrefix(rel, "..") {
+			continue
+		}
+		relParts := strings.Split(rel, "/")
+		pkgEnd := 1
+		if strings.HasPrefix(relParts[0], "@") {
+			if len(relParts) < 2 || relParts[1] == "" {
+				continue
+			}
+			pkgEnd = 2
+		}
+		pkgRoot := tspath.CombinePaths(folderNorm, strings.Join(relParts[:pkgEnd], "/"))
+		if f.isNonSelfPackage(pkgRoot) {
+			return true
+		}
+	}
+	if len(f.relativeFolders) == 0 {
+		return false
+	}
+	rootLen := tspath.GetRootLength(normalized)
+	root := normalized[:rootLen]
+	rest := normalized[rootLen:]
+	if rest == "" {
+		return false
+	}
+	parts := strings.Split(rest, "/")
+	for _, folderParts := range f.relativeFolders {
+		if f.hasHiddenRelativePackage(root, parts, folderParts) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *nonSelfHiddenFS) hasHiddenRelativePackage(root string, parts, folderParts []string) bool {
+	if len(parts) <= len(folderParts) {
+		return false
+	}
+	for i := 0; i <= len(parts)-len(folderParts)-1; i++ {
+		matched := true
+		for j, fp := range folderParts {
+			if tspath.GetCanonicalFileName(parts[i+j], f.caseSensitive) != fp {
+				matched = false
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		pkgIdx := i + len(folderParts)
+		pkgEnd := pkgIdx + 1
+		if strings.HasPrefix(parts[pkgIdx], "@") {
+			if pkgEnd >= len(parts) || parts[pkgEnd] == "" {
+				// Keep the @scope directory itself visible so scoped self-links
+				// inside it remain discoverable.
+				continue
+			}
+			pkgEnd++
+		}
+		pkgRoot := root + strings.Join(parts[:pkgEnd], "/")
+		if f.isNonSelfPackage(pkgRoot) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *nonSelfHiddenFS) isNonSelfPackage(pkgRoot string) bool {
+	if hidden, ok := f.hiddenCache.Load(pkgRoot); ok {
+		return hidden
+	}
+	target := tspath.Path(tspath.GetCanonicalFileName(rslintUtils.NormalizeAbsoluteDrive(canonicalDiskPath(f.FS, pkgRoot)), f.caseSensitive))
+	hidden := !target.ContainsPath(f.realPackage)
+	f.hiddenCache.Store(pkgRoot, hidden)
+	return hidden
+}
+
+func canonicalDiskPath(fsys vfs.FS, path string) string {
+	if realPath := fsys.Realpath(path); realPath != "" {
+		return tspath.GetNormalizedAbsolutePath(realPath, "")
+	}
+	return path
+}
+
+func canonicalResolvedPath(fsys vfs.FS, path string) string {
+	canonical := canonicalDiskPath(fsys, path)
+	// An unsaved OverlayVFS file (not yet on disk) causes Realpath to leave
+	// symlinked ancestors unresolved. Resolve the nearest existing physical
+	// parent directory and reattach the remaining suffix verbatim.
+	if resolved, ok := tspath.ForEachAncestorDirectory(tspath.GetDirectoryPath(canonical), func(dir string) (string, bool) {
+		if info := fsys.Stat(dir); info == nil || !info.IsDir() {
+			return "", false
+		}
+		canonicalDir := canonicalDiskPath(fsys, dir)
+		if canonicalDir == dir {
+			return canonical, true
+		}
+		suffix := strings.TrimPrefix(canonical[len(dir):], "/")
+		if suffix == "" {
+			return canonicalDir, true
+		}
+		return tspath.EnsureTrailingDirectorySeparator(canonicalDir) + suffix, true
+	}); ok {
+		return resolved
+	}
+	return canonical
+}
+
+// externalModuleFolders returns eslint-plugin-import's configured external
+// module folders. The default applies only when the setting is absent or not
+// an array; an explicit empty array disables it, matching JavaScript truthiness.
+func externalModuleFolders(settings map[string]interface{}) []string {
+	if settings == nil {
+		return []string{"node_modules"}
+	}
+	raw, configured := settings["import/external-module-folders"]
+	if !configured {
+		return []string{"node_modules"}
+	}
+	var values []string
+	switch typed := raw.(type) {
+	case []string:
+		values = typed
+	case []interface{}:
+		values = make([]string, 0, len(typed))
+		for _, item := range typed {
+			if value, ok := item.(string); ok {
+				values = append(values, value)
+			}
+		}
+	default:
+		return []string{"node_modules"}
+	}
+	// Keep empty strings: resolving one from packagePath yields the package
+	// root, so this configuration classifies every resolved path below it as
+	// external.
+	return values
+}
+
+func settingsStringList(settings map[string]interface{}, name string) []string {
+	if settings == nil {
+		return nil
+	}
+	switch typed := settings[name].(type) {
+	case []string:
+		return typed
+	case []interface{}:
+		values := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if value, ok := item.(string); ok {
+				values = append(values, value)
+			}
+		}
+		return values
+	}
+	return nil
+}
+
+func settingString(settings map[string]interface{}, name string) (string, bool) {
+	if settings == nil {
+		return "", false
+	}
+	value, ok := settings[name].(string)
+	return value, ok
+}
+
+// baseModuleName mirrors eslint-plugin-import's package-root extraction,
+// including its treatment of malformed scoped names such as `@scope`.
+func baseModuleName(name string) string {
+	if IsScopedModuleSpecifier(name) {
+		firstSlash := strings.IndexByte(name, '/')
+		if firstSlash < 0 {
+			return name + "/undefined"
+		}
+		if nextSlash := strings.IndexByte(name[firstSlash+1:], '/'); nextSlash >= 0 {
+			return name[:firstSlash+1+nextSlash]
+		}
+		return name
+	}
+	if slash := strings.IndexByte(name, '/'); slash >= 0 {
+		return name[:slash]
+	}
+	return name
+}
+
+func pathContainsSegment(fileName string, segment string) bool {
+	if fileName == "" || segment == "" {
+		return false
+	}
+	normalizedSegment := strings.Trim(tspath.NormalizePath(segment), "/")
+	if normalizedSegment == "" || normalizedSegment == "." {
+		return false
+	}
+	normalizedFileName := "/" + strings.Trim(tspath.NormalizePath(fileName), "/") + "/"
+	return strings.Contains(normalizedFileName, "/"+normalizedSegment+"/")
+}

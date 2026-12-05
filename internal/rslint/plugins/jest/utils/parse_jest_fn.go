@@ -1,62 +1,43 @@
 package utils
 
 import (
-	"slices"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	internalUtils "github.com/i2y/ramune/internal/rslint/utils"
+	testFramework "github.com/i2y/ramune/internal/rslint/utils/test_framework"
 )
 
 type ParsedJestFnCall struct {
-	Name            string
-	LocalName       string
-	Kind            JestFnType
-	Members         []string
-	MemberEntries   []ParsedJestFnMemberEntry
+	testFramework.ParsedCall
 	Modifiers       []string
 	ModifierEntries []ParsedJestFnMemberEntry
 	Matcher         string
 	MatcherEntry    *ParsedJestFnMemberEntry
-	Head            ParsedJestFnCallHead
 }
 
-type ParsedJestFnCallHead struct {
-	Type     JestImportMode
-	Local    ParsedJestFnCallHeadEntry
-	Original ParsedJestFnCallHeadEntry
-}
+type ParsedJestFnCallHead = testFramework.ParsedCallHead
 
-type ParsedJestFnCallHeadEntry struct {
-	Value string
-	Node  *ast.Node
-}
+type ParsedJestFnCallHeadEntry = testFramework.ParsedCallHeadEntry
 
 const (
-	ExpectParseReasonNone            = ""
-	ExpectParseReasonMatcherNotFound = "matcher-not-found"
-	ExpectParseReasonModifierUnknown = "modifier-unknown"
-	jestGlobalsModule                = "@jest/globals"
+	ExpectParseReasonNone             = ""
+	ExpectParseReasonMatcherNotFound  = "matcher-not-found"
+	ExpectParseReasonMatcherNotCalled = "matcher-not-called"
+	ExpectParseReasonModifierUnknown  = "modifier-unknown"
+	JestGlobalsModule                 = "@jest/globals"
 )
 
-func IsTypeOfJestFnCall(node *ast.Node, ctx rule.RuleContext, kinds ...JestFnType) bool {
-	parsed := ParseJestFnCall(node, ctx)
-	if parsed == nil || len(kinds) == 0 {
-		return false
-	}
-
-	return slices.Contains(kinds, parsed.Kind)
-}
-
-func ParseJestFnCall(node *ast.Node, ctx rule.RuleContext) *ParsedJestFnCall {
+func (analysis *JestCallAnalysis) parseJestFnCallWithReason(node *ast.Node) jestCallParseResult {
 	if node == nil || node.Kind != ast.KindCallExpression {
-		return nil
+		return jestCallParseResult{}
 	}
+	ctx := analysis.ctx
 
 	memberEntries := GetJestFnMemberEntries(node)
-	if len(memberEntries) == 0 {
-		return nil
+	if len(memberEntries) == 0 || memberEntries[0].Node == nil || memberEntries[0].Node.Kind != ast.KindIdentifier {
+		return jestCallParseResult{}
 	}
 
 	localName := memberEntries[0].Name
@@ -66,54 +47,95 @@ func ParseJestFnCall(node *ast.Node, ctx rule.RuleContext) *ParsedJestFnCall {
 	}
 
 	callExpr := node.AsCallExpression()
-	if isEachFactoryCall(callExpr, members) || isInvalidTaggedTemplateCall(callExpr, members) || isInnerExpectCall(node, localName, members, ctx.Settings) {
-		return nil
+	if isEachFactoryCall(callExpr, members) || isInvalidTaggedTemplateCall(callExpr, members) {
+		return jestCallParseResult{
+			reason: analysis.rejectedExpectParseReason(node, localName, memberEntries),
+		}
+	}
+	if isInnerExpectCall(node, localName, members, ctx.Settings) {
+		return jestCallParseResult{}
 	}
 
-	localNode := resolveHeadLocalNode(callExpr)
-	name, originalNode, headType := ResolveJestFunctionReference(node, localName, localNode, ctx)
+	localNode := memberEntries[0].Node
+	name, originalNode, headType := analysis.resolveJestFunctionIdentifierReference(localName, localNode)
 	if name == "" {
-		return nil
+		return jestCallParseResult{}
 	}
 	name = ApplyGlobalJestAlias(name, ctx.Settings)
 	if !JEST_METHOD_NAMES[name] {
-		return nil
+		return jestCallParseResult{}
 	}
 
 	kind := GetJestKind(name)
 	if kind == JestFnTypeUnknown {
-		return nil
+		return jestCallParseResult{}
 	}
 	if kind != JestFnTypeExpect && kind != JestFnTypeJest && !isValidJestCall(name, members) {
-		return nil
+		return jestCallParseResult{}
+	}
+	if kind != JestFnTypeExpect && !isOutermostJestCall(node, memberEntries) {
+		return jestCallParseResult{}
 	}
 
 	parsed := &ParsedJestFnCall{
-		Name:          name,
-		LocalName:     localName,
-		Kind:          kind,
-		Members:       members,
-		MemberEntries: memberEntries[1:],
-		Head: ParsedJestFnCallHead{
-			Type: headType,
-			Local: ParsedJestFnCallHeadEntry{
-				Value: localName,
-				Node:  localNode,
-			},
-			Original: ParsedJestFnCallHeadEntry{
-				Value: name,
-				Node:  originalNode,
+		ParsedCall: testFramework.ParsedCall{
+			Name:          name,
+			LocalName:     localName,
+			Kind:          kind,
+			Members:       members,
+			MemberEntries: memberEntries[1:],
+			Head: ParsedJestFnCallHead{
+				Type: headType,
+				Local: ParsedJestFnCallHeadEntry{
+					Value: localName,
+					Node:  localNode,
+				},
+				Original: ParsedJestFnCallHeadEntry{
+					Value: name,
+					Node:  originalNode,
+				},
 			},
 		},
 	}
 
 	if kind == JestFnTypeExpect {
-		if !applyParsedExpectCall(parsed) {
-			return nil
+		reason := applyParsedExpectCall(parsed)
+		if reason != ExpectParseReasonNone {
+			if reason == ExpectParseReasonMatcherNotFound && IsMemberAccessNode(node.Parent) {
+				reason = ExpectParseReasonMatcherNotCalled
+			}
+			if FindTopMostCallExpression(node) != node {
+				reason = ExpectParseReasonNone
+			}
+			return jestCallParseResult{reason: reason}
 		}
 	}
 
-	return parsed
+	return jestCallParseResult{parsed: parsed}
+}
+
+// rejectedExpectParseReason preserves valid-expect's diagnostics for syntax
+// shapes that cannot be successful Jest calls. The ordinary parser still
+// returns no parsed call for these shapes; only the reason-aware analysis
+// consumes this result.
+func (analysis *JestCallAnalysis) rejectedExpectParseReason(
+	node *ast.Node,
+	localName string,
+	memberEntries []ParsedJestFnMemberEntry,
+) string {
+	name, _, _ := analysis.resolveJestFunctionIdentifierReference(localName, memberEntries[0].Node)
+	if ApplyGlobalJestAlias(name, analysis.ctx.Settings) != "expect" {
+		return ExpectParseReasonNone
+	}
+
+	_, _, reason := findExpectModifiersAndMatcher(memberEntries[1:])
+	if reason == ExpectParseReasonMatcherNotFound && IsMemberAccessNode(node.Parent) {
+		reason = ExpectParseReasonMatcherNotCalled
+	}
+	if reason != ExpectParseReasonNone && FindTopMostCallExpression(node) != node {
+		return ExpectParseReasonNone
+	}
+	return reason
 }
 
 // FindTopMostCallExpression walks up member/call chains to the outermost CallExpression,
@@ -126,6 +148,10 @@ func FindTopMostCallExpression(node *ast.Node) *ast.Node {
 	top := node
 	parent := node.Parent
 	for parent != nil {
+		if parent.Kind == ast.KindParenthesizedExpression {
+			parent = parent.Parent
+			continue
+		}
 		if parent.Kind == ast.KindCallExpression {
 			top = parent
 			parent = parent.Parent
@@ -142,21 +168,13 @@ func FindTopMostCallExpression(node *ast.Node) *ast.Node {
 }
 
 func FindImportDeclaration(node *ast.Node) *ast.ImportDeclaration {
-	current := node
-	for current != nil {
-		switch current.Kind {
-		case ast.KindImportDeclaration, ast.KindJSImportDeclaration:
-			return current.AsImportDeclaration()
-		}
-		current = current.Parent
-	}
-	return nil
+	return testFramework.FindImportDeclaration(node)
 }
 
-func applyParsedExpectCall(parsed *ParsedJestFnCall) bool {
-	modifierEntries, matcher, err := FindExpectModifiersAndMatcher(parsed.MemberEntries)
+func applyParsedExpectCall(parsed *ParsedJestFnCall) string {
+	modifierEntries, matcher, err := findExpectModifiersAndMatcher(parsed.MemberEntries)
 	if err != "" {
-		return false
+		return err
 	}
 
 	parsed.ModifierEntries = modifierEntries
@@ -168,7 +186,7 @@ func applyParsedExpectCall(parsed *ParsedJestFnCall) bool {
 			parsed.Modifiers[i] = entry.Name
 		}
 	}
-	return true
+	return ExpectParseReasonNone
 }
 
 // isInnerExpectCall detects expect() calls embedded in a matcher chain
@@ -184,7 +202,7 @@ func isInnerExpectCall(node *ast.Node, localName string, members []string, setti
 	return GetJestKind(name) == JestFnTypeExpect
 }
 
-func FindExpectModifiersAndMatcher(entries []ParsedJestFnMemberEntry) (
+func findExpectModifiersAndMatcher(entries []ParsedJestFnMemberEntry) (
 	[]ParsedJestFnMemberEntry,
 	*ParsedJestFnMemberEntry,
 	string,
@@ -195,12 +213,12 @@ func FindExpectModifiersAndMatcher(entries []ParsedJestFnMemberEntry) (
 
 	modifiers := make([]ParsedJestFnMemberEntry, 0, len(entries))
 	for _, member := range entries {
-		parent := member.Node.Parent
-		if parent == nil {
+		_, accessor := GetAccessorReceiverAndParent(&member)
+		if accessor == nil {
 			return nil, nil, ExpectParseReasonModifierUnknown
 		}
 
-		grandparent := parent.Parent
+		grandparent := ast.WalkUpParenthesizedExpressions(accessor.Parent)
 		if grandparent != nil && grandparent.Kind == ast.KindCallExpression {
 			return modifiers, &member, ExpectParseReasonNone
 		}
@@ -228,170 +246,83 @@ func FindExpectModifiersAndMatcher(entries []ParsedJestFnMemberEntry) (
 	return nil, nil, ExpectParseReasonMatcherNotFound
 }
 
-func ResolveJestFunctionReference(node *ast.Node, localName string, localNode *ast.Node, ctx rule.RuleContext) (string, *ast.Node, JestImportMode) {
-	if ctx.TypeChecker == nil {
-		return localName, localNode, JEST_GLOBAL_MODE
+func (analysis *JestCallAnalysis) resolveJestFunctionIdentifierReference(
+	localName string,
+	identifier *ast.Node,
+) (string, *ast.Node, JestImportMode) {
+	if identifier == nil || identifier.Kind != ast.KindIdentifier {
+		return localName, identifier, JEST_GLOBAL_MODE
 	}
-
-	typeChecker := ctx.TypeChecker
-	callExpr := node.AsCallExpression()
-	if callExpr == nil {
-		return localName, localNode, JEST_GLOBAL_MODE
+	sym := analysis.ctx.Refs.Resolve(identifier)
+	if sym == nil {
+		return localName, identifier, JEST_GLOBAL_MODE
 	}
-
-	ident := ResolveFirstIdentifier(callExpr.Expression)
-	if ident == nil || ident.Kind != ast.KindIdentifier {
-		return localName, localNode, JEST_GLOBAL_MODE
-	}
-
-	symbol := typeChecker.GetSymbolAtLocation(ident)
-	if symbol == nil {
-		return localName, localNode, JEST_GLOBAL_MODE
-	}
-
-	hasLocalNonJestDeclaration := false
-	for _, decl := range symbol.Declarations {
-		if decl == nil {
-			continue
-		}
-
-		if name, originalNode, ok := resolveJestGlobalsImportSpecifier(decl); ok {
-			return name, originalNode, JEST_IMPORT_MODE
-		}
-
-		if name, originalNode, ok := resolveJestGlobalsRequireBinding(decl); ok {
-			return name, originalNode, JEST_IMPORT_MODE
-		}
-
-		if ctx.SourceFile != nil && ast.GetSourceFileOfNode(decl) == ctx.SourceFile {
-			hasLocalNonJestDeclaration = true
+	if entry, ok := analysis.symbolRefs[sym]; ok {
+		switch entry.kind {
+		case jestSymbolRefImport:
+			return entry.importedName, entry.originalNode, JEST_IMPORT_MODE
+		case jestSymbolRefLocalShadow:
+			return "", nil, JEST_GLOBAL_MODE
+		default:
+			return localName, identifier, JEST_GLOBAL_MODE
 		}
 	}
+	name, originalNode, mode := testFramework.ResolveFunctionIdentifierReferenceFromSymbol(
+		localName,
+		identifier,
+		sym,
+		analysis.ctx.SourceFile,
+		JestGlobalsModule,
+	)
+	var entry jestSymbolRefCacheEntry
+	switch {
+	case mode == JEST_IMPORT_MODE:
+		entry = jestSymbolRefCacheEntry{
+			kind:         jestSymbolRefImport,
+			importedName: name,
+			originalNode: originalNode,
+		}
+	case name == "":
+		entry = jestSymbolRefCacheEntry{kind: jestSymbolRefLocalShadow}
+	default:
+		entry = jestSymbolRefCacheEntry{kind: jestSymbolRefGlobal}
+	}
+	if analysis.symbolRefs == nil {
+		analysis.symbolRefs = map[*ast.Symbol]jestSymbolRefCacheEntry{}
+	}
+	analysis.symbolRefs[sym] = entry
+	return name, originalNode, mode
+}
 
-	if hasLocalNonJestDeclaration {
+// ResolveFunctionReferenceForModule is the Jest-facing adapter for shared
+// module reference resolution.
+func ResolveFunctionReferenceForModule(
+	node *ast.Node,
+	localName string,
+	localNode *ast.Node,
+	ctx rule.RuleContext,
+	importModule string,
+) (string, *ast.Node, JestImportMode) {
+	if node == nil || node.Kind != ast.KindCallExpression {
 		return "", nil, JEST_GLOBAL_MODE
 	}
-
-	return localName, localNode, JEST_GLOBAL_MODE
-}
-
-func resolveJestGlobalsImportSpecifier(decl *ast.Node) (string, *ast.Node, bool) {
-	if decl == nil || decl.Kind != ast.KindImportSpecifier {
-		return "", nil, false
+	identifier := ResolveFirstIdentifier(node.AsCallExpression().Expression)
+	if identifier == nil || identifier.Kind != ast.KindIdentifier {
+		return "", nil, JEST_GLOBAL_MODE
 	}
-
-	importDecl := FindImportDeclaration(decl)
-	if importDecl == nil || importDecl.ModuleSpecifier == nil || importDecl.ModuleSpecifier.Text() != jestGlobalsModule {
-		return "", nil, false
-	}
-
-	spec := decl.AsImportSpecifier()
-	if spec == nil || spec.IsTypeOnly {
-		return "", nil, false
-	}
-
-	if spec.PropertyName != nil {
-		return spec.PropertyName.Text(), spec.PropertyName, true
-	}
-
-	name := spec.Name()
-	if name == nil {
-		return "", nil, false
-	}
-
-	return name.Text(), name, true
-}
-
-func resolveJestGlobalsRequireBinding(decl *ast.Node) (string, *ast.Node, bool) {
-	if decl == nil || decl.Kind != ast.KindBindingElement {
-		return "", nil, false
-	}
-
-	varDecl := internalUtils.EnclosingVariableDeclarationOfBindingElement(decl)
-	if varDecl == nil || !isJestGlobalsRequireCall(varDecl.AsVariableDeclaration().Initializer) {
-		return "", nil, false
-	}
-
-	binding := decl.AsBindingElement()
-	if binding == nil {
-		return "", nil, false
-	}
-
-	nameNode := binding.Name()
-	if binding.PropertyName != nil {
-		if name := getPropertyName(binding.PropertyName); name != "" {
-			return name, binding.PropertyName, true
-		}
-	}
-
-	if nameNode != nil {
-		if name := getPropertyName(nameNode); name != "" {
-			return name, nameNode, true
-		}
-	}
-
-	return "", nil, false
-}
-
-func isJestGlobalsRequireCall(node *ast.Node) bool {
-	node = ast.SkipParentheses(node)
-	if node == nil || !ast.IsRequireCall(node, true /*requireStringLiteralLikeArgument*/) {
-		return false
-	}
-
-	args := node.Arguments()
-	if len(args) == 0 || args[0] == nil {
-		return false
-	}
-
-	specifier := ast.SkipParentheses(args[0])
-	if specifier == nil {
-		return false
-	}
-
-	switch specifier.Kind {
-	case ast.KindStringLiteral:
-		return specifier.AsStringLiteral().Text == jestGlobalsModule
-	case ast.KindNoSubstitutionTemplateLiteral:
-		return specifier.AsNoSubstitutionTemplateLiteral().Text == jestGlobalsModule
-	default:
-		return false
-	}
-}
-
-func resolveHeadLocalNode(callExpr *ast.CallExpression) *ast.Node {
-	if callExpr == nil {
-		return nil
-	}
-	return ResolveFirstIdentifier(callExpr.Expression)
+	return testFramework.ResolveFunctionIdentifierReferenceFromSymbol(
+		localName,
+		identifier,
+		ctx.Refs.Resolve(identifier),
+		ctx.SourceFile,
+		importModule,
+	)
 }
 
 // ResolveFirstIdentifier walks the left side of a call/member chain and returns
 // the first identifier it finds, if any.
 func ResolveFirstIdentifier(node *ast.Node) *ast.Node {
-	if node == nil {
-		return nil
-	}
-
-	node = ast.SkipParentheses(node)
-	if node == nil {
-		return nil
-	}
-
-	switch node.Kind {
-	case ast.KindIdentifier:
-		return node
-	case ast.KindCallExpression:
-		return ResolveFirstIdentifier(node.AsCallExpression().Expression)
-	case ast.KindPropertyAccessExpression:
-		return ResolveFirstIdentifier(node.AsPropertyAccessExpression().Expression)
-	case ast.KindElementAccessExpression:
-		return ResolveFirstIdentifier(node.AsElementAccessExpression().Expression)
-	case ast.KindTaggedTemplateExpression:
-		return ResolveFirstIdentifier(node.AsTaggedTemplateExpression().Tag)
-	}
-
-	return nil
+	return testFramework.ResolveFirstIdentifier(node)
 }
 
 func isEachFactoryCall(callExpr *ast.CallExpression, members []string) bool {
@@ -430,6 +361,22 @@ func isInvalidTaggedTemplateCall(callExpr *ast.CallExpression, members []string)
 	return len(members) == 0 || members[len(members)-1] != "each"
 }
 
+// isOutermostJestCall reports whether node is a whole Jest call rather than one
+// link of a longer chain, matching the last two checks of eslint-plugin-jest's
+// parseJestFnCall for everything but `expect`. Every link except the last must
+// be accessed as a member, so `describe('a', fn).only('b')` is not a chain, and
+// node itself must not be called or accessed, so `x().y.z()` does not parse
+// `x()`.
+func isOutermostJestCall(node *ast.Node, entries []ParsedJestFnMemberEntry) bool {
+	for _, entry := range entries[:len(entries)-1] {
+		if !IsMemberAccessNode(internalUtils.ESTreeParent(entry.Node)) {
+			return false
+		}
+	}
+	parent := internalUtils.ESTreeParent(node)
+	return parent == nil || (parent.Kind != ast.KindCallExpression && !IsMemberAccessNode(parent))
+}
+
 func isValidJestCall(name string, members []string) bool {
 	chain := name
 	if len(members) > 0 {
@@ -441,55 +388,11 @@ func isValidJestCall(name string, members []string) bool {
 }
 
 func UnwrapBasicTypeAssertions(node *ast.Node) *ast.Node {
-	for node != nil {
-		switch node.Kind {
-		case ast.KindParenthesizedExpression:
-			node = node.AsParenthesizedExpression().Expression
-		case ast.KindAsExpression:
-			node = node.AsAsExpression().Expression
-		case ast.KindTypeAssertionExpression:
-			node = node.AsTypeAssertion().Expression
-		default:
-			return node
-		}
-	}
-	return node
-}
-
-func UnwrapTypeAssertions(node *ast.Node) *ast.Node {
-	for node != nil {
-		switch node.Kind {
-		case ast.KindParenthesizedExpression:
-			node = node.AsParenthesizedExpression().Expression
-		case ast.KindAsExpression:
-			node = node.AsAsExpression().Expression
-		case ast.KindTypeAssertionExpression:
-			node = node.AsTypeAssertion().Expression
-		case ast.KindNonNullExpression:
-			node = node.AsNonNullExpression().Expression
-		case ast.KindSatisfiesExpression:
-			node = node.AsSatisfiesExpression().Expression
-		default:
-			return node
-		}
-	}
-	return node
+	return testFramework.FollowTypeAssertionChain(node)
 }
 
 func GetAccessorReceiverAndParent(entry *ParsedJestFnMemberEntry) (*ast.Node, *ast.Node) {
-	if entry == nil || entry.Node == nil || entry.Node.Parent == nil {
-		return nil, nil
-	}
-
-	parent := entry.Node.Parent
-	switch parent.Kind {
-	case ast.KindPropertyAccessExpression:
-		return parent.AsPropertyAccessExpression().Expression, parent
-	case ast.KindElementAccessExpression:
-		return parent.AsElementAccessExpression().Expression, parent
-	default:
-		return nil, nil
-	}
+	return testFramework.AccessorReceiverAndParent(entry)
 }
 
 func IsNamedMember(node *ast.Node, name string) bool {
@@ -518,7 +421,10 @@ func ReceiverBeforeInvocation(matcherCall *ast.Node) *ast.Node {
 		return nil
 	}
 
-	expr := matcherCall.AsCallExpression().Expression
+	expr := ast.SkipParentheses(matcherCall.AsCallExpression().Expression)
+	if expr == nil {
+		return nil
+	}
 	switch expr.Kind {
 	case ast.KindPropertyAccessExpression:
 		return expr.AsPropertyAccessExpression().Expression
@@ -529,51 +435,56 @@ func ReceiverBeforeInvocation(matcherCall *ast.Node) *ast.Node {
 	}
 }
 
-// TestCallbackInfo describes a Jest test callback passed by reference (e.g. it('foo', getValue)).
-type TestCallbackInfo struct {
-	FunctionNode *ast.Node
-	Name         string
+// resolveNamedTestCallback resolves the callback function node for a Jest test call.
+// Inline callbacks are not returned; they are tracked via the enclosing test call.
+func resolveNamedTestCallback(ctx rule.RuleContext, callExpr *ast.CallExpression) jestCallbackInfo {
+	if callExpr == nil || callExpr.Arguments == nil || len(callExpr.Arguments.Nodes) < 2 {
+		return jestCallbackInfo{}
+	}
+
+	return resolveNamedCallback(ctx, jestTestCallbackArgument(callExpr))
 }
 
-// ResolveTestCallbackFunction resolves the callback function node for a Jest test call.
-// Inline callbacks are not returned; they are tracked via the enclosing test call.
-func ResolveTestCallbackFunction(ctx rule.RuleContext, callExpr *ast.CallExpression) TestCallbackInfo {
-	if callExpr == nil || callExpr.Arguments == nil || len(callExpr.Arguments.Nodes) < 2 {
-		return TestCallbackInfo{}
-	}
-
-	callback := ast.SkipParentheses(callExpr.Arguments.Nodes[1])
+// resolveNamedCallback resolves an identifier passed as a callback to the
+// same-file function it names.
+func resolveNamedCallback(ctx rule.RuleContext, callback *ast.Node) jestCallbackInfo {
 	if callback == nil || ast.IsFunctionExpressionOrArrowFunction(callback) {
-		return TestCallbackInfo{}
+		return jestCallbackInfo{}
 	}
 	if callback.Kind != ast.KindIdentifier {
-		return TestCallbackInfo{}
+		return jestCallbackInfo{}
 	}
 
 	name := callback.AsIdentifier().Text
+	if ctx.Refs != nil {
+		return jestCallbackInfo{
+			functionNode: testFramework.LocalFunctionImplementation(ctx.SourceFile, ctx.Refs, ctx.Refs.Resolve(callback)),
+			name:         name,
+		}
+	}
 	decl := internalUtils.GetDeclaration(ctx.TypeChecker, callback)
 	if decl == nil {
-		return TestCallbackInfo{Name: name}
+		return jestCallbackInfo{name: name}
 	}
 
 	switch decl.Kind {
 	case ast.KindFunctionDeclaration:
 		fn := decl.AsFunctionDeclaration()
 		if fn == nil {
-			return TestCallbackInfo{Name: name}
+			return jestCallbackInfo{name: name}
 		}
-		return TestCallbackInfo{FunctionNode: fn.AsNode(), Name: name}
+		return jestCallbackInfo{functionNode: fn.AsNode(), name: name}
 	case ast.KindVariableDeclaration:
 		vd := decl.AsVariableDeclaration()
 		if vd == nil {
-			return TestCallbackInfo{Name: name}
+			return jestCallbackInfo{name: name}
 		}
 		if fn := testCallbackInitializerFunction(vd.Initializer); fn != nil {
-			return TestCallbackInfo{FunctionNode: fn, Name: name}
+			return jestCallbackInfo{functionNode: fn, name: name}
 		}
-		return TestCallbackInfo{Name: name}
+		return jestCallbackInfo{name: name}
 	default:
-		return TestCallbackInfo{Name: name}
+		return jestCallbackInfo{name: name}
 	}
 }
 
@@ -581,19 +492,9 @@ func testCallbackInitializerFunction(initializer *ast.Node) *ast.Node {
 	if initializer == nil {
 		return nil
 	}
-	init := ast.SkipParentheses(initializer)
+	init := internalUtils.SkipAssertionsAndParens(initializer)
 	if ast.IsFunctionExpressionOrArrowFunction(init) {
 		return init
 	}
 	return nil
-}
-
-// ResolveNamedFunctionCallback returns the function declaration node and name when
-// a Jest test call uses a named function reference as its callback (e.g. it('foo', getValue)).
-func ResolveNamedFunctionCallback(ctx rule.RuleContext, callExpr *ast.CallExpression) (*ast.Node, string) {
-	info := ResolveTestCallbackFunction(ctx, callExpr)
-	if info.FunctionNode != nil && info.FunctionNode.Kind == ast.KindFunctionDeclaration {
-		return info.FunctionNode, info.Name
-	}
-	return nil, info.Name
 }

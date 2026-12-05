@@ -1,10 +1,15 @@
 package react_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed forbid_foreign_prop_types__forbid_foreign_prop_types.schema.json
+var schemaJSON_forbid_foreign_prop_types []byte
 
 const msgForbiddenPropType_forbid_foreign_prop_types = "Using propTypes from another component is not safe because they may be removed in production builds"
 
@@ -14,15 +19,13 @@ type ruleOptions_forbid_foreign_prop_types struct {
 
 // parseOptions reads `allowInPropTypes` (boolean) from the rule options.
 // Mirrors upstream's defaults — missing option / non-bool falls back to false.
-func parseOptions_forbid_foreign_prop_types(input any) ruleOptions_forbid_foreign_prop_types {
+func parseOptions_forbid_foreign_prop_types(input []any) ruleOptions_forbid_foreign_prop_types {
 	opts := ruleOptions_forbid_foreign_prop_types{}
-	m := utils.GetOptionsMap(input)
-	if m == nil {
+	if len(input) == 0 {
 		return opts
 	}
-	if v, ok := m["allowInPropTypes"].(bool); ok {
-		opts.allowInPropTypes = v
-	}
+	m, _ := input[0].(map[string]interface{})
+	opts.allowInPropTypes, _ = m["allowInPropTypes"].(bool)
 	return opts
 }
 
@@ -31,13 +34,11 @@ func parseOptions_forbid_foreign_prop_types(input any) ruleOptions_forbid_foreig
 // ESTree's transparent-paren parent: in upstream `node.parent` already
 // skips parentheses; in tsgo we must skip them explicitly to match.
 func effectiveParent(node *ast.Node) (*ast.Node, *ast.Node) {
-	current := node
-	parent := current.Parent
-	for parent != nil && parent.Kind == ast.KindParenthesizedExpression {
-		current = parent
-		parent = current.Parent
+	current := utils.OutermostParenthesizedExpression(node)
+	if current == nil {
+		return nil, nil
 	}
-	return current, parent
+	return current, current.Parent
 }
 
 // isAssignmentLHS mirrors upstream's `ast.isAssignmentLHS`:
@@ -105,37 +106,6 @@ func isAllowedAssignment(node *ast.Node, allow bool) bool {
 	return false
 }
 
-// isJsxTagName reports whether `node` is the TagName of a JSX element
-// (or any link in a dotted JSX tag chain like `<Foo.Bar.Baz />`). tsgo
-// represents dotted JSX tags as `PropertyAccessExpression`, but ESTree
-// uses a distinct `JSXMemberExpression` node type — ESLint's
-// `MemberExpression` listener does NOT fire on JSXMemberExpression.
-// We exclude this case to align byte-for-byte.
-func isJsxTagName(node *ast.Node) bool {
-	// Walk up the PA chain (each inner PA is the `.Expression` of its
-	// outer PA). If the outermost reaches a Jsx* element TagName, skip.
-	outer := node
-	for {
-		p := outer.Parent
-		if p == nil || p.Kind != ast.KindPropertyAccessExpression {
-			break
-		}
-		if p.AsPropertyAccessExpression().Expression != outer {
-			break
-		}
-		outer = p
-	}
-	parent := outer.Parent
-	if parent == nil {
-		return false
-	}
-	switch parent.Kind {
-	case ast.KindJsxOpeningElement, ast.KindJsxSelfClosingElement, ast.KindJsxClosingElement:
-		return true
-	}
-	return false
-}
-
 // findPropTypesKey returns the first element whose effective key is the
 // Identifier `propTypes`, or nil. Shared between the
 // ObjectBindingPattern listener (declaration form) and the
@@ -179,9 +149,9 @@ func findPropTypesKey(elements []*ast.Node) *ast.Node {
 }
 
 var ForbidForeignPropTypesRule = rule.Rule{
-	Name: "react/forbid-foreign-prop-types",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "react/forbid-foreign-prop-types",
+	Schema: rule.NewSchema(schemaJSON_forbid_foreign_prop_types),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_forbid_foreign_prop_types(options)
 		msg := rule.RuleMessage{
 			Id:          "forbiddenPropType",
@@ -189,6 +159,19 @@ var ForbidForeignPropTypesRule = rule.Rule{
 		}
 
 		return rule.RuleListeners{
+			// Interface extends and class implements retain MemberExpression
+			// semantics in ESTree, but the compiler now uses qualified names
+			// inside type references for these heritage clauses.
+			ast.KindQualifiedName: func(node *ast.Node) {
+				if !utils.IsHeritageQualifiedName(node) {
+					return
+				}
+				name := node.AsQualifiedName().Right
+				if name.Text() == "propTypes" && !isAllowedAssignment(node, opts.allowInPropTypes) {
+					ctx.ReportNode(name, msg)
+				}
+			},
+
 			// Dotted access `<expr>.propTypes`. ESTree's `MemberExpression`
 			// non-computed branch with `property.type === 'Identifier'`.
 			// PrivateIdentifier (`#propTypes`) is intentionally ignored —
@@ -205,7 +188,7 @@ var ForbidForeignPropTypesRule = rule.Rule{
 				if isAssignmentLHS_forbid_foreign_prop_types(node) {
 					return
 				}
-				if isJsxTagName(node) {
+				if utils.IsInJsxTagName(node) {
 					return
 				}
 				if isAllowedAssignment(node, opts.allowInPropTypes) {

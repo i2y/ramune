@@ -1,16 +1,20 @@
 package typescript
 
 import (
+	_ "embed"
 	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
+
+//go:embed prefer_readonly__prefer_readonly.schema.json
+var schemaJSON_prefer_readonly []byte
 
 func messagePreferReadonly(name string) rule.RuleMessage {
 	return rule.RuleMessage{
@@ -23,23 +27,15 @@ type options_prefer_readonly struct {
 	onlyInlineLambdas bool
 }
 
-func parseOptions_prefer_readonly(rawOpts any) options_prefer_readonly {
+func parseOptions_prefer_readonly(rawOpts []any) options_prefer_readonly {
 	opts := options_prefer_readonly{onlyInlineLambdas: false}
-	if rawOpts == nil {
+	if len(rawOpts) == 0 {
 		return opts
 	}
 
-	var optsMap map[string]interface{}
-	if arr, ok := rawOpts.([]interface{}); ok && len(arr) > 0 {
-		optsMap, _ = arr[0].(map[string]interface{})
-	} else {
-		optsMap, _ = rawOpts.(map[string]interface{})
-	}
-
-	if optsMap != nil {
-		if v, ok := optsMap["onlyInlineLambdas"].(bool); ok {
-			opts.onlyInlineLambdas = v
-		}
+	optsMap, _ := rawOpts[0].(map[string]interface{})
+	if v, ok := optsMap["onlyInlineLambdas"].(bool); ok {
+		opts.onlyInlineLambdas = v
 	}
 	return opts
 }
@@ -358,7 +354,7 @@ func getNameDisplayText(ctx rule.RuleContext, nameNode *ast.Node) string {
 	if nameNode == nil {
 		return ""
 	}
-	text := strings.TrimSpace(ctx.SourceFile.Text()[nameNode.Pos():nameNode.End()])
+	text := ecmascript.StringTrim(ctx.SourceFile.Text()[nameNode.Pos():nameNode.End()])
 	return text
 }
 
@@ -401,9 +397,9 @@ func isDestructuringAssignment(node *ast.Node) bool {
 
 var PreferReadonlyRule = rule.CreateRule(rule.Rule{
 	Name:             "prefer-readonly",
+	Schema:           rule.NewSchema(schemaJSON_prefer_readonly),
 	RequiresTypeInfo: true,
-	Run: func(ctx rule.RuleContext, _rawOpts []any) rule.RuleListeners {
-		rawOpts := rule.LegacyUnwrapOptions(_rawOpts)
+	Run: func(ctx rule.RuleContext, rawOpts []any) rule.RuleListeners {
 		if ctx.TypeChecker == nil {
 			return rule.RuleListeners{}
 		}

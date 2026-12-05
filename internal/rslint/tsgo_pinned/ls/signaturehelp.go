@@ -11,10 +11,20 @@ import (
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/compiler"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/core"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/debug"
+	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/ls/lsconv"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/lsp/lsproto"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/nodebuilder"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/printer"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/scanner"
+	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/spanmap"
+)
+
+// SignatureHelpTriggerCharacters and SignatureHelpRetriggerCharacters are the characters that trigger and
+// re-trigger signature help. They are advertised both in the static server capabilities and in the dynamic
+// content-mapper registration, so they live here to keep those two declarations in sync.
+var (
+	SignatureHelpTriggerCharacters   = []string{"(", ",", "<"}
+	SignatureHelpRetriggerCharacters = []string{")"}
 )
 
 type callInvocation struct {
@@ -44,14 +54,23 @@ func (l *LanguageService) ProvideSignatureHelp(
 	context *lsproto.SignatureHelpContext,
 ) (lsproto.SignatureHelpResponse, error) {
 	program, sourceFile := l.getProgramAndFile(documentURI)
-	items := l.GetSignatureHelpItems(
-		ctx,
-		int(l.converters.LineAndCharacterToPosition(sourceFile, position)),
-		program,
-		sourceFile,
-		context,
-	)
-	return lsproto.SignatureHelpOrNull{SignatureHelp: items}, nil
+	positions := lsconv.FromLSPPositionForSourceFile(l.converters, sourceFile, position, spanmap.FeatureSignatureHelp)
+	for _, projection := range positions {
+		if !projection.Fidelity.IsSingleSegment() {
+			continue
+		}
+		items := l.GetSignatureHelpItems(
+			ctx,
+			int(projection.Position),
+			program,
+			projection.Script,
+			context,
+		)
+		if items != nil {
+			return lsproto.SignatureHelpOrNull{SignatureHelp: items}, nil
+		}
+	}
+	return lsproto.SignatureHelpOrNull{}, nil
 }
 
 func (l *LanguageService) GetSignatureHelpItems(
@@ -294,7 +313,12 @@ func (l *LanguageService) createSignatureHelpItems(ctx context.Context, candidat
 	}
 
 	var callTargetDisplayParts strings.Builder
-	if callTargetSymbol != nil {
+	// A contextual signature for an anonymous inline function type (e.g. a callback
+	// argument) has a synthetic symbol whose name is an internal marker such as
+	// "\xFEtype". There is no meaningful name to show, so render the signature with
+	// no prefix (as we already do when there is no call target symbol) rather than
+	// leaking the internal name.
+	if callTargetSymbol != nil && !strings.HasPrefix(callTargetSymbol.Name, ast.InternalSymbolNamePrefix) {
 		if useFullPrefix {
 			callTargetDisplayParts.WriteString(c.SymbolToStringEx(callTargetSymbol, sourceFile.AsNode(), ast.SymbolFlagsNone, checker.SymbolFormatFlagsUseAliasDefinedOutsideCurrentScope))
 		} else {
@@ -436,7 +460,7 @@ func (l *LanguageService) getSignatureHelpItem(candidate *checker.Signature, isT
 	// Generate documentation from the signature's declaration
 	var documentation *string
 	if declaration := candidate.Declaration(); declaration != nil {
-		doc := l.getDocumentationFromDeclaration(c, nil, declaration, nil, docFormat, true /*commentOnly*/)
+		doc := getDocumentationFromDeclaration(l.documentationLocationMapper(spanmap.FeatureSignatureHelp), c, nil, declaration, nil, docFormat, true /*commentOnly*/)
 		if doc != "" {
 			documentation = &doc
 		}
@@ -648,7 +672,7 @@ func (l *LanguageService) createSignatureHelpParameterFromLabel(parameter *ast.S
 	isRest := parameter.CheckFlags&ast.CheckFlagsRestParameter != 0
 	var documentation *lsproto.StringOrMarkupContent
 	if parameter.ValueDeclaration != nil {
-		doc := l.getDocumentationFromDeclaration(c, nil, parameter.ValueDeclaration, nil, docFormat, true /*commentOnly*/)
+		doc := getDocumentationFromDeclaration(l.documentationLocationMapper(spanmap.FeatureSignatureHelp), c, nil, parameter.ValueDeclaration, nil, docFormat, true /*commentOnly*/)
 		if doc != "" {
 			documentation = &lsproto.StringOrMarkupContent{
 				MarkupContent: &lsproto.MarkupContent{

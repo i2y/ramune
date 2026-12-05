@@ -1,11 +1,16 @@
 package typescript
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed require_array_sort_compare__require_array_sort_compare.schema.json
+var schemaJSON_require_array_sort_compare []byte
 
 func buildRequireCompareMessage() rule.RuleMessage {
 	return rule.RuleMessage{
@@ -15,21 +20,29 @@ func buildRequireCompareMessage() rule.RuleMessage {
 }
 
 type RequireArraySortCompareOptions struct {
-	IgnoreStringArrays *bool
+	IgnoreStringArrays bool
+}
+
+func parseOptions_require_array_sort_compare(options []any) RequireArraySortCompareOptions {
+	opts := RequireArraySortCompareOptions{
+		IgnoreStringArrays: true,
+	}
+	if len(options) == 0 {
+		return opts
+	}
+	optsMap, _ := options[0].(map[string]any)
+	if value, ok := optsMap["ignoreStringArrays"].(bool); ok {
+		opts.IgnoreStringArrays = value
+	}
+	return opts
 }
 
 var RequireArraySortCompareRule = rule.CreateRule(rule.Rule{
 	Name:             "require-array-sort-compare",
+	Schema:           rule.NewSchema(schemaJSON_require_array_sort_compare),
 	RequiresTypeInfo: true,
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
-		opts, ok := options.(RequireArraySortCompareOptions)
-		if !ok {
-			opts = RequireArraySortCompareOptions{}
-		}
-		if opts.IgnoreStringArrays == nil {
-			opts.IgnoreStringArrays = utils.Ref(true)
-		}
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_require_array_sort_compare(options)
 
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
@@ -49,19 +62,26 @@ var RequireArraySortCompareRule = rule.CreateRule(rule.Rule{
 
 				calleeObjType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, callee.Expression())
 
-				if *opts.IgnoreStringArrays && checker.Checker_isArrayOrTupleType(ctx.TypeChecker, calleeObjType) {
+				isArray := checker.Checker_isArrayType(ctx.TypeChecker, calleeObjType)
+				if !isArray && !utils.Every(utils.UnionTypeParts(calleeObjType), func(t *checker.Type) bool {
+					return checker.Checker_isArrayType(ctx.TypeChecker, t)
+				}) {
+					return
+				}
+
+				if opts.IgnoreStringArrays && isArray {
 					if utils.Every(checker.Checker_getTypeArguments(ctx.TypeChecker, calleeObjType), func(t *checker.Type) bool {
-						return utils.IsTypeFlagSet(t, checker.TypeFlagsString)
+						// Numeric types cannot be strings; avoid printing their type names.
+						if utils.IsTypeFlagSet(t, checker.TypeFlagsNumberLike) {
+							return false
+						}
+						return utils.GetTypeName(ctx.TypeChecker, t) == "string"
 					}) {
 						return
 					}
 				}
 
-				if utils.Every(utils.UnionTypeParts(calleeObjType), func(t *checker.Type) bool {
-					return checker.Checker_isArrayOrTupleType(ctx.TypeChecker, t)
-				}) {
-					ctx.ReportNode(node, buildRequireCompareMessage())
-				}
+				ctx.ReportNode(node, buildRequireCompareMessage())
 			},
 		}
 	},

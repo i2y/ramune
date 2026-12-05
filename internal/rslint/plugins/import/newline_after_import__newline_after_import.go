@@ -1,6 +1,7 @@
 package import_plugin
 
 import (
+	_ "embed"
 	"fmt"
 	"strings"
 
@@ -8,8 +9,10 @@ import (
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed newline_after_import__newline_after_import.schema.json
+var schemaJSON_newline_after_import []byte
 
 type ruleOptions_newline_after_import struct {
 	count            int
@@ -17,26 +20,17 @@ type ruleOptions_newline_after_import struct {
 	considerComments bool
 }
 
-func parseOptions_newline_after_import(options any) ruleOptions_newline_after_import {
+func parseOptions_newline_after_import(options []any) ruleOptions_newline_after_import {
 	opts := ruleOptions_newline_after_import{count: 1}
-	optsMap := utils.GetOptionsMap(options)
-	if optsMap != nil {
-		if v, ok := optsMap["count"]; ok {
-			if f, ok := v.(float64); ok && f >= 1 {
-				opts.count = int(f)
-			}
-		}
-		if v, ok := optsMap["exactCount"]; ok {
-			if b, ok := v.(bool); ok {
-				opts.exactCount = b
-			}
-		}
-		if v, ok := optsMap["considerComments"]; ok {
-			if b, ok := v.(bool); ok {
-				opts.considerComments = b
-			}
-		}
+	if len(options) == 0 {
+		return opts
 	}
+	optsMap, _ := options[0].(map[string]interface{})
+	if f, ok := optsMap["count"].(float64); ok && f >= 1 {
+		opts.count = int(f)
+	}
+	opts.exactCount, _ = optsMap["exactCount"].(bool)
+	opts.considerComments, _ = optsMap["considerComments"].(bool)
 	return opts
 }
 
@@ -58,9 +52,9 @@ func makeMessage_newline_after_import(typ string, count int) rule.RuleMessage {
 // NewlineAfterImportRule enforces a newline after import/require statements.
 // See: https://github.com/import-js/eslint-plugin-import/blob/main/docs/rules/newline-after-import.md
 var NewlineAfterImportRule = rule.Rule{
-	Name: "import/newline-after-import",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "import/newline-after-import",
+	Schema: rule.NewSchema(schemaJSON_newline_after_import),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_newline_after_import(options)
 
 		// The linter visits SourceFile's children (not the SourceFile node itself),

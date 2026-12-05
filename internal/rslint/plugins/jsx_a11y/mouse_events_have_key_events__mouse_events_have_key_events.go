@@ -41,12 +41,16 @@
 package jsx_a11y_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed mouse_events_have_key_events__mouse_events_have_key_events.schema.json
+var schemaJSON_mouse_events_have_key_events []byte
 
 // defaultHoverInHandlers / defaultHoverOutHandlers mirror upstream's
 // `DEFAULT_HOVER_IN_HANDLERS` / `DEFAULT_HOVER_OUT_HANDLERS`. Used when
@@ -65,15 +69,15 @@ type options_mouse_events_have_key_events struct {
 	HoverOutHandlers []string
 }
 
-func parseOptions_mouse_events_have_key_events(raw any) options_mouse_events_have_key_events {
+func parseOptions_mouse_events_have_key_events(raw []any) options_mouse_events_have_key_events {
 	opts := options_mouse_events_have_key_events{
 		HoverInHandlers:  defaultHoverInHandlers,
 		HoverOutHandlers: defaultHoverOutHandlers,
 	}
-	optsMap := utils.GetOptionsMap(raw)
-	if optsMap == nil {
+	if len(raw) == 0 {
 		return opts
 	}
+	optsMap, _ := raw[0].(map[string]interface{})
 	// Explicit empty array stays empty; a non-array / missing key falls
 	// back to the upstream defaults via `??`. StringSliceOption returns
 	// nil for non-`[]interface{}` inputs and a non-nil zero-length slice
@@ -139,9 +143,9 @@ func pairAttributeIsMissing(attrs []*ast.Node, pairName string) bool {
 }
 
 var MouseEventsHaveKeyEventsRule = rule.Rule{
-	Name: "jsx-a11y/mouse-events-have-key-events",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/mouse-events-have-key-events",
+	Schema: rule.NewSchema(schemaJSON_mouse_events_have_key_events),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_mouse_events_have_key_events(rawOptions)
 
 		check := func(node *ast.Node) {

@@ -1,28 +1,31 @@
 package react_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
 
+//go:embed no_string_refs__no_string_refs.schema.json
+var schemaJSON_no_string_refs []byte
+
 var NoStringRefsRule = rule.Rule{
-	Name: "react/no-string-refs",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "react/no-string-refs",
+	Schema: rule.NewSchema(schemaJSON_no_string_refs),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		detectTemplateLiterals := false
-		if optsMap := utils.GetOptionsMap(options); optsMap != nil {
-			if v, ok := optsMap["noTemplateLiterals"].(bool); ok {
-				detectTemplateLiterals = v
-			}
+		if len(options) > 0 {
+			optsMap, _ := options[0].(map[string]interface{})
+			detectTemplateLiterals, _ = optsMap["noTemplateLiterals"].(bool)
 		}
 
-		pragma := reactutil.GetReactPragma(ctx.Settings)
+		pragma := reactutil.GetReactPragmaFromContext(ctx)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
 		// `this.refs` is writable in React 18.3.0 and later, so only check on versions < 18.3.0.
-		// When `react.version` is absent the setting defaults to "latest" (999.999.999),
-		// which disables the check.
+		// When `react.version` is absent, `react.defaultVersion` is used before
+		// falling back to "latest" (999.999.999), which disables the check.
 		checkRefsUsage := reactutil.ReactVersionLessThan(ctx.Settings, 18, 3, 0)
 
 		reportStringRef := func(node *ast.Node) {

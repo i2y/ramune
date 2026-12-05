@@ -3,6 +3,8 @@ package reactutil
 import (
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
+	"github.com/i2y/ramune/internal/rslint/utils"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
 
 // IsInsideReactComponent reports whether `node` is lexically inside a
@@ -85,6 +87,12 @@ func GetParentReactComponentScopeBased(node *ast.Node, pragma, createClass strin
 		if !ast.IsFunctionLike(p) {
 			continue
 		}
+		// ESTree omits redundant parentheses. Walk through the wrappers
+		// retained by ts-go before inspecting the function's property.
+		functionValue := p
+		for functionValue.Parent != nil && functionValue.Parent.Kind == ast.KindParenthesizedExpression {
+			functionValue = functionValue.Parent
+		}
 		// `key: function() {...}` — FE wrapped in PropertyAssignment;
 		// its parent is the ObjectLiteralExpression.
 		// `key() {...}` shorthand — MethodDeclaration / GetAccessor /
@@ -94,7 +102,7 @@ func GetParentReactComponentScopeBased(node *ast.Node, pragma, createClass strin
 		case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
 			objLit = p.Parent
 		default:
-			propEntry := p.Parent
+			propEntry := functionValue.Parent
 			if propEntry == nil || propEntry.Kind != ast.KindPropertyAssignment {
 				continue
 			}
@@ -108,15 +116,26 @@ func GetParentReactComponentScopeBased(node *ast.Node, pragma, createClass strin
 		for arg.Parent != nil && arg.Parent.Kind == ast.KindParenthesizedExpression {
 			arg = arg.Parent
 		}
-		callExpr := arg.Parent
-		if callExpr == nil || callExpr.Kind != ast.KindCallExpression {
+		callLike := arg.Parent
+		if callLike == nil {
 			continue
 		}
-		call := callExpr.AsCallExpression()
-		if !isObjectArgumentOf(call, arg) {
+		var callee *ast.Node
+		var arguments *ast.NodeList
+		switch callLike.Kind {
+		case ast.KindCallExpression:
+			call := callLike.AsCallExpression()
+			callee, arguments = call.Expression, call.Arguments
+		case ast.KindNewExpression:
+			newExpression := callLike.AsNewExpression()
+			callee, arguments = newExpression.Expression, newExpression.Arguments
+		default:
 			continue
 		}
-		if IsCreateClassCall(call, pragma, createClass) {
+		if !nodeListContains(arguments, arg) {
+			continue
+		}
+		if isCreateClassCallee(callee, pragma, createClass) {
 			return objLit
 		}
 	}
@@ -210,17 +229,18 @@ func GetEnclosingReactComponent(node *ast.Node, pragma, createClass string) *ast
 // Only a restricted subset of upstream's heuristics is implemented — the
 // patterns covering production React code: named FunctionDeclaration,
 // FunctionExpression / ArrowFunction assigned to a capital-cased
-// VariableDeclarator, PropertyAssignment, or ExportAssignment (default export),
+// VariableDeclarator, PropertyAssignment, or ExportAssignment (`export
+// default` only — `export =` is not a component upstream),
 // plus function expression in a CallExpression (e.g. React.memo wrapper —
 // approximate match). This is intentionally conservative: missed detection
 // causes a rule miss, over-detection would cause false-positive reports in
 // non-component functions.
-func GetEnclosingReactComponentOrStateless(node *ast.Node, pragma, createClass string, wrappers []ComponentWrapperEntry) *ast.Node {
+func GetEnclosingReactComponentOrStateless(node *ast.Node, pragma, createClass string, wrappers []ComponentWrapperEntry, scopes scopeAnalysis.Provider) *ast.Node {
 	if comp := GetEnclosingReactComponent(node, pragma, createClass); comp != nil {
 		return comp
 	}
 	for p := node.Parent; p != nil; p = p.Parent {
-		if ast.IsFunctionLike(p) && IsStatelessReactComponentWithWrappers(p, pragma, nil, wrappers) {
+		if ast.IsFunctionLike(p) && IsStatelessReactComponentWithWrappers(p, pragma, nil, wrappers, scopes) {
 			return p
 		}
 	}
@@ -242,12 +262,12 @@ func GetEnclosingReactComponentOrStateless(node *ast.Node, pragma, createClass s
 // check, which bails when the result is undefined.
 //
 // Pass empty strings for pragma/createClass to fall back to defaults.
-func GetParentReactComponentScopeBasedOrStateless(node *ast.Node, pragma, createClass string, wrappers []ComponentWrapperEntry) *ast.Node {
+func GetParentReactComponentScopeBasedOrStateless(node *ast.Node, pragma, createClass string, wrappers []ComponentWrapperEntry, scopes scopeAnalysis.Provider) *ast.Node {
 	if comp := GetParentReactComponentScopeBased(node, pragma, createClass); comp != nil {
 		return comp
 	}
 	for p := node.Parent; p != nil; p = p.Parent {
-		if ast.IsFunctionLike(p) && IsStatelessReactComponentWithWrappers(p, pragma, nil, wrappers) {
+		if ast.IsFunctionLike(p) && IsStatelessReactComponentWithWrappers(p, pragma, nil, wrappers, scopes) {
 			return p
 		}
 	}
@@ -268,12 +288,12 @@ func GetParentReactComponentScopeBasedOrStateless(node *ast.Node, pragma, create
 // be the resolved `settings.componentWrapperFunctions` list (plus the
 // built-in `memo` / `forwardRef` defaults) so user-configured HOCs are
 // recognized as component-wrapping calls.
-func GetParentStatelessComponent(node *ast.Node, pragma string, wrappers []ComponentWrapperEntry) *ast.Node {
+func GetParentStatelessComponent(node *ast.Node, pragma string, wrappers []ComponentWrapperEntry, scopes scopeAnalysis.Provider) *ast.Node {
 	for p := node.Parent; p != nil; p = p.Parent {
 		if !ast.IsFunctionLike(p) {
 			continue
 		}
-		if IsStatelessReactComponentWithWrappers(p, pragma, nil, wrappers) {
+		if IsStatelessReactComponentWithWrappers(p, pragma, nil, wrappers, scopes) {
 			return p
 		}
 	}
@@ -306,8 +326,8 @@ func GetParentStatelessComponent(node *ast.Node, pragma string, wrappers []Compo
 //     upstream: VariableDeclarator/PropertyAssignment use the binding name;
 //     `Id = fn` assignments use the LHS Identifier; MemberExpression LHS
 //     uses the rightmost property name (with `module.exports = ...` as a
-//     special blanket-true case); a named FunctionExpression defers to its
-//     own Identifier.
+//     special blanket-true case). A named FunctionExpression uses its own
+//     Identifier only after these position-specific checks.
 //
 // Pass the empty string for `pragma` to default to `DefaultReactPragma`.
 //
@@ -317,8 +337,8 @@ func GetParentStatelessComponent(node *ast.Node, pragma string, wrappers []Compo
 // resolution inside the JSX-return checks (relevant for any input where
 // the function returns a name bound elsewhere — `return view` ↔
 // `let view = <div/>` etc).
-func IsStatelessReactComponent(fn *ast.Node, pragma string) bool {
-	return isStatelessReactComponentCore(fn, pragma, nil, nil)
+func IsStatelessReactComponent(fn *ast.Node, pragma string, scopes scopeAnalysis.Provider) bool {
+	return isStatelessReactComponentCore(fn, pragma, nil, nil, scopes)
 }
 
 // IsStatelessReactComponentWithChecker mirrors IsStatelessReactComponent and
@@ -330,8 +350,8 @@ func IsStatelessReactComponent(fn *ast.Node, pragma string) bool {
 // default wrappers (`memo` / `forwardRef`, pragma-qualified or bare). To
 // honor `settings.componentWrapperFunctions` here, use
 // `IsStatelessReactComponentWithWrappers` instead.
-func IsStatelessReactComponentWithChecker(fn *ast.Node, pragma string, tc *checker.Checker) bool {
-	return isStatelessReactComponentCore(fn, pragma, tc, nil)
+func IsStatelessReactComponentWithChecker(fn *ast.Node, pragma string, tc *checker.Checker, scopes scopeAnalysis.Provider) bool {
+	return isStatelessReactComponentCore(fn, pragma, tc, nil, scopes)
 }
 
 // IsStatelessReactComponentWithWrappers is the variant that consults a
@@ -349,14 +369,14 @@ func IsStatelessReactComponentWithChecker(fn *ast.Node, pragma string, tc *check
 //
 // Pass `wrappers = nil` for hardcoded defaults; pass the configured
 // `GetComponentWrapperFunctions(...)` list to honor user settings.
-func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *checker.Checker, wrappers []ComponentWrapperEntry) bool {
-	return isStatelessReactComponentCore(fn, pragma, tc, wrappers)
+func IsStatelessReactComponentWithWrappers(fn *ast.Node, pragma string, tc *checker.Checker, wrappers []ComponentWrapperEntry, scopes scopeAnalysis.Provider) bool {
+	return isStatelessReactComponentCore(fn, pragma, tc, wrappers, scopes)
 }
 
 // isStatelessReactComponentCore is the shared decision tree. `wrappers`
 // nil means "use hardcoded memo/forwardRef defaults" (matching the legacy
 // public API); non-nil means "consult this list in Branch 11 instead".
-func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Checker, wrappers []ComponentWrapperEntry) bool {
+func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Checker, wrappers []ComponentWrapperEntry, scopes scopeAnalysis.Provider) bool {
 	if fn == nil {
 		return false
 	}
@@ -367,10 +387,8 @@ func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Chec
 	switch fn.Kind {
 	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
 		// Object-literal shorthand method / accessor. Upstream's Property
-		// branch (method && !computed) | (!id && !computed) classifies the
-		// inner FE as a component when the property key is a capitalized
-		// Identifier AND the function returns strict JSX (isReturningJSX).
-		// Setters naturally fail functionReturnsJSX (no return value).
+		// branch requires a capitalized Identifier and a JSX return for
+		// non-computed keys. Computed keys reach the later name/null gates.
 		// Class-body occurrences have a ClassLike parent — NOT
 		// ObjectLiteralExpression — and are excluded so they continue to go
 		// through the ES6-class path.
@@ -379,15 +397,25 @@ func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Chec
 			return false
 		}
 		name := fn.Name()
+		if name != nil && name.Kind == ast.KindComputedPropertyName {
+			key := utils.ESTreeRuntimeExpression(name.AsComputedPropertyName().Expression)
+			if key.Kind == ast.KindIdentifier && IsLowercaseFirstLetter(key.Text()) && len(utils.ESTreeParameters(fn)) > 0 {
+				return false
+			}
+			if ast.IsAccessExpression(key) && !ast.IsOptionalChain(key) {
+				return functionReturnsJSXInternal(fn, false, pragma, tc, scopes)
+			}
+			return functionReturnsJSXInternal(fn, true, pragma, tc, scopes) && !functionReturnsOnlyNull(fn)
+		}
 		if name == nil || name.Kind != ast.KindIdentifier {
 			return false
 		}
-		return isFirstLetterCapitalized(name.AsIdentifier().Text) && functionReturnsJSXInternal(fn, false, pragma, tc)
+		return isFirstLetterCapitalized(name.AsIdentifier().Text) && functionReturnsJSXInternal(fn, false, pragma, tc, scopes)
 	case ast.KindFunctionDeclaration:
 		// Branch: FunctionDeclaration requires isReturningJSXOrNull AND
 		// (no id || capitalized). Anonymous FD is only legal as
 		// `export default function() {...}`.
-		if !functionReturnsJSXInternal(fn, true, pragma, tc) {
+		if !functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
 			return false
 		}
 		name := fn.Name()
@@ -400,7 +428,7 @@ func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Chec
 		return false
 	}
 
-	parent := fn.Parent
+	parent := utils.ESTreeParent(fn)
 	if parent == nil {
 		return false
 	}
@@ -409,17 +437,16 @@ func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Chec
 	// `isModuleExportsAssignment`.
 	isMEAssign := false
 	isModuleExportsAssign := false
+	var assignedProperty *ast.Node
 	if parent.Kind == ast.KindBinaryExpression {
 		bin := parent.AsBinaryExpression()
-		if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken && bin.Right == fn {
+		if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken && utils.ESTreeRuntimeExpression(bin.Right) == fn {
 			left := ast.SkipParentheses(bin.Left)
-			if left.Kind == ast.KindPropertyAccessExpression {
+			if object, property := utils.MemberExpressionParts(left); object != nil {
 				isMEAssign = true
-				pa := left.AsPropertyAccessExpression()
-				obj := ast.SkipParentheses(pa.Expression)
-				name := pa.Name()
-				if obj.Kind == ast.KindIdentifier && obj.AsIdentifier().Text == "module" &&
-					name != nil && name.Kind == ast.KindIdentifier && name.AsIdentifier().Text == "exports" {
+				obj := utils.ESTreeRuntimeExpression(object)
+				assignedProperty = utils.ESTreeRuntimeExpression(property)
+				if IdentifierOrPrivateName(obj) == "module" && IdentifierOrPrivateName(assignedProperty) == "exports" {
 					isModuleExportsAssign = true
 				}
 			}
@@ -427,13 +454,13 @@ func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Chec
 	}
 
 	// Branch 1 — ExportDefault (strict isReturningJSX).
-	if parent.Kind == ast.KindExportAssignment {
-		return functionReturnsJSXInternal(fn, false, pragma, tc)
+	if isExportDefaultAssignment(parent) {
+		return functionReturnsJSXInternal(fn, false, pragma, tc, scopes)
 	}
 
 	// Branch 2 — VariableDeclarator.
 	if parent.Kind == ast.KindVariableDeclaration {
-		if !functionReturnsJSXInternal(fn, true, pragma, tc) {
+		if !functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
 			return false
 		}
 		binding := parent.AsVariableDeclaration().Name()
@@ -446,8 +473,8 @@ func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Chec
 	// Branch 3 — early-reject in ReturnStatement / arrow-expression-body
 	// when not strictly returning JSX.
 	if parent.Kind == ast.KindReturnStatement ||
-		(parent.Kind == ast.KindArrowFunction && parent.AsArrowFunction().Body == fn) {
-		if !functionReturnsJSXInternal(fn, false, pragma, tc) {
+		(parent.Kind == ast.KindArrowFunction && utils.ESTreeRuntimeExpression(parent.AsArrowFunction().Body) == fn) {
+		if !functionReturnsJSXInternal(fn, false, pragma, tc, scopes) {
 			return false
 		}
 	}
@@ -456,18 +483,9 @@ func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Chec
 	// (handled; Identifier LHS path).
 	if parent.Kind == ast.KindBinaryExpression && !isMEAssign {
 		bin := parent.AsBinaryExpression()
-		if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken && bin.Right == fn {
-			if !functionReturnsJSXInternal(fn, true, pragma, tc) {
+		if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken && utils.ESTreeRuntimeExpression(bin.Right) == fn {
+			if !functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
 				return false
-			}
-			// Named FE defers to its own id (matches upstream's final
-			// `if (node.id)` check, which runs before the lowercase-LHS
-			// reject in the property-assignment tail).
-			if fn.Kind == ast.KindFunctionExpression {
-				name := fn.Name()
-				if name != nil && name.Kind == ast.KindIdentifier {
-					return isFirstLetterCapitalized(name.AsIdentifier().Text)
-				}
 			}
 			left := ast.SkipParentheses(bin.Left)
 			if left.Kind == ast.KindIdentifier {
@@ -479,13 +497,13 @@ func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Chec
 
 	// Branches 5 & 6 — nested Arrow whose outer Arrow is itself in an
 	// AssignmentExpression / PropertyAssignment position.
-	if parent.Kind == ast.KindArrowFunction && parent.AsArrowFunction().Body == fn {
-		grand := parent.Parent
-		if grand != nil && !isMEAssign && functionReturnsJSXInternal(fn, true, pragma, tc) {
+	if parent.Kind == ast.KindArrowFunction && utils.ESTreeRuntimeExpression(parent.AsArrowFunction().Body) == fn {
+		grand := utils.ESTreeParent(parent)
+		if grand != nil && !isMEAssign && functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
 			switch grand.Kind {
 			case ast.KindBinaryExpression:
 				bin := grand.AsBinaryExpression()
-				if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken && bin.Right == parent {
+				if bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindEqualsToken && utils.ESTreeRuntimeExpression(bin.Right) == parent {
 					left := ast.SkipParentheses(bin.Left)
 					if left.Kind == ast.KindIdentifier {
 						return isFirstLetterCapitalized(left.AsIdentifier().Text)
@@ -518,7 +536,7 @@ func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Chec
 		if funcExpr != nil {
 			funcExpr = funcExpr.Parent
 		}
-		if funcExpr != nil && funcExpr.Parent != nil && !isMEAssign && functionReturnsJSXInternal(fn, true, pragma, tc) {
+		if funcExpr != nil && funcExpr.Parent != nil && !isMEAssign && functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
 			gp := funcExpr.Parent
 			switch gp.Kind {
 			case ast.KindBinaryExpression:
@@ -547,7 +565,7 @@ func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Chec
 		if nameNode != nil && nameNode.Kind == ast.KindComputedPropertyName {
 			keyExpr := ast.SkipParentheses(nameNode.AsComputedPropertyName().Expression)
 			if keyExpr.Kind == ast.KindPropertyAccessExpression || keyExpr.Kind == ast.KindElementAccessExpression {
-				if !functionReturnsJSXInternal(fn, false, pragma, tc) && !functionReturnsOnlyNull(fn) {
+				if !functionReturnsJSXInternal(fn, false, pragma, tc, scopes) && !functionReturnsOnlyNull(fn) {
 					return false
 				}
 			}
@@ -569,7 +587,7 @@ func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Chec
 				if !isFirstLetterCapitalized(name.AsIdentifier().Text) {
 					return false
 				}
-				return functionReturnsJSXInternal(fn, false, pragma, tc)
+				return functionReturnsJSXInternal(fn, false, pragma, tc, scopes)
 			}
 			return false
 		}
@@ -593,17 +611,17 @@ func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Chec
 		// every legacy caller's behavior.
 		matched := false
 		if wrappers != nil {
-			matched = MatchesAnyComponentWrapperWithChecker(effectiveParent, fn, wrappers, pragma, tc)
+			matched = MatchesAnyComponentWrapperWithChecker(effectiveParent, fn, wrappers, pragma, tc, scopes)
 		} else {
 			matched = isPragmaComponentWrapperCall(effectiveParent, fn, pragma)
 		}
-		if matched && functionReturnsJSXInternal(fn, true, pragma, tc) {
+		if matched && functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
 			return true
 		}
 	}
 
 	// Branch 12 — require allowed position AND isReturningJSXOrNull.
-	if !isInAllowedPositionForComponent(fn) || !functionReturnsJSXInternal(fn, true, pragma, tc) {
+	if !isInAllowedPositionForComponent(fn) || !functionReturnsJSXInternal(fn, true, pragma, tc, scopes) {
 		return false
 	}
 
@@ -626,17 +644,9 @@ func isStatelessReactComponentCore(fn *ast.Node, pragma string, tc *checker.Chec
 	}
 
 	// Branch 15 — isPropertyAssignment (MemberExpression LHS) but not
-	// module.exports: reject when rightmost property name is lowercase.
-	if isMEAssign && !isModuleExportsAssign {
-		bin := parent.AsBinaryExpression()
-		left := ast.SkipParentheses(bin.Left)
-		if left.Kind == ast.KindPropertyAccessExpression {
-			pa := left.AsPropertyAccessExpression()
-			name := pa.Name()
-			if name != nil && name.Kind == ast.KindIdentifier && !isFirstLetterCapitalized(name.AsIdentifier().Text) {
-				return false
-			}
-		}
+	// module.exports: compare property.name, not a computed string's value.
+	if isMEAssign && !isModuleExportsAssign && !isFirstLetterCapitalized(IdentifierOrPrivateName(assignedProperty)) {
+		return false
 	}
 
 	// Branch 16 — Property parent + returns only null ⇒ undefined.
@@ -684,6 +694,8 @@ func functionReturnsOnlyNull(fn *ast.Node) bool {
 		body = fn.AsMethodDeclaration().Body
 	case ast.KindGetAccessor:
 		body = fn.AsGetAccessorDeclaration().Body
+	case ast.KindSetAccessor:
+		body = fn.AsSetAccessorDeclaration().Body
 	}
 	if body == nil {
 		return false
@@ -719,6 +731,19 @@ func functionReturnsOnlyNull(fn *ast.Node) bool {
 	return sawReturn && allNull
 }
 
+// isExportDefaultAssignment reports whether `node` is ESTree's
+// `ExportDefaultDeclaration`. tsgo represents both `export default <expr>`
+// and TypeScript's `export = <expr>` with a KindExportAssignment node and
+// tells them apart through `IsExportEquals`, while typescript-eslint keeps
+// them as distinct node types — `ExportDefaultDeclaration` versus
+// `TSExportAssignment`. eslint-plugin-react's component detection only ever
+// matches `ExportDefaultDeclaration`, so `export = function Hello() { ... }`
+// is not a component upstream and must not be classified as one here.
+func isExportDefaultAssignment(node *ast.Node) bool {
+	return node != nil && node.Kind == ast.KindExportAssignment &&
+		!node.AsExportAssignment().IsExportEquals
+}
+
 // isInAllowedPositionForComponent mirrors eslint-plugin-react's
 // `utils.isInAllowedPositionForComponent`: only parent node kinds in the
 // allow-list may host a stateless functional component. Sequence expressions
@@ -727,7 +752,7 @@ func functionReturnsOnlyNull(fn *ast.Node) bool {
 // `const Hello = (init(), arrow)` — whose comma Sequence sits inside parens —
 // still reaches the VariableDeclaration ancestor.
 func isInAllowedPositionForComponent(fn *ast.Node) bool {
-	parent := skipParenParents(fn)
+	parent := utils.ESTreeParent(fn)
 	if parent == nil {
 		return false
 	}
@@ -735,9 +760,10 @@ func isInAllowedPositionForComponent(fn *ast.Node) bool {
 	case ast.KindVariableDeclaration,
 		ast.KindPropertyAssignment,
 		ast.KindReturnStatement,
-		ast.KindExportAssignment,
 		ast.KindArrowFunction:
 		return true
+	case ast.KindExportAssignment:
+		return isExportDefaultAssignment(parent)
 	case ast.KindBinaryExpression:
 		bin := parent.AsBinaryExpression()
 		if bin.OperatorToken == nil {
@@ -746,26 +772,16 @@ func isInAllowedPositionForComponent(fn *ast.Node) bool {
 		switch bin.OperatorToken.Kind {
 		case ast.KindEqualsToken:
 			// AssignmentExpression — always allowed when `fn` is the RHS.
-			return bin.Right == fn
+			return utils.ESTreeRuntimeExpression(bin.Right) == fn
 		case ast.KindCommaToken:
 			// SequenceExpression — only the last operand inherits its parent's
 			// allowed-ness.
-			if bin.Right == fn {
+			if utils.ESTreeRuntimeExpression(bin.Right) == fn {
 				return isInAllowedPositionForComponent(parent)
 			}
 		}
 	}
 	return false
-}
-
-// skipParenParents walks up through ParenthesizedExpression wrappers and
-// returns the first non-paren ancestor of `node`, or nil.
-func skipParenParents(node *ast.Node) *ast.Node {
-	p := node.Parent
-	for p != nil && p.Kind == ast.KindParenthesizedExpression {
-		p = p.Parent
-	}
-	return p
 }
 
 // isPragmaComponentWrapperCall reports whether `call` is a React
@@ -936,7 +952,13 @@ func WrapperWrapsKnownSiblingComponent(call *ast.Node, fn *ast.Node) bool {
 // identity must dedupe by node pointer or by remapping inner FunctionLike
 // to its enclosing wrapper call (see no-multi-comp's collection pass for
 // the canonical pattern).
-func IsDetectedComponent(node *ast.Node, pragma, createClass string, wrappers []ComponentWrapperEntry, tc *checker.Checker) bool {
+func IsDetectedComponent(
+	node *ast.Node,
+	pragma, createClass string,
+	wrappers []ComponentWrapperEntry,
+	tc *checker.Checker,
+	scopes scopeAnalysis.Provider,
+) bool {
 	if node == nil {
 		return false
 	}
@@ -947,13 +969,13 @@ func IsDetectedComponent(node *ast.Node, pragma, createClass string, wrappers []
 		ast.KindMethodDeclaration,
 		ast.KindGetAccessor,
 		ast.KindSetAccessor:
-		if IsStatelessReactComponentWithWrappers(node, pragma, tc, wrappers) {
+		if IsStatelessReactComponentWithWrappers(node, pragma, tc, wrappers, scopes) {
 			return true
 		}
 		parent := SkipExpressionWrappersUp(node)
 		if parent != nil && parent.Kind == ast.KindCallExpression &&
-			MatchesAnyComponentWrapperWithChecker(parent, node, wrappers, pragma, tc) &&
-			FunctionReturnsJSXOrNullWithChecker(node, pragma, tc) {
+			MatchesAnyComponentWrapperWithChecker(parent, node, wrappers, pragma, tc, scopes) &&
+			FunctionReturnsJSXOrNullWithChecker(node, pragma, tc, scopes) {
 			return true
 		}
 		return false
@@ -970,7 +992,7 @@ func IsDetectedComponent(node *ast.Node, pragma, createClass string, wrappers []
 		if inner == nil || !IsFunctionLikeForComponent(inner) {
 			return false
 		}
-		if !MatchesAnyComponentWrapperWithChecker(node, inner, wrappers, pragma, tc) {
+		if !MatchesAnyComponentWrapperWithChecker(node, inner, wrappers, pragma, tc, scopes) {
 			return false
 		}
 		if WrapperWrapsKnownSiblingComponent(node, inner) {

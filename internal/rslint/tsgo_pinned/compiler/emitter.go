@@ -27,7 +27,7 @@ const (
 	EmitAll EmitOnly = iota
 	EmitOnlyJs
 	EmitOnlyDts
-	EmitOnlyForcedDts
+	EmitOnlyBuilderSignature
 )
 
 type emitter struct {
@@ -38,6 +38,7 @@ type emitter struct {
 	paths              *outputpaths.OutputPaths
 	sourceFile         *ast.SourceFile
 	emitResult         EmitResult
+	forceEmit          bool
 	writeFile          func(fileName string, text string, data *WriteFileData) error
 	tr                 *tracing.Tracing
 }
@@ -51,9 +52,17 @@ func (e *emitter) emit() {
 	e.emitResult.Diagnostics = e.emitterDiagnostics.GetDiagnostics()
 }
 
-func (e *emitter) getDeclarationTransformers(emitContext *printer.EmitContext, declarationFilePath string, declarationMapPath string) []*declarations.DeclarationTransformer {
-	transform := declarations.NewDeclarationTransformer(e.host, emitContext, e.host.Options(), declarationFilePath, declarationMapPath)
-	return []*declarations.DeclarationTransformer{transform}
+type declarationTransformer interface {
+	TransformSourceFile(sourceFile *ast.SourceFile) *ast.SourceFile
+	GetDiagnostics() []*ast.Diagnostic
+}
+
+func (e *emitter) getDeclarationTransformers(emitContext *printer.EmitContext, sourceFile *ast.SourceFile, declarationFilePath string, declarationMapPath string) []declarationTransformer {
+	forceDtsEmit := e.emitOnly == EmitOnlyBuilderSignature || e.forceEmit && e.emitOnly == EmitOnlyDts
+	return []declarationTransformer{
+		declarations.NewDeclarationTransformer(e.host, emitContext, e.host.Options(), declarationFilePath, declarationMapPath),
+		declarations.NewSupplementalReferencesTransformer(e.host, sourceFile, declarationFilePath, forceDtsEmit),
+	}
 }
 
 func (e *emitter) runScriptTransformers(emitContext *printer.EmitContext, sourceFile *ast.SourceFile) *ast.SourceFile {
@@ -71,7 +80,7 @@ func (e *emitter) runDeclarationTransformers(emitContext *printer.EmitContext, s
 		defer e.tr.Push(tracing.PhaseEmit, "transformNodes", map[string]any{"path": string(sourceFile.Path())}, false)()
 	}
 	var diags []*ast.Diagnostic
-	for _, transformer := range e.getDeclarationTransformers(emitContext, declarationFilePath, declarationMapPath) {
+	for _, transformer := range e.getDeclarationTransformers(emitContext, sourceFile, declarationFilePath, declarationMapPath) {
 		sourceFile = transformer.TransformSourceFile(sourceFile)
 		diags = append(diags, transformer.GetDiagnostics()...)
 	}
@@ -112,7 +121,6 @@ func getScriptTransformers(emitContext *printer.EmitContext, host printer.EmitHo
 
 	var referenceResolver binder.ReferenceResolver
 	if importElisionEnabled || jsxTransformEnabled || !options.GetIsolatedModules() || options.EmitDecoratorMetadata.IsTrue() {
-		emitResolver.MarkLinkedReferencesRecursively(sourceFile)
 		referenceResolver = emitResolver
 	} else {
 		referenceResolver = binder.NewReferenceResolver(options, binder.ReferenceResolverHooks{})
@@ -177,7 +185,7 @@ func (e *emitter) emitJSFile(sourceFile *ast.SourceFile, jsFilePath string, sour
 		return
 	}
 
-	if options.NoEmit == core.TSTrue || e.host.IsEmitBlocked(jsFilePath) {
+	if !e.forceEmit && (options.NoEmit == core.TSTrue || e.host.IsEmitBlocked(jsFilePath)) {
 		e.emitResult.EmitSkipped = true
 		return
 	}
@@ -216,6 +224,8 @@ func (e *emitter) emitDeclarationFile(sourceFile *ast.SourceFile, declarationFil
 	if sourceFile == nil || e.emitOnly == EmitOnlyJs || len(declarationFilePath) == 0 {
 		return
 	}
+	emitDeclarationMap := e.emitOnly != EmitOnlyBuilderSignature && options.DeclarationMap.IsTrue()
+	contentMappedSource := sourceFile
 
 	if e.tr != nil {
 		defer e.tr.Push(tracing.PhaseEmit, "emitDeclarationFileOrBundle", map[string]any{"declarationFilePath": declarationFilePath}, true)()
@@ -230,12 +240,12 @@ func (e *emitter) emitDeclarationFile(sourceFile *ast.SourceFile, declarationFil
 		e.emitterDiagnostics.Add(elem)
 	}
 
-	if e.emitOnly != EmitOnlyForcedDts && (options.NoEmit == core.TSTrue || e.host.IsEmitBlocked(declarationFilePath)) {
+	if !e.forceEmit && e.emitOnly != EmitOnlyBuilderSignature && (options.NoEmit == core.TSTrue || e.host.IsEmitBlocked(declarationFilePath)) {
 		e.emitResult.EmitSkipped = true
 		return
 	}
 
-	declBlocked := len(diags) > 0 && e.emitOnly != EmitOnlyForcedDts
+	declBlocked := len(diags) > 0 && !e.forceEmit && e.emitOnly != EmitOnlyBuilderSignature
 	if declBlocked {
 		e.emitResult.EmitSkipped = true
 		return
@@ -248,7 +258,7 @@ func (e *emitter) emitDeclarationFile(sourceFile *ast.SourceFile, declarationFil
 		// Module: 			   options.Module, // NYI
 		// ModuleResolution:   options.ModuleResolution, // NYI
 		Target:          options.GetEmitScriptTarget(),
-		SourceMap:       e.emitOnly != EmitOnlyForcedDts && options.DeclarationMap.IsTrue(),
+		SourceMap:       emitDeclarationMap,
 		InlineSourceMap: options.InlineSourceMap.IsTrue(),
 		// InlineSources:       options.InlineSources.IsTrue(), // ignored, per strada
 		// ExtendedDiagnostics: options.ExtendedDiagnostics.IsTrue(), // NYI
@@ -257,18 +267,49 @@ func (e *emitter) emitDeclarationFile(sourceFile *ast.SourceFile, declarationFil
 	}
 
 	// create a printer to print the nodes
-	printer := printer.NewPrinter(printerOptions, printer.PrintHandlers{
-		// !!!
-	}, emitContext)
+	printHandlers := printer.PrintHandlers{}
+	if spanMap := contentMappedSource.SpanMap(); emitDeclarationMap && spanMap != nil {
+		originalSource := newDeclarationMapSource(contentMappedSource)
+		printHandlers.MapSourcePosition = func(source sourcemap.Source, pos int) (sourcemap.Source, int, bool) {
+			if source.FileName() != contentMappedSource.FileName() {
+				return source, pos, true
+			}
+			mapped, ok := spanMap.VirtualToOriginalPositionExact(core.TextPos(pos))
+			if !ok {
+				return nil, 0, false
+			}
+			return originalSource, int(mapped), true
+		}
+	}
+	printer := printer.NewPrinter(printerOptions, printHandlers, emitContext)
 
 	declarationMapOptions := &core.CompilerOptions{
-		SourceMap:  core.IfElse(e.emitOnly != EmitOnlyForcedDts && options.DeclarationMap.IsTrue(), core.TSTrue, core.TSFalse),
+		SourceMap:  core.IfElse(emitDeclarationMap, core.TSTrue, core.TSFalse),
 		SourceRoot: options.SourceRoot,
 		MapRoot:    options.MapRoot,
 		// Explicitly do not pass through either inline option.
 	}
 	e.printSourceFile(declarationFilePath, declarationMapPath, sourceFile, printer, declarationMapOptions, shouldEmitSourceMaps(declarationMapOptions, sourceFile))
 }
+
+type declarationMapSource struct {
+	fileName string
+	text     string
+	lineMap  []core.TextPos
+}
+
+func newDeclarationMapSource(sourceFile *ast.SourceFile) *declarationMapSource {
+	text := sourceFile.OriginalText()
+	return &declarationMapSource{
+		fileName: sourceFile.OriginalFileName(),
+		text:     text,
+		lineMap:  []core.TextPos(core.ComputeECMALineStarts(text)),
+	}
+}
+
+func (s *declarationMapSource) FileName() string            { return s.fileName }
+func (s *declarationMapSource) Text() string                { return s.text }
+func (s *declarationMapSource) ECMALineMap() []core.TextPos { return s.lineMap }
 
 func (e *emitter) printSourceFile(jsFilePath string, sourceMapFilePath string, sourceFile *ast.SourceFile, printer_ *printer.Printer, mapOptions *core.CompilerOptions, shouldEmitSourceMaps bool) {
 	// !!! sourceMapGenerator
@@ -318,7 +359,7 @@ func (e *emitter) printSourceFile(jsFilePath string, sourceMapFilePath string, s
 		// Write the source map
 		if len(sourceMapFilePath) > 0 {
 			sourceMap := sourceMapGenerator.String()
-			err := e.writeText(sourceMapFilePath, sourceMap, nil)
+			err := e.writeText(sourceMapFilePath, sourceMap, &WriteFileData{SourceFile: e.sourceFile})
 			if err != nil {
 				e.emitterDiagnostics.Add(ast.NewCompilerDiagnostic(diagnostics.Could_not_write_file_0_Colon_1, jsFilePath, err.Error()))
 			} else {
@@ -337,6 +378,7 @@ func (e *emitter) printSourceFile(jsFilePath string, sourceMapFilePath string, s
 	data := &WriteFileData{
 		SourceMapUrlPos: sourceMapUrlPos,
 		Diagnostics:     e.emitterDiagnostics.GetDiagnostics(),
+		SourceFile:      e.sourceFile,
 	}
 	err := e.writeText(jsFilePath, text, data)
 	skippedDtsWrite := data.SkippedDtsWrite
@@ -448,17 +490,22 @@ type SourceFileMayBeEmittedHost interface {
 	SourceFiles() []*ast.SourceFile
 }
 
-func sourceFileMayBeEmitted(sourceFile *ast.SourceFile, host SourceFileMayBeEmittedHost, forceDtsEmit bool) bool {
+func sourceFileMayBeEmitted(sourceFile *ast.SourceFile, host SourceFileMayBeEmittedHost, forceDtsEmit bool, forceJsEmit bool) bool {
 	// TODO: move this to outputpaths?
-
 	options := host.Options()
 	// Js files are emitted only if option is enabled
-	if options.NoEmitForJsFiles.IsTrue() && ast.IsSourceFileJS(sourceFile) {
+	if !forceJsEmit && options.NoEmitForJsFiles.IsTrue() && ast.IsSourceFileJS(sourceFile) {
 		return false
 	}
 
 	// Declaration files are not emitted
 	if sourceFile.IsDeclarationFile {
+		return false
+	}
+
+	// Runtime output for content-mapped files is owned by the external content mapper or build tool. Only
+	// include them in the emit set when their transformed TypeScript can produce declarations.
+	if sourceFile.ContentMapper() != "" && !forceDtsEmit && !options.GetEmitDeclarations() {
 		return false
 	}
 
@@ -468,7 +515,7 @@ func sourceFileMayBeEmitted(sourceFile *ast.SourceFile, host SourceFileMayBeEmit
 	}
 
 	// forcing dts emit => file needs to be emitted
-	if forceDtsEmit {
+	if forceDtsEmit || forceJsEmit {
 		return true
 	}
 
@@ -503,15 +550,12 @@ func sourceFileMayBeEmitted(sourceFile *ast.SourceFile, host SourceFileMayBeEmit
 	return true
 }
 
-func getSourceFilesToEmit(host SourceFileMayBeEmittedHost, targetSourceFile *ast.SourceFile, forceDtsEmit bool) []*ast.SourceFile {
-	var sourceFiles []*ast.SourceFile
-	if targetSourceFile != nil {
-		sourceFiles = []*ast.SourceFile{targetSourceFile}
-	} else {
-		sourceFiles = host.SourceFiles()
+func getSourceFilesToEmit(host SourceFileMayBeEmittedHost, targetSourceFiles []*ast.SourceFile, forceDtsEmit bool, forceJsEmit bool) []*ast.SourceFile {
+	if targetSourceFiles == nil {
+		targetSourceFiles = host.SourceFiles()
 	}
-	return core.Filter(sourceFiles, func(sourceFile *ast.SourceFile) bool {
-		return sourceFileMayBeEmitted(sourceFile, host, forceDtsEmit)
+	return core.Filter(targetSourceFiles, func(sourceFile *ast.SourceFile) bool {
+		return sourceFileMayBeEmitted(sourceFile, host, forceDtsEmit, forceJsEmit)
 	})
 }
 
@@ -521,7 +565,7 @@ func isSourceFileNotJson(file *ast.SourceFile) bool {
 
 func getDeclarationDiagnostics(host EmitHost, file *ast.SourceFile) []*ast.Diagnostic {
 	// TODO: use p.getSourceFilesToEmit cache
-	fullFiles := core.Filter(getSourceFilesToEmit(host, file, false), isSourceFileNotJson)
+	fullFiles := core.Filter(getSourceFilesToEmit(host, core.SingleElementSlice(file), false, false), isSourceFileNotJson)
 	if !core.Some(fullFiles, func(f *ast.SourceFile) bool { return f == file }) {
 		return []*ast.Diagnostic{}
 	}

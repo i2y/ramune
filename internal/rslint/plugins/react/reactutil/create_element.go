@@ -1,8 +1,13 @@
 package reactutil
 
 import (
+	"strings"
+
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
+	"github.com/i2y/ramune/internal/rslint/rule"
+	"github.com/i2y/ramune/internal/rslint/utils"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
 
 // IsCreateElementCall reports whether the callee is `<pragma>.createElement`
@@ -29,8 +34,8 @@ import (
 // recognize bare `createElement(...)` calls (with the
 // `isDestructuredFromPragmaImport` gate), use
 // `IsCreateElementCallWithChecker`.
-func IsCreateElementCall(callee *ast.Node, pragma string) bool {
-	return isCreateElementCallCore(callee, pragma, nil)
+func IsCreateElementCall(callee *ast.Node, pragma string, scopes scopeAnalysis.Provider) bool {
+	return isPragmaFactoryCallCore(callee, pragma, nil, scopes, nil, createElementOnly)
 }
 
 // IsCreateElementCallWithChecker is the import-aware variant. When `tc`
@@ -40,12 +45,24 @@ func IsCreateElementCall(callee *ast.Node, pragma string) bool {
 // `const { createElement } = React` / `const createElement = React.createElement`
 // / `const { createElement } = require('react')`). Mirrors upstream
 // `isCreateElement`'s second branch byte-for-byte.
-func IsCreateElementCallWithChecker(callee *ast.Node, pragma string, tc *checker.Checker) bool {
-	return isCreateElementCallCore(callee, pragma, tc)
+func IsCreateElementCallWithChecker(
+	callee *ast.Node,
+	pragma string,
+	tc *checker.Checker,
+	scopes scopeAnalysis.Provider,
+) bool {
+	return isPragmaFactoryCallCore(callee, pragma, tc, scopes, nil, createElementOnly)
 }
 
-func isCreateElementCallCore(callee *ast.Node, pragma string, tc *checker.Checker) bool {
-	return isPragmaFactoryCallCore(callee, pragma, tc, createElementOnly)
+// NewCreateElementCallMatcher returns a per-file matcher with the definition
+// lookup used by eslint-plugin-react. Bindings are resolved lazily and cached,
+// independently of whether this file has a TypeChecker.
+func NewCreateElementCallMatcher(ctx rule.RuleContext, scopes scopeAnalysis.Provider) func(*ast.Node) bool {
+	pragma := GetReactPragmaFromContext(ctx)
+	isImported := newPragmaImportMatcher(ctx, scopes, pragma, "createElement")
+	return func(callee *ast.Node) bool {
+		return isPragmaFactoryCallCore(callee, pragma, nil, scopes, isImported, createElementOnly)
+	}
 }
 
 // IsCreateOrCloneElementCall reports whether the callee resolves to
@@ -63,8 +80,13 @@ func isCreateElementCallCore(callee *ast.Node, pragma string, tc *checker.Checke
 // (`as` / `satisfies` / `<T>x` / `x!`) on the pragma identifier are NOT
 // skipped — that would over-match relative to ESLint's JS-only AST and
 // is a divergence we deliberately avoid.
-func IsCreateOrCloneElementCall(callee *ast.Node, pragma string, tc *checker.Checker) bool {
-	return isPragmaFactoryCallCore(callee, pragma, tc, createOrCloneElement)
+func IsCreateOrCloneElementCall(
+	callee *ast.Node,
+	pragma string,
+	tc *checker.Checker,
+	scopes scopeAnalysis.Provider,
+) bool {
+	return isPragmaFactoryCallCore(callee, pragma, tc, scopes, nil, createOrCloneElement)
 }
 
 type pragmaFactoryNames int
@@ -84,38 +106,22 @@ func (k pragmaFactoryNames) matches(name string) bool {
 	return false
 }
 
-func isPragmaFactoryCallCore(callee *ast.Node, pragma string, tc *checker.Checker, names pragmaFactoryNames) bool {
+func isPragmaFactoryCallCore(
+	callee *ast.Node,
+	pragma string,
+	tc *checker.Checker,
+	scopes scopeAnalysis.Provider,
+	isImported func(*ast.Node) bool,
+	names pragmaFactoryNames,
+) bool {
 	if callee == nil {
 		return false
 	}
 	if pragma == "" {
 		pragma = DefaultReactPragma
 	}
-	// Only parentheses are transparent on the callee, matching ESLint's JS-only
-	// AST (ESTree flattens parens). TS expression wrappers
-	// (`as` / `satisfies` / `<T>x` / `x!`) are NOT peeled: upstream reads
-	// `node.callee.object.name`, which is undefined on a `TSAsExpression` /
-	// `TSNonNullExpression` receiver, so `(React as any).createElement` is not
-	// recognized — and neither is it here.
-	// A *parenthesized* optional chain — `(React?.createElement)(...)` — has its
-	// chain terminated by the parens: ESTree freezes it into a `ChainExpression`,
-	// so upstream's `node.callee.type === 'MemberExpression'` check fails and the
-	// call is NOT recognized. tsgo keeps the explicit ParenthesizedExpression
-	// wrapper, so record whether the callee was parenthesized before flattening,
-	// then reject it when the flattened callee is an optional chain. A
-	// non-optional `(React.createElement)(...)` stays transparent and IS
-	// recognized; a bare `React?.createElement(...)` / `React.createElement?.(...)`
-	// has no wrapping paren and is likewise recognized — all matching upstream.
-	wasParenthesized := callee.Kind == ast.KindParenthesizedExpression
-	callee = ast.SkipParentheses(callee)
+	callee = utils.ESTreeCallCallee(callee)
 	if callee == nil {
-		// Only reachable when the parenthesized inner is empty (`()`), which is
-		// itself a syntax error (such files aren't linted); guard anyway so a
-		// recovered AST can never nil-deref through `IsOptionalChain` or the
-		// `callee.Kind` checks below.
-		return false
-	}
-	if wasParenthesized && ast.IsOptionalChain(callee) {
 		return false
 	}
 
@@ -126,24 +132,54 @@ func isPragmaFactoryCallCore(callee *ast.Node, pragma string, tc *checker.Checke
 		if !names.matches(callee.AsIdentifier().Text) {
 			return false
 		}
-		return IsDestructuredFromPragmaImport(callee, pragma, tc)
+		if isImported != nil {
+			return isImported(callee)
+		}
+		return IsDestructuredFromPragmaImport(callee, pragma, tc, scopes)
 	}
 
-	// Member-access callee: `<pragma>.<name>(arg)`. Optional-chain access
+	// Member-access callee: `<pragma>.<name>(arg)` or
+	// `<pragma>[name](arg)`. Optional-chain access
 	// (`React?.createElement(...)`) is accepted — upstream's `isCreateElement`
 	// / `isCreateCloneElement` see `node.callee` as a (possibly optional)
-	// MemberExpression and match it just the same.
-	if callee.Kind != ast.KindPropertyAccessExpression {
+	// MemberExpression and match it just the same. For computed access,
+	// upstream reads `node.callee.property.name`, so an identifier argument is
+	// also a match while a string literal argument is not.
+	var nameNode, pragmaExpr *ast.Node
+	switch callee.Kind {
+	case ast.KindPropertyAccessExpression:
+		prop := callee.AsPropertyAccessExpression()
+		nameNode = prop.Name()
+		// JSDoc casts and parentheses are absent from ESTree, while an authored
+		// TypeScript wrapper on the receiver remains visible and does not match.
+		pragmaExpr = utils.ESTreeRuntimeExpression(prop.Expression)
+	case ast.KindElementAccessExpression:
+		access := callee.AsElementAccessExpression()
+		// ESTree's MemberExpression property has a `name` only when the
+		// computed property is an Identifier. String literals such as
+		// React["createElement"] therefore remain unmatched.
+		nameNode = utils.ESTreeRuntimeExpression(access.ArgumentExpression)
+		pragmaExpr = utils.ESTreeRuntimeExpression(access.Expression)
+	default:
 		return false
 	}
-	prop := callee.AsPropertyAccessExpression()
-	nameNode := prop.Name()
-	if nameNode.Kind != ast.KindIdentifier || !names.matches(nameNode.AsIdentifier().Text) {
+	if nameNode == nil || pragmaExpr == nil {
 		return false
 	}
-	// Pragma sub-expression: only parens are transparent (see above). A TS
-	// wrapper on the receiver leaves a non-Identifier node, so it won't match —
-	// exactly like ESLint reading `.object.name` off a wrapped receiver.
-	pragmaExpr := ast.SkipParentheses(prop.Expression)
+	// ESTree exposes .name on both Identifier and PrivateIdentifier keys.
+	var propertyName string
+	switch nameNode.Kind {
+	case ast.KindIdentifier:
+		propertyName = nameNode.Text()
+	case ast.KindPrivateIdentifier:
+		propertyName = strings.TrimPrefix(nameNode.Text(), "#")
+	default:
+		return false
+	}
+	if !names.matches(propertyName) {
+		return false
+	}
+	// JSDoc casts and parentheses are absent from ESTree, while an authored
+	// TypeScript wrapper on the receiver remains visible and does not match.
 	return pragmaExpr.Kind == ast.KindIdentifier && pragmaExpr.AsIdentifier().Text == pragma
 }

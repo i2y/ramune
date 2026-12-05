@@ -1,27 +1,32 @@
 package react_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
 
+//go:embed style_prop_object__style_prop_object.schema.json
+var schemaJSON_style_prop_object []byte
+
 var StylePropObjectRule = rule.Rule{
-	Name: "react/style-prop-object",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "react/style-prop-object",
+	Schema: rule.NewSchema(schemaJSON_style_prop_object),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		scopes := scopeAnalysis.For(ctx)
 		// Parse the `allow` option: list of component names to skip
 		var allowedComponents map[string]bool
-		optsMap := utils.GetOptionsMap(options)
-		if optsMap != nil {
-			if allowList, ok := optsMap["allow"]; ok {
-				if arr, ok := allowList.([]interface{}); ok {
-					allowedComponents = make(map[string]bool)
-					for _, item := range arr {
-						if name, ok := item.(string); ok {
-							allowedComponents[name] = true
-						}
+		if len(options) > 0 {
+			optsMap, _ := options[0].(map[string]interface{})
+			if arr, ok := optsMap["allow"].([]interface{}); ok {
+				allowedComponents = make(map[string]bool)
+				for _, item := range arr {
+					if name, ok := item.(string); ok {
+						allowedComponents[name] = true
 					}
 				}
 			}
@@ -40,8 +45,8 @@ var StylePropObjectRule = rule.Rule{
 		// to resolve variable.defs[0].node.init and checks isNonNullaryLiteral.
 		// We use TypeChecker symbol resolution which is more accurate (handles cross-file, type info).
 		checkIdentifier := func(expr *ast.Node, reportNode *ast.Node) {
-			// TypeChecker is nil for gap files (files in the program but not
-			// in typeInfoFiles). Without it we cannot resolve the identifier
+			// TypeChecker is nil when this Program cannot provide semantic
+			// services. Without it we cannot resolve the identifier
 			// to its declaration — skip the check instead of panicking.
 			if ctx.TypeChecker == nil {
 				return
@@ -120,7 +125,7 @@ var StylePropObjectRule = rule.Rule{
 			// and @jsx comment pragmas are not supported.
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
-				if !reactutil.IsCreateElementCall(call.Expression, reactutil.GetReactPragma(ctx.Settings)) {
+				if !reactutil.IsCreateElementCall(call.Expression, reactutil.GetReactPragma(ctx.Settings), scopes) {
 					return
 				}
 				args := call.Arguments
@@ -175,7 +180,7 @@ var StylePropObjectRule = rule.Rule{
 							continue
 						}
 						// For shorthand { style }, resolve the value symbol to the variable declaration.
-						// TypeChecker is nil on gap files (files not in typeInfoFiles);
+						// TypeChecker can be nil for a source-only Program;
 						// skip the check instead of panicking. utils.GetDeclaration
 						// already nil-guards, but GetShorthandAssignmentValueSymbol
 						// is a direct checker method with no wrapper, so the guard

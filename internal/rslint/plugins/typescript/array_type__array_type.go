@@ -1,20 +1,42 @@
 package typescript
 
 import (
-	"fmt"
+	_ "embed"
 
+	"github.com/i2y/ramune/internal/rslint/plugins/typescript/typescriptutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/scope"
+	"github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
+
+//go:embed array_type__array_type.schema.json
+var schemaJSON_array_type []byte
 
 type ArrayTypeOptions struct {
 	Default  string `json:"default"`
 	Readonly string `json:"readonly,omitempty"`
 }
 
+func parseOptions_array_type(options []any) ArrayTypeOptions {
+	opts := ArrayTypeOptions{Default: "array"}
+	if len(options) == 0 {
+		return opts
+	}
+	optsMap, _ := options[0].(map[string]interface{})
+	if defaultVal, ok := optsMap["default"].(string); ok {
+		opts.Default = defaultVal
+	}
+	if readonlyVal, ok := optsMap["readonly"].(string); ok {
+		opts.Readonly = readonlyVal
+	}
+	return opts
+}
+
 // Check whatever node can be considered as simple
 func isSimpleType(node *ast.Node) bool {
+	node = ast.SkipTypeParentheses(node)
 	switch node.Kind {
 	case ast.KindIdentifier,
 		ast.KindAnyKeyword,
@@ -33,6 +55,8 @@ func isSimpleType(node *ast.Node) bool {
 		ast.KindThisType,
 		ast.KindQualifiedName:
 		return true
+	case ast.KindLiteralType:
+		return node.AsLiteralTypeNode().Literal.Kind == ast.KindNullKeyword
 	case ast.KindTypeReference:
 		typeRef := node.AsTypeReferenceNode()
 		if typeRef == nil {
@@ -65,6 +89,7 @@ func isSimpleType(node *ast.Node) bool {
 
 // Check if node needs parentheses
 func typeNeedsParentheses(node *ast.Node) bool {
+	node = ast.SkipTypeParentheses(node)
 	switch node.Kind {
 	case ast.KindTypeReference:
 		typeRef := node.AsTypeReferenceNode()
@@ -91,87 +116,128 @@ func typeNeedsParentheses(node *ast.Node) bool {
 	}
 }
 
-func isParenthesized(node *ast.Node) bool {
-	parent := node.Parent
-	if parent == nil {
-		return false
+func buildArrayMessage(id, className, readonlyPrefix, typeStr string) rule.RuleMessage {
+	qualifier := ""
+	if id == "errorStringArraySimple" || id == "errorStringArraySimpleReadonly" {
+		qualifier = " for simple types"
 	}
-
-	// Simple check - if the parent is a parenthesized type expression
-	return ast.IsParenthesizedTypeNode(parent)
-}
-
-func buildErrorStringArrayMessage(className, readonlyPrefix, typeStr string) rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "errorStringArray",
-		Description: fmt.Sprintf("Array type using '%s<%s>' is forbidden. Use '%s%s[]' instead.", className, typeStr, readonlyPrefix, typeStr),
+	brackets := ""
+	if id == "errorStringArray" || id == "errorStringArraySimple" {
+		brackets = "[]"
 	}
-}
-
-func buildErrorStringArrayReadonlyMessage(className, readonlyPrefix, typeStr string) rule.RuleMessage {
 	return rule.RuleMessage{
-		Id:          "errorStringArrayReadonly",
-		Description: fmt.Sprintf("Array type using '%s<%s>' is forbidden. Use '%s%s[]' instead.", className, typeStr, readonlyPrefix, typeStr),
+		Id: id,
+		Description: "Array type using '" + className + "<" + typeStr + ">' is forbidden" +
+			qualifier + ". Use '" + readonlyPrefix + typeStr + brackets + "' instead.",
 	}
 }
 
-func buildErrorStringArraySimpleMessage(className, readonlyPrefix, typeStr string) rule.RuleMessage {
+func buildGenericMessage(id, readonlyPrefix, typeStr, className string) rule.RuleMessage {
+	qualifier := ""
+	if id == "errorStringGenericSimple" {
+		qualifier = " for non-simple types"
+	}
 	return rule.RuleMessage{
-		Id:          "errorStringArraySimple",
-		Description: fmt.Sprintf("Array type using '%s<%s>' is forbidden for simple types. Use '%s%s[]' instead.", className, typeStr, readonlyPrefix, typeStr),
+		Id: id,
+		Description: "Array type using '" + readonlyPrefix + typeStr + "[]' is forbidden" +
+			qualifier + ". Use '" + className + "<" + typeStr + ">' instead.",
 	}
 }
 
-func buildErrorStringArraySimpleReadonlyMessage(className, readonlyPrefix, typeStr string) rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "errorStringArraySimpleReadonly",
-		Description: fmt.Sprintf("Array type using '%s<%s>' is forbidden for simple types. Use '%s%s[]' instead.", className, typeStr, readonlyPrefix, typeStr),
+func nodeText(sourceFile *ast.SourceFile, node *ast.Node) string {
+	nodeRange := utils.TrimNodeTextRange(sourceFile, ast.SkipTypeParentheses(node))
+	return sourceFile.Text()[nodeRange.Pos():nodeRange.End()]
+}
+
+func messageType(sourceFile *ast.SourceFile, node *ast.Node) string {
+	if isSimpleType(node) {
+		return nodeText(sourceFile, node)
+	}
+	return "T"
+}
+
+func buildGenericFixes(
+	sourceFile *ast.SourceFile,
+	errorNode *ast.Node,
+	elementType *ast.Node,
+	className string,
+) []rule.RuleFix {
+	elementTypeText := nodeText(sourceFile, elementType)
+
+	return []rule.RuleFix{
+		rule.RuleFixReplace(sourceFile, errorNode, className+"<"+elementTypeText+">"),
 	}
 }
 
-func buildErrorStringGenericMessage(readonlyPrefix, typeStr, className string) rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "errorStringGeneric",
-		Description: fmt.Sprintf("Array type using '%s%s[]' is forbidden. Use '%s<%s>' instead.", readonlyPrefix, typeStr, className, typeStr),
+func buildArrayReplacement(
+	typeParamText string,
+	readonlyPrefix string,
+	typeParens bool,
+	parentParens bool,
+	appendArrayBrackets bool,
+) string {
+	switch {
+	case parentParens && typeParens && appendArrayBrackets:
+		return "(" + readonlyPrefix + "(" + typeParamText + ")[])"
+	case parentParens && typeParens:
+		return "(" + readonlyPrefix + "(" + typeParamText + "))"
+	case parentParens && appendArrayBrackets:
+		return "(" + readonlyPrefix + typeParamText + "[])"
+	case parentParens:
+		return "(" + readonlyPrefix + typeParamText + ")"
+	case typeParens && appendArrayBrackets:
+		return readonlyPrefix + "(" + typeParamText + ")[]"
+	case typeParens:
+		return readonlyPrefix + "(" + typeParamText + ")"
+	case appendArrayBrackets:
+		return readonlyPrefix + typeParamText + "[]"
+	default:
+		return readonlyPrefix + typeParamText
 	}
 }
 
-func buildErrorStringGenericSimpleMessage(readonlyPrefix, typeStr, className string) rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "errorStringGenericSimple",
-		Description: fmt.Sprintf("Array type using '%s%s[]' is forbidden for non-simple types. Use '%s<%s>' instead.", readonlyPrefix, typeStr, className, typeStr),
+func buildArrayFixes(
+	sourceFile *ast.SourceFile,
+	node *ast.Node,
+	typeParam *ast.Node,
+	currentOption string,
+	readonlyPrefix string,
+	isReadonlyWithGenericArrayType bool,
+) []rule.RuleFix {
+	// Converting Array<T> -> T[] may require parentheses around T or
+	// around the whole readonly form when it is nested in another array.
+	var typeParens bool
+	var parentParens bool
+	if currentOption == "array" || currentOption == "array-simple" {
+		typeParens = typeNeedsParentheses(typeParam)
+		parentParens = readonlyPrefix != "" &&
+			node.Parent != nil &&
+			node.Parent.Kind == ast.KindArrayType &&
+			!ast.IsParenthesizedTypeNode(node.Parent.AsArrayTypeNode().ElementType)
+	}
+
+	typeParamText := nodeText(sourceFile, typeParam)
+
+	return []rule.RuleFix{
+		rule.RuleFixReplace(
+			sourceFile,
+			node,
+			buildArrayReplacement(
+				typeParamText,
+				readonlyPrefix,
+				typeParens,
+				parentParens,
+				!isReadonlyWithGenericArrayType,
+			),
+		),
 	}
 }
 
 var ArrayTypeRule = rule.CreateRule(rule.Rule{
-	Name: "array-type",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
-		opts := ArrayTypeOptions{
-			Default: "array",
-		}
-		// Parse options with dual-format support (handles both array and object formats)
-		if options != nil {
-			var optsMap map[string]interface{}
-			var ok bool
-
-			// Handle array format: [{ option: value }]
-			if optArray, isArray := options.([]interface{}); isArray && len(optArray) > 0 {
-				optsMap, ok = optArray[0].(map[string]interface{})
-			} else {
-				// Handle direct object format: { option: value }
-				optsMap, ok = options.(map[string]interface{})
-			}
-
-			if ok {
-				if defaultVal, ok := optsMap["default"].(string); ok {
-					opts.Default = defaultVal
-				}
-				if readonlyVal, ok := optsMap["readonly"].(string); ok {
-					opts.Readonly = readonlyVal
-				}
-			}
-		}
+	Name:   "array-type",
+	Schema: rule.NewSchema(schemaJSON_array_type),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_array_type(options)
 
 		defaultOption := opts.Default
 		readonlyOption := opts.Readonly
@@ -179,12 +245,26 @@ var ArrayTypeRule = rule.CreateRule(rule.Rule{
 			readonlyOption = defaultOption
 		}
 
-		getMessageType := func(node *ast.Node) string {
-			if isSimpleType(node) {
-				nodeRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
-				return ctx.SourceFile.Text()[nodeRange.Pos():nodeRange.End()]
+		// Acquire models scope-manager's declaration sets, including value-only
+		// shadows in type positions. ResolveTypeOrNamespace would miss those.
+		var scopes *scope.Manager
+		isShadowed := func(node *ast.Node, name string) bool {
+			if scopes == nil {
+				scopes = scopeanalysis.Declarations(ctx)
 			}
-			return "T"
+			nonGlobalProgram := ctx.LanguageOptions.EffectiveSourceType() == "module"
+			if ctx.Refs != nil {
+				nonGlobalProgram = ctx.Refs.HasNonGlobalProgramScope()
+			}
+			for current := scopes.Acquire(node); current != nil; current = current.Parent {
+				if current == scopes.Global && !nonGlobalProgram {
+					break
+				}
+				if len(current.Declarations(name)) != 0 {
+					return true
+				}
+			}
+			return false
 		}
 
 		return rule.RuleListeners{
@@ -194,9 +274,10 @@ var ArrayTypeRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
+				parent := ast.WalkUpParenthesizedTypes(node.Parent)
 				isReadonly := false
-				if node.Parent != nil && node.Parent.Kind == ast.KindTypeOperator {
-					typeOp := node.Parent.AsTypeOperatorNode()
+				if parent != nil && parent.Kind == ast.KindTypeOperator {
+					typeOp := parent.AsTypeOperatorNode()
 					if typeOp != nil {
 						isReadonly = typeOp.Operator == ast.KindReadonlyKeyword
 					}
@@ -221,10 +302,10 @@ var ArrayTypeRule = rule.CreateRule(rule.Rule{
 
 				errorNode := node
 				if isReadonly {
-					errorNode = node.Parent
+					errorNode = parent
 				}
 
-				typeStr := getMessageType(arrayType.ElementType)
+				typeStr := messageType(ctx.SourceFile, arrayType.ElementType)
 				className := "Array"
 				readonlyPrefix := ""
 				if isReadonly {
@@ -232,33 +313,19 @@ var ArrayTypeRule = rule.CreateRule(rule.Rule{
 					readonlyPrefix = "readonly "
 				}
 
-				var message rule.RuleMessage
-				if messageId == "errorStringGeneric" {
-					message = buildErrorStringGenericMessage(readonlyPrefix, typeStr, className)
-				} else {
-					message = buildErrorStringGenericSimpleMessage(readonlyPrefix, typeStr, className)
-				}
+				message := buildGenericMessage(messageId, readonlyPrefix, typeStr, className)
 
-				// Get the exact text of the element type to preserve formatting
-				elementTypeRange := utils.TrimNodeTextRange(ctx.SourceFile, arrayType.ElementType)
-				elementTypeText := ctx.SourceFile.Text()[elementTypeRange.Pos():elementTypeRange.End()]
-
-				// When converting T[] -> Array<T>, remove unnecessary parentheses
-				if ast.IsParenthesizedTypeNode(arrayType.ElementType) {
-					// For parenthesized types, get the inner type to avoid double parentheses
-					parenType := arrayType.ElementType.AsParenthesizedTypeNode()
-					if parenType != nil && parenType.Type != nil {
-						innerTypeRange := utils.TrimNodeTextRange(ctx.SourceFile, parenType.Type)
-						elementTypeText = ctx.SourceFile.Text()[innerTypeRange.Pos():innerTypeRange.End()]
-					}
-				}
-
-				newText := fmt.Sprintf("%s<%s>", className, elementTypeText)
-				ctx.ReportNodeWithFixes(errorNode, message,
-					rule.RuleFixReplace(ctx.SourceFile, errorNode, newText))
+				ctx.ReportNodeWithDeferredFixes(errorNode, message, func() []rule.RuleFix {
+					return buildGenericFixes(ctx.SourceFile, errorNode, arrayType.ElementType, className)
+				})
 			},
 
 			ast.KindTypeReference: func(node *ast.Node) {
+				// Heritage targets must remain entity names. Their type arguments
+				// are visited separately and can still use array syntax.
+				if typescriptutil.IsClassImplementsOrInterfaceExtends(node) {
+					return
+				}
 				typeRef := node.AsTypeReferenceNode()
 				if typeRef == nil {
 					return
@@ -278,20 +345,20 @@ var ArrayTypeRule = rule.CreateRule(rule.Rule{
 					return
 				}
 
+				typeParams := typeRef.TypeArguments
+				if typeParams == nil || len(typeParams.Nodes) != 1 {
+					return
+				}
+				typeParam := ast.SkipTypeParentheses(typeParams.Nodes[0])
+
 				// Handle Readonly<T[]> case
 				if typeName == "Readonly" {
-					if typeRef.TypeArguments == nil || len(typeRef.TypeArguments.Nodes) == 0 {
-						return
-					}
-					if typeRef.TypeArguments.Nodes[0].Kind != ast.KindArrayType {
+					if typeParam.Kind != ast.KindArrayType {
 						return
 					}
 				}
 
-				isReadonlyWithGenericArrayType := typeName == "Readonly" &&
-					typeRef.TypeArguments != nil &&
-					len(typeRef.TypeArguments.Nodes) > 0 &&
-					typeRef.TypeArguments.Nodes[0].Kind == ast.KindArrayType
+				isReadonlyWithGenericArrayType := typeName == "Readonly"
 
 				isReadonlyArrayType := typeName == "ReadonlyArray" || isReadonlyWithGenericArrayType
 
@@ -309,7 +376,6 @@ var ArrayTypeRule = rule.CreateRule(rule.Rule{
 					readonlyPrefix = "readonly "
 				}
 
-				typeParams := typeRef.TypeArguments
 				var messageId string
 				switch currentOption {
 				case "array":
@@ -319,13 +385,7 @@ var ArrayTypeRule = rule.CreateRule(rule.Rule{
 						messageId = "errorStringArray"
 					}
 				case "array-simple":
-					// For array-simple mode, determine if we have type parameters to check
-					// 'any' (no type params) is considered simple
-					isSimple := typeParams == nil || len(typeParams.Nodes) == 0 ||
-						(len(typeParams.Nodes) == 1 && isSimpleType(typeParams.Nodes[0]))
-
-					// For array-simple mode, only report errors if the type is simple
-					if !isSimple {
+					if !isSimpleType(typeParam) {
 						return
 					}
 
@@ -336,106 +396,28 @@ var ArrayTypeRule = rule.CreateRule(rule.Rule{
 					}
 				}
 
-				if typeParams == nil || len(typeParams.Nodes) == 0 {
-					// Create an 'any' array
-					className := "Array"
-					if isReadonlyArrayType {
-						className = "ReadonlyArray"
-					}
-
-					var message rule.RuleMessage
-					switch messageId {
-					case "errorStringArray":
-						message = buildErrorStringArrayMessage(className, readonlyPrefix, "any")
-					case "errorStringArrayReadonly":
-						message = buildErrorStringArrayReadonlyMessage(className, readonlyPrefix, "any")
-					case "errorStringArraySimple":
-						message = buildErrorStringArraySimpleMessage(className, readonlyPrefix, "any")
-					case "errorStringArraySimpleReadonly":
-						message = buildErrorStringArraySimpleReadonlyMessage(className, readonlyPrefix, "any")
-					}
-
-					ctx.ReportNodeWithFixes(node, message,
-						rule.RuleFixReplace(ctx.SourceFile, node, readonlyPrefix+"any[]"))
+				if isShadowed(node, typeName) {
 					return
 				}
 
-				if len(typeParams.Nodes) != 1 {
-					return
-				}
-
-				typeParam := typeParams.Nodes[0]
-
-				// Only add parentheses when converting Array<T> -> T[] if T needs them
-				// Never add parentheses when converting T[] -> Array<T>
-				var typeParens bool
-				var parentParens bool
-
-				if currentOption == "array" || currentOption == "array-simple" {
-					// Converting Array<T> -> T[] - may need parentheses
-					typeParens = typeNeedsParentheses(typeParam)
-					parentParens = readonlyPrefix != "" &&
-						node.Parent != nil &&
-						node.Parent.Kind == ast.KindArrayType &&
-						!isParenthesized(node.Parent.AsArrayTypeNode().ElementType)
-				}
-				// If converting T[] -> Array<T>, don't add parentheses
-
-				start := ""
-				if parentParens {
-					start += "("
-				}
-				start += readonlyPrefix
-				if typeParens {
-					start += "("
-				}
-
-				end := ""
-				if typeParens {
-					end += ")"
-				}
-				if !isReadonlyWithGenericArrayType {
-					end += "[]"
-				}
-				if parentParens {
-					end += ")"
-				}
-
-				typeStr := getMessageType(typeParam)
+				typeStr := messageType(ctx.SourceFile, typeParam)
 				className := typeName
 				if !isReadonlyArrayType {
 					className = "Array"
 				}
 
-				var message rule.RuleMessage
-				switch messageId {
-				case "errorStringArray":
-					message = buildErrorStringArrayMessage(className, readonlyPrefix, typeStr)
-				case "errorStringArrayReadonly":
-					message = buildErrorStringArrayReadonlyMessage(className, readonlyPrefix, typeStr)
-				case "errorStringArraySimple":
-					message = buildErrorStringArraySimpleMessage(className, readonlyPrefix, typeStr)
-				case "errorStringArraySimpleReadonly":
-					message = buildErrorStringArraySimpleReadonlyMessage(className, readonlyPrefix, typeStr)
-				}
+				message := buildArrayMessage(messageId, className, readonlyPrefix, typeStr)
 
-				// Get the exact text of the type parameter to preserve formatting
-				typeParamRange := utils.TrimNodeTextRange(ctx.SourceFile, typeParam)
-				typeParamText := ctx.SourceFile.Text()[typeParamRange.Pos():typeParamRange.End()]
-
-				// When converting from array-simple mode, we're converting T[] -> Array<T>
-				// In this case, if T is a parenthesized type, we should remove the parentheses
-				if (currentOption == "array-simple") && ast.IsParenthesizedTypeNode(typeParam) {
-					// For parenthesized types, get the inner type to avoid double parentheses
-					parenType := typeParam.AsParenthesizedTypeNode()
-					if parenType != nil && parenType.Type != nil {
-						innerTypeRange := utils.TrimNodeTextRange(ctx.SourceFile, parenType.Type)
-						typeParamText = ctx.SourceFile.Text()[innerTypeRange.Pos():innerTypeRange.End()]
-					}
-				}
-
-				ctx.ReportNodeWithFixes(node, message,
-					rule.RuleFixReplace(ctx.SourceFile, node, start+typeParamText+end))
+				ctx.ReportNodeWithDeferredFixes(node, message, func() []rule.RuleFix {
+					return buildArrayFixes(
+						ctx.SourceFile,
+						node,
+						typeParam,
+						currentOption,
+						readonlyPrefix,
+						isReadonlyWithGenericArrayType,
+					)
+				})
 			},
 		}
 	},

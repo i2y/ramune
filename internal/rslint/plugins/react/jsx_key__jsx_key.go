@@ -1,11 +1,16 @@
 package react_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed jsx_key__jsx_key.schema.json
+var schemaJSON_jsx_key []byte
 
 type options_jsx_key struct {
 	checkFragmentShorthand   bool
@@ -13,30 +18,24 @@ type options_jsx_key struct {
 	warnOnDuplicates         bool
 }
 
-func parseOptions_jsx_key(raw any) options_jsx_key {
+func parseOptions_jsx_key(raw []any) options_jsx_key {
 	opts := options_jsx_key{}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
-	if v, ok := m["checkFragmentShorthand"].(bool); ok {
-		opts.checkFragmentShorthand = v
-	}
-	if v, ok := m["checkKeyMustBeforeSpread"].(bool); ok {
-		opts.checkKeyMustBeforeSpread = v
-	}
-	if v, ok := m["warnOnDuplicates"].(bool); ok {
-		opts.warnOnDuplicates = v
-	}
+	m, _ := raw[0].(map[string]interface{})
+	opts.checkFragmentShorthand, _ = m["checkFragmentShorthand"].(bool)
+	opts.checkKeyMustBeforeSpread, _ = m["checkKeyMustBeforeSpread"].(bool)
+	opts.warnOnDuplicates, _ = m["warnOnDuplicates"].(bool)
 	return opts
 }
 
 var JsxKeyRule = rule.Rule{
-	Name: "react/jsx-key",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
-		opts := parseOptions_jsx_key(rawOptions)
-		reactPragma := reactutil.GetReactPragma(ctx.Settings)
+	Name:   "react/jsx-key",
+	Schema: rule.NewSchema(schemaJSON_jsx_key),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_jsx_key(options)
+		reactPragma := reactutil.GetReactPragmaFromContext(ctx)
 		fragmentPragma := reactutil.GetReactFragmentPragma(ctx.Settings)
 
 		missingIterKeyUsePragDesc := `Missing "key" prop for element in iterator. Shorthand fragment syntax does not support providing keys. Use ` + reactPragma + `.` + fragmentPragma + ` instead`
@@ -213,6 +212,9 @@ var JsxKeyRule = rule.Rule{
 			}
 			var jsxEls []*ast.Node
 			for _, el := range elements {
+				// ESTree omits parentheses; inspect the JSX itself while keeping
+				// the array/parent as the key-before-spread diagnostic target.
+				el = ast.SkipParentheses(el)
 				if isJsxElementLike(el) {
 					jsxEls = append(jsxEls, el)
 				}

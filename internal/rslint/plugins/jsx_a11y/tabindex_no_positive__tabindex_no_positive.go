@@ -37,19 +37,19 @@
 package jsx_a11y_plugin
 
 import (
-	"strings"
-
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
 // errorMessage mirrors upstream's `errorMessage` string verbatim.
 const errorMessage_tabindex_no_positive = "Avoid positive integer values for tabIndex."
 
 var TabindexNoPositiveRule = rule.Rule{
-	Name: "jsx-a11y/tabindex-no-positive",
+	Name:   "jsx-a11y/tabindex-no-positive",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		// Source text is needed for raw-string extraction on template
 		// literals (NoSubstitutionTemplateLiteral has no RawText field in
@@ -64,7 +64,7 @@ var TabindexNoPositiveRule = rule.Rule{
 				// behavior on the namespace-stripped attribute name. Locked
 				// by the case-variant tests below.
 				name := reactutil.GetJsxPropName(attr)
-				if !strings.EqualFold(name, "tabIndex") {
+				if !ecmascript.EqualsWhenUppercased(name, "tabIndex") {
 					return
 				}
 				value, ok := jsxa11yutil.LiteralPropToNumber(attr, sourceText)

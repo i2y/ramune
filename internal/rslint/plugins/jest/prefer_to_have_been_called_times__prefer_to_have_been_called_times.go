@@ -75,13 +75,14 @@ func unwrapMockCallsAccessProperty(arg *ast.Node) *ast.Node {
 }
 
 var PreferToHaveBeenCalledTimesRule = rule.Rule{
-	Name: "jest/prefer-to-have-been-called-times",
+	Name:   "jest/prefer-to-have-been-called-times",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		analysis := jestUtils.GetJestCallAnalysis(ctx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
-				jestFnCall := jestUtils.ParseJestFnCall(node, ctx)
+				jestFnCall := analysis.ParseExpectCall(node)
 				if jestFnCall == nil ||
-					jestFnCall.Kind != jestUtils.JestFnTypeExpect ||
 					jestFnCall.Matcher != "toHaveLength" {
 					return
 				}
@@ -102,24 +103,27 @@ var PreferToHaveBeenCalledTimesRule = rule.Rule{
 					return
 				}
 
-				matcherReceiver, matcherParent := jestUtils.GetAccessorReceiverAndParent(jestFnCall.MatcherEntry)
-				if matcherReceiver == nil || matcherParent == nil {
-					return
-				}
-
 				reportNode := node
 				if jestFnCall.MatcherEntry != nil && jestFnCall.MatcherEntry.Node != nil {
 					reportNode = jestFnCall.MatcherEntry.Node
 				}
+				message := buildPreferMatcherMessage()
+
+				matcherFix, ok := jestUtils.ReplaceMemberNameFix(
+					ctx,
+					jestFnCall.MatcherEntry,
+					"toHaveBeenCalledTimes",
+				)
+				if !ok {
+					ctx.ReportNode(reportNode, message)
+					return
+				}
 
 				ctx.ReportNodeWithFixes(
 					reportNode,
-					buildPreferMatcherMessage(),
+					message,
 					rule.RuleFixRemoveRange(core.NewTextRange(inner.End(), unwrappedArg.End())),
-					rule.RuleFixReplaceRange(
-						core.NewTextRange(matcherReceiver.End(), matcherParent.End()),
-						".toHaveBeenCalledTimes",
-					),
+					matcherFix,
 				)
 			},
 		}

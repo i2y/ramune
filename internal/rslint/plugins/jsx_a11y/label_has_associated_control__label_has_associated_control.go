@@ -40,14 +40,17 @@
 package jsx_a11y_plugin
 
 import (
-	"strings"
+	_ "embed"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
+
+//go:embed label_has_associated_control__label_has_associated_control.schema.json
+var schemaJSON_label_has_associated_control []byte
 
 // Message strings mirror upstream's `errorMessages` constant verbatim.
 const (
@@ -98,15 +101,15 @@ type options_label_has_associated_control struct {
 	depth             int
 }
 
-func parseOptions_label_has_associated_control(raw any) options_label_has_associated_control {
+func parseOptions_label_has_associated_control(raw []any) options_label_has_associated_control {
 	opts := options_label_has_associated_control{
 		assert: defaultAssert,
 		depth:  defaultDepth_label_has_associated_control,
 	}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
+	m, _ := raw[0].(map[string]interface{})
 	opts.labelComponents = jsxa11yutil.StringSliceOption(m["labelComponents"])
 	opts.labelAttributes = jsxa11yutil.StringSliceOption(m["labelAttributes"])
 	opts.controlComponents = jsxa11yutil.StringSliceOption(m["controlComponents"])
@@ -156,9 +159,9 @@ func parseOptions_label_has_associated_control(raw any) options_label_has_associ
 // plugin registry. The Name matches the rslint convention — the
 // `jsx-a11y/` prefix is part of the registered key.
 var LabelHasAssociatedControlRule = rule.Rule{
-	Name: "jsx-a11y/label-has-associated-control",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/label-has-associated-control",
+	Schema: rule.NewSchema(schemaJSON_label_has_associated_control),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_label_has_associated_control(rawOptions)
 
 		// `labelComponentNames = ['label'].concat(labelComponents)` upstream.
@@ -178,6 +181,8 @@ var LabelHasAssociatedControlRule = rule.Rule{
 		controlComponents := make([]string, 0, len(builtinControlComponents)+len(opts.controlComponents))
 		controlComponents = append(controlComponents, builtinControlComponents...)
 		controlComponents = append(controlComponents, opts.controlComponents...)
+		labelPatterns := jsxa11yutil.CompileMinimatchPatterns(labelComponentNames)
+		controlPatterns := jsxa11yutil.CompileMinimatchPatterns(controlComponents)
 
 		// `htmlForAttributes = settings['jsx-a11y']?.attributes?.for ?? ['htmlFor']`.
 		// The user list REPLACES the default when set — upstream's `??`
@@ -203,7 +208,7 @@ var LabelHasAssociatedControlRule = rule.Rule{
 			// supports glob entries like `*Label` or `????Label`). The
 			// builtin `'label'` is also passed through minimatch, which
 			// for a plain lowercase string degenerates to exact equality.
-			if !jsxa11yutil.AnyMinimatch(tag, labelComponentNames) {
+			if !jsxa11yutil.AnyMinimatch(tag, labelPatterns) {
 				return
 			}
 
@@ -224,7 +229,7 @@ var LabelHasAssociatedControlRule = rule.Rule{
 			// the root are visited at depth 1 — a `recursionDepth=0` user
 			// override therefore bails before the first child.
 			hasNestedControl := false
-			for _, name := range controlComponents {
+			for _, name := range controlPatterns {
 				if jsxa11yutil.MayContainChildComponent(elementNode, name, opts.depth, getElementType) {
 					hasNestedControl = true
 					break
@@ -237,7 +242,7 @@ var LabelHasAssociatedControlRule = rule.Rule{
 			// the root (depth=0); a `recursionDepth=0` user override
 			// inspects only the root node and any of its labelling props,
 			// without descending.
-			hasAccessibleLabel := jsxa11yutil.MayHaveAccessibleLabel(elementNode, 0, opts.depth, opts.labelAttributes, controlComponents, getElementType)
+			hasAccessibleLabel := jsxa11yutil.MayHaveAccessibleLabel(elementNode, 0, opts.depth, opts.labelAttributes, controlPatterns, getElementType)
 
 			if !hasAccessibleLabel {
 				ctx.ReportNode(opening, rule.RuleMessage{
@@ -310,20 +315,13 @@ func resolveHtmlForAttributes(settings map[string]interface{}) []string {
 		return defaultHtmlForAttributes
 	}
 	raw, ok := attrs["for"]
-	if !ok || raw == nil {
-		return defaultHtmlForAttributes
-	}
-	arr, ok := raw.([]interface{})
 	if !ok {
 		return defaultHtmlForAttributes
 	}
-	out := make([]string, 0, len(arr))
-	for _, item := range arr {
-		if s, ok := item.(string); ok {
-			out = append(out, s)
-		}
+	if out := jsxa11yutil.StringSliceOption(raw); out != nil {
+		return out
 	}
-	return out
+	return defaultHtmlForAttributes
 }
 
 // validateHtmlFor mirrors upstream's `validateHtmlFor`:
@@ -383,7 +381,7 @@ func validateHtmlFor(openingAttrs []*ast.Node, htmlForAttributes []string) bool 
 			if a.Kind != ast.KindJsxAttribute {
 				continue
 			}
-			if strings.EqualFold(reactutil.GetJsxPropName(a), name) {
+			if ecmascript.EqualsWhenUppercased(reactutil.GetJsxPropName(a), name) {
 				hasDirect = true
 				break
 			}

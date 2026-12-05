@@ -7,17 +7,41 @@ import (
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
 // modifierFlagsDisqualifying captures the TS-only modifiers that exclude a
 // member from "valid static" status: the three accessibility keywords
 // (`public` / `private` / `protected`), `readonly`, `declare` (ambient), and
-// any class-element decorator. tsgo carries decorators on the same modifier
-// list as keywords, so a single flag check covers both.
+// any class-element decorator. TypeScript-Go carries decorators on the same
+// modifier list as keywords, so the same mask covers both.
 const modifierFlagsDisqualifying = ast.ModifierFlagsAccessibilityModifier |
 	ast.ModifierFlagsReadonly |
 	ast.ModifierFlagsAmbient |
 	ast.ModifierFlagsDecorator
+
+// hasDisqualifyingSyntacticModifier excludes JSDoc modifiers synthesized by
+// TypeScript-Go's JavaScript reparser. Upstream reads ESTree syntax fields, so
+// tags such as `@public`, `@private`, `@protected`, and `@readonly` must not
+// disqualify an otherwise static-only JavaScript class.
+func hasDisqualifyingSyntacticModifier(member *ast.Node) bool {
+	if member.ModifierFlags()&modifierFlagsDisqualifying == 0 {
+		return false
+	}
+	modifiers := member.Modifiers()
+	if modifiers == nil {
+		return false
+	}
+	for _, modifier := range modifiers.Nodes {
+		if modifier == nil || modifier.Flags&ast.NodeFlagsReparsed != 0 {
+			continue
+		}
+		if ast.ModifierToFlag(modifier.Kind)&modifierFlagsDisqualifying != 0 {
+			return true
+		}
+	}
+	return false
+}
 
 // isClassElementMethodLike reports whether a class element is one of the
 // kinds the upstream rule treats as `MethodDefinition`: regular method,
@@ -52,7 +76,7 @@ func isStaticMember(member *ast.Node) bool {
 	if ast.IsPrivateIdentifierClassElementDeclaration(member) {
 		return false
 	}
-	if ast.HasSyntacticModifier(member, modifierFlagsDisqualifying) {
+	if hasDisqualifyingSyntacticModifier(member) {
 		return false
 	}
 	return true
@@ -77,7 +101,7 @@ func classKeywordPos(node *ast.Node, sourceText string) int {
 // tokens are handled transparently by the scanner; this avoids the
 // off-by-one problems of using `typeParameters.End()` (which excludes the
 // closing `>`).
-func classHeadRange(node *ast.Node, sf *ast.SourceFile) core.TextRange {
+func classHeadRange_no_static_only_class(node *ast.Node, sf *ast.SourceFile) core.TextRange {
 	start := classKeywordPos(node, sf.Text())
 	end := start + len("class")
 
@@ -274,7 +298,7 @@ func isExportDefault(node *ast.Node) bool {
 // sameLine reports whether `a` and `b` lie on the same source line. We use
 // the source file's pre-computed ECMA line map (binary search via
 // `scanner.ComputeLineOfPosition`) instead of scanning the source text.
-func sameLine_no_static_only_class(sf *ast.SourceFile, a, b int) bool {
+func sameLine(sf *ast.SourceFile, a, b int) bool {
 	lineStarts := sf.ECMALineMap()
 	return scanner.ComputeLineOfPosition(lineStarts, a) ==
 		scanner.ComputeLineOfPosition(lineStarts, b)
@@ -287,14 +311,14 @@ func trimmedTextBetween(text string, start, end int) string {
 	if start >= end || end > len(text) {
 		return ""
 	}
-	return strings.TrimSpace(text[start:end])
+	return ecmascript.StringTrim(text[start:end])
 }
 
 // buildFix walks the class members and produces the list of fixes. Returns
 // nil when the rule's autofix preconditions aren't met (declare/abstract/
 // implements, named class expression, named export-default class, property
 // with type annotation, or property with `this` in its initializer).
-func buildFix(node *ast.Node, sf *ast.SourceFile) []rule.RuleFix {
+func buildFix_no_static_only_class(node *ast.Node, sf *ast.SourceFile) []rule.RuleFix {
 	text := sf.Text()
 	flags := node.ModifierFlags()
 
@@ -375,7 +399,7 @@ func buildFix(node *ast.Node, sf *ast.SourceFile) []rule.RuleFix {
 		parent := node.Parent
 		isReturnSpecial := parent != nil &&
 			parent.Kind == ast.KindReturnStatement &&
-			!sameLine_no_static_only_class(sf, parent.Pos(), bracePos) &&
+			!sameLine(sf, parent.Pos(), bracePos) &&
 			trimmedTextBetween(text, classEnd, bracePos) != ""
 
 		if isReturnSpecial {
@@ -493,12 +517,13 @@ func getHeritageClauses(node *ast.Node) *ast.NodeList {
 }
 
 var NoStaticOnlyClassRule = rule.Rule{
-	Name: "unicorn/no-static-only-class",
+	Name:   "unicorn/no-static-only-class",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		check := func(node *ast.Node) {
 			// Skip classes that extend another class — the static members
 			// might be supplementing inherited instance members.
-			if ast.GetExtendsHeritageClauseElement(node) != nil {
+			if ast.GetClassExtendsHeritageElement(node) != nil {
 				return
 			}
 
@@ -528,14 +553,11 @@ var NoStaticOnlyClassRule = rule.Rule{
 				Id:          "noStaticOnlyClass",
 				Description: "Use an object instead of a class with only static members.",
 			}
-			headRange := classHeadRange(node, ctx.SourceFile)
+			headRange := classHeadRange_no_static_only_class(node, ctx.SourceFile)
 
-			fixes := buildFix(node, ctx.SourceFile)
-			if len(fixes) == 0 {
-				ctx.ReportRange(headRange, msg)
-				return
-			}
-			ctx.ReportRangeWithFixes(headRange, msg, fixes...)
+			ctx.ReportRangeWithDeferredFixes(headRange, msg, func() []rule.RuleFix {
+				return buildFix_no_static_only_class(node, ctx.SourceFile)
+			})
 		}
 
 		return rule.RuleListeners{

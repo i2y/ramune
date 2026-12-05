@@ -30,14 +30,17 @@
 package jsx_a11y_plugin
 
 import (
+	_ "embed"
 	"slices"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed no_noninteractive_tabindex__no_noninteractive_tabindex.schema.json
+var schemaJSON_no_noninteractive_tabindex []byte
 
 // errorMessage mirrors upstream's `errorMessage` string verbatim.
 const errorMessage_no_noninteractive_tabindex = "`tabIndex` should only be declared on interactive elements."
@@ -53,12 +56,12 @@ type options_no_noninteractive_tabindex struct {
 	AllowExpressionValues bool
 }
 
-func parseOptions_no_noninteractive_tabindex(raw any) options_no_noninteractive_tabindex {
+func parseOptions_no_noninteractive_tabindex(raw []any) options_no_noninteractive_tabindex {
 	opts := options_no_noninteractive_tabindex{}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
+	m, _ := raw[0].(map[string]interface{})
 	opts.Tags = jsxa11yutil.StringSliceOption(m["tags"])
 	opts.Roles = jsxa11yutil.StringSliceOption(m["roles"])
 	if v, ok := m["allowExpressionValues"].(bool); ok {
@@ -68,9 +71,9 @@ func parseOptions_no_noninteractive_tabindex(raw any) options_no_noninteractive_
 }
 
 var NoNoninteractiveTabindexRule = rule.Rule{
-	Name: "jsx-a11y/no-noninteractive-tabindex",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/no-noninteractive-tabindex",
+	Schema: rule.NewSchema(schemaJSON_no_noninteractive_tabindex),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_no_noninteractive_tabindex(rawOptions)
 		// sourceText is required by GetTabIndexEx for raw-text template
 		// literal extraction (NoSubstitutionTemplate has no RawText field).

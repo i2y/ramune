@@ -963,7 +963,10 @@ func (b *registryBuilder) updateIndexes(ctx context.Context, change RegistryChan
 
 	// For packages whose main extraction yielded nothing, fall back to @types.
 	for _, pkg := range typesFallbackCandidates {
-		if extractionCache[pkg.realpath] != nil || seen[pkg.typesRealpath] {
+		extractionMu.Lock()
+		mainExtracted := extractionCache[pkg.realpath] != nil
+		extractionMu.Unlock()
+		if mainExtracted || seen[pkg.typesRealpath] {
 			continue
 		}
 		seen[pkg.typesRealpath] = true
@@ -1118,7 +1121,7 @@ func hasNewNonNodeModulesFiles(program *compiler.Program, bucket *RegistryBucket
 		return false
 	}
 	for _, file := range program.GetSourceFiles() {
-		if strings.Contains(file.FileName(), "/node_modules/") || isIgnoredFile(program, file) {
+		if file.IsContentMapperSupplemental() || strings.Contains(file.FileName(), "/node_modules/") || isIgnoredFile(program, file) {
 			continue
 		}
 		if _, ok := bucket.Paths[file.Path()]; !ok {
@@ -1135,8 +1138,13 @@ func isIgnoredFile(program *compiler.Program, file *ast.SourceFile) bool {
 // hasSymlinkToNodeModules checks if a file's realpath has a symlink that points
 // to a node_modules directory. This is used to skip files in the project bucket
 // that would be duplicated by the node_modules bucket via their symlink.
-func hasSymlinkToNodeModules(filePath tspath.Path, symlinkCache *symlinks.KnownSymlinks) bool {
+func hasSymlinkToNodeModules(filePath tspath.Path, projectRootPath tspath.Path, symlinkCache *symlinks.KnownSymlinks) bool {
 	if symlinkCache == nil {
+		return false
+	}
+	// Keep files inside this project indexed in project buckets even if they are
+	// reachable through a node_modules symlink from elsewhere.
+	if projectRootPath.ContainsPath(filePath) {
 		return false
 	}
 
@@ -1222,6 +1230,7 @@ func (b *registryBuilder) buildProjectBucket(
 	result.bucket = &RegistryBucket{}
 	moduleResolver := module.NewResolverWithOptions(b.host, core.EmptyCompilerOptions, "", "", b.resolverOptions)
 	program := b.host.GetProgramForProject(projectPath)
+	projectRootPath := b.base.toPath(program.GetCurrentDirectory())
 	symlinkCache := program.GetSymlinkCache()
 	getChecker, closePool, checkerCount := createCheckerPool(program)
 	defer closePool()
@@ -1231,21 +1240,17 @@ func (b *registryBuilder) buildProjectBucket(
 	var combinedStats extractorStats
 
 	for _, file := range program.GetSourceFiles() {
-		if isIgnoredFile(program, file) {
+		if file.IsContentMapperSupplemental() || isIgnoredFile(program, file) {
 			continue
 		}
 		if fileExcludePatterns != nil && fileExcludePatterns.MatchString(file.FileName()) {
 			skippedFileCount++
 			continue
 		}
-		// Skip all node_modules files - they are always handled by node_modules buckets.
-		// This simplifies the logic and ensures exports are indexed consistently.
-		if strings.Contains(file.FileName(), "/node_modules/") {
-			continue
-		}
-		// Skip files that are realpaths of symlinks in node_modules.
-		// These files will be indexed via their symlinked path in node_modules buckets.
-		if hasSymlinkToNodeModules(file.Path(), symlinkCache) {
+		// Ordinary node_modules files are owned by node_modules buckets. Content-mapped files are not
+		// discovered by those buckets, but files already transformed in the Program can be indexed here.
+		if file.ContentMapper() == "" &&
+			(strings.Contains(file.FileName(), "/node_modules/") || hasSymlinkToNodeModules(file.Path(), projectRootPath, symlinkCache)) {
 			continue
 		}
 		wg.Go(func() {

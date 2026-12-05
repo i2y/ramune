@@ -1,98 +1,29 @@
 package jest
 
 import (
-	"fmt"
-
 	"github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/shim/core"
+	testFramework "github.com/i2y/ramune/internal/rslint/utils/test_framework"
+	shared "github.com/i2y/ramune/internal/rslint/utils/test_framework/rules"
 )
 
-// Message builder
-
-func buildErrorAliasMethodMessage(alias string, canonical string) rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "replaceAlias",
-		Description: fmt.Sprintf("Replace %s() with its canonical name of %s()", alias, canonical),
-	}
-}
-
-var methodNames = map[string]string{
-	"toBeCalled":       "toHaveBeenCalled",
-	"toBeCalledTimes":  "toHaveBeenCalledTimes",
-	"toBeCalledWith":   "toHaveBeenCalledWith",
-	"lastCalledWith":   "toHaveBeenLastCalledWith",
-	"nthCalledWith":    "toHaveBeenNthCalledWith",
-	"toReturn":         "toHaveReturned",
-	"toReturnTimes":    "toHaveReturnedTimes",
-	"toReturnWith":     "toHaveReturnedWith",
-	"lastReturnedWith": "toHaveLastReturnedWith",
-	"nthReturnedWith":  "toHaveNthReturnedWith",
-	"toThrowError":     "toThrow",
-}
-
-var NoAliasMethodsRule = rule.Rule{
+var NoAliasMethodsRule = shared.NewRule_no_alias_methods(shared.Config_no_alias_methods{
 	Name: "jest/no-alias-methods",
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				jestFnCall := utils.ParseJestFnCall(node, ctx)
-				if jestFnCall == nil {
-					return
-				}
-
-				if jestFnCall.Kind != utils.JestFnTypeExpect {
-					return
-				}
-
-				if isNestedCallExpressionInMemberChain(node) {
-					return
-				}
-
-				if len(jestFnCall.MemberEntries) == 0 {
-					return
-				}
-
-				for _, memberEntry := range jestFnCall.MemberEntries {
-					if canonicalName, ok := methodNames[memberEntry.Name]; ok {
-						start := memberEntry.Node.Pos()
-						end := memberEntry.Node.End()
-
-						if memberEntry.Node.Kind != ast.KindIdentifier {
-							start = start + 1
-							end = end - 1
-						}
-
-						ctx.ReportNodeWithFixes(
-							memberEntry.Node, buildErrorAliasMethodMessage(memberEntry.Name, canonicalName),
-							rule.RuleFix{
-								Text:  canonicalName,
-								Range: core.NewTextRange(start, end),
-							},
-						)
-					}
-				}
-			},
-		}
+	Prepare: func(ctx rule.RuleContext) shared.Runtime_no_alias_methods {
+		analysis := utils.GetJestCallAnalysis(ctx)
+		return shared.Runtime_no_alias_methods{Parse: func(node *ast.Node) *testFramework.MemberEntry {
+			parsed := analysis.ParseExpectCall(node)
+			if parsed == nil || parsed.MatcherEntry == nil {
+				return nil
+			}
+			// Every call further along the chain, as in
+			// `expect(a).toBeCalled().then()`, parses to the same matcher.
+			// Only the call that invokes the matcher owns it.
+			if testFramework.InvokedAccessorCall(parsed.MatcherEntry) != node {
+				return nil
+			}
+			return parsed.MatcherEntry
+		}}
 	},
-}
-
-func isNestedCallExpressionInMemberChain(node *ast.Node) bool {
-	if node == nil || node.Parent == nil {
-		return false
-	}
-
-	switch node.Parent.Kind {
-	case ast.KindPropertyAccessExpression:
-		return node.Parent.AsPropertyAccessExpression().Expression == node
-	case ast.KindElementAccessExpression:
-		return node.Parent.AsElementAccessExpression().Expression == node
-	case ast.KindCallExpression:
-		return node.Parent.AsCallExpression().Expression == node
-	case ast.KindTaggedTemplateExpression:
-		return node.Parent.AsTaggedTemplateExpression().Tag == node
-	default:
-		return false
-	}
-}
+})

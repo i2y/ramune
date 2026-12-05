@@ -1,12 +1,11 @@
 package jsx_a11y_plugin
 
 import (
-	"strings"
-
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
 // reservedElements mirrors the `reserved: true` entries in aria-query's
@@ -51,7 +50,8 @@ func errorMessage_aria_unsupported_elements(invalidProp string) string {
 }
 
 var AriaUnsupportedElementsRule = rule.Rule{
-	Name: "jsx-a11y/aria-unsupported-elements",
+	Name:   "jsx-a11y/aria-unsupported-elements",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		check := func(node *ast.Node) {
 			nodeType := jsxa11yutil.GetElementType(node, ctx.Settings)
@@ -62,7 +62,7 @@ var AriaUnsupportedElementsRule = rule.Rule{
 				if attr.Kind != ast.KindJsxAttribute {
 					continue
 				}
-				name := strings.ToLower(reactutil.GetJsxPropName(attr))
+				name := ecmascript.StringToLowerCase(reactutil.GetJsxPropName(attr))
 				if _, bad := invalidAttributes[name]; bad {
 					ctx.ReportNode(node, rule.RuleMessage{
 						Id:          "unsupported",

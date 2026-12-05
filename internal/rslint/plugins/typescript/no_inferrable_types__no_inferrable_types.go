@@ -1,271 +1,332 @@
 package typescript
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
+	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed no_inferrable_types__no_inferrable_types.schema.json
+var schemaJSON_no_inferrable_types []byte
 
 type Options_no_inferrable_types struct {
 	IgnoreParameters bool
 	IgnoreProperties bool
 }
 
-func parseOptions_no_inferrable_types(options any) Options_no_inferrable_types {
+type inferrableType uint8
+
+const (
+	inferrableTypeNone inferrableType = iota
+	inferrableTypeBigInt
+	inferrableTypeBoolean
+	inferrableTypeNumber
+	inferrableTypeString
+	inferrableTypeNull
+	inferrableTypeRegExp
+	inferrableTypeUndefined
+	inferrableTypeSymbol
+)
+
+var noInferrableTypesMessages = [...]rule.RuleMessage{
+	inferrableTypeBigInt: {
+		Id:          "noInferrableType",
+		Description: "Type bigint trivially inferred from a bigint literal, remove type annotation.",
+	},
+	inferrableTypeBoolean: {
+		Id:          "noInferrableType",
+		Description: "Type boolean trivially inferred from a boolean literal, remove type annotation.",
+	},
+	inferrableTypeNumber: {
+		Id:          "noInferrableType",
+		Description: "Type number trivially inferred from a number literal, remove type annotation.",
+	},
+	inferrableTypeString: {
+		Id:          "noInferrableType",
+		Description: "Type string trivially inferred from a string literal, remove type annotation.",
+	},
+	inferrableTypeNull: {
+		Id:          "noInferrableType",
+		Description: "Type null trivially inferred from a null literal, remove type annotation.",
+	},
+	inferrableTypeRegExp: {
+		Id:          "noInferrableType",
+		Description: "Type RegExp trivially inferred from a RegExp literal, remove type annotation.",
+	},
+	inferrableTypeUndefined: {
+		Id:          "noInferrableType",
+		Description: "Type undefined trivially inferred from a undefined literal, remove type annotation.",
+	},
+	inferrableTypeSymbol: {
+		Id:          "noInferrableType",
+		Description: "Type symbol trivially inferred from a symbol literal, remove type annotation.",
+	},
+}
+
+func parseOptions_no_inferrable_types(options []any) Options_no_inferrable_types {
 	// Default values match typescript-eslint defaults
 	opts := Options_no_inferrable_types{
 		IgnoreParameters: false,
 		IgnoreProperties: false,
 	}
-	if options == nil {
+	if len(options) == 0 {
 		return opts
 	}
-
-	var optsMap map[string]interface{}
-	// Handle array format: [{ option: value }]
-	if arr, ok := options.([]interface{}); ok {
-		if len(arr) > 0 {
-			optsMap, _ = arr[0].(map[string]interface{})
-		}
-	} else {
-		// Handle direct object format
-		optsMap, _ = options.(map[string]interface{})
+	optsMap, _ := options[0].(map[string]interface{})
+	if v, ok := optsMap["ignoreParameters"].(bool); ok {
+		opts.IgnoreParameters = v
 	}
-
-	if optsMap != nil {
-		if v, ok := optsMap["ignoreParameters"].(bool); ok {
-			opts.IgnoreParameters = v
-		}
-		if v, ok := optsMap["ignoreProperties"].(bool); ok {
-			opts.IgnoreProperties = v
-		}
+	if v, ok := optsMap["ignoreProperties"].(bool); ok {
+		opts.IgnoreProperties = v
 	}
 	return opts
 }
 
-func buildNoInferrableTypesMessage(typeName string) rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "noInferrableType",
-		Description: "Type " + typeName + " trivially inferred from a " + typeName + " literal, remove type annotation.",
+func getInferrableTypeAnnotation(typeNode *ast.Node) inferrableType {
+	if typeNode == nil {
+		return inferrableTypeNone
 	}
+	if typeNode.Kind == ast.KindParenthesizedType {
+		typeNode = ast.SkipTypeParentheses(typeNode)
+		if typeNode == nil {
+			return inferrableTypeNone
+		}
+	}
+
+	switch typeNode.Kind {
+	case ast.KindBigIntKeyword:
+		return inferrableTypeBigInt
+	case ast.KindBooleanKeyword:
+		return inferrableTypeBoolean
+	case ast.KindNumberKeyword:
+		return inferrableTypeNumber
+	case ast.KindStringKeyword:
+		return inferrableTypeString
+	case ast.KindNullKeyword:
+		return inferrableTypeNull
+	case ast.KindLiteralType:
+		// Depending on the parser path, `null` can be represented directly or
+		// wrapped in a LiteralType node.
+		litType := typeNode.AsLiteralTypeNode()
+		if litType != nil && litType.Literal != nil && litType.Literal.Kind == ast.KindNullKeyword {
+			return inferrableTypeNull
+		}
+	case ast.KindUndefinedKeyword:
+		return inferrableTypeUndefined
+	case ast.KindSymbolKeyword:
+		return inferrableTypeSymbol
+	case ast.KindTypeReference:
+		typeRef := typeNode.AsTypeReferenceNode()
+		if typeRef != nil && isIdentifierNamed(typeRef.TypeName, "RegExp") {
+			return inferrableTypeRegExp
+		}
+	}
+	return inferrableTypeNone
 }
 
-// getInferrableType checks if the initializer is an inferrable type
-// Returns the type name if inferrable, empty string otherwise
-func getInferrableType(init *ast.Node) string {
-	if init == nil {
+func identifierName(node *ast.Node) string {
+	if node == nil || node.Kind != ast.KindIdentifier {
 		return ""
 	}
-
-	switch init.Kind {
-	case ast.KindBigIntLiteral:
-		return "bigint"
-
-	case ast.KindTrueKeyword, ast.KindFalseKeyword:
-		return "boolean"
-
-	case ast.KindNumericLiteral:
-		return "number"
-
-	case ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral:
-		return "string"
-
-	case ast.KindNullKeyword:
-		return "null"
-
-	case ast.KindRegularExpressionLiteral:
-		return "RegExp"
-
-	case ast.KindIdentifier:
-		id := init.AsIdentifier()
-		if id != nil {
-			switch id.Text {
-			case "undefined":
-				return "undefined"
-			case "Infinity", "NaN":
-				return "number"
-			}
-		}
-
-	case ast.KindPrefixUnaryExpression:
-		unary := init.AsPrefixUnaryExpression()
-		if unary != nil {
-			switch unary.Operator {
-			case ast.KindExclamationToken:
-				// !x is boolean
-				return "boolean"
-			case ast.KindPlusToken, ast.KindMinusToken:
-				// +x, -x with number/bigint literals or function calls
-				if unary.Operand != nil {
-					if unary.Operand.Kind == ast.KindNumericLiteral {
-						return "number"
-					}
-					if unary.Operand.Kind == ast.KindBigIntLiteral {
-						return "bigint"
-					}
-					// Check for Infinity, NaN identifiers
-					if unary.Operand.Kind == ast.KindIdentifier {
-						id := unary.Operand.AsIdentifier()
-						if id != nil && (id.Text == "Infinity" || id.Text == "NaN") {
-							return "number"
-						}
-					}
-					// Check for function calls like -BigInt(10), -Number('1')
-					if unary.Operand.Kind == ast.KindCallExpression {
-						call := unary.Operand.AsCallExpression()
-						if call != nil && call.Expression != nil && call.Expression.Kind == ast.KindIdentifier {
-							funcName := call.Expression.AsIdentifier()
-							if funcName != nil {
-								switch funcName.Text {
-								case "BigInt":
-									return "bigint"
-								case "Number":
-									return "number"
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-
-	case ast.KindVoidExpression:
-		return "undefined"
-
-	case ast.KindCallExpression:
-		call := init.AsCallExpression()
-		if call != nil && call.Expression != nil && call.Expression.Kind == ast.KindIdentifier {
-			funcName := call.Expression.AsIdentifier()
-			if funcName != nil {
-				switch funcName.Text {
-				case "BigInt":
-					return "bigint"
-				case "Boolean":
-					return "boolean"
-				case "Number":
-					return "number"
-				case "String":
-					return "string"
-				case "Symbol":
-					return "symbol"
-				case "RegExp":
-					return "RegExp"
-				}
-			}
-		}
-
-	case ast.KindNewExpression:
-		newExpr := init.AsNewExpression()
-		if newExpr != nil && newExpr.Expression != nil && newExpr.Expression.Kind == ast.KindIdentifier {
-			className := newExpr.Expression.AsIdentifier()
-			if className != nil && className.Text == "RegExp" {
-				return "RegExp"
-			}
-		}
+	identifier := node.AsIdentifier()
+	if identifier == nil {
+		return ""
 	}
-
-	return ""
+	return identifier.Text
 }
 
-// matchesTypeAnnotation checks if the type annotation matches the expected type
-func matchesTypeAnnotation(typeNode *ast.Node, expectedType string) bool {
-	if typeNode == nil {
+func isIdentifierNamed(node *ast.Node, name string) bool {
+	return identifierName(node) == name
+}
+
+func isNumberConstant(node *ast.Node) bool {
+	name := identifierName(node)
+	return name == "Infinity" || name == "NaN"
+}
+
+// isESTreeLiteral covers the tsgo kinds represented by a TSESTree Literal.
+func isESTreeLiteral(node *ast.Node) bool {
+	if node == nil {
 		return false
 	}
+	return node.Kind == ast.KindBigIntLiteral ||
+		node.Kind == ast.KindFalseKeyword ||
+		node.Kind == ast.KindNullKeyword ||
+		node.Kind == ast.KindNumericLiteral ||
+		node.Kind == ast.KindRegularExpressionLiteral ||
+		node.Kind == ast.KindStringLiteral ||
+		node.Kind == ast.KindTrueKeyword
+}
+
+func skipParentheses(node *ast.Node) *ast.Node {
+	if node != nil && node.Kind == ast.KindParenthesizedExpression {
+		return ast.SkipParentheses(node)
+	}
+	return node
+}
+
+func isCallTo(node *ast.Node, name string) bool {
+	if node == nil || node.Kind != ast.KindCallExpression {
+		return false
+	}
+	call := node.AsCallExpression()
+	return call != nil && isIdentifierNamed(skipParentheses(call.Expression), name)
+}
+
+func isNewRegExp(node *ast.Node) bool {
+	if node == nil || node.Kind != ast.KindNewExpression {
+		return false
+	}
+	newExpression := node.AsNewExpression()
+	return newExpression != nil && isIdentifierNamed(skipParentheses(newExpression.Expression), "RegExp")
+}
+
+// isInferrableInitializer is deliberately keyed by the annotation first. Most
+// declarations use user-defined types, so they are rejected before inspecting
+// the initializer at all.
+func isInferrableInitializer(init *ast.Node, expectedType inferrableType) bool {
+	if init == nil {
+		return false
+	}
+	init = skipParentheses(init)
 
 	switch expectedType {
-	case "bigint":
-		return typeNode.Kind == ast.KindBigIntKeyword
-	case "boolean":
-		return typeNode.Kind == ast.KindBooleanKeyword
-	case "number":
-		return typeNode.Kind == ast.KindNumberKeyword
-	case "string":
-		return typeNode.Kind == ast.KindStringKeyword
-	case "null":
-		// null type can be KindNullKeyword directly or wrapped in LiteralType
-		if typeNode.Kind == ast.KindNullKeyword {
+	case inferrableTypeBigInt:
+		if isESTreeLiteral(init) || isCallTo(init, "BigInt") {
 			return true
 		}
-		if typeNode.Kind == ast.KindLiteralType {
-			litType := typeNode.AsLiteralTypeNode()
-			if litType != nil && litType.Literal != nil {
-				return litType.Literal.Kind == ast.KindNullKeyword
+		if init.Kind == ast.KindPrefixUnaryExpression {
+			unary := init.AsPrefixUnaryExpression()
+			if unary == nil {
+				return false
 			}
+			operand := skipParentheses(unary.Operand)
+			return operand != nil &&
+				unary.Operator == ast.KindMinusToken &&
+				(isESTreeLiteral(operand) || isCallTo(operand, "BigInt"))
 		}
-		return false
-	case "undefined":
-		return typeNode.Kind == ast.KindUndefinedKeyword
-	case "symbol":
-		return typeNode.Kind == ast.KindSymbolKeyword
-	case "RegExp":
-		if typeNode.Kind == ast.KindTypeReference {
-			typeRef := typeNode.AsTypeReferenceNode()
-			if typeRef != nil && typeRef.TypeName != nil && typeRef.TypeName.Kind == ast.KindIdentifier {
-				return typeRef.TypeName.AsIdentifier().Text == "RegExp"
+
+	case inferrableTypeBoolean:
+		if init.Kind == ast.KindTrueKeyword || init.Kind == ast.KindFalseKeyword || isCallTo(init, "Boolean") {
+			return true
+		}
+		if init.Kind == ast.KindPrefixUnaryExpression {
+			unary := init.AsPrefixUnaryExpression()
+			return unary != nil && unary.Operator == ast.KindExclamationToken
+		}
+
+	case inferrableTypeNumber:
+		if init.Kind == ast.KindNumericLiteral ||
+			isNumberConstant(init) ||
+			isCallTo(init, "Number") {
+			return true
+		}
+		if init.Kind == ast.KindPrefixUnaryExpression {
+			unary := init.AsPrefixUnaryExpression()
+			if unary == nil {
+				return false
 			}
+			operand := skipParentheses(unary.Operand)
+			return operand != nil &&
+				(unary.Operator == ast.KindPlusToken || unary.Operator == ast.KindMinusToken) &&
+				(operand.Kind == ast.KindNumericLiteral ||
+					isNumberConstant(operand) ||
+					isCallTo(operand, "Number"))
 		}
+
+	case inferrableTypeString:
+		return init.Kind == ast.KindStringLiteral ||
+			init.Kind == ast.KindNoSubstitutionTemplateLiteral ||
+			init.Kind == ast.KindTemplateExpression ||
+			isCallTo(init, "String")
+
+	case inferrableTypeNull:
+		return init.Kind == ast.KindNullKeyword
+
+	case inferrableTypeRegExp:
+		return init.Kind == ast.KindRegularExpressionLiteral ||
+			isCallTo(init, "RegExp") ||
+			isNewRegExp(init)
+
+	case inferrableTypeUndefined:
+		return init.Kind == ast.KindVoidExpression || isIdentifierNamed(init, "undefined")
+
+	case inferrableTypeSymbol:
+		return isCallTo(init, "Symbol")
 	}
+
 	return false
 }
 
+func buildNoInferrableTypesFixes(sourceText string, typeAnnotation *ast.Node, postfixToken *ast.Node) []rule.RuleFix {
+	// parseTypeAnnotation records the type node's full start immediately after
+	// the colon token, even when comments or whitespace precede the type.
+	colonPos := typeAnnotation.Pos() - 1
+	if colonPos < 0 || colonPos >= len(sourceText) || sourceText[colonPos] != ':' {
+		// Recovery/synthesized ASTs should still get a diagnostic, but no
+		// potentially corrupting edit.
+		return nil
+	}
+
+	typeFix := rule.RuleFixRemoveRange(core.NewTextRange(colonPos, typeAnnotation.End()))
+	if postfixToken == nil {
+		return []rule.RuleFix{typeFix}
+	}
+
+	// Preserve comments around `?`/`!` exactly like the upstream two-edit fix:
+	// remove the token itself separately from the type annotation.
+	postfixPos := postfixToken.End() - 1
+	if postfixPos < 0 || postfixPos >= len(sourceText) {
+		return nil
+	}
+	postfix := sourceText[postfixPos]
+	if postfix != '?' && postfix != '!' {
+		return nil
+	}
+	return []rule.RuleFix{
+		rule.RuleFixRemoveRange(core.NewTextRange(postfixPos, postfixToken.End())),
+		typeFix,
+	}
+}
+
 var NoInferrableTypesRule = rule.CreateRule(rule.Rule{
-	Name: "no-inferrable-types",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "no-inferrable-types",
+	Schema: rule.NewSchema(schemaJSON_no_inferrable_types),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_no_inferrable_types(options)
+		sourceText := ctx.SourceFile.Text()
 
-		checkDeclaration := func(reportNode *ast.Node, typeAnnotation *ast.Node, initializer *ast.Node, hasQuestionToken bool, hasExclamationToken bool) {
-			if typeAnnotation == nil || initializer == nil {
+		checkDeclaration := func(reportStartNode *ast.Node, reportEndNode *ast.Node, typeAnnotation *ast.Node, initializer *ast.Node, postfixToken *ast.Node) {
+			if reportStartNode == nil || reportEndNode == nil || typeAnnotation == nil || initializer == nil {
+				return
+			}
+			if utils.IsJSDocSyntaxNode(typeAnnotation) {
 				return
 			}
 
-			inferrableType := getInferrableType(initializer)
-			if inferrableType == "" {
+			inferrableType := getInferrableTypeAnnotation(typeAnnotation)
+			if inferrableType == inferrableTypeNone || !isInferrableInitializer(initializer, inferrableType) {
 				return
 			}
 
-			if matchesTypeAnnotation(typeAnnotation, inferrableType) {
-				// Report with fix to remove type annotation
-				// Find the colon position by scanning backwards from typeAnnotation
-				colonPos := typeAnnotation.Pos()
-				sourceText := ctx.SourceFile.Text()
-				for i := colonPos - 1; i >= 0; i-- {
-					if sourceText[i] == ':' {
-						colonPos = i
-						break
-					}
-				}
-
-				// If there's a question token (optional) or exclamation token (definite assignment),
-				// we need to remove it too and adjust the position
-				if hasQuestionToken || hasExclamationToken {
-					for i := colonPos - 1; i >= 0; i-- {
-						ch := sourceText[i]
-						if ch == '?' || ch == '!' {
-							colonPos = i
-							break
-						} else if ch != ' ' && ch != '\t' {
-							break
-						}
-					}
-				}
-
-				fixRange := core.NewTextRange(colonPos, typeAnnotation.End())
-				// Report range spans from the name node (trimmed) to the end of the initializer
-				// This matches typescript-eslint's behavior of reporting on the full declaration
-				trimmedStartPos := scanner.GetRangeOfTokenAtPosition(ctx.SourceFile, reportNode.Pos()).Pos()
-				reportRange := core.NewTextRange(trimmedStartPos, initializer.End())
-				ctx.ReportRangeWithFixes(
-					reportRange,
-					buildNoInferrableTypesMessage(inferrableType),
-					rule.RuleFixRemoveRange(fixRange),
-				)
-			}
+			reportRange := core.NewTextRange(
+				scanner.SkipTrivia(sourceText, reportStartNode.Pos()),
+				reportEndNode.End(),
+			)
+			ctx.ReportRangeWithDeferredFixes(
+				reportRange,
+				noInferrableTypesMessages[inferrableType],
+				func() []rule.RuleFix {
+					return buildNoInferrableTypesFixes(sourceText, typeAnnotation, postfixToken)
+				},
+			)
 		}
 
-		return rule.RuleListeners{
+		listeners := rule.RuleListeners{
 			ast.KindVariableDeclaration: func(node *ast.Node) {
 				varDecl := node.AsVariableDeclaration()
 				if varDecl == nil {
@@ -276,69 +337,48 @@ var NoInferrableTypesRule = rule.CreateRule(rule.Rule{
 				if reportNode == nil {
 					reportNode = node
 				}
-				checkDeclaration(reportNode, varDecl.Type, varDecl.Initializer, false, false)
+				checkDeclaration(reportNode, varDecl.Initializer, varDecl.Type, varDecl.Initializer, nil)
 			},
+		}
 
-			ast.KindParameter: func(node *ast.Node) {
-				if opts.IgnoreParameters {
-					return
-				}
+		if !opts.IgnoreParameters {
+			listeners[ast.KindParameter] = func(node *ast.Node) {
 				param := node.AsParameterDeclaration()
 				if param == nil {
 					return
 				}
-				// Check for optional parameter with question token
-				hasQuestionToken := param.QuestionToken != nil
 				// Report on the name node for correct column position
 				reportNode := param.Name()
 				if reportNode == nil {
 					reportNode = node
 				}
-				checkDeclaration(reportNode, param.Type, param.Initializer, hasQuestionToken, false)
-			},
+				checkDeclaration(reportNode, param.Initializer, param.Type, param.Initializer, param.QuestionToken)
+			}
+		}
 
-			ast.KindPropertyDeclaration: func(node *ast.Node) {
-				if opts.IgnoreProperties {
-					return
-				}
+		if !opts.IgnoreProperties {
+			listeners[ast.KindPropertyDeclaration] = func(node *ast.Node) {
 				prop := node.AsPropertyDeclaration()
-				if prop == nil {
+				if prop == nil || prop.Type == nil || prop.Initializer == nil {
 					return
 				}
-				// Check if this is an auto-accessor property
-				isAutoAccessor := false
-				if prop.Modifiers() != nil {
-					for _, mod := range prop.Modifiers().Nodes {
-						// Skip readonly properties
-						if mod.Kind == ast.KindReadonlyKeyword {
-							return
-						}
-						// Check for accessor modifier
-						if mod.Kind == ast.KindAccessorKeyword {
-							isAutoAccessor = true
-						}
-					}
-				}
-				// Check for optional property with question token - skip these
+
+				// Optional properties and readonly properties must keep their
+				// annotations because removing them can change their type.
 				if prop.PostfixToken != nil && prop.PostfixToken.Kind == ast.KindQuestionToken {
 					return
 				}
-				// Check for definite assignment assertion (!) - these should be reported with fix
-				hasExclamationToken := prop.PostfixToken != nil && prop.PostfixToken.Kind == ast.KindExclamationToken
-				// For auto-accessor properties, report from the accessor keyword (full node)
-				// For regular properties, report from the name node
-				var reportNode *ast.Node
-				if isAutoAccessor {
-					// Use the full property declaration node for auto-accessors
-					reportNode = node
-				} else {
-					reportNode = prop.Name()
-					if reportNode == nil {
-						reportNode = node
-					}
+				modifierFlags := node.ModifierFlags()
+				if modifierFlags&ast.ModifierFlagsReadonly != 0 {
+					return
 				}
-				checkDeclaration(reportNode, prop.Type, prop.Initializer, false, hasExclamationToken)
-			},
+
+				// Upstream reports the complete property definition, including
+				// decorators, modifiers, and a trailing semicolon.
+				checkDeclaration(node, node, prop.Type, prop.Initializer, prop.PostfixToken)
+			}
 		}
+
+		return listeners
 	},
 })

@@ -1,39 +1,65 @@
 package typescript
 
 import (
-	"fmt"
-
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
 
+const unsafeReturnThisHelp = "\nYou can try to fix this by turning on the `noImplicitThis` compiler option, or adding a `this` parameter to the function."
+
 func buildUnsafeReturnMessage(t string) rule.RuleMessage {
+	var description string
+	switch t {
+	case "error":
+		description = "Unsafe return of a value of type error."
+	case "`any`":
+		description = "Unsafe return of a value of type `any`."
+	case "`Promise<any>`":
+		description = "Unsafe return of a value of type `Promise<any>`."
+	case "`any[]`":
+		description = "Unsafe return of a value of type `any[]`."
+	default:
+		description = "Unsafe return of a value of type " + t + "."
+	}
 	return rule.RuleMessage{
 		Id:          "unsafeReturn",
-		Description: fmt.Sprintf("Unsafe return of a value of type %v.", t),
+		Description: description,
 	}
 }
 func buildUnsafeReturnAssignmentMessage(sender, receiver string) rule.RuleMessage {
 	return rule.RuleMessage{
 		Id:          "unsafeReturnAssignment",
-		Description: fmt.Sprintf("Unsafe return of type `%v` from function with return type `%v`.", sender, receiver),
+		Description: "Unsafe return of type `" + sender + "` from function with return type `" + receiver + "`.",
 	}
 }
 func buildUnsafeReturnThisMessage(t string) rule.RuleMessage {
+	var description string
+	switch t {
+	case "error":
+		description = "Unsafe return of a value of type `error`. `this` is typed as `any`." + unsafeReturnThisHelp
+	case "`any`":
+		description = "Unsafe return of a value of type ``any``. `this` is typed as `any`." + unsafeReturnThisHelp
+	case "`Promise<any>`":
+		description = "Unsafe return of a value of type ``Promise<any>``. `this` is typed as `any`." + unsafeReturnThisHelp
+	case "`any[]`":
+		description = "Unsafe return of a value of type ``any[]``. `this` is typed as `any`." + unsafeReturnThisHelp
+	default:
+		description = "Unsafe return of a value of type `" + t + "`. `this` is typed as `any`." + unsafeReturnThisHelp
+	}
 	return rule.RuleMessage{
-		Id: "unsafeReturnThis",
-		Description: fmt.Sprintf("Unsafe return of a value of type `%v`. `this` is typed as `any`.", t) +
-			"You can try to fix this by turning on the `noImplicitThis` compiler option, or adding a `this` parameter to the function.",
+		Id:          "unsafeReturnThis",
+		Description: description,
 	}
 }
 
 var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 	Name:             "no-unsafe-return",
+	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		compilerOptions := ctx.Program.Options()
+		compilerOptions := ctx.Program().Options()
 		// When noImplicitThis is not enabled (considering strict mode), object literal methods
 		// can have implicit any this. We need to use IsStrictCompilerOptionEnabled to properly
 		// handle the case where noImplicitThis is inherited from strict mode.
@@ -43,36 +69,65 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 			returnNode *ast.Node,
 			reportingNode *ast.Node,
 		) {
-			returnNodeType := ctx.TypeChecker.GetTypeAtLocation(returnNode)
+			if utils.IsGuaranteedSafeLiteral(ast.SkipParentheses(returnNode)) {
+				return
+			}
 
-			anyType := utils.DiscriminateAnyType(
-				returnNodeType,
-				ctx.TypeChecker,
-				ctx.Program,
-				returnNode,
-			)
 			functionNode := utils.GetParentFunctionNode(returnNode)
 			if functionNode == nil {
 				return
 			}
 
-			constrainedReturnNodeType := utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, returnNode)
+			returnNodeType := ctx.TypeChecker.GetTypeAtLocation(returnNode)
+			isAsync := ast.HasSyntacticModifier(functionNode, ast.ModifierFlagsAsync)
+
+			var anyType utils.DiscriminatedAnyType
+			needAsyncDiscriminate := false
+			if utils.IsTypeAnyType(returnNodeType) {
+				anyType = utils.DiscriminatedAnyTypeAny
+			} else if utils.IsTypeFlagSet(returnNodeType, checker.TypeFlagsPrimitive|checker.TypeFlagsUnknown|checker.TypeFlagsNever) {
+				return
+			} else if utils.IsTypeAnyArrayType(returnNodeType, ctx.TypeChecker) {
+				anyType = utils.DiscriminatedAnyTypeAnyArray
+			} else if !isAsync {
+				if !utils.IsTypeReference(returnNodeType) {
+					return
+				}
+				// Defer DiscriminateAnyType until the function return type is confirmed to be a
+				// distinct TypeReference with the same generic target (where we check for
+				// Promise<any> before IsUnsafeAssignment), avoiding eager type-argument/thenable
+				// expansion on non-async functions returning to `unknown`, `any`, or identical types.
+				anyType = utils.DiscriminatedAnyTypeSafe
+			} else {
+				// Defer DiscriminateAnyType until after checking explicit return type
+				// annotations (e.g. `Promise<unknown>`), avoiding probing `.then` on
+				// deferred recursive types when the signature already allows the return.
+				needAsyncDiscriminate = true
+			}
 
 			// function expressions will not have their return type modified based on receiver typing
 			// so we have to use the contextual typing in these cases, i.e.
 			// const foo1: () => Set<string> = () => new Set<any>();
 			// the return type of the arrow function is Set<any> even though the variable is typed as Set<string>
 			var functionType *checker.Type
-			if ast.IsFunctionExpression(functionNode) || ast.IsArrowFunction(functionNode) {
-				functionType = utils.GetContextualType(ctx.TypeChecker, functionNode)
+			loadFunctionType := func() *checker.Type {
+				if functionType == nil {
+					if ast.IsFunctionExpression(functionNode) || ast.IsArrowFunction(functionNode) {
+						functionType = utils.GetContextualType(ctx.TypeChecker, functionNode)
+					}
+					if functionType == nil {
+						functionType = ctx.TypeChecker.GetTypeAtLocation(functionNode)
+					}
+				}
+				return functionType
 			}
-			if functionType == nil {
-				functionType = ctx.TypeChecker.GetTypeAtLocation(functionNode)
-			}
-			callSignatures := utils.CollectAllCallSignatures(ctx.TypeChecker, functionType)
+			var callSignatures []*checker.Signature
+			callSignaturesLoaded := false
 			// If there is an explicit type annotation *and* that type matches the actual
 			// function return type, we shouldn't complain (it's intentional, even if unsafe)
 			if functionNode.Type() != nil {
+				callSignatures = utils.CollectAllCallSignatures(ctx.TypeChecker, loadFunctionType())
+				callSignaturesLoaded = true
 				for _, signature := range callSignatures {
 					signatureReturnType := checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signature)
 
@@ -83,18 +138,30 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 						) {
 						return
 					}
-					if ast.HasSyntacticModifier(functionNode, ast.ModifierFlagsAsync) {
+					if isAsync {
 						awaitedSignatureReturnType := checker.Checker_getAwaitedType(ctx.TypeChecker, signatureReturnType)
+						if awaitedSignatureReturnType != nil && utils.IsTypeFlagSet(awaitedSignatureReturnType, checker.TypeFlagsAny|checker.TypeFlagsUnknown) {
+							return
+						}
 						awaitedReturnNodeType := checker.Checker_getAwaitedType(ctx.TypeChecker, returnNodeType)
-
-						if awaitedSignatureReturnType == awaitedReturnNodeType || (awaitedSignatureReturnType != nil && utils.IsTypeFlagSet(awaitedSignatureReturnType, checker.TypeFlagsAny|checker.TypeFlagsUnknown)) {
+						if awaitedSignatureReturnType == awaitedReturnNodeType {
 							return
 						}
 					}
 				}
 			}
 
+			if needAsyncDiscriminate {
+				anyType = utils.DiscriminateAnyType(returnNodeType, ctx.TypeChecker, returnNode)
+				if anyType == utils.DiscriminatedAnyTypeSafe && !utils.IsTypeReference(returnNodeType) {
+					return
+				}
+			}
+
 			if anyType != utils.DiscriminatedAnyTypeSafe {
+				if !callSignaturesLoaded {
+					callSignatures = utils.CollectAllCallSignatures(ctx.TypeChecker, loadFunctionType())
+				}
 				// Allow cases when the declared return type of the function is either unknown or unknown[]
 				// and the function is returning any or any[].
 				for _, signature := range callSignatures {
@@ -106,20 +173,17 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 					if anyType == utils.DiscriminatedAnyTypeAnyArray && utils.IsTypeUnknownArrayType(functionReturnType, ctx.TypeChecker) {
 						return
 					}
-					awaitedType := checker.Checker_getAwaitedType(ctx.TypeChecker, functionReturnType)
-					if awaitedType != nil &&
-						anyType == utils.DiscriminatedAnyTypePromiseAny &&
-						utils.IsTypeUnknownType(awaitedType) {
-						return
+					if anyType == utils.DiscriminatedAnyTypePromiseAny {
+						awaitedType := checker.Checker_getAwaitedType(ctx.TypeChecker, functionReturnType)
+						if awaitedType != nil && utils.IsTypeUnknownType(awaitedType) {
+							return
+						}
 					}
 				}
 
-				if anyType == utils.DiscriminatedAnyTypePromiseAny && !ast.HasSyntacticModifier(functionNode, ast.ModifierFlagsAsync) {
-					return
-				}
-
 				var typeString string
-				if utils.IsIntrinsicErrorType(constrainedReturnNodeType) {
+				if anyType == utils.DiscriminatedAnyTypeAny &&
+					utils.IsIntrinsicErrorType(utils.GetConstrainedTypeAtLocation(ctx.TypeChecker, returnNode)) {
 					typeString = "error"
 				} else if anyType == utils.DiscriminatedAnyTypeAny {
 					typeString = "`any`"
@@ -145,12 +209,30 @@ var NoUnsafeReturnRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
+			ft := loadFunctionType()
+			if !callSignaturesLoaded || utils.IsUnionType(ft) || utils.IsIntersectionType(ft) {
+				callSignatures = utils.GetCallSignatures(ctx.TypeChecker, ft)
+			}
 			if len(callSignatures) < 1 {
 				return
 			}
 
 			signature := callSignatures[0]
 			functionReturnType := checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signature)
+
+			if returnNodeType == functionReturnType ||
+				!utils.IsTypeReference(functionReturnType) ||
+				returnNodeType.Target() != functionReturnType.Target() {
+				return
+			}
+			// Non-async functions do not flag returning Promise<any> (matching upstream
+			// where DiscriminateAnyType returns PromiseAny and !isAsync returns early).
+			// Check this before IsUnsafeAssignment so matching generic targets that
+			// extend Promise<any> (e.g. `Job<any, Box<Link>>` -> `Job<unknown, [unknown]>`)
+			// hit the Promise<any> exemption without expanding unrelated type arguments.
+			if !isAsync && utils.DiscriminateAnyType(returnNodeType, ctx.TypeChecker, returnNode) == utils.DiscriminatedAnyTypePromiseAny {
+				return
+			}
 
 			receiver, sender, unsafe := utils.IsUnsafeAssignment(
 				returnNodeType,

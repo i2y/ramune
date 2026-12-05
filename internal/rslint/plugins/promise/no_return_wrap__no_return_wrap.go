@@ -1,11 +1,15 @@
 package promise_plugin
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/plugins/promise/promiseutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed no_return_wrap__no_return_wrap.schema.json
+var schemaJSON_no_return_wrap []byte
 
 const skipTransparent_no_return_wrap = ast.OEKParentheses
 
@@ -13,15 +17,13 @@ type Options_no_return_wrap struct {
 	AllowReject bool
 }
 
-func parseOptions_no_return_wrap(options any) Options_no_return_wrap {
+func parseOptions_no_return_wrap(options []any) Options_no_return_wrap {
 	opts := Options_no_return_wrap{}
-	optsMap := utils.GetOptionsMap(options)
-	if optsMap == nil {
+	if len(options) == 0 {
 		return opts
 	}
-	if v, ok := optsMap["allowReject"].(bool); ok {
-		opts.AllowReject = v
-	}
+	optsMap, _ := options[0].(map[string]interface{})
+	opts.AllowReject, _ = optsMap["allowReject"].(bool)
 	return opts
 }
 
@@ -143,9 +145,9 @@ func isExpressionBodyArrowCall(node *ast.Node) bool {
 }
 
 var NoReturnWrapRule = rule.Rule{
-	Name: "promise/no-return-wrap",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "promise/no-return-wrap",
+	Schema: rule.NewSchema(schemaJSON_no_return_wrap),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_no_return_wrap(options)
 		return rule.RuleListeners{
 			ast.KindReturnStatement: func(node *ast.Node) {

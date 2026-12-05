@@ -1,6 +1,7 @@
 package react_plugin
 
 import (
+	_ "embed"
 	"sort"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
@@ -8,7 +9,11 @@ import (
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
+
+//go:embed no_multi_comp__no_multi_comp.schema.json
+var schemaJSON_no_multi_comp []byte
 
 // Options carries the parsed rule options. Mirrors upstream's schema:
 //
@@ -23,13 +28,11 @@ type Options_no_multi_comp struct {
 	IgnoreStateless bool
 }
 
-func parseOptions_no_multi_comp(options any) Options_no_multi_comp {
+func parseOptions_no_multi_comp(options []any) Options_no_multi_comp {
 	opts := Options_no_multi_comp{}
-	optsMap := utils.GetOptionsMap(options)
-	if optsMap != nil {
-		if v, ok := optsMap["ignoreStateless"].(bool); ok {
-			opts.IgnoreStateless = v
-		}
+	if len(options) > 0 {
+		optsMap, _ := options[0].(map[string]interface{})
+		opts.IgnoreStateless, _ = optsMap["ignoreStateless"].(bool)
 	}
 	return opts
 }
@@ -43,82 +46,6 @@ func parseOptions_no_multi_comp(options any) Options_no_multi_comp {
 type componentEntry struct {
 	node *ast.Node
 	pos  int
-}
-
-// isAsyncGenerator reports whether `node` is a function expression /
-// declaration / object-literal shorthand method that is BOTH `async` AND a
-// generator (`function*` or `async *Foo() {}`). Mirrors upstream's
-// `node.async && node.generator` gate inside the `Components.detect` FE / FD
-// listeners — the only path that adds a node with `confidence 0` and excludes
-// it from `components.list()`. Arrow functions cannot be generators, so this
-// never fires on KindArrowFunction.
-//
-// MethodDeclaration is included because ESTree's
-// `Property { method: true, value: FunctionExpression }` shape funnels object-
-// literal shorthand methods through the same FE listener upstream — so a
-// `{ async *Foo() {...} }` declaration is banned upstream as an async-generator
-// FE. tsgo collapses this into a MethodDeclaration whose AsteriskToken / async
-// modifier carry the same signal; we honor it here.
-func isAsyncGenerator_no_multi_comp(node *ast.Node) bool {
-	if node == nil {
-		return false
-	}
-	mods := node.Modifiers()
-	hasAsync := false
-	if mods != nil {
-		for _, m := range mods.Nodes {
-			if m.Kind == ast.KindAsyncKeyword {
-				hasAsync = true
-				break
-			}
-		}
-	}
-	if !hasAsync {
-		return false
-	}
-	switch node.Kind {
-	case ast.KindFunctionDeclaration:
-		return node.AsFunctionDeclaration().AsteriskToken != nil
-	case ast.KindFunctionExpression:
-		return node.AsFunctionExpression().AsteriskToken != nil
-	case ast.KindMethodDeclaration:
-		return node.AsMethodDeclaration().AsteriskToken != nil
-	}
-	return false
-}
-
-// outermostWrapperCall walks up through nested pragma-wrapper calls (paren /
-// TS-wrapper transparent) and returns the outer-most CallExpression that
-// matches `wrappers`. Mirrors upstream's `getPragmaComponentWrapper` which
-// loops while `isPragmaComponentWrapper(currentNode.parent)` keeps yielding
-// truthy and tracks the last truthy ancestor. Returns nil when the immediate
-// effective parent is not a matching wrapper.
-//
-// Why upstream walks up: for `React.memo(React.forwardRef(arrow))`, the inner
-// arrow's getStatelessComponent returns `pragmaComponentWrapper` — the
-// OUTER-MOST wrapper, not the inner forwardRef call. The component is then
-// registered against the memo call's range, which on multi-line source
-// changes the report's line number compared to picking the inner wrapper.
-func outermostWrapperCall(fn *ast.Node, pragma string, wrappers []reactutil.ComponentWrapperEntry, tc *checker.Checker) *ast.Node {
-	cur := reactutil.SkipExpressionWrappersUp(fn)
-	if cur == nil || cur.Kind != ast.KindCallExpression ||
-		!reactutil.MatchesAnyComponentWrapperWithChecker(cur, fn, wrappers, pragma, tc) {
-		return nil
-	}
-	for {
-		// Try ascending one more level: the parent of the current
-		// wrapper call (paren/TS-wrapper transparent) must itself be a
-		// CallExpression matching the wrappers list, with `cur` as its
-		// FIRST argument.
-		next := reactutil.SkipExpressionWrappersUp(cur)
-		if next == nil || next.Kind != ast.KindCallExpression {
-			return cur
-		}
-		if !reactutil.MatchesAnyComponentWrapperWithChecker(next, cur, wrappers, pragma, tc) {
-			return cur
-		}
-		cur = next
-	}
 }
 
 // collectComponents walks the source file once and returns every node the
@@ -138,7 +65,13 @@ func outermostWrapperCall(fn *ast.Node, pragma string, wrappers []reactutil.Comp
 //   - Bare FunctionLike that classifies as a stateless component on its
 //     own (capitalized name, returns JSX, in an allowed position): register
 //     the FunctionLike itself.
-func collectComponents(sf *ast.SourceFile, pragma, createClass string, wrappers []reactutil.ComponentWrapperEntry, tc *checker.Checker) []componentEntry {
+func collectComponents(
+	sf *ast.SourceFile,
+	pragma, createClass string,
+	wrappers []reactutil.ComponentWrapperEntry,
+	tc *checker.Checker,
+	scopes scopeAnalysis.Provider,
+) []componentEntry {
 	seen := map[*ast.Node]bool{}
 	var entries []componentEntry
 
@@ -186,11 +119,11 @@ func collectComponents(sf *ast.SourceFile, pragma, createClass string, wrappers 
 			// MethodDeclaration form does not slip past
 			// IsStatelessReactComponentWithWrappers (which lacks this
 			// gate). Getters / setters cannot be generators by syntax,
-			// so `isAsyncGenerator` always returns false on them.
-			if isAsyncGenerator_no_multi_comp(n) {
+			// so `IsAsyncGeneratorFunction` always returns false on them.
+			if reactutil.IsAsyncGeneratorFunction(n) {
 				break
 			}
-			if reactutil.IsStatelessReactComponentWithWrappers(n, pragma, tc, wrappers) {
+			if reactutil.IsStatelessReactComponentWithWrappers(n, pragma, tc, wrappers, scopes) {
 				add(n)
 			}
 		case ast.KindFunctionDeclaration,
@@ -201,12 +134,12 @@ func collectComponents(sf *ast.SourceFile, pragma, createClass string, wrappers 
 			// adds the node with confidence 0, which never surfaces in
 			// `components.list()`. Arrow functions can't be generators
 			// (syntax) so this gate only fires on FE/FD.
-			if n.Kind != ast.KindArrowFunction && isAsyncGenerator_no_multi_comp(n) {
+			if n.Kind != ast.KindArrowFunction && reactutil.IsAsyncGeneratorFunction(n) {
 				break
 			}
 			directParent := reactutil.SkipExpressionWrappersUp(n)
 			directInWrapper := directParent != nil && directParent.Kind == ast.KindCallExpression &&
-				reactutil.MatchesAnyComponentWrapperWithChecker(directParent, n, wrappers, pragma, tc)
+				reactutil.MatchesAnyComponentWrapperWithChecker(directParent, n, wrappers, pragma, tc, scopes)
 			// Wrap-known-sibling gate: when the FunctionLike's enclosing
 			// pragma-wrapper call's body returns JSX whose root tag names
 			// a sibling/outer detected component, upstream's
@@ -224,7 +157,7 @@ func collectComponents(sf *ast.SourceFile, pragma, createClass string, wrappers 
 			if directInWrapper && reactutil.WrapperWrapsKnownSiblingComponent(directParent, n) {
 				break
 			}
-			if reactutil.IsStatelessReactComponentWithWrappers(n, pragma, tc, wrappers) {
+			if reactutil.IsStatelessReactComponentWithWrappers(n, pragma, tc, wrappers, scopes) {
 				// Pragma-wrapper redirect: upstream's
 				// `getStatelessComponent` returns
 				// `getPragmaComponentWrapper(node)` — the OUTER-MOST
@@ -232,19 +165,19 @@ func collectComponents(sf *ast.SourceFile, pragma, createClass string, wrappers 
 				// must mirror that ascent to keep the report node's
 				// line number aligned with upstream when wrappers span
 				// multiple lines.
-				if outer := outermostWrapperCall(n, pragma, wrappers, tc); outer != nil {
+				if outer := reactutil.OutermostComponentWrapperCall(n, pragma, wrappers, tc, scopes); outer != nil {
 					add(outer)
 				} else {
 					add(n)
 				}
-			} else if directInWrapper && reactutil.FunctionReturnsJSXOrNullWithChecker(n, pragma, tc) {
+			} else if directInWrapper && reactutil.FunctionReturnsJSXOrNullWithChecker(n, pragma, tc, scopes) {
 				// User-configured wrapper fallback — same shape as
 				// reactutil.IsDetectedComponent's FunctionLike arm. The
 				// `IsStatelessReactComponentWithWrappers` decision tree
 				// only honors wrappers in its Branch 11; user wrappers
 				// applied to a FunctionLike that doesn't satisfy a
 				// branch's structural gates need this explicit check.
-				if outer := outermostWrapperCall(n, pragma, wrappers, tc); outer != nil {
+				if outer := reactutil.OutermostComponentWrapperCall(n, pragma, wrappers, tc, scopes); outer != nil {
 					add(outer)
 				}
 			}
@@ -257,7 +190,7 @@ func collectComponents(sf *ast.SourceFile, pragma, createClass string, wrappers 
 			if inner == nil || !reactutil.IsFunctionLikeForComponent(inner) {
 				break
 			}
-			if !reactutil.MatchesAnyComponentWrapperWithChecker(n, inner, wrappers, pragma, tc) {
+			if !reactutil.MatchesAnyComponentWrapperWithChecker(n, inner, wrappers, pragma, tc, scopes) {
 				break
 			}
 			if reactutil.WrapperWrapsKnownSiblingComponent(n, inner) {
@@ -324,15 +257,16 @@ func isStatelessKindForIgnore(node *ast.Node) bool {
 }
 
 var NoMultiCompRule = rule.Rule{
-	Name: "react/no-multi-comp",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "react/no-multi-comp",
+	Schema: rule.NewSchema(schemaJSON_no_multi_comp),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_no_multi_comp(options)
 		pragma := reactutil.GetReactPragma(ctx.Settings)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
 		wrappers := reactutil.GetComponentWrapperFunctions(ctx.Settings, pragma)
+		scopes := scopeAnalysis.For(ctx)
 
-		entries := collectComponents(ctx.SourceFile, pragma, createClass, wrappers, ctx.TypeChecker)
+		entries := collectComponents(ctx.SourceFile, pragma, createClass, wrappers, ctx.TypeChecker, scopes)
 
 		kept := entries
 		if opts.IgnoreStateless {

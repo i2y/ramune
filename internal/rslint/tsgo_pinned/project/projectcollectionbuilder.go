@@ -4,12 +4,17 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"time"
 
+	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/collections"
+	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/compiler"
+	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/contentmapper"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/core"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/diagnostics"
+	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/ls/lsutil"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/lsp/lsproto"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/project/dirty"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/project/logging"
@@ -27,15 +32,19 @@ const (
 )
 
 type ProjectCollectionBuilder struct {
-	sessionOptions      *SessionOptions
-	parseCache          *ParseCache
-	extendedConfigCache *ExtendedConfigCache
-	toPath              func(fileName string) tspath.Path
+	sessionOptions          *SessionOptions
+	parseCache              *ParseCache
+	contentMappedParseCache *ContentMappedParseCache
+	extendedConfigCache     *ExtendedConfigCache
+	contentMapperHost       contentmapper.Host
+	toPath                  func(fileName string) tspath.Path
 
 	ctx                                context.Context
 	fs                                 *snapshotFSBuilder
 	base                               *ProjectCollection
 	compilerOptionsForInferredProjects *core.CompilerOptions
+	inferredContentMappers             []*contentmapper.Mapper
+	inferredContentMapperExtensions    []string
 	configFileRegistryBuilder          *configFileRegistryBuilder
 
 	client Client // optional; used for project loading notifications
@@ -49,7 +58,7 @@ type ProjectCollectionBuilder struct {
 	configuredProjects  *dirty.SyncMap[tspath.Path, *Project]
 	inferredProject     *dirty.Box[*Project]
 
-	apiOpenedProjects map[tspath.Path]struct{}
+	apiState APIState
 }
 
 func newProjectCollectionBuilder(
@@ -58,12 +67,16 @@ func newProjectCollectionBuilder(
 	fs *snapshotFSBuilder,
 	oldProjectCollection *ProjectCollection,
 	oldConfigFileRegistry *ConfigFileRegistry,
-	oldAPIOpenedProjects map[tspath.Path]struct{},
+	oldAPIState APIState,
 	compilerOptionsForInferredProjects *core.CompilerOptions,
+	inferredContentMappers []*contentmapper.Mapper,
+	inferredContentMapperExtensions []string,
 	sessionOptions *SessionOptions,
 	customConfigFileName string,
 	parseCache *ParseCache,
+	contentMappedParseCache *ContentMappedParseCache,
 	extendedConfigCache *ExtendedConfigCache,
+	contentMapperHost contentmapper.Host,
 	client Client,
 ) *ProjectCollectionBuilder {
 	return &ProjectCollectionBuilder{
@@ -71,15 +84,19 @@ func newProjectCollectionBuilder(
 		fs:                                 fs,
 		toPath:                             fs.toPath,
 		compilerOptionsForInferredProjects: compilerOptionsForInferredProjects,
+		inferredContentMappers:             inferredContentMappers,
+		inferredContentMapperExtensions:    inferredContentMapperExtensions,
 		sessionOptions:                     sessionOptions,
 		parseCache:                         parseCache,
+		contentMappedParseCache:            contentMappedParseCache,
 		extendedConfigCache:                extendedConfigCache,
+		contentMapperHost:                  contentMapperHost,
 		base:                               oldProjectCollection,
 		configFileRegistryBuilder:          newConfigFileRegistryBuilder(lsproto.GetClientCapabilities(ctx).Workspace.DidChangeWatchedFiles.RelativePatternSupport, fs, oldConfigFileRegistry, extendedConfigCache, newSnapshotID, sessionOptions, customConfigFileName, nil),
 		newSnapshotID:                      newSnapshotID,
 		configuredProjects:                 dirty.NewSyncMap(oldProjectCollection.configuredProjects),
 		inferredProject:                    dirty.NewBox(oldProjectCollection.inferredProject),
-		apiOpenedProjects:                  maps.Clone(oldAPIOpenedProjects),
+		apiState:                           oldAPIState.clone(),
 		client:                             client,
 	}
 }
@@ -120,9 +137,9 @@ func (b *ProjectCollectionBuilder) Finalize(logger *logging.LogTree) (*ProjectCo
 		newProjectCollection.configFileRegistry = configFileRegistry
 	}
 
-	if !maps.Equal(b.apiOpenedProjects, b.base.apiOpenedProjects) {
+	if !b.apiState.equals(b.base.apiState) {
 		ensureCloned()
-		newProjectCollection.apiOpenedProjects = b.apiOpenedProjects
+		newProjectCollection.apiState = b.apiState
 	}
 
 	return newProjectCollection, configFileRegistry
@@ -145,9 +162,18 @@ func (b *ProjectCollectionBuilder) forEachProject(fn func(entry dirty.Value[*Pro
 func (b *ProjectCollectionBuilder) HandleAPIRequest(apiRequest *APISnapshotRequest, logger *logging.LogTree) error {
 	var projectsToClose map[tspath.Path]struct{}
 	if apiRequest.CloseProjects != nil {
-		projectsToClose = maps.Clone(apiRequest.CloseProjects.M)
 		for projectPath := range apiRequest.CloseProjects.Keys() {
-			delete(b.apiOpenedProjects, projectPath)
+			// Ref-counted close: only actually close the project once the last
+			// API client that opened it releases it.
+			if count := b.apiState.openProjects[projectPath]; count > 1 {
+				b.apiState.openProjects[projectPath] = count - 1
+			} else if count == 1 {
+				delete(b.apiState.openProjects, projectPath)
+				if projectsToClose == nil {
+					projectsToClose = make(map[tspath.Path]struct{})
+				}
+				projectsToClose[projectPath] = struct{}{}
+			}
 		}
 	}
 
@@ -155,17 +181,47 @@ func (b *ProjectCollectionBuilder) HandleAPIRequest(apiRequest *APISnapshotReque
 		for configFileName := range apiRequest.OpenProjects.Keys() {
 			configPath := b.toPath(configFileName)
 			if entry := b.findOrCreateProject(configFileName, configPath, projectLoadKindCreate, logger); entry != nil {
-				if b.apiOpenedProjects == nil {
-					b.apiOpenedProjects = make(map[tspath.Path]struct{})
+				if b.apiState.openProjects == nil {
+					b.apiState.openProjects = make(map[tspath.Path]int)
 				}
-				b.apiOpenedProjects[configPath] = struct{}{}
+				b.apiState.openProjects[configPath]++
+				// A project re-opened in the same request shouldn't be closed.
+				delete(projectsToClose, configPath)
 			} else {
 				return fmt.Errorf("project not found for open: %s", configFileName)
 			}
 		}
 	}
 
-	for configPath := range b.apiOpenedProjects {
+	if apiRequest.CloseFiles != nil {
+		for path := range apiRequest.CloseFiles.Keys() {
+			// Ref-counted close mirroring projects above.
+			if entry, ok := b.apiState.openFiles[path]; ok {
+				if entry.refCount > 1 {
+					entry.refCount--
+					b.apiState.openFiles[path] = entry
+				} else {
+					delete(b.apiState.openFiles, path)
+				}
+			}
+		}
+	}
+
+	if apiRequest.OpenFiles != nil {
+		for uri := range apiRequest.OpenFiles.Keys() {
+			fileName := uri.FileName()
+			path := b.toPath(fileName)
+			if b.apiState.openFiles == nil {
+				b.apiState.openFiles = make(map[tspath.Path]apiOpenedFile)
+			}
+			entry := b.apiState.openFiles[path]
+			entry.fileName = fileName
+			entry.refCount++
+			b.apiState.openFiles[path] = entry
+		}
+	}
+
+	for configPath := range b.apiState.openProjects {
 		if entry, ok := b.configuredProjects.Load(configPath); ok {
 			b.updateProgram(entry, logger)
 		} else {
@@ -185,17 +241,51 @@ func (b *ProjectCollectionBuilder) HandleAPIRequest(apiRequest *APISnapshotReque
 		}
 	}
 
+	// Ensure each API-opened file is placed like LSP's textDocument/didOpen: search
+	// up ancestor directories for a configured project that contains it, and only
+	// fall back to the inferred project if none is found. This also keeps already
+	// loaded configured projects up to date. Then run the same cleanup the LSP open
+	// path uses, so configured projects auto-loaded for files that are no longer open
+	// are torn down instead of leaking.
+	if apiRequest.OpenFiles != nil || apiRequest.CloseFiles != nil {
+		var retain collections.Set[tspath.Path]
+		for path, file := range b.apiState.openFiles {
+			if b.fs.isOpenFile(path) {
+				// Already an LSP overlay; its project membership is handled by the
+				// overlay pass in cleanupConfiguredProjects.
+				continue
+			}
+			result := b.ensureConfiguredProjectAndAncestorsForFile(file.fileName, path, logger)
+			retain.Union(&result.retain)
+		}
+		b.cleanupConfiguredProjects(&retain, logger)
+	}
+	if b.inferredProject.Value() != nil {
+		b.updateProgram(b.inferredProject, logger)
+	}
+
 	return nil
 }
 
 func (b *ProjectCollectionBuilder) DidChangeFiles(summary FileChangeSummary, logger *logging.LogTree) {
 	b.openFilesChanged = b.openFilesChanged || summary.Opened != "" || summary.Closed.Len() > 0
 
-	changedFiles := make([]tspath.Path, 0, summary.Changed.Len())
-	for uri := range summary.Changed.Keys() {
-		fileName := uri.FileName()
-		path := b.toPath(fileName)
-		changedFiles = append(changedFiles, path)
+	toPaths := func(uris collections.Set[lsproto.DocumentUri]) []tspath.Path {
+		paths := make([]tspath.Path, 0, uris.Len())
+		for uri := range uris.Keys() {
+			paths = append(paths, b.toPath(uri.FileName()))
+		}
+		return paths
+	}
+	changedFiles := toPaths(summary.Changed)
+	deletedFiles := toPaths(summary.Deleted)
+	createdFiles := toPaths(summary.Created)
+	if b.contentMapperHost != nil {
+		allWatchChanges := slices.Concat(changedFiles, deletedFiles, createdFiles)
+		b.forEachProject(func(entry dirty.Value[*Project]) bool {
+			b.refreshContentMapperProjectForChanges(entry, allWatchChanges, summary.HasExcessiveNonCreateWatchEvents(), logger)
+			return true
+		})
 	}
 
 	configChangeLogger := logger.Fork("Checking for changes affecting config files")
@@ -234,24 +324,12 @@ func (b *ProjectCollectionBuilder) DidChangeFiles(summary FileChangeSummary, log
 
 		// Handle deleted files
 		if summary.Deleted.Len() > 0 {
-			deletedPaths := make([]tspath.Path, 0, summary.Deleted.Len())
-			for uri := range summary.Deleted.Keys() {
-				fileName := uri.FileName()
-				path := b.toPath(fileName)
-				deletedPaths = append(deletedPaths, path)
-			}
-			b.markFilesChanged(entry, deletedPaths, lsproto.FileChangeTypeDeleted, logger)
+			b.markFilesChanged(entry, deletedFiles, lsproto.FileChangeTypeDeleted, logger)
 		}
 
 		// Handle created files
 		if summary.Created.Len() > 0 {
-			createdPaths := make([]tspath.Path, 0, summary.Created.Len())
-			for uri := range summary.Created.Keys() {
-				fileName := uri.FileName()
-				path := b.toPath(fileName)
-				createdPaths = append(createdPaths, path)
-			}
-			b.markFilesChanged(entry, createdPaths, lsproto.FileChangeTypeCreated, logger)
+			b.markFilesChanged(entry, createdFiles, lsproto.FileChangeTypeCreated, logger)
 		}
 
 		return true
@@ -259,89 +337,127 @@ func (b *ProjectCollectionBuilder) DidChangeFiles(summary FileChangeSummary, log
 
 	// Handle opened file
 	if summary.Opened != "" || summary.Reopened != "" {
-		var toRemoveProjects collections.Set[tspath.Path]
 		fileName := core.FirstNonZero(summary.Opened, summary.Reopened).FileName()
 		path := b.toPath(fileName)
 		openFileResult := b.ensureConfiguredProjectAndAncestorsForFile(fileName, path, logger)
-		b.configuredProjects.Range(func(entry *dirty.SyncMapEntry[tspath.Path, *Project]) bool {
-			toRemoveProjects.Add(entry.Key())
-			return true
-		})
-		var isReferencedBy func(project *Project, refPath tspath.Path, seenProjects *collections.Set[*Project]) bool
-		isReferencedBy = func(project *Project, refPath tspath.Path, seenProjects *collections.Set[*Project]) bool {
-			if !seenProjects.AddIfAbsent(project) {
-				return false
-			}
+		b.cleanupConfiguredProjects(&openFileResult.retain, logger)
+	}
+}
 
-			if project.potentialProjectReferences != nil {
-				for potentialRef := range project.potentialProjectReferences.Keys() {
-					if potentialRef == refPath {
-						return true
-					}
+func (b *ProjectCollectionBuilder) refreshContentMapperProjectForChanges(entry dirty.Value[*Project], paths []tspath.Path, refreshAll bool, logger *logging.LogTree) {
+	project := entry.Value()
+	if project.Program == nil || project.contentMapperWatchedFiles == nil {
+		return
+	}
+	affected := refreshAll
+	if !affected {
+		if slices.ContainsFunc(paths, project.contentMapperWatchedFiles.Has) {
+			affected = true
+		}
+	}
+	if !affected {
+		return
+	}
+	if contentMapperProject := project.Program.ContentMapperProject(); contentMapperProject != nil {
+		_ = contentMapperProject.Refresh()
+	}
+	entry.Change(func(project *Project) {
+		project.dirty = true
+		project.dirtyFilePath = ""
+		if logger != nil {
+			logger.Logf("Marking project as dirty due to content mapper configuration changes: %s", project.configFilePath)
+		}
+	})
+}
+
+// cleanupConfiguredProjects sweeps the loaded configured projects and unloads those
+// that are no longer needed. Starting from the set of all configured projects, it
+// retains any project that is the default project (along with its references and
+// ancestor configs) of an open overlay file or an API-opened file, any project
+// explicitly opened through the API, and any project in retain (e.g. the ancestor
+// solution tree built for a freshly opened overlay file). Every other configured
+// project is deleted, the inferred project roots are recomputed, and the config file
+// registry is cleaned up. This is the shared mechanism that keeps the set of loaded
+// projects minimal for both LSP file opens and API file opens/closes.
+func (b *ProjectCollectionBuilder) cleanupConfiguredProjects(retain *collections.Set[tspath.Path], logger *logging.LogTree) {
+	var toRemoveProjects collections.Set[tspath.Path]
+	b.configuredProjects.Range(func(entry *dirty.SyncMapEntry[tspath.Path, *Project]) bool {
+		toRemoveProjects.Add(entry.Key())
+		return true
+	})
+
+	retainProjectAndReferences := func(project *Project) {
+		// Retain project
+		toRemoveProjects.Delete(project.configFilePath)
+		if program := project.GetProgram(); program != nil {
+			program.RangeResolvedProjectReference(func(referencePath tspath.Path, _ *tsoptions.ParsedCommandLine, _ *tsoptions.ParsedCommandLine, _ int) bool {
+				if _, ok := b.configuredProjects.Load(referencePath); ok {
+					toRemoveProjects.Delete(referencePath)
 				}
-				for potentialRef := range project.potentialProjectReferences.Keys() {
-					if refProject, foundRef := b.configuredProjects.Load(potentialRef); foundRef && isReferencedBy(refProject.Value(), refPath, seenProjects) {
-						return true
-					}
-				}
-			} else if program := project.GetProgram(); program != nil && !program.RangeResolvedProjectReference(func(referencePath tspath.Path, _ *tsoptions.ParsedCommandLine, _ *tsoptions.ParsedCommandLine, _ int) bool {
-				return referencePath != refPath
-			}) {
 				return true
-			}
-			return false
-		}
-
-		retainProjectAndReferences := func(project *Project) {
-			// Retain project
-			toRemoveProjects.Delete(project.configFilePath)
-			if program := project.GetProgram(); program != nil {
-				program.RangeResolvedProjectReference(func(referencePath tspath.Path, _ *tsoptions.ParsedCommandLine, _ *tsoptions.ParsedCommandLine, _ int) bool {
-					if _, ok := b.configuredProjects.Load(referencePath); ok {
-						toRemoveProjects.Delete(referencePath)
-					}
-					return true
-				})
-			}
-		}
-
-		retainDefaultConfiguredProject := func(openFile string, openFilePath tspath.Path, project *Project) {
-			// Retain project and its references
-			retainProjectAndReferences(project)
-
-			// Retain all the ancestor projects
-			b.configFileRegistryBuilder.forEachConfigFileNameFor(openFilePath, func(configFileName string) {
-				if ancestor := b.findOrCreateProject(configFileName, b.toPath(configFileName), projectLoadKindFind, logger); ancestor != nil {
-					retainProjectAndReferences(ancestor.Value())
-				}
 			})
 		}
-
-		var inferredProjectFiles []string
-		for _, overlay := range b.fs.overlays {
-			openFile := overlay.FileName()
-			openFilePath := b.toPath(openFile)
-			if p := b.findDefaultConfiguredProject(openFile, openFilePath); p != nil {
-				retainDefaultConfiguredProject(openFile, openFilePath, p.Value())
-			} else {
-				inferredProjectFiles = append(inferredProjectFiles, overlay.FileName())
-			}
-		}
-
-		for projectPath := range toRemoveProjects.Keys() {
-			if openFileResult.retain.Has(projectPath) {
-				continue
-			}
-			if _, ok := b.apiOpenedProjects[projectPath]; ok {
-				continue
-			}
-			if p, ok := b.configuredProjects.Load(projectPath); ok {
-				b.deleteConfiguredProject(p, logger)
-			}
-		}
-		b.updateInferredProjectRoots(inferredProjectFiles, logger)
-		b.configFileRegistryBuilder.Cleanup()
 	}
+
+	retainDefaultConfiguredProject := func(openFilePath tspath.Path, project *Project) {
+		// Retain project and its references
+		retainProjectAndReferences(project)
+
+		// Retain all the ancestor projects
+		b.configFileRegistryBuilder.forEachConfigFileNameFor(openFilePath, func(configFileName string) {
+			if ancestor := b.findOrCreateProject(configFileName, b.toPath(configFileName), projectLoadKindFind, logger); ancestor != nil {
+				retainProjectAndReferences(ancestor.Value())
+			}
+		})
+	}
+
+	var inferredProjectFiles []string
+	for _, overlay := range b.fs.overlays {
+		openFile := overlay.FileName()
+		openFilePath := b.toPath(openFile)
+		if p := b.findDefaultConfiguredProject(openFile, openFilePath); p != nil {
+			retainDefaultConfiguredProject(openFilePath, p.Value())
+		} else {
+			inferredProjectFiles = append(inferredProjectFiles, openFile)
+		}
+	}
+	// Treat API-opened files like open files: retain their configured project (so
+	// an LSP-driven open doesn't close it), or keep them as inferred project roots.
+	for path, file := range b.apiState.openFiles {
+		if b.fs.isOpenFile(path) {
+			continue
+		}
+		if p := b.findDefaultConfiguredProject(file.fileName, path); p != nil {
+			retainDefaultConfiguredProject(path, p.Value())
+		} else {
+			inferredProjectFiles = append(inferredProjectFiles, file.fileName)
+		}
+	}
+
+	for projectPath := range toRemoveProjects.Keys() {
+		if retain.Has(projectPath) {
+			continue
+		}
+		if _, ok := b.apiState.openProjects[projectPath]; ok {
+			continue
+		}
+		if p, ok := b.configuredProjects.Load(projectPath); ok {
+			b.deleteConfiguredProject(p, logger)
+		}
+	}
+	b.updateInferredProjectRoots(inferredProjectFiles, logger)
+	b.configFileRegistryBuilder.Cleanup()
+}
+
+// cleanupAllConfiguredProjects removes all configured projects unconditionally.
+func (b *ProjectCollectionBuilder) cleanupAllConfiguredProjects(logger *logging.LogTree) {
+	b.configuredProjects.Range(func(entry *dirty.SyncMapEntry[tspath.Path, *Project]) bool {
+		if p, ok := b.configuredProjects.Load(entry.Key()); ok {
+			b.deleteConfiguredProject(p, logger)
+		}
+		return true
+	})
+	b.configFileRegistryBuilder.Cleanup()
 }
 
 func logChangeFileResult(result changeFileResult, logger *logging.LogTree) {
@@ -353,26 +469,46 @@ func logChangeFileResult(result changeFileResult, logger *logging.LogTree) {
 	}
 }
 
-func (b *ProjectCollectionBuilder) cleanupInferredProject(logger *logging.LogTree) {
+func (b *ProjectCollectionBuilder) collectInferredProjectRoots() []string {
 	var inferredProjectFiles []string
 	for path, overlay := range b.fs.overlays {
 		if b.findDefaultConfiguredProject(overlay.FileName(), path) == nil {
 			inferredProjectFiles = append(inferredProjectFiles, overlay.FileName())
 		}
 	}
-	b.updateInferredProjectRoots(inferredProjectFiles, logger)
+	return b.appendAPIOpenedInferredRoots(inferredProjectFiles)
+}
+
+// appendAPIOpenedInferredRoots appends API-opened files that aren't open in an
+// overlay and have no configured project, so they're kept as inferred project
+// roots and persist across snapshots.
+func (b *ProjectCollectionBuilder) appendAPIOpenedInferredRoots(inferredProjectFiles []string) []string {
+	for path, file := range b.apiState.openFiles {
+		if b.fs.isOpenFile(path) {
+			continue
+		}
+		if b.findDefaultConfiguredProject(file.fileName, path) == nil {
+			inferredProjectFiles = append(inferredProjectFiles, file.fileName)
+		}
+	}
+	return inferredProjectFiles
+}
+
+func (b *ProjectCollectionBuilder) cleanupInferredProject(logger *logging.LogTree) {
+	b.updateInferredProjectRoots(b.collectInferredProjectRoots(), logger)
+}
+
+func (b *ProjectCollectionBuilder) DidChangeContentMapperContributions(logger *logging.LogTree) {
+	b.cleanupInferredProject(logger)
+	if b.inferredProject.Value() != nil {
+		b.updateProgram(b.inferredProject, logger)
+	}
 }
 
 func (b *ProjectCollectionBuilder) ensureInferredProjectIncludesClosedFile(fileName string, logger *logging.LogTree) {
 	// Collect existing inferred project roots (open files not in configured projects)
 	// plus this closed file.
-	var inferredProjectFiles []string
-	for path, overlay := range b.fs.overlays {
-		if b.findDefaultConfiguredProject(overlay.FileName(), path) == nil {
-			inferredProjectFiles = append(inferredProjectFiles, overlay.FileName())
-		}
-	}
-	inferredProjectFiles = append(inferredProjectFiles, fileName)
+	inferredProjectFiles := append(b.collectInferredProjectRoots(), fileName)
 	b.updateInferredProjectRoots(inferredProjectFiles, logger)
 	if b.inferredProject.Value() != nil {
 		b.updateProgram(b.inferredProject, logger)
@@ -398,7 +534,7 @@ func (b *ProjectCollectionBuilder) DidRequestFile(uri lsproto.DocumentUri, confi
 		// See if we can find a default project without updating a bunch of stuff.
 		if result := b.findDefaultProject(fileName, path); result != nil {
 			hasChanges = b.updateProgram(result, logger) || hasChanges
-			if result.Value() != nil {
+			if result.Value() != nil && result.Value().containsFile(path) {
 				if hasChanges {
 					b.cleanupInferredProject(logger)
 					if b.inferredProject.Value() != nil {
@@ -606,13 +742,34 @@ func (b *ProjectCollectionBuilder) DidChangeCustomConfigFileName(logger *logging
 	b.programStructureChanged = true
 }
 
+func (b *ProjectCollectionBuilder) DidChangeUserPreferences(oldPreferences, newPreferences lsutil.UserPreferences, logger *logging.LogTree) {
+	if oldPreferences.Locale == newPreferences.Locale {
+		return
+	}
+	b.forEachProject(func(entry dirty.Value[*Project]) bool {
+		entry.Change(func(project *Project) {
+			project.dirty = true
+			project.dirtyFilePath = ""
+			if logger != nil {
+				logger.Logf("Marking project as dirty due to locale change: %s", project.configFilePath)
+			}
+		})
+		return true
+	})
+}
+
 func (b *ProjectCollectionBuilder) markProjectsAffectedByConfigChanges(
 	configChangeResult changeFileResult,
 	logger *logging.LogTree,
 ) bool {
 	for projectPath := range configChangeResult.affectedProjects {
-		project, ok := b.configuredProjects.Load(projectPath)
-		if !ok {
+		var project dirty.Value[*Project]
+		if projectPath == inferredProjectName {
+			project = b.inferredProject
+		} else {
+			project, _ = b.configuredProjects.Load(projectPath)
+		}
+		if project == nil || project.Value() == nil {
 			panic(fmt.Sprintf("project %s affected by config change not found", projectPath))
 		}
 		project.ChangeIf(
@@ -964,6 +1121,38 @@ func (b *ProjectCollectionBuilder) findOrCreateProject(
 }
 
 func (b *ProjectCollectionBuilder) updateInferredProjectRoots(rootFileNames []string, logger *logging.LogTree) bool {
+	rootFileNames = core.Filter(rootFileNames, b.isSupportedInInferredProject)
+	var projectReferences []*core.ProjectReference
+	var configFileParsingDiagnostics []*ast.Diagnostic
+	if project := b.inferredProject.Value(); project != nil {
+		projectReferences = project.CommandLine.ProjectReferences()
+		configFileParsingDiagnostics = project.CommandLine.Errors
+	}
+	return b.updateInferredProject(rootFileNames, b.compilerOptionsForInferredProjects, projectReferences, configFileParsingDiagnostics, b.inferredContentMappers, logger)
+}
+
+// seedInferredProjectForProgram copies the specified project into the synthetic inferred project used by createProgram.
+func (b *ProjectCollectionBuilder) seedInferredProjectForProgram(project *Project, logger *logging.LogTree) {
+	if project == nil || project.Program == nil {
+		return
+	}
+	inferredProject := newInferredProjectFromProject(project, b, logger)
+	project.Program.RangeResolvedProjectReference(func(referencePath tspath.Path, _ *tsoptions.ParsedCommandLine, _ *tsoptions.ParsedCommandLine, _ int) bool {
+		b.configFileRegistryBuilder.retainConfigForProject(referencePath, inferredProject.configFilePath)
+		return true
+	})
+	b.inferredProject.Set(inferredProject)
+}
+
+// updateInferredProject preserves the current command line when roots/options are unchanged.
+func (b *ProjectCollectionBuilder) updateInferredProject(
+	rootFileNames []string,
+	compilerOptions *core.CompilerOptions,
+	projectReferences []*core.ProjectReference,
+	configFileParsingDiagnostics []*ast.Diagnostic,
+	contentMappers []*contentmapper.Mapper,
+	logger *logging.LogTree,
+) bool {
 	if len(rootFileNames) == 0 {
 		if b.inferredProject.Value() != nil {
 			if logger != nil {
@@ -974,35 +1163,75 @@ func (b *ProjectCollectionBuilder) updateInferredProjectRoots(rootFileNames []st
 		}
 		return false
 	}
-
+	rootFileNames = slices.Clone(rootFileNames)
 	slices.Sort(rootFileNames)
-	if b.inferredProject.Value() == nil {
-		b.inferredProject.Set(NewInferredProject(b.sessionOptions.CurrentDirectory, b.compilerOptionsForInferredProjects, rootFileNames, b, logger))
-	} else {
-		newCompilerOptions := b.inferredProject.Value().CommandLine.CompilerOptions()
-		if b.compilerOptionsForInferredProjects != nil {
-			newCompilerOptions = b.compilerOptionsForInferredProjects
-		}
-		newCommandLine := tsoptions.NewParsedCommandLine(newCompilerOptions, rootFileNames, tspath.ComparePathsOptions{
-			UseCaseSensitiveFileNames: b.fs.fs.UseCaseSensitiveFileNames(),
-			CurrentDirectory:          b.sessionOptions.CurrentDirectory,
-		})
-		changed := b.inferredProject.ChangeIf(
-			func(p *Project) bool {
-				return !maps.Equal(p.CommandLine.FileNamesByPath(), newCommandLine.FileNamesByPath())
-			},
-			func(p *Project) {
-				if logger != nil {
-					logger.Log(fmt.Sprintf("Updating inferred project config with %d root files", len(rootFileNames)))
-				}
-				p.SetCommandLine(newCommandLine)
-			},
-		)
-		if !changed {
-			return false
-		}
+	return b.updateOrCreateInferredProject(rootFileNames, compilerOptions, projectReferences, configFileParsingDiagnostics, contentMappers, logger)
+}
+
+// updateOrCreateInferredProject always retains an inferred project, including when rootFileNames is empty.
+// The caller transfers ownership of rootFileNames.
+func (b *ProjectCollectionBuilder) updateOrCreateInferredProject(
+	rootFileNames []string,
+	compilerOptions *core.CompilerOptions,
+	projectReferences []*core.ProjectReference,
+	configFileParsingDiagnostics []*ast.Diagnostic,
+	contentMappers []*contentmapper.Mapper,
+	logger *logging.LogTree,
+) bool {
+	project := b.inferredProject.Value()
+	if project == nil {
+		project = NewInferredProject(b.sessionOptions.CurrentDirectory, compilerOptions, rootFileNames, projectReferences, contentMappers, b, logger)
+		project.CommandLine.Errors = configFileParsingDiagnostics
+		b.inferredProject.Set(project)
+		return true
+	}
+
+	if compilerOptions == nil {
+		compilerOptions = project.CommandLine.CompilerOptions()
+	}
+	newCommandLine := newInferredProjectCommandLine(compilerOptions, rootFileNames, projectReferences, contentMappers, tspath.ComparePathsOptions{
+		UseCaseSensitiveFileNames: b.fs.fs.UseCaseSensitiveFileNames(),
+		CurrentDirectory:          project.currentDirectory,
+	})
+	newCommandLine.Errors = configFileParsingDiagnostics
+	changed := b.inferredProject.ChangeIf(
+		func(p *Project) bool {
+			return !slices.Equal(p.CommandLine.FileNames(), newCommandLine.FileNames()) ||
+				!reflect.DeepEqual(p.CommandLine.CompilerOptions(), compilerOptions) ||
+				!projectReferencesEqual(p.CommandLine.ProjectReferences(), projectReferences) ||
+				!reflect.DeepEqual(p.CommandLine.Errors, configFileParsingDiagnostics) ||
+				!slices.Equal(p.CommandLine.ContentMappers(), newCommandLine.ContentMappers())
+		},
+		func(p *Project) {
+			if logger != nil {
+				logger.Log(fmt.Sprintf("Updating inferred project config with %d root files", len(rootFileNames)))
+			}
+			p.SetCommandLine(newCommandLine)
+		},
+	)
+	if !changed {
+		return false
 	}
 	return true
+}
+
+func projectReferencesEqual(a []*core.ProjectReference, b []*core.ProjectReference) bool {
+	return slices.EqualFunc(a, b, func(a *core.ProjectReference, b *core.ProjectReference) bool {
+		if a == nil || b == nil {
+			return a == b
+		}
+		return a.Path == b.Path && a.Circular == b.Circular
+	})
+}
+
+func (b *ProjectCollectionBuilder) isSupportedInInferredProject(fileName string) bool {
+	if tspath.IsDynamicFileName(fileName) || core.GetScriptKindFromFileName(fileName) != core.ScriptKindUnknown {
+		return true
+	}
+	if file := b.fs.GetFile(fileName); file != nil && file.IsOverlay() && tspath.GetAnyExtensionFromPath(fileName, nil, false) == "" {
+		return true
+	}
+	return tspath.FileExtensionIsOneOf(fileName, b.inferredContentMapperExtensions)
 }
 
 // updateProgram updates the program for the given project entry if necessary. It returns
@@ -1055,9 +1284,33 @@ func (b *ProjectCollectionBuilder) updateProgram(entry dirty.Value[*Project], lo
 		entry.Locked(func(entry dirty.Value[*Project]) {
 			entry.Change(func(project *Project) {
 				oldHost := project.host
+				oldProgram := project.Program
 				oldCheckerPool := project.checkerPool
 				project.host = newCompilerHost(project.currentDirectory, project, b, logger.Fork("CompilerHost"))
 				result := project.CreateProgram()
+				var watchedFiles []string
+				for _, mapper := range project.CommandLine.ContentMappers() {
+					if mapper.Package != "" && mapper.ContributionID == "" && mapper.PackageDirectory != "" {
+						watchedFiles = append(watchedFiles, tspath.CombinePaths(mapper.PackageDirectory, "package.json"))
+					}
+				}
+				if slices.ContainsFunc(result.Program.SourceFiles(), func(file *ast.SourceFile) bool {
+					return file.ContentMapper() != ""
+				}) {
+					project.host.ensureContentMapperProject()
+				}
+				contentMapperProject := project.host.ContentMapperProject()
+				if contentMapperProject != nil {
+					dynamicWatchedFiles, _ := contentMapperProject.WatchedFiles()
+					watchedFiles = append(watchedFiles, dynamicWatchedFiles...)
+				}
+				slices.Sort(watchedFiles)
+				watchedFiles = slices.Compact(watchedFiles)
+				project.contentMapperWatch = project.contentMapperWatch.Clone(watchedFiles)
+				project.contentMapperWatchedFiles = collections.NewSetWithSizeHint[tspath.Path](len(watchedFiles))
+				for _, fileName := range watchedFiles {
+					project.contentMapperWatchedFiles.Add(b.toPath(fileName))
+				}
 				project.Program = result.Program
 				project.checkerPool = result.Program.GetCheckerPool().(*checkerPool)
 				project.ProgramUpdateKind = result.UpdateKind
@@ -1071,6 +1324,7 @@ func (b *ProjectCollectionBuilder) updateProgram(entry dirty.Value[*Project], lo
 				}
 				project.dirty = false
 				project.dirtyFilePath = ""
+				b.releaseDroppedProjectReferences(oldProgram, result.Program, project.configFilePath)
 				if oldCheckerPool != nil {
 					oldCheckerPool.Discard()
 				}
@@ -1154,4 +1408,27 @@ func (b *ProjectCollectionBuilder) deleteConfiguredProject(project dirty.Value[*
 	}
 	b.configFileRegistryBuilder.releaseConfigForProject(projectPath, projectPath)
 	project.Delete()
+}
+
+// releaseDroppedProjectReferences releases the config entries for project references
+// that were present in oldProgram but are no longer referenced by newProgram. Creating
+// newProgram already re-acquires the config for every reference it still resolves, so
+// only the dropped references need to be released here.
+func (b *ProjectCollectionBuilder) releaseDroppedProjectReferences(oldProgram *compiler.Program, newProgram *compiler.Program, projectPath tspath.Path) {
+	if oldProgram == nil || oldProgram == newProgram {
+		return
+	}
+	var newReferences collections.Set[tspath.Path]
+	if newProgram != nil {
+		newProgram.RangeResolvedProjectReference(func(referencePath tspath.Path, _ *tsoptions.ParsedCommandLine, _ *tsoptions.ParsedCommandLine, _ int) bool {
+			newReferences.Add(referencePath)
+			return true
+		})
+	}
+	oldProgram.RangeResolvedProjectReference(func(referencePath tspath.Path, _ *tsoptions.ParsedCommandLine, _ *tsoptions.ParsedCommandLine, _ int) bool {
+		if !newReferences.Has(referencePath) {
+			b.configFileRegistryBuilder.releaseConfigForProject(referencePath, projectPath)
+		}
+		return true
+	})
 }

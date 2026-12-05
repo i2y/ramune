@@ -1,13 +1,18 @@
 package typescript
 
 import (
+	_ "embed"
 	"fmt"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
+
+//go:embed member_ordering__member_ordering.schema.json
+var schemaJSON_member_ordering []byte
 
 // --- Message builders ---
 
@@ -44,25 +49,29 @@ const (
 )
 
 // memberKind represents the kind of a class/interface member
-type memberKind string
+type memberKind_member_ordering string
 
 const (
-	kindAccessor          memberKind = "accessor"
-	kindCallSignature     memberKind = "call-signature"
-	kindConstructor       memberKind = "constructor"
-	kindField             memberKind = "field"
-	kindReadonlyField     memberKind = "readonly-field"
-	kindGet               memberKind = "get"
-	kindMethod            memberKind = "method"
-	kindSet               memberKind = "set"
-	kindSignature         memberKind = "signature"
-	kindReadonlySignature memberKind = "readonly-signature"
-	kindStaticInit        memberKind = "static-initialization"
+	kindAccessor          memberKind_member_ordering = "accessor"
+	kindCallSignature     memberKind_member_ordering = "call-signature"
+	kindConstructor       memberKind_member_ordering = "constructor"
+	kindField             memberKind_member_ordering = "field"
+	kindReadonlyField     memberKind_member_ordering = "readonly-field"
+	kindGet               memberKind_member_ordering = "get"
+	kindMethod            memberKind_member_ordering = "method"
+	kindSet               memberKind_member_ordering = "set"
+	kindSignature         memberKind_member_ordering = "signature"
+	kindReadonlySignature memberKind_member_ordering = "readonly-signature"
+	kindStaticInit        memberKind_member_ordering = "static-initialization"
 )
 
 // parsedConfig holds the parsed configuration for a single context
 type parsedConfig struct {
-	memberTypes      []interface{} // each element is either string or []string
+	memberTypes []interface{} // each element is either string or []string
+	// memberTypeRanks is shared by configurations that use the immutable default
+	// order. Custom orders retain linear lookup to avoid rebuilding an index for
+	// every file-level Rule.Run call.
+	memberTypeRanks  map[string]int
 	order            string
 	optionalityOrder string
 	neverCheck       bool
@@ -233,6 +242,33 @@ var defaultOrder = []interface{}{
 	"method",
 }
 
+func buildMemberTypeRanks(orderConfig []interface{}) map[string]int {
+	ranks := make(map[string]int, len(orderConfig))
+	for rank, configEntry := range orderConfig {
+		switch entry := configEntry.(type) {
+		case string:
+			if _, exists := ranks[entry]; !exists {
+				ranks[entry] = rank
+			}
+		case []string:
+			for _, memberType := range entry {
+				if _, exists := ranks[memberType]; !exists {
+					ranks[memberType] = rank
+				}
+			}
+		}
+	}
+	return ranks
+}
+
+var defaultMemberTypeRanks = buildMemberTypeRanks(defaultOrder)
+
+var defaultParsedConfig = parsedConfig{
+	memberTypes:     defaultOrder,
+	memberTypeRanks: defaultMemberTypeRanks,
+	order:           orderAsWritten,
+}
+
 // --- Options parsing ---
 
 type ruleOptions_member_ordering struct {
@@ -274,6 +310,7 @@ func parseConfig(val interface{}) *parsedConfig {
 		} else {
 			// If memberTypes not specified, use default
 			cfg.memberTypes = defaultOrder
+			cfg.memberTypeRanks = defaultMemberTypeRanks
 		}
 
 		if order, ok := v["order"].(string); ok {
@@ -307,16 +344,13 @@ func convertToMemberTypes(arr []interface{}) []interface{} {
 	return result
 }
 
-func parseOptions_member_ordering(options any) ruleOptions_member_ordering {
+func parseOptions_member_ordering(options []any) ruleOptions_member_ordering {
 	opts := ruleOptions_member_ordering{}
-	optsMap := utils.GetOptionsMap(options)
-	if optsMap == nil {
-		opts.defaultConfig = &parsedConfig{
-			memberTypes: defaultOrder,
-			order:       orderAsWritten,
-		}
+	if len(options) == 0 {
+		opts.defaultConfig = &defaultParsedConfig
 		return opts
 	}
+	optsMap, _ := options[0].(map[string]interface{})
 
 	if def, ok := optsMap["default"]; ok {
 		opts.defaultConfig = parseConfig(def)
@@ -337,10 +371,7 @@ func parseOptions_member_ordering(options any) ruleOptions_member_ordering {
 	// If no default config is set and no other config is set, use the default order
 	if opts.defaultConfig == nil && opts.classesConfig == nil && opts.classExpressionsConfig == nil &&
 		opts.interfacesConfig == nil && opts.typeLiteralsConfig == nil {
-		opts.defaultConfig = &parsedConfig{
-			memberTypes: defaultOrder,
-			order:       orderAsWritten,
-		}
+		opts.defaultConfig = &defaultParsedConfig
 	}
 
 	return opts
@@ -349,7 +380,7 @@ func parseOptions_member_ordering(options any) ruleOptions_member_ordering {
 // --- Node analysis helpers ---
 
 // getNodeType returns the member kind for a given AST node
-func getNodeType(node *ast.Node) memberKind {
+func getNodeType(node *ast.Node) memberKind_member_ordering {
 	// Check for auto accessor (accessor keyword on property) before property declaration
 	if ast.IsAutoAccessorPropertyDeclaration(node) {
 		return kindAccessor
@@ -438,7 +469,7 @@ func getScope(node *ast.Node) string {
 }
 
 // canBeDecorated returns whether a member kind supports the "decorated" modifier group
-func canBeDecorated(kind memberKind) bool {
+func canBeDecorated(kind memberKind_member_ordering) bool {
 	switch kind {
 	case kindField, kindReadonlyField, kindMethod, kindAccessor, kindGet, kindSet:
 		return true
@@ -538,7 +569,7 @@ func isMemberOptional(node *ast.Node) bool {
 
 // isOverloadSignature detects TS overload signatures (method declarations without body)
 // Abstract methods also have no body but are NOT overload signatures
-func isOverloadSignature(node *ast.Node) bool {
+func isOverloadSignature_member_ordering(node *ast.Node) bool {
 	if ast.HasAbstractModifier(node) {
 		return false
 	}
@@ -553,10 +584,19 @@ func isOverloadSignature(node *ast.Node) bool {
 
 // --- Ranking ---
 
-// getRankOrder finds the rank (index) of memberGroups in orderConfig
-func getRankOrder(memberGroups []string, orderConfig []interface{}) int {
+// getRankOrder finds the rank (index) of memberGroups in cfg.memberTypes.
+func getRankOrder(memberGroups []string, cfg *parsedConfig) int {
+	if cfg.memberTypeRanks != nil {
+		for _, group := range memberGroups {
+			if rank, exists := cfg.memberTypeRanks[group]; exists {
+				return rank
+			}
+		}
+		return -1
+	}
+
 	for _, group := range memberGroups {
-		for i, configEntry := range orderConfig {
+		for i, configEntry := range cfg.memberTypes {
 			switch entry := configEntry.(type) {
 			case string:
 				if entry == group {
@@ -581,25 +621,26 @@ func getRankOrder(memberGroups []string, orderConfig []interface{}) int {
 //	accessibility-scope-type → scope-type → accessibility-type → type
 //
 // Returns -1 for overload signatures (skipped), or orderConfig length - 1 for unknown types.
-func getRank(node *ast.Node, orderConfig []interface{}, supportsModifiers bool) int {
+func getRank(node *ast.Node, cfg *parsedConfig, supportsModifiers bool) int {
 	nodeType := getNodeType(node)
 	if nodeType == "" {
-		return len(orderConfig) - 1
+		return len(cfg.memberTypes) - 1
 	}
 
 	// Skip overload signatures
-	if isOverloadSignature(node) {
+	if isOverloadSignature_member_ordering(node) {
 		return -1
 	}
 
 	memberType := string(nodeType)
-	accessibility := getAccessibility(node)
-	scope := getScope(node)
-	decorated := ast.HasDecorators(node)
-
-	var memberGroups []string
+	var memberGroupBuffer [12]string
+	memberGroups := memberGroupBuffer[:0]
 
 	if supportsModifiers {
+		accessibility := getAccessibility(node)
+		scope := getScope(node)
+		decorated := ast.HasDecorators(node)
+
 		// Decorated variants
 		if decorated && canBeDecorated(nodeType) && accessibility != "#private" {
 			memberGroups = append(memberGroups, accessibility+"-decorated-"+memberType)
@@ -644,7 +685,7 @@ func getRank(node *ast.Node, orderConfig []interface{}, supportsModifiers bool) 
 		memberGroups = append(memberGroups, "signature")
 	}
 
-	return getRankOrder(memberGroups, orderConfig)
+	return getRankOrder(memberGroups, cfg)
 }
 
 // getLowestRank returns the human-readable name of the first group that should come
@@ -690,11 +731,11 @@ func isOutOfOrder(name, previousName, order string) bool {
 	case orderAlphabetically:
 		return name < previousName
 	case orderAlphaCaseInsensitive:
-		return strings.ToLower(name) < strings.ToLower(previousName)
+		return ecmascript.StringToLowerCase(name) < ecmascript.StringToLowerCase(previousName)
 	case orderNatural:
 		return utils.NaturalCompare(name, previousName) == -1
 	case orderNaturalCaseInsensitive:
-		return utils.NaturalCompare(strings.ToLower(name), strings.ToLower(previousName)) == -1
+		return utils.NaturalCompare(ecmascript.StringToLowerCase(name), ecmascript.StringToLowerCase(previousName)) == -1
 	}
 	return false
 }
@@ -707,16 +748,44 @@ type memberInfo struct {
 	rank int
 }
 
+// checkGroupOrder validates as-written group order without collecting the
+// member names and groups only needed by alphabetical sorting.
+func checkGroupOrder(ctx rule.RuleContext, members []*ast.Node, cfg *parsedConfig, supportsModifiers bool) {
+	var previousRankBuffer [8]int
+	previousRanks := previousRankBuffer[:0]
+
+	for _, member := range members {
+		rank := getRank(member, cfg, supportsModifiers)
+		if rank == -1 {
+			continue
+		}
+
+		rankLastMember := -1
+		if len(previousRanks) > 0 {
+			rankLastMember = previousRanks[len(previousRanks)-1]
+		}
+
+		if rankLastMember >= 0 && rank < rankLastMember {
+			name := getMemberName_member_ordering(member)
+			rankName := getLowestRank(previousRanks, rank, cfg.memberTypes)
+			ctx.ReportNode(member, messageIncorrectGroupOrder(name, rankName))
+		} else if rank != rankLastMember {
+			previousRanks = append(previousRanks, rank)
+		}
+	}
+}
+
 // checkGroupSort validates that members appear in the correct group order.
 // previousRanks only accumulates strictly increasing ranks (like ESLint).
 // Returns groups of members (by rank) if valid, nil if errors were found.
-func checkGroupSort(ctx rule.RuleContext, members []*ast.Node, orderConfig []interface{}, supportsModifiers bool) [][]memberInfo {
-	var previousRanks []int
+func checkGroupSort(ctx rule.RuleContext, members []*ast.Node, cfg *parsedConfig, supportsModifiers bool) [][]memberInfo {
+	var previousRankBuffer [8]int
+	previousRanks := previousRankBuffer[:0]
 	var memberGroups [][]memberInfo
 	isCorrectlySorted := true
 
 	for _, member := range members {
-		rank := getRank(member, orderConfig, supportsModifiers)
+		rank := getRank(member, cfg, supportsModifiers)
 		if rank == -1 {
 			continue
 		}
@@ -731,7 +800,7 @@ func checkGroupSort(ctx rule.RuleContext, members []*ast.Node, orderConfig []int
 
 		if rankLastMember >= 0 && rank < rankLastMember {
 			// Out of order — report error but do NOT push this rank
-			rankName := getLowestRank(previousRanks, rank, orderConfig)
+			rankName := getLowestRank(previousRanks, rank, cfg.memberTypes)
 			ctx.ReportNode(member, messageIncorrectGroupOrder(name, rankName))
 			isCorrectlySorted = false
 		} else if rank == rankLastMember {
@@ -751,12 +820,12 @@ func checkGroupSort(ctx rule.RuleContext, members []*ast.Node, orderConfig []int
 }
 
 // groupMembersByType groups all members by their rank (not just consecutive)
-func groupMembersByType(members []*ast.Node, orderConfig []interface{}, supportsModifiers bool) [][]memberInfo {
+func groupMembersByType(members []*ast.Node, cfg *parsedConfig, supportsModifiers bool) [][]memberInfo {
 	rankMap := make(map[int][]memberInfo)
 	var rankOrder []int
 
 	for _, member := range members {
-		rank := getRank(member, orderConfig, supportsModifiers)
+		rank := getRank(member, cfg, supportsModifiers)
 		if rank == -1 {
 			continue
 		}
@@ -807,16 +876,19 @@ func checkOrder(ctx rule.RuleContext, memberSet []*ast.Node, allMembers []*ast.N
 	hasAlphaSort := cfg.order != "" && cfg.order != orderAsWritten
 
 	if cfg.memberTypes != nil {
-		groups := checkGroupSort(ctx, memberSet, cfg.memberTypes, supportsModifiers)
+		if !hasAlphaSort {
+			checkGroupOrder(ctx, memberSet, cfg, supportsModifiers)
+			return
+		}
+
+		groups := checkGroupSort(ctx, memberSet, cfg, supportsModifiers)
 		if groups == nil {
 			// Group sort failed — alpha sort on full members grouped by type (ESLint behavior)
-			if hasAlphaSort {
-				typeGroups := groupMembersByType(allMembers, cfg.memberTypes, supportsModifiers)
-				for _, group := range typeGroups {
-					checkAlphaSort(ctx, group, cfg.order)
-				}
+			typeGroups := groupMembersByType(allMembers, cfg, supportsModifiers)
+			for _, group := range typeGroups {
+				checkAlphaSort(ctx, group, cfg.order)
 			}
-		} else if hasAlphaSort {
+		} else {
 			// Group sort succeeded — alpha sort within each group
 			for _, group := range groups {
 				checkAlphaSort(ctx, group, cfg.order)
@@ -913,54 +985,12 @@ func validateWithOptionality(ctx rule.RuleContext, members []*ast.Node, cfg *par
 	}
 }
 
-// isSyntacticMember returns whether a node is a real member that participates in ordering.
-// TS-Go AST includes SemicolonClassElement (standalone `;`) in Members.Nodes,
-// but ESTree parsers strip these. We filter them out to match ESLint behavior.
-func isSyntacticMember(node *ast.Node) bool {
-	return node.Kind != ast.KindSemicolonClassElement
-}
-
-// getClassMembers extracts member nodes from a class/interface/type literal,
-// filtering out non-semantic nodes like SemicolonClassElement.
-func getClassMembers(node *ast.Node) []*ast.Node {
-	var raw []*ast.Node
-	switch node.Kind {
-	case ast.KindClassDeclaration:
-		classDecl := node.AsClassDeclaration()
-		if classDecl == nil || classDecl.Members == nil {
-			return nil
-		}
-		raw = classDecl.Members.Nodes
-	case ast.KindClassExpression:
-		classExpr := node.AsClassExpression()
-		if classExpr == nil || classExpr.Members == nil {
-			return nil
-		}
-		raw = classExpr.Members.Nodes
-	case ast.KindInterfaceDeclaration:
-		interfaceDecl := node.AsInterfaceDeclaration()
-		if interfaceDecl == nil || interfaceDecl.Members == nil {
-			return nil
-		}
-		raw = interfaceDecl.Members.Nodes
-	case ast.KindTypeLiteral:
-		typeLiteral := node.AsTypeLiteralNode()
-		if typeLiteral == nil || typeLiteral.Members == nil {
-			return nil
-		}
-		raw = typeLiteral.Members.Nodes
-	default:
-		return nil
-	}
-	return utils.Filter(raw, isSyntacticMember)
-}
-
 // --- Rule definition ---
 
 var MemberOrderingRule = rule.CreateRule(rule.Rule{
-	Name: "member-ordering",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "member-ordering",
+	Schema: rule.NewSchema(schemaJSON_member_ordering),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_member_ordering(options)
 
 		getConfig := func(nodeKind ast.Kind) *parsedConfig {
@@ -990,7 +1020,7 @@ var MemberOrderingRule = rule.CreateRule(rule.Rule{
 		}
 
 		validate := func(node *ast.Node) {
-			members := getClassMembers(node)
+			members := utils.ESTreeMembers(node.Members())
 			if members == nil {
 				return
 			}

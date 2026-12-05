@@ -9,7 +9,6 @@ import (
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/compiler"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/core"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/scanner"
-	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/stringutil"
 	"github.com/i2y/ramune/internal/rslint/tsgo_pinned/tspath"
 )
 
@@ -114,11 +113,15 @@ func GetQuotePreference(sourceFile *ast.SourceFile, preferences UserPreferences)
 }
 
 func ModuleSymbolToValidIdentifier(moduleSymbol *ast.Symbol, forceCapitalize bool) string {
-	return ModuleSpecifierToValidIdentifier(stringutil.StripQuotes(moduleSymbol.Name), forceCapitalize)
+	moduleName := moduleSymbol.Name
+	if ambientModuleName, ok := ast.TryGetAmbientModuleNameFromSymbolName(moduleName); ok {
+		moduleName = ambientModuleName
+	}
+	return ModuleSpecifierToValidIdentifier(moduleName, forceCapitalize)
 }
 
 func ModuleSpecifierToValidIdentifier(moduleSpecifier string, forceCapitalize bool) string {
-	baseName := tspath.GetBaseFileName(strings.TrimSuffix(tspath.RemoveFileExtension(moduleSpecifier), "/index"))
+	baseName := tspath.GetBaseFileName(strings.TrimSuffix(tspath.RemoveAnyFileExtension(moduleSpecifier), "/index"))
 	res := []rune{}
 	lastCharWasValid := true
 	baseNameRunes := []rune(baseName)

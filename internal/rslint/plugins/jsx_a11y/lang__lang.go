@@ -5,18 +5,18 @@
 package jsx_a11y_plugin
 
 import (
-	"strings"
-
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
 const errorMessage_lang = "lang attribute must have a valid value."
 
 var LangRule = rule.Rule{
-	Name: "jsx-a11y/lang",
+	Name:   "jsx-a11y/lang",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
@@ -26,7 +26,7 @@ var LangRule = rule.Rule{
 				// JsxNamespacedName for legal source). Mirror exactly so we
 				// don't accidentally skip cases upstream would still process.
 				name := reactutil.GetJsxPropName(attr)
-				if name != "" && !strings.EqualFold(name, "lang") {
+				if name != "" && !ecmascript.EqualsWhenUppercased(name, "lang") {
 					return
 				}
 				parent := reactutil.GetJsxParentElement(attr)

@@ -2,13 +2,13 @@ package jest
 
 import (
 	"fmt"
-	"slices"
-
 	"github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
+	testFramework "github.com/i2y/ramune/internal/rslint/utils/test_framework"
+	"slices"
 )
 
 // Message Builders
@@ -58,8 +58,10 @@ func findCallbackArgument(callExpr *ast.CallExpression, jestFnCall *utils.Parsed
 }
 
 var NoDoneCallbackRule = rule.Rule{
-	Name: "jest/no-done-callback",
+	Name:   "jest/no-done-callback",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		analysis := utils.GetJestCallAnalysis(ctx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				callExpr := node.AsCallExpression()
@@ -67,7 +69,7 @@ var NoDoneCallbackRule = rule.Rule{
 					return
 				}
 
-				jestFnCall := utils.ParseJestFnCall(node, ctx)
+				jestFnCall := analysis.ParseFnCall(node)
 				if jestFnCall == nil {
 					return
 				}
@@ -85,7 +87,7 @@ var NoDoneCallbackRule = rule.Rule{
 				callback := findCallbackArgument(callExpr, jestFnCall, isJestEach)
 				callbackArgIndex := boolToInt(isJestEach)
 				if callback == nil ||
-					!utils.IsFunction(callback) ||
+					!testFramework.IsFunction(callback) ||
 					len(callback.Parameters()) == 0 ||
 					len(callback.Parameters()) != 1+callbackArgIndex {
 					return

@@ -1,13 +1,18 @@
 package typescript
 
 import (
+	_ "embed"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed consistent_type_definitions__consistent_type_definitions.schema.json
+var schemaJSON_consistent_type_definitions []byte
 
 type DefinitionStyle string
 
@@ -20,332 +25,246 @@ type ConsistentTypeDefinitionsOptions struct {
 	Style DefinitionStyle `json:"style"`
 }
 
-// ConsistentTypeDefinitionsRule enforces consistent type definitions
-var ConsistentTypeDefinitionsRule = rule.CreateRule(rule.Rule{
-	Name: "consistent-type-definitions",
-	Run:  run_consistent_type_definitions,
-})
-
-func run_consistent_type_definitions(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-	options := rule.LegacyUnwrapOptions(_options)
+func parseOptions_consistent_type_definitions(options []any) ConsistentTypeDefinitionsOptions {
 	opts := ConsistentTypeDefinitionsOptions{
 		Style: DefinitionStyleInterface,
 	}
+	if len(options) == 0 {
+		return opts
+	}
+	if str, ok := options[0].(string); ok {
+		opts.Style = DefinitionStyle(str)
+	}
+	return opts
+}
 
-	// Parse options
-	if options != nil {
-		if optArray, isArray := options.([]interface{}); isArray && len(optArray) > 0 {
-			if str, ok := optArray[0].(string); ok {
-				opts.Style = DefinitionStyle(str)
+type consistentTypeDefinitionsFixer struct {
+	sourceFile *ast.SourceFile
+}
+
+func (f consistentTypeDefinitionsFixer) tokenBounds(from int, to int, kind ast.Kind) (int, int, bool) {
+	sourceScanner := scanner.GetScannerForSourceFile(f.sourceFile, from)
+	for sourceScanner.TokenStart() < to {
+		if sourceScanner.Token() == kind {
+			return sourceScanner.TokenStart(), sourceScanner.TokenEnd(), true
+		}
+		if sourceScanner.Token() == ast.KindEndOfFile {
+			break
+		}
+		sourceScanner.Scan()
+	}
+	return 0, 0, false
+}
+
+// beforeEqualsEnd mirrors sourceCode.getTokenBefore(equalsToken,
+// { includeComments: true }).range[1] from the upstream fixer. Between a type
+// name (or its type parameters) and '=' only trivia can occur, so the last
+// comment is the only token that can supersede the name as the preserved end.
+func (f consistentTypeDefinitionsFixer) beforeEqualsEnd(from int, to int) (int, bool) {
+	sourceScanner := scanner.GetScannerForSourceFile(f.sourceFile, from)
+	sourceScanner.ResetTokenState(from)
+	sourceScanner.SetSkipTrivia(false)
+	sourceScanner.Scan()
+
+	end := from
+	for sourceScanner.TokenStart() < to {
+		switch sourceScanner.Token() {
+		case ast.KindEqualsToken:
+			return end, true
+		case ast.KindSingleLineCommentTrivia, ast.KindMultiLineCommentTrivia:
+			end = sourceScanner.TokenEnd()
+		case ast.KindEndOfFile:
+			return 0, false
+		}
+		sourceScanner.Scan()
+	}
+	return 0, false
+}
+
+func (f consistentTypeDefinitionsFixer) typeAliasFix(node *ast.Node, typeAlias *ast.TypeAliasDeclaration) []rule.RuleFix {
+	declarationRange := utils.TrimNodeTextRange(f.sourceFile, node)
+	typeKeywordStart, typeKeywordEnd, ok := f.tokenBounds(declarationRange.Pos(), declarationRange.End(), ast.KindTypeKeyword)
+	if !ok {
+		return nil
+	}
+
+	nameRange := utils.TrimNodeTextRange(f.sourceFile, typeAlias.Name())
+	nameOrTypeParametersEnd := nameRange.End()
+	if typeAlias.TypeParameters != nil && len(typeAlias.TypeParameters.Nodes) > 0 {
+		nameOrTypeParametersEnd = scanner.GetRangeOfTokenAtPosition(f.sourceFile, typeAlias.TypeParameters.End()).End()
+	}
+
+	bodyRange := utils.TrimNodeTextRange(f.sourceFile, ast.SkipTypeParentheses(typeAlias.Type))
+	beforeEqualsEnd, ok := f.beforeEqualsEnd(nameOrTypeParametersEnd, bodyRange.Pos())
+	if !ok {
+		return nil
+	}
+
+	return []rule.RuleFix{
+		// Match the upstream fixer's three edits so the merged ESLint-compatible
+		// fix starts at `type`, leaving modifiers such as `export` untouched.
+		rule.RuleFixReplaceRange(core.NewTextRange(typeKeywordStart, typeKeywordEnd), "interface"),
+		rule.RuleFixReplaceRange(core.NewTextRange(beforeEqualsEnd, bodyRange.Pos()), " "),
+		rule.RuleFixRemoveRange(core.NewTextRange(bodyRange.End(), declarationRange.End())),
+	}
+}
+
+func (f consistentTypeDefinitionsFixer) interfaceFix(node *ast.Node, interfaceDeclaration *ast.InterfaceDeclaration) []rule.RuleFix {
+	sourceText := f.sourceFile.Text()
+	declarationRange := utils.TrimNodeTextRange(f.sourceFile, node)
+	interfaceKeywordStart, interfaceKeywordEnd, ok := f.tokenBounds(declarationRange.Pos(), declarationRange.End(), ast.KindInterfaceKeyword)
+	if !ok {
+		return nil
+	}
+
+	nameRange := utils.TrimNodeTextRange(f.sourceFile, interfaceDeclaration.Name())
+	nameText := sourceText[nameRange.Pos():nameRange.End()]
+	typeNameEnd := nameRange.End()
+	if interfaceDeclaration.TypeParameters != nil && len(interfaceDeclaration.TypeParameters.Nodes) > 0 {
+		// NodeList.End() points at the closing `>` token's full start. Scanning
+		// from there preserves comments, trailing commas, and whitespace before
+		// `>` that a last-parameter-end + 1 calculation would truncate.
+		typeNameEnd = scanner.GetRangeOfTokenAtPosition(f.sourceFile, interfaceDeclaration.TypeParameters.End()).End()
+	}
+
+	var bodyStartScanPosition int
+	if interfaceDeclaration.HeritageClauses != nil && len(interfaceDeclaration.HeritageClauses.Nodes) > 0 {
+		lastClause := interfaceDeclaration.HeritageClauses.Nodes[len(interfaceDeclaration.HeritageClauses.Nodes)-1]
+		bodyStartScanPosition = lastClause.End()
+	} else {
+		bodyStartScanPosition = typeNameEnd
+	}
+
+	sourceScanner := scanner.GetScannerForSourceFile(f.sourceFile, bodyStartScanPosition)
+	openBracePosition := -1
+	for sourceScanner.TokenStart() < declarationRange.End() {
+		if sourceScanner.Token() == ast.KindOpenBraceToken {
+			openBracePosition = sourceScanner.TokenStart()
+			break
+		}
+		sourceScanner.Scan()
+	}
+	if openBracePosition == -1 {
+		return nil
+	}
+
+	var extendsTypes []string
+	if interfaceDeclaration.HeritageClauses != nil {
+		for _, clause := range interfaceDeclaration.HeritageClauses.Nodes {
+			heritageClause := clause.AsHeritageClause()
+			if heritageClause == nil || heritageClause.Token != ast.KindExtendsKeyword {
+				continue
 			}
-		} else if str, ok := options.(string); ok {
-			opts.Style = DefinitionStyle(str)
-		}
-	}
-
-	sourceText := ctx.SourceFile.Text()
-
-	// Helper to get source text for a range
-	getSourceRange := func(start, end int) string {
-		return sourceText[start:end]
-	}
-
-	// Helper to check if a type is an object type literal
-	isObjectTypeLiteral := func(typeNode *ast.Node) bool {
-		if typeNode == nil {
-			return false
-		}
-		return typeNode.Kind == ast.KindTypeLiteral
-	}
-
-	// Helper to check if a type alias is a simple object type (not a union, intersection, etc.)
-	// Unwraps any number of parenthesized type wrappers before checking.
-	isSimpleObjectType := func(typeNode *ast.Node) bool {
-		if typeNode == nil {
-			return false
-		}
-
-		// Unwrap all layers of parenthesized types
-		unwrapped := ast.SkipTypeParentheses(typeNode)
-		return isObjectTypeLiteral(unwrapped)
-	}
-
-	// Helper to check if a modifier list includes a specific modifier kind
-	hasModifier := func(modifiers *ast.ModifierList, kind ast.Kind) bool {
-		if modifiers == nil {
-			return false
-		}
-		for _, mod := range modifiers.Nodes {
-			if mod.Kind == kind {
-				return true
-			}
-		}
-		return false
-	}
-
-	// Helper to check if interface is in a declare global module
-	isInDeclareGlobal := func(node *ast.Node) bool {
-		current := node.Parent
-		for current != nil {
-			if current.Kind == ast.KindModuleDeclaration {
-				moduleDecl := current.AsModuleDeclaration()
-				if moduleDecl != nil && moduleDecl.Name() != nil {
-					if ast.IsIdentifier(moduleDecl.Name()) {
-						ident := moduleDecl.Name().AsIdentifier()
-						if ident != nil && ident.Text == "global" {
-							// Only return true if module has 'declare' keyword
-							if hasModifier(moduleDecl.Modifiers(), ast.KindDeclareKeyword) {
-								return true
-							}
-						}
-					}
-				}
-			}
-			current = current.Parent
-		}
-		return false
-	}
-
-	// Helper to build modifiers prefix text (e.g. "export ", "export declare ")
-	// Returns the prefix and whether it has export/default/declare.
-	// Note: hasDefault is intentionally excluded from prefix because
-	// "export default interface" requires special handling (split into type decl + separate default export).
-	getModifiersInfo := func(modifiers *ast.ModifierList) (prefix string, hasExport bool, hasDefault bool, hasDeclare bool) {
-		if modifiers == nil {
-			return "", false, false, false
-		}
-		for _, mod := range modifiers.Nodes {
-			switch mod.Kind {
-			case ast.KindExportKeyword:
-				hasExport = true
-			case ast.KindDefaultKeyword:
-				hasDefault = true
-			case ast.KindDeclareKeyword:
-				hasDeclare = true
-			}
-		}
-		var parts []string
-		if hasExport {
-			parts = append(parts, "export")
-		}
-		if hasDeclare {
-			parts = append(parts, "declare")
-		}
-		if len(parts) > 0 {
-			prefix = strings.Join(parts, " ") + " "
-		}
-		return
-	}
-
-	// Helper to get type parameters text including angle brackets
-	getTypeParamsText := func(typeParams *ast.NodeList) string {
-		if typeParams == nil || len(typeParams.Nodes) == 0 {
-			return ""
-		}
-		firstParam := typeParams.Nodes[0]
-		lastParam := typeParams.Nodes[len(typeParams.Nodes)-1]
-		firstRange := utils.TrimNodeTextRange(ctx.SourceFile, firstParam)
-		lastRange := utils.TrimNodeTextRange(ctx.SourceFile, lastParam)
-		// Include the angle brackets
-		start := firstRange.Pos() - 1
-		end := lastRange.End() + 1
-		return getSourceRange(start, end)
-	}
-
-	checkTypeAlias := func(node *ast.Node) {
-		if opts.Style != DefinitionStyleInterface {
-			return
-		}
-
-		typeAlias := node.AsTypeAliasDeclaration()
-		if typeAlias == nil {
-			return
-		}
-
-		// Only report if it's a simple object type literal
-		if !isSimpleObjectType(typeAlias.Type) {
-			return
-		}
-
-		// Build the fix: convert type alias to interface
-		// Get name text
-		nameRange := utils.TrimNodeTextRange(ctx.SourceFile, typeAlias.Name())
-		nameText := getSourceRange(nameRange.Pos(), nameRange.End())
-
-		// Get type parameters
-		typeParamsText := getTypeParamsText(typeAlias.TypeParameters)
-
-		// Get modifiers prefix
-		prefix, _, _, _ := getModifiersInfo(typeAlias.Modifiers())
-
-		// Get the body text from the unwrapped type literal
-		unwrapped := ast.SkipTypeParentheses(typeAlias.Type)
-		bodyRange := utils.TrimNodeTextRange(ctx.SourceFile, unwrapped)
-		bodyText := getSourceRange(bodyRange.Pos(), bodyRange.End())
-
-		// Check for comments between name/type-params and '='
-		// We need to preserve any comments that exist between the name and the body
-		var commentText string
-		nameOrTypeParamsEnd := nameRange.End()
-		if typeAlias.TypeParameters != nil && len(typeAlias.TypeParameters.Nodes) > 0 {
-			lastParam := typeAlias.TypeParameters.Nodes[len(typeAlias.TypeParameters.Nodes)-1]
-			lastRange := utils.TrimNodeTextRange(ctx.SourceFile, lastParam)
-			nameOrTypeParamsEnd = lastRange.End() + 1 // +1 for '>'
-		}
-
-		// Check for comments in the region between name and '='
-		typeRange := utils.TrimNodeTextRange(ctx.SourceFile, typeAlias.Type)
-		betweenText := getSourceRange(nameOrTypeParamsEnd, typeRange.Pos())
-		// Look for /* ... */ style comments
-		if idx := strings.Index(betweenText, "/*"); idx >= 0 {
-			endIdx := strings.Index(betweenText, "*/")
-			if endIdx >= 0 {
-				commentText = " " + strings.TrimSpace(betweenText[idx:endIdx+2]) + " "
-			}
-		}
-
-		// Build the replacement
-		var replacement string
-		if commentText != "" {
-			replacement = prefix + "interface " + nameText + typeParamsText + commentText + bodyText
-		} else {
-			replacement = prefix + "interface " + nameText + typeParamsText + " " + bodyText
-		}
-
-		// Determine the range to replace: from start of declaration to end
-		// Need to handle trailing semicolon
-		declRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
-
-		ctx.ReportNodeWithFixes(typeAlias.Name(), rule.RuleMessage{
-			Id:          "interfaceOverType",
-			Description: "Use an interface instead of a type literal.",
-		}, rule.RuleFixReplaceRange(declRange, replacement))
-	}
-
-	checkInterface := func(node *ast.Node) {
-		if opts.Style != DefinitionStyleType {
-			return
-		}
-
-		interfaceDecl := node.AsInterfaceDeclaration()
-		if interfaceDecl == nil {
-			return
-		}
-
-		msg := rule.RuleMessage{
-			Id:          "typeOverInterface",
-			Description: "Use a type literal instead of an interface.",
-		}
-
-		// Don't fix interfaces in declare global modules (see typescript-eslint #2707)
-		if isInDeclareGlobal(node) {
-			ctx.ReportNode(interfaceDecl.Name(), msg)
-			return
-		}
-
-		// Get name text
-		nameRange := utils.TrimNodeTextRange(ctx.SourceFile, interfaceDecl.Name())
-		nameText := getSourceRange(nameRange.Pos(), nameRange.End())
-
-		// Get type parameters
-		typeParamsText := getTypeParamsText(interfaceDecl.TypeParameters)
-
-		// Get modifiers info
-		prefix, hasExport, hasDefault, _ := getModifiersInfo(interfaceDecl.Modifiers())
-
-		// Get the body text: from '{' to '}'
-		// The Members list gives us the members, but we need the '{...}' block
-		// We'll scan for the opening '{' after the interface name/type-params/extends
-		declRange := utils.TrimNodeTextRange(ctx.SourceFile, node)
-
-		// Find the opening '{' by scanning from after extends clause or name
-		var bodyStartScanPos int
-		if interfaceDecl.HeritageClauses != nil && len(interfaceDecl.HeritageClauses.Nodes) > 0 {
-			lastClause := interfaceDecl.HeritageClauses.Nodes[len(interfaceDecl.HeritageClauses.Nodes)-1]
-			bodyStartScanPos = lastClause.End()
-		} else if interfaceDecl.TypeParameters != nil && len(interfaceDecl.TypeParameters.Nodes) > 0 {
-			lastParam := interfaceDecl.TypeParameters.Nodes[len(interfaceDecl.TypeParameters.Nodes)-1]
-			lastRange := utils.TrimNodeTextRange(ctx.SourceFile, lastParam)
-			bodyStartScanPos = lastRange.End() + 1 // +1 for '>'
-		} else {
-			bodyStartScanPos = nameRange.End()
-		}
-
-		// Scan to find the opening '{'
-		s := scanner.GetScannerForSourceFile(ctx.SourceFile, bodyStartScanPos)
-		openBracePos := -1
-		for s.TokenStart() < declRange.End() {
-			if s.Token() == ast.KindOpenBraceToken {
-				openBracePos = s.TokenStart()
-				break
-			}
-			s.Scan()
-		}
-		if openBracePos == -1 {
-			// Fallback: just report without fix
-			ctx.ReportNode(interfaceDecl.Name(), msg)
-			return
-		}
-
-		// Body is from '{' to the end of the interface declaration
-		bodyText := getSourceRange(openBracePos, declRange.End())
-
-		// Get extends types for intersection
-		var extendsTypes []string
-		if interfaceDecl.HeritageClauses != nil {
-			for _, clause := range interfaceDecl.HeritageClauses.Nodes {
-				heritageClause := clause.AsHeritageClause()
-				if heritageClause == nil || heritageClause.Token != ast.KindExtendsKeyword {
-					continue
-				}
-				if heritageClause.Types != nil {
-					for _, typeNode := range heritageClause.Types.Nodes {
-						typeRange := utils.TrimNodeTextRange(ctx.SourceFile, typeNode)
-						extendsTypes = append(extendsTypes, getSourceRange(typeRange.Pos(), typeRange.End()))
-					}
+			if heritageClause.Types != nil {
+				for _, typeNode := range heritageClause.Types.Nodes {
+					typeRange := utils.TrimNodeTextRange(f.sourceFile, typeNode)
+					extendsTypes = append(extendsTypes, sourceText[typeRange.Pos():typeRange.End()])
 				}
 			}
 		}
-
-		// Handle export default interface
-		if hasExport && hasDefault {
-			// Convert to: type Name = { ... }\nexport default Name
-			replacement := "type " + nameText + typeParamsText + " = " + bodyText
-			if len(extendsTypes) > 0 {
-				replacement += " & " + strings.Join(extendsTypes, " & ")
-			}
-			replacement += "\nexport default " + nameText
-
-			ctx.ReportNodeWithFixes(interfaceDecl.Name(), msg,
-				rule.RuleFixReplaceRange(declRange, replacement))
-			return
-		}
-
-		// Build replacement: type Name = { ... }
-		var replacement string
-		replacement = prefix + "type " + nameText + typeParamsText + " = " + bodyText
-		if len(extendsTypes) > 0 {
-			replacement += " & " + strings.Join(extendsTypes, " & ")
-		}
-
-		// Check for trailing semicolon after the interface declaration
-		afterDeclEnd := declRange.End()
-		if afterDeclEnd < len(sourceText) && sourceText[afterDeclEnd] == ';' {
-			// Include the trailing semicolon in the range so it gets replaced
-			// The semicolon after interface closing brace should be preserved in the output
-			fixRange := declRange.WithEnd(afterDeclEnd + 1)
-			replacement += ";"
-			ctx.ReportNodeWithFixes(interfaceDecl.Name(), msg,
-				rule.RuleFixReplaceRange(fixRange, replacement))
-			return
-		}
-
-		ctx.ReportNodeWithFixes(interfaceDecl.Name(), msg,
-			rule.RuleFixReplaceRange(declRange, replacement))
 	}
 
-	return rule.RuleListeners{
-		ast.KindTypeAliasDeclaration: checkTypeAlias,
-		ast.KindInterfaceDeclaration: checkInterface,
+	isDefaultExport := ast.HasSyntacticModifier(node, ast.ModifierFlagsExport) && ast.HasSyntacticModifier(node, ast.ModifierFlagsDefault)
+	fixCount := 2
+	if isDefaultExport {
+		fixCount += 2 // Remove the export wrapper and append a default export.
+	} else if len(extendsTypes) > 0 {
+		fixCount++ // Append the heritage types after the body.
+	}
+	fixes := make([]rule.RuleFix, 0, fixCount)
+	if isDefaultExport {
+		fixes = append(fixes, rule.RuleFixRemoveRange(core.NewTextRange(declarationRange.Pos(), interfaceKeywordStart)))
+	}
+	fixes = append(fixes,
+		rule.RuleFixReplaceRange(core.NewTextRange(interfaceKeywordStart, interfaceKeywordEnd), "type"),
+		rule.RuleFixReplaceRange(core.NewTextRange(typeNameEnd, openBracePosition), " = "),
+	)
+
+	var suffix string
+	if len(extendsTypes) > 0 {
+		suffix += " & " + strings.Join(extendsTypes, " & ")
+	}
+	if isDefaultExport {
+		suffix += "\nexport default " + nameText
+	}
+	if suffix != "" {
+		fixes = append(fixes, rule.RuleFixReplaceRange(
+			core.NewTextRange(declarationRange.End(), declarationRange.End()),
+			suffix,
+		))
+	}
+
+	return fixes
+}
+
+// ConsistentTypeDefinitionsRule enforces consistent type definitions
+var ConsistentTypeDefinitionsRule = rule.CreateRule(rule.Rule{
+	Name:   "consistent-type-definitions",
+	Schema: rule.NewSchema(schemaJSON_consistent_type_definitions),
+	Run:    run_consistent_type_definitions,
+})
+
+var (
+	interfaceOverTypeMessage = rule.RuleMessage{
+		Id:          "interfaceOverType",
+		Description: "Use an `interface` instead of a `type`.",
+	}
+	typeOverInterfaceMessage = rule.RuleMessage{
+		Id:          "typeOverInterface",
+		Description: "Use a `type` instead of an `interface`.",
+	}
+)
+
+func isInDeclareGlobal(node *ast.Node) bool {
+	for current := node.Parent; current != nil; current = current.Parent {
+		if ast.IsGlobalScopeAugmentation(current) && ast.HasSyntacticModifier(current, ast.ModifierFlagsAmbient) {
+			return true
+		}
+	}
+	return false
+}
+
+func run_consistent_type_definitions(ctx rule.RuleContext, options []any) rule.RuleListeners {
+	opts := parseOptions_consistent_type_definitions(options)
+
+	fixer := consistentTypeDefinitionsFixer{
+		sourceFile: ctx.SourceFile,
+	}
+
+	switch opts.Style {
+	case DefinitionStyleInterface:
+		return rule.RuleListeners{
+			ast.KindTypeAliasDeclaration: func(node *ast.Node) {
+				typeAlias := node.AsTypeAliasDeclaration()
+				if typeAlias == nil || typeAlias.Type == nil || ast.SkipTypeParentheses(typeAlias.Type).Kind != ast.KindTypeLiteral {
+					return
+				}
+
+				ctx.ReportNodeWithDeferredFixes(typeAlias.Name(), interfaceOverTypeMessage, func() []rule.RuleFix {
+					return fixer.typeAliasFix(node, typeAlias)
+				})
+			},
+		}
+	case DefinitionStyleType:
+		return rule.RuleListeners{
+			ast.KindInterfaceDeclaration: func(node *ast.Node) {
+				interfaceDeclaration := node.AsInterfaceDeclaration()
+				if interfaceDeclaration == nil {
+					return
+				}
+
+				// Don't fix interfaces in declare global modules (see typescript-eslint #2707).
+				if isInDeclareGlobal(node) {
+					ctx.ReportNode(interfaceDeclaration.Name(), typeOverInterfaceMessage)
+					return
+				}
+
+				ctx.ReportNodeWithDeferredFixes(interfaceDeclaration.Name(), typeOverInterfaceMessage, func() []rule.RuleFix {
+					return fixer.interfaceFix(node, interfaceDeclaration)
+				})
+			},
+		}
+	default:
+		return nil
 	}
 }

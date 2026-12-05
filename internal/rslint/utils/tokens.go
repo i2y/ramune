@@ -1,12 +1,14 @@
 package utils
 
 import (
-	"strings"
+	"sort"
 	"unicode/utf8"
 
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
+	"github.com/i2y/ramune/internal/rslint/shim/parser"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
 // SourceToken is a source-backed token with its kind, byte span, and text.
@@ -15,6 +17,8 @@ type SourceToken struct {
 	Start, End int
 	Text       string
 }
+
+var sourceTokenIndexKey = ast.NewSourceFileDataKey[[]SourceToken]()
 
 // Range returns the token's source span.
 func (t SourceToken) Range() core.TextRange {
@@ -67,27 +71,20 @@ func TokenAtOrAfter(sourceFile *ast.SourceFile, pos int) (SourceToken, bool) {
 	}, true
 }
 
-// TokenBeforePosition returns the last non-trivia token whose end is not after
-// pos.
+// TokenBeforePosition returns the last non-trivia parser token whose end is
+// not after pos. Reading the parsed tree preserves lexical context across
+// templates and recognizes regular-expression literals as single tokens.
 func TokenBeforePosition(sourceFile *ast.SourceFile, pos int) (SourceToken, bool) {
-	sourceText := sourceFile.Text()
-	scan := scanner.GetScannerForSourceFile(sourceFile, 0)
-
-	var previous SourceToken
-	found := false
-	for scan.Token() != ast.KindEndOfFile && scan.TokenStart() < pos {
-		if scan.TokenEnd() <= pos {
-			previous = SourceToken{
-				Kind:  scan.Token(),
-				Start: scan.TokenStart(),
-				End:   scan.TokenEnd(),
-				Text:  sourceTokenText(sourceText, scan.Token(), scan.TokenStart(), scan.TokenEnd()),
-			}
-			found = true
-		}
-		scan.Scan()
+	tokens := ast.GetOrComputeSourceFileData(sourceFile, sourceTokenIndexKey, func(sourceFile *ast.SourceFile) []SourceToken {
+		return TokensOfNode(sourceFile, sourceFile.AsNode())
+	})
+	index := sort.Search(len(tokens), func(index int) bool {
+		return tokens[index].End > pos
+	})
+	if index == 0 {
+		return SourceToken{}, false
 	}
-	return previous, found
+	return tokens[index-1], true
 }
 
 // PreviousTokenBefore returns the last token in node whose end is not after pos.
@@ -131,8 +128,8 @@ func SafeReplacementText(sourceFile *ast.SourceFile, node *ast.Node, replacement
 // astUtils.canTokensBeAdjacent. It returns false for token pairs that would
 // merge into a different token if printed without whitespace.
 func CanTokenTextsBeAdjacent(left string, right string) bool {
-	left = strings.TrimSpace(left)
-	right = strings.TrimSpace(right)
+	left = ecmascript.StringTrim(left)
+	right = ecmascript.StringTrim(right)
 	if left == "" || right == "" {
 		return true
 	}
@@ -146,23 +143,58 @@ func CanTokenTextsBeAdjacent(left string, right string) bool {
 	if scanner.IsIdentifierPart(leftRune) && scanner.IsIdentifierPart(rightRune) {
 		return false
 	}
+	if scanner.IsIdentifierPart(leftRune) && startsWithEscapedIdentifier(right) {
+		return false
+	}
+	// Keep a regexp delimiter distinct from a word-like token, and keep a
+	// trailing decimal point from swallowing the following word operator.
+	// These boundaries occur when fixes move regexp and `1.` literals next to
+	// statement keywords or operators such as `in`, `as`, and `satisfies`.
+	if (scanner.IsIdentifierPart(leftRune) && rightRune == '/' && startsWithRegularExpressionLiteral(right)) ||
+		(leftRune == '/' && scanner.IsIdentifierPart(rightRune) && endsWithRegularExpressionLiteral(left)) ||
+		(leftRune == '.' && scanner.IsIdentifierPart(rightRune)) {
+		return false
+	}
 	if (leftRune == '+' && rightRune == '+') || (leftRune == '-' && rightRune == '-') {
 		return false
 	}
-	if leftRune == '/' && (rightRune == '/' || rightRune == '*' || scanner.IsIdentifierPart(rightRune)) {
+	if leftRune == '/' && (rightRune == '/' || rightRune == '*') {
 		return false
 	}
 	return true
 }
 
-func sourceTokenText(sourceText string, kind ast.Kind, start int, end int) string {
-	if start >= 0 && start < end && end <= len(sourceText) {
-		return sourceText[start:end]
+func startsWithRegularExpressionLiteral(text string) bool {
+	tokens := tokensOfText(text)
+	return len(tokens) > 0 &&
+		tokens[0].Start == 0 &&
+		tokens[0].Kind == ast.KindRegularExpressionLiteral &&
+		ecmascript.IsValidRegexLiteral(tokens[0].Text)
+}
+
+func endsWithRegularExpressionLiteral(text string) bool {
+	tokens := tokensOfText(text)
+	return len(tokens) > 0 &&
+		tokens[len(tokens)-1].End == len(text) &&
+		tokens[len(tokens)-1].Kind == ast.KindRegularExpressionLiteral &&
+		ecmascript.IsValidRegexLiteral(tokens[len(tokens)-1].Text)
+}
+
+func tokensOfText(text string) []SourceToken {
+	sourceFile := parser.ParseSourceFile(ast.SourceFileParseOptions{
+		FileName: "/token-adjacency.ts",
+		Path:     "/token-adjacency.ts",
+	}, text, core.ScriptKindTS)
+	return TokensOfNode(sourceFile, sourceFile.AsNode())
+}
+
+func startsWithEscapedIdentifier(text string) bool {
+	if text == "" || text[0] != '\\' {
+		return false
 	}
-	if text := scanner.TokenToString(kind); text != "" {
-		return text
-	}
-	return kind.String()
+	s := scanner.NewScanner()
+	s.SetText(text)
+	return s.Scan() == ast.KindIdentifier && s.TokenStart() == 0
 }
 
 // IsSameLine reports whether two positions are on the same ECMAScript line.

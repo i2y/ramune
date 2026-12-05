@@ -1,10 +1,15 @@
 package typescript
 
 import (
+	_ "embed"
+
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed no_unused_expressions__no_unused_expressions.schema.json
+var schemaJSON_no_unused_expressions []byte
 
 func unusedExpressionMessage() rule.RuleMessage {
 	return rule.RuleMessage{
@@ -15,9 +20,9 @@ func unusedExpressionMessage() rule.RuleMessage {
 
 // https://typescript-eslint.io/rules/no-unused-expressions
 var NoUnusedExpressionsRule = rule.CreateRule(rule.Rule{
-	Name: "no-unused-expressions",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "no-unused-expressions",
+	Schema: rule.NewSchema(schemaJSON_no_unused_expressions),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := utils.ParseNoUnusedExpressionOptions(rawOptions)
 
 		return rule.RuleListeners{

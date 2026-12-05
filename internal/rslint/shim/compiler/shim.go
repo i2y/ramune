@@ -6,6 +6,7 @@ package compiler
 import "context"
 import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/ast"
 import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/compiler"
+import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/contentmapper"
 import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/core"
 import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/diagnostics"
 import "github.com/i2y/ramune/internal/rslint/tsgo_pinned/tsoptions"
@@ -20,8 +21,8 @@ type DuplicateSourceFile = compiler.DuplicateSourceFile
 const EmitAll = compiler.EmitAll
 type EmitHost = compiler.EmitHost
 type EmitOnly = compiler.EmitOnly
+const EmitOnlyBuilderSignature = compiler.EmitOnlyBuilderSignature
 const EmitOnlyDts = compiler.EmitOnlyDts
-const EmitOnlyForcedDts = compiler.EmitOnlyForcedDts
 const EmitOnlyJs = compiler.EmitOnlyJs
 type EmitOptions = compiler.EmitOptions
 type EmitResult = compiler.EmitResult
@@ -29,14 +30,14 @@ type FileIncludeReason = compiler.FileIncludeReason
 //go:linkname FilterNoEmitSemanticDiagnostics github.com/i2y/ramune/internal/rslint/tsgo_pinned/compiler.FilterNoEmitSemanticDiagnostics
 func FilterNoEmitSemanticDiagnostics(diagnostics []*ast.Diagnostic, options *core.CompilerOptions) []*ast.Diagnostic
 //go:linkname GetDiagnosticsOfAnyProgram github.com/i2y/ramune/internal/rslint/tsgo_pinned/compiler.GetDiagnosticsOfAnyProgram
-func GetDiagnosticsOfAnyProgram(ctx context.Context, program compiler.ProgramLike, file *ast.SourceFile, skipNoEmitCheckForDtsDiagnostics bool, getBindDiagnostics func(context.Context, *ast.SourceFile) []*ast.Diagnostic, getSemanticDiagnostics func(context.Context, *ast.SourceFile) []*ast.Diagnostic) []*ast.Diagnostic
-//go:linkname HandleNoEmitOnError github.com/i2y/ramune/internal/rslint/tsgo_pinned/compiler.HandleNoEmitOnError
-func HandleNoEmitOnError(ctx context.Context, program compiler.ProgramLike, file *ast.SourceFile) *compiler.EmitResult
+func GetDiagnosticsOfAnyProgram(ctx context.Context, program compiler.ProgramLike, files []*ast.SourceFile, skipNoEmitCheckForDtsDiagnostics bool, getBindDiagnostics func(context.Context, *ast.SourceFile) []*ast.Diagnostic, getSemanticDiagnostics func(context.Context, *ast.SourceFile) []*ast.Diagnostic) []*ast.Diagnostic
+//go:linkname HandleNoEmitOptions github.com/i2y/ramune/internal/rslint/tsgo_pinned/compiler.HandleNoEmitOptions
+func HandleNoEmitOptions(ctx context.Context, program compiler.ProgramLike, files []*ast.SourceFile, emitBuildInfo func() *compiler.EmitResult) *compiler.EmitResult
 type LibFile = compiler.LibFile
 //go:linkname NewCachedFSCompilerHost github.com/i2y/ramune/internal/rslint/tsgo_pinned/compiler.NewCachedFSCompilerHost
-func NewCachedFSCompilerHost(currentDirectory string, fs vfs.FS, defaultLibraryPath string, extendedConfigCache tsoptions.ExtendedConfigCache, trace func(msg *diagnostics.Message, args ...any)) compiler.CompilerHost
+func NewCachedFSCompilerHost(currentDirectory string, fs vfs.FS, defaultLibraryPath string, extendedConfigCache tsoptions.ExtendedConfigCache, trace func(msg *diagnostics.Message, args ...any), contentMapperProject contentmapper.Project) compiler.CompilerHost
 //go:linkname NewCompilerHost github.com/i2y/ramune/internal/rslint/tsgo_pinned/compiler.NewCompilerHost
-func NewCompilerHost(currentDirectory string, fs vfs.FS, defaultLibraryPath string, extendedConfigCache tsoptions.ExtendedConfigCache, trace func(msg *diagnostics.Message, args ...any)) compiler.CompilerHost
+func NewCompilerHost(currentDirectory string, fs vfs.FS, defaultLibraryPath string, extendedConfigCache tsoptions.ExtendedConfigCache, trace func(msg *diagnostics.Message, args ...any), contentMapperProject contentmapper.Project) compiler.CompilerHost
 //go:linkname NewProgram github.com/i2y/ramune/internal/rslint/tsgo_pinned/compiler.NewProgram
 func NewProgram(opts compiler.ProgramOptions) *compiler.Program
 type Program = compiler.Program
@@ -48,3 +49,7 @@ type SourceFileMayBeEmittedHost = compiler.SourceFileMayBeEmittedHost
 type SourceMapEmitResult = compiler.SourceMapEmitResult
 type WriteFile = compiler.WriteFile
 type WriteFileData = compiler.WriteFileData
+//go:linkname GetAdditionalJSSyntacticDiagnostics github.com/i2y/ramune/internal/rslint/tsgo_pinned/compiler.getAdditionalJSSyntacticDiagnostics
+func GetAdditionalJSSyntacticDiagnostics(file *ast.SourceFile, options *core.CompilerOptions) []*ast.Diagnostic
+//go:linkname GetModeForUsageLocation github.com/i2y/ramune/internal/rslint/tsgo_pinned/compiler.getModeForUsageLocation
+func GetModeForUsageLocation(fileName string, meta ast.SourceFileMetaData, usage *ast.StringLiteralLike, options *core.CompilerOptions) core.ResolutionMode

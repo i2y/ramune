@@ -1,11 +1,17 @@
 package typescript
 
 import (
+	_ "embed"
+	"sort"
+
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed promise_function_async__promise_function_async.schema.json
+var schemaJSON_promise_function_async []byte
 
 func buildMissingAsyncMessage() rule.RuleMessage {
 	return rule.RuleMessage{
@@ -15,42 +21,55 @@ func buildMissingAsyncMessage() rule.RuleMessage {
 }
 
 type PromiseFunctionAsyncOptions struct {
-	AllowAny *bool
+	AllowAny bool
 	// TODO(port): TypeOrValueSpecifier
 	AllowedPromiseNames       []string
-	CheckArrowFunctions       *bool
-	CheckFunctionDeclarations *bool
-	CheckFunctionExpressions  *bool
-	CheckMethodDeclarations   *bool
+	CheckArrowFunctions       bool
+	CheckFunctionDeclarations bool
+	CheckFunctionExpressions  bool
+	CheckMethodDeclarations   bool
+}
+
+func parseOptions_promise_function_async(options []any) PromiseFunctionAsyncOptions {
+	opts := PromiseFunctionAsyncOptions{
+		AllowAny:                  true,
+		AllowedPromiseNames:       []string{},
+		CheckArrowFunctions:       true,
+		CheckFunctionDeclarations: true,
+		CheckFunctionExpressions:  true,
+		CheckMethodDeclarations:   true,
+	}
+	if len(options) == 0 {
+		return opts
+	}
+	optsMap, _ := options[0].(map[string]any)
+	if value, ok := optsMap["allowAny"].(bool); ok {
+		opts.AllowAny = value
+	}
+	if raw, ok := optsMap["allowedPromiseNames"].([]any); ok {
+		opts.AllowedPromiseNames = utils.ToStringSlice(raw)
+	}
+	if value, ok := optsMap["checkArrowFunctions"].(bool); ok {
+		opts.CheckArrowFunctions = value
+	}
+	if value, ok := optsMap["checkFunctionDeclarations"].(bool); ok {
+		opts.CheckFunctionDeclarations = value
+	}
+	if value, ok := optsMap["checkFunctionExpressions"].(bool); ok {
+		opts.CheckFunctionExpressions = value
+	}
+	if value, ok := optsMap["checkMethodDeclarations"].(bool); ok {
+		opts.CheckMethodDeclarations = value
+	}
+	return opts
 }
 
 var PromiseFunctionAsyncRule = rule.CreateRule(rule.Rule{
 	Name:             "promise-function-async",
+	Schema:           rule.NewSchema(schemaJSON_promise_function_async),
 	RequiresTypeInfo: true,
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
-		opts, ok := options.(PromiseFunctionAsyncOptions)
-		if !ok {
-			opts = PromiseFunctionAsyncOptions{}
-		}
-		if opts.AllowAny == nil {
-			opts.AllowAny = utils.Ref(true)
-		}
-		if opts.AllowedPromiseNames == nil {
-			opts.AllowedPromiseNames = []string{}
-		}
-		if opts.CheckArrowFunctions == nil {
-			opts.CheckArrowFunctions = utils.Ref(true)
-		}
-		if opts.CheckFunctionDeclarations == nil {
-			opts.CheckFunctionDeclarations = utils.Ref(true)
-		}
-		if opts.CheckFunctionExpressions == nil {
-			opts.CheckFunctionExpressions = utils.Ref(true)
-		}
-		if opts.CheckMethodDeclarations == nil {
-			opts.CheckMethodDeclarations = utils.Ref(true)
-		}
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		opts := parseOptions_promise_function_async(options)
 
 		allAllowedPromiseNames := utils.NewSetWithSizeHint[string](len(opts.AllowedPromiseNames))
 		allAllowedPromiseNames.Add("Promise")
@@ -111,10 +130,9 @@ var PromiseFunctionAsyncRule = rule.CreateRule(rule.Rule{
 			everySignatureReturnsPromise := true
 			for _, signature := range signatures {
 				returnType := checker.Checker_getReturnTypeOfSignature(ctx.TypeChecker, signature)
-				if !*opts.AllowAny && utils.IsTypeFlagSet(returnType, checker.TypeFlagsAnyOrUnknown) {
+				if !opts.AllowAny && utils.IsTypeFlagSet(returnType, checker.TypeFlagsAnyOrUnknown) {
 					// Report without auto fixer because the return type is unknown
-					// TODO(port): getFunctionHeadLoc
-					ctx.ReportNode(node, buildMissingAsyncMessage())
+					ctx.ReportRange(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildMissingAsyncMessage())
 					return
 				}
 
@@ -130,27 +148,48 @@ var PromiseFunctionAsyncRule = rule.CreateRule(rule.Rule{
 				return
 			}
 
-			insertAsyncBeforeNode := node
-			if ast.IsMethodDeclaration(node) {
-				insertAsyncBeforeNode = node.Name()
+			insertAt := utils.TrimNodeTextRange(ctx.SourceFile, node).Pos()
+			text := "async "
+			if ast.IsFunctionDeclaration(node) {
+				// Export modifiers belong to ESTree's wrapper, not the function.
+				insertAt = utils.FindFunctionKeywordPos(ctx.SourceFile, node)
+			} else if ast.IsMethodDeclaration(node) {
+				insertAt = utils.TrimNodeTextRange(ctx.SourceFile, node.Name()).Pos()
 			}
-			// TODO(port): getFunctionHeadLoc
-			ctx.ReportNodeWithFixes(node, buildMissingAsyncMessage(), rule.RuleFixInsertBefore(ctx.SourceFile, insertAsyncBeforeNode, " async "))
+			if previous, ok := utils.TokenBeforePosition(ctx.SourceFile, insertAt); ok {
+				needsSpace := previous.End == insertAt && !utils.CanTokenTextsBeAdjacent(previous.Text, text)
+				if ast.IsMethodDeclaration(node) {
+					// Retain upstream's method formatting. Comments alone do not
+					// count as whitespace, but gaps around them do.
+					end := previous.End
+					comments := ctx.Comments.All()
+					i := sort.Search(len(comments), func(i int) bool { return comments[i].End() > end })
+					for ; i < len(comments) && comments[i].Pos() == end && comments[i].End() <= insertAt; i++ {
+						end = comments[i].End()
+					}
+					needsSpace = end == insertAt
+				}
+				if needsSpace {
+					text = " " + text
+				}
+			}
+			insertion := node.Loc.WithPos(insertAt).WithEnd(insertAt)
+			ctx.ReportRangeWithFixes(utils.GetFunctionHeadLoc(ctx.SourceFile, node), buildMissingAsyncMessage(), rule.RuleFixReplaceRange(insertion, text))
 		}
 
-		if *opts.CheckArrowFunctions {
+		if opts.CheckArrowFunctions {
 			listeners[ast.KindArrowFunction] = validateNode
 		}
 
-		if *opts.CheckFunctionDeclarations {
+		if opts.CheckFunctionDeclarations {
 			listeners[ast.KindFunctionDeclaration] = validateNode
 		}
 
-		if *opts.CheckFunctionExpressions {
+		if opts.CheckFunctionExpressions {
 			listeners[ast.KindFunctionExpression] = validateNode
 		}
 
-		if *opts.CheckMethodDeclarations {
+		if opts.CheckMethodDeclarations {
 			listeners[ast.KindMethodDeclaration] = func(node *ast.Node) {
 				if utils.IncludesModifier(node, ast.KindAbstractKeyword) {
 					// Abstract method can't be async

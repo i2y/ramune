@@ -40,14 +40,17 @@
 package jsx_a11y_plugin
 
 import (
-	"strings"
+	_ "embed"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
+
+//go:embed no_static_element_interactions__no_static_element_interactions.schema.json
+var schemaJSON_no_static_element_interactions []byte
 
 // errorMessage mirrors upstream's `errorMessage` string verbatim.
 const errorMessage_no_static_element_interactions = "Avoid non-native interactive elements. If using native HTML is not possible, add an appropriate role and support for tabbing, mouse, keyboard, and touch inputs to an interactive content element."
@@ -64,12 +67,12 @@ type options_no_static_element_interactions struct {
 	AllowExpressionValues bool
 }
 
-func parseOptions_no_static_element_interactions(raw any) options_no_static_element_interactions {
+func parseOptions_no_static_element_interactions(raw []any) options_no_static_element_interactions {
 	opts := options_no_static_element_interactions{}
-	m := utils.GetOptionsMap(raw)
-	if m == nil {
+	if len(raw) == 0 {
 		return opts
 	}
+	m, _ := raw[0].(map[string]interface{})
 	if v, ok := m["handlers"]; ok {
 		opts.HandlersProvided = true
 		opts.Handlers = jsxa11yutil.StringSliceOption(v)
@@ -110,7 +113,7 @@ func hasNonNullInteractiveHandler(attrs []*ast.Node, handlers []string) bool {
 			if attr.Kind != ast.KindJsxAttribute {
 				continue
 			}
-			if !strings.EqualFold(reactutil.GetJsxPropName(attr), h) {
+			if !ecmascript.EqualsWhenUppercased(reactutil.GetJsxPropName(attr), h) {
 				continue
 			}
 			// First direct attribute with a matching name — `getProp`'s
@@ -127,9 +130,9 @@ func hasNonNullInteractiveHandler(attrs []*ast.Node, handlers []string) bool {
 }
 
 var NoStaticElementInteractionsRule = rule.Rule{
-	Name: "jsx-a11y/no-static-element-interactions",
-	Run: func(ctx rule.RuleContext, _rawOptions []any) rule.RuleListeners {
-		rawOptions := rule.LegacyUnwrapOptions(_rawOptions)
+	Name:   "jsx-a11y/no-static-element-interactions",
+	Schema: rule.NewSchema(schemaJSON_no_static_element_interactions),
+	Run: func(ctx rule.RuleContext, rawOptions []any) rule.RuleListeners {
 		opts := parseOptions_no_static_element_interactions(rawOptions)
 		handlers := opts.Handlers
 		if !opts.HandlersProvided {

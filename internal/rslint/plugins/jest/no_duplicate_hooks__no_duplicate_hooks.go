@@ -4,55 +4,21 @@ import (
 	"github.com/i2y/ramune/internal/rslint/plugins/jest/utils"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	shared "github.com/i2y/ramune/internal/rslint/utils/test_framework/rules"
 )
 
-// Message Builder
-
-func buildNoDuplicateHookMessage(hook string) rule.RuleMessage {
-	return rule.RuleMessage{
-		Id:          "noDuplicateHook",
-		Description: "Duplicate " + hook + " in describe block",
-		Data: map[string]string{
-			"hook": hook,
-		},
-	}
-}
-
-var NoDuplicateHooksRule = rule.Rule{
+var NoDuplicateHooksRule = shared.NewRule_no_duplicate_hooks(shared.Config_no_duplicate_hooks{
 	Name: "jest/no-duplicate-hooks",
-	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
-		hookContexts := []map[string]int{{}}
-
-		return rule.RuleListeners{
-			ast.KindCallExpression: func(node *ast.Node) {
-				jestFnCall := utils.ParseJestFnCall(node, ctx)
-				if jestFnCall == nil {
-					return
+	Prepare: func(ctx rule.RuleContext) shared.Runtime_no_duplicate_hooks {
+		analysis := utils.GetJestCallAnalysis(ctx)
+		return shared.Runtime_no_duplicate_hooks{
+			Parse: func(node *ast.Node) *shared.ParsedCall_no_duplicate_hooks {
+				parsed := analysis.ParseFnCall(node)
+				if parsed == nil {
+					return nil
 				}
-
-				if jestFnCall.Kind == utils.JestFnTypeDescribe {
-					hookContexts = append(hookContexts, map[string]int{})
-					return
-				}
-
-				if jestFnCall.Kind != utils.JestFnTypeHook {
-					return
-				}
-
-				currentLayer := hookContexts[len(hookContexts)-1]
-				currentLayer[jestFnCall.Name]++
-				if currentLayer[jestFnCall.Name] > 1 {
-					ctx.ReportNode(node, buildNoDuplicateHookMessage(jestFnCall.Name))
-				}
-			},
-			rule.ListenerOnExit(ast.KindCallExpression): func(node *ast.Node) {
-				if !utils.IsTypeOfJestFnCall(node, ctx, utils.JestFnTypeDescribe) {
-					return
-				}
-				if len(hookContexts) > 1 {
-					hookContexts = hookContexts[:len(hookContexts)-1]
-				}
+				return &parsed.ParsedCall
 			},
 		}
 	},
-}
+})

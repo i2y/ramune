@@ -1,131 +1,56 @@
 package typescript
 
 import (
+	_ "embed"
+
+	"github.com/i2y/ramune/internal/rslint/plugins/typescript/typescriptutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/shim/checker"
+	"github.com/i2y/ramune/internal/rslint/shim/core"
+	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
 
+//go:embed prefer_readonly_parameter_types__prefer_readonly_parameter_types.schema.json
+var schemaJSON_prefer_readonly_parameter_types []byte
+
 type PreferReadonlyParameterTypesOptions struct {
-	CheckParameterProperties bool     `json:"checkParameterProperties"`
-	IgnoreInferredTypes      bool     `json:"ignoreInferredTypes"`
-	TreatMethodsAsReadonly   bool     `json:"treatMethodsAsReadonly"`
-	Allow                    []string `json:"allow"`
+	CheckParameterProperties bool `json:"checkParameterProperties"`
+	IgnoreInferredTypes      bool `json:"ignoreInferredTypes"`
+	TreatMethodsAsReadonly   bool
+	Allow                    []utils.TypeOrValueSpecifier
 }
 
 func buildShouldBeReadonlyMessage() rule.RuleMessage {
 	return rule.RuleMessage{
 		Id:          "shouldBeReadonly",
-		Description: "Parameter should be a readonly type.",
+		Description: "Parameter should be a read only type.",
 	}
 }
 
-func parseOptions_prefer_readonly_parameter_types(options any) PreferReadonlyParameterTypesOptions {
+func parseOptions_prefer_readonly_parameter_types(options []any) PreferReadonlyParameterTypesOptions {
 	opts := PreferReadonlyParameterTypesOptions{
 		CheckParameterProperties: true,
 		IgnoreInferredTypes:      false,
 		TreatMethodsAsReadonly:   false,
 	}
-	if options == nil {
+	if len(options) == 0 {
 		return opts
 	}
-	// Handle array format: [{ option: value }]
-	if arr, ok := options.([]interface{}); ok {
-		if len(arr) > 0 {
-			if m, ok := arr[0].(map[string]interface{}); ok {
-				if v, ok := m["checkParameterProperties"].(bool); ok {
-					opts.CheckParameterProperties = v
-				}
-				if v, ok := m["ignoreInferredTypes"].(bool); ok {
-					opts.IgnoreInferredTypes = v
-				}
-				if v, ok := m["treatMethodsAsReadonly"].(bool); ok {
-					opts.TreatMethodsAsReadonly = v
-				}
-				if v, ok := m["allow"].([]interface{}); ok {
-					opts.Allow = make([]string, 0, len(v))
-					for _, item := range v {
-						if s, ok := item.(string); ok {
-							opts.Allow = append(opts.Allow, s)
-						}
-					}
-				}
-			}
-		}
-		return opts
+	optsMap, _ := options[0].(map[string]interface{})
+	if v, ok := optsMap["checkParameterProperties"].(bool); ok {
+		opts.CheckParameterProperties = v
 	}
-	// Handle direct object format
-	if m, ok := options.(map[string]interface{}); ok {
-		if v, ok := m["checkParameterProperties"].(bool); ok {
-			opts.CheckParameterProperties = v
-		}
-		if v, ok := m["ignoreInferredTypes"].(bool); ok {
-			opts.IgnoreInferredTypes = v
-		}
-		if v, ok := m["treatMethodsAsReadonly"].(bool); ok {
-			opts.TreatMethodsAsReadonly = v
-		}
-		if v, ok := m["allow"].([]interface{}); ok {
-			opts.Allow = make([]string, 0, len(v))
-			for _, item := range v {
-				if s, ok := item.(string); ok {
-					opts.Allow = append(opts.Allow, s)
-				}
-			}
-		}
+	if v, ok := optsMap["ignoreInferredTypes"].(bool); ok {
+		opts.IgnoreInferredTypes = v
+	}
+	if v, ok := optsMap["treatMethodsAsReadonly"].(bool); ok {
+		opts.TreatMethodsAsReadonly = v
+	}
+	if v, ok := optsMap["allow"]; ok {
+		opts.Allow = utils.ParseTypeOrValueSpecifiers(v)
 	}
 	return opts
-}
-
-// isReadonlyType checks if a type is readonly
-// This is a simplified implementation that focuses on the most common cases
-func isReadonlyType(t *checker.Type, opts PreferReadonlyParameterTypesOptions) bool {
-	if t == nil {
-		return false
-	}
-
-	flags := checker.Type_flags(t)
-
-	// Primitives are always readonly
-	if utils.IsTypeFlagSet(t, checker.TypeFlagsStringLike|checker.TypeFlagsNumberLike|
-		checker.TypeFlagsBooleanLike|checker.TypeFlagsBigIntLike|
-		checker.TypeFlagsVoidLike|checker.TypeFlagsUndefined|
-		checker.TypeFlagsNull|checker.TypeFlagsNever|
-		checker.TypeFlagsESSymbolLike|checker.TypeFlagsAny|
-		checker.TypeFlagsUnknown) {
-		return true
-	}
-
-	// Enum types
-	if utils.IsTypeFlagSet(t, checker.TypeFlagsEnumLike) {
-		return true
-	}
-
-	// Union types - all members must be readonly
-	if flags&checker.TypeFlagsUnion != 0 {
-		for _, memberType := range t.Types() {
-			if !isReadonlyType(memberType, opts) {
-				return false
-			}
-		}
-		return true
-	}
-
-	// Intersection types - at least one member must be readonly
-	if flags&checker.TypeFlagsIntersection != 0 {
-		for _, memberType := range t.Types() {
-			if isReadonlyType(memberType, opts) {
-				return true
-			}
-		}
-		return false
-	}
-
-	// For now, conservatively treat all object types as NOT readonly
-	// unless they meet specific conditions we can detect
-	// This simplified version will be less accurate but won't cause build errors
-	return false
 }
 
 // checkParameter validates a parameter node
@@ -135,28 +60,44 @@ func checkParameter(ctx rule.RuleContext, param *ast.Node, opts PreferReadonlyPa
 		return
 	}
 
-	// Skip if ignoring inferred types and parameter has no explicit type annotation
-	if opts.IgnoreInferredTypes && paramDecl.Type == nil {
+	// typescript-estree represents a defaulted parameter as an
+	// AssignmentPattern. Its annotation belongs to the left-hand node rather
+	// than the AssignmentPattern itself, which is the node upstream checks.
+	if opts.IgnoreInferredTypes && (paramDecl.Type == nil || paramDecl.Initializer != nil) {
 		return
 	}
 
-	// Get the type of the parameter
+	// Reading an authored annotation through GetTypeFromTypeNode preserves its
+	// alias symbol, which is required for allowlist matching around unions.
 	paramType := ctx.TypeChecker.GetTypeAtLocation(param)
+	if paramDecl.Type != nil {
+		paramType = ctx.TypeChecker.GetTypeFromTypeNode(paramDecl.Type)
+	}
 	if paramType == nil {
 		return
 	}
 
-	// Check if the parameter type is readonly
-	if !isReadonlyType(paramType, opts) {
-		ctx.ReportNode(param, buildShouldBeReadonlyMessage())
+	readonly := typescriptutil.IsTypeReadonly(ctx.TypeChecker, paramType, typescriptutil.ReadonlynessOptions{
+		Allow:                  opts.Allow,
+		TreatMethodsAsReadonly: opts.TreatMethodsAsReadonly,
+	}, ctx.Program())
+	if !readonly && !typescriptutil.IsTypeBrandedLiteralLike(ctx.TypeChecker, paramType) {
+		// ESTree excludes parameter decorators and TSParameterProperty modifiers
+		// from the reported parameter node, but keeps a RestElement's `...`.
+		startNode := paramDecl.Name()
+		if paramDecl.DotDotDotToken != nil {
+			startNode = paramDecl.DotDotDotToken
+		}
+		start := scanner.SkipTrivia(ctx.SourceFile.Text(), startNode.Pos())
+		ctx.ReportRange(core.NewTextRange(start, param.End()), buildShouldBeReadonlyMessage())
 	}
 }
 
 var PreferReadonlyParameterTypesRule = rule.CreateRule(rule.Rule{
 	Name:             "prefer-readonly-parameter-types",
+	Schema:           rule.NewSchema(schemaJSON_prefer_readonly_parameter_types),
 	RequiresTypeInfo: true,
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_prefer_readonly_parameter_types(options)
 
 		checkParameters := func(node *ast.Node) {
@@ -166,6 +107,9 @@ var PreferReadonlyParameterTypesRule = rule.CreateRule(rule.Rule{
 			}
 
 			for _, param := range params {
+				if !opts.CheckParameterProperties && ast.IsParameterPropertyDeclaration(param, node) {
+					continue
+				}
 				checkParameter(ctx, param, opts)
 			}
 		}
@@ -175,13 +119,13 @@ var PreferReadonlyParameterTypesRule = rule.CreateRule(rule.Rule{
 			ast.KindFunctionExpression:  checkParameters,
 			ast.KindArrowFunction:       checkParameters,
 			ast.KindMethodDeclaration:   checkParameters,
-			ast.KindConstructor: func(node *ast.Node) {
-				// For constructors, check parameter properties if enabled
-				if !opts.CheckParameterProperties {
-					return
-				}
-				checkParameters(node)
-			},
+			ast.KindConstructor:         checkParameters,
+			ast.KindGetAccessor:         checkParameters,
+			ast.KindSetAccessor:         checkParameters,
+			ast.KindCallSignature:       checkParameters,
+			ast.KindConstructSignature:  checkParameters,
+			ast.KindFunctionType:        checkParameters,
+			ast.KindMethodSignature:     checkParameters,
 		}
 	},
 })

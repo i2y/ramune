@@ -32,19 +32,19 @@
 package jsx_a11y_plugin
 
 import (
-	"strings"
-
 	"github.com/i2y/ramune/internal/rslint/plugins/jsx_a11y/jsxa11yutil"
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
 // errorMessage mirrors upstream's `errorMessage` string verbatim.
 const errorMessage_scope = "The scope prop can only be used on <th> elements."
 
 var ScopeRule = rule.Rule{
-	Name: "jsx-a11y/scope",
+	Name:   "jsx-a11y/scope",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, _ []any) rule.RuleListeners {
 		return rule.RuleListeners{
 			ast.KindJsxAttribute: func(attr *ast.Node) {
@@ -56,7 +56,7 @@ var ScopeRule = rule.Rule{
 				// quirk literally so we don't accidentally skip cases upstream
 				// would still process.
 				name := reactutil.GetJsxPropName(attr)
-				if name != "" && !strings.EqualFold(name, "scope") {
+				if name != "" && !ecmascript.EqualsWhenUppercased(name, "scope") {
 					return
 				}
 				// Resolve the parent element via the JsxAttributes container
@@ -87,7 +87,7 @@ var ScopeRule = rule.Rule{
 				// lowercase "th" will reach this branch in practice; the
 				// EqualFold is upstream-faithful but functionally equivalent
 				// to a direct `tagName == "th"` check.
-				if strings.EqualFold(tagName, "th") {
+				if ecmascript.EqualsWhenUppercased(tagName, "th") {
 					return
 				}
 				ctx.ReportNode(attr, rule.RuleMessage{

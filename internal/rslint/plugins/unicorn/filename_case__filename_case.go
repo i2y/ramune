@@ -1,59 +1,62 @@
 package unicorn_plugin
 
 import (
+	_ "embed"
 	"fmt"
 	"strings"
-	"unicode"
+	"sync"
+	"unicode/utf8"
 
-	"github.com/dlclark/regexp2"
+	"github.com/i2y/ramune/internal/rslint/plugins/unicorn/unicornutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/tspath"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
+	esregexp "github.com/i2y/ramune/internal/rslint/utils/ecmascript/regexp"
 )
 
-// caseStyle is one of the four supported filename case styles.
+//go:embed filename_case__filename_case.schema.json
+var schemaJSON_filename_case []byte
+
+// caseStyle is one of the supported filename case styles.
 type caseStyle struct {
 	key  string
 	name string
 	fn   func(string) string
 }
 
-// allCases keeps a stable canonical iteration order for the `cases` option.
-//
-// NOTE: Unlike ESLint, where Object.keys() over `options.cases` preserves the
-// user's literal-property insertion order, we always use this canonical order
-// in the diagnostic message. The reason is that rslint receives options as a
-// `map[string]interface{}` after JSON parsing; Go map iteration is not
-// order-preserving, and the original key order is unrecoverable. Locking the
-// order here keeps message text deterministic.
-var allCases = []caseStyle{
+const caseStyleCount = 5
+
+// allCases follows the upstream case registry order. Go maps do not preserve
+// the authored order of `cases`, so this order also keeps diagnostics and
+// suggestions deterministic when multiple cases are enabled.
+var allCases = [caseStyleCount]caseStyle{
 	{key: "camelCase", name: "camel case", fn: toCamelCase},
-	{key: "snakeCase", name: "snake case", fn: toSnakeCase},
+	{key: "camelCaseWithAcronyms", name: "camel case with acronyms", fn: toCamelCaseWithAcronyms},
 	{key: "kebabCase", name: "kebab case", fn: toKebabCase},
-	{key: "pascalCase", name: "pascal case", fn: toPascalCase},
+	{key: "snakeCase", name: "snake case", fn: toSnakeCase},
+	{key: "pascalCase", name: "pascal case", fn: toPascalCaseWithLeadingAcronym},
 }
 
-var caseByKey = func() map[string]caseStyle {
-	m := make(map[string]caseStyle, len(allCases))
+func caseForKey(key string) (caseStyle, bool) {
 	for _, c := range allCases {
-		m[c.key] = c
+		if c.key == key {
+			return c, true
+		}
 	}
-	return m
-}()
-
-// ignoredByDefault mirrors the upstream's hardcoded set of files that cannot
-// change case (notably required by Node / build tooling).
-var ignoredByDefault = map[string]bool{
-	"index.js":  true,
-	"index.mjs": true,
-	"index.cjs": true,
-	"index.ts":  true,
-	"index.tsx": true,
-	"index.vue": true,
+	return caseStyle{}, false
 }
 
-const reOpts = regexp2.ECMAScript | regexp2.Unicode
+// isIgnoredByDefault mirrors the upstream's hardcoded set of files that cannot
+// change case (notably required by Node / build tooling).
+func isIgnoredByDefault(basename string) bool {
+	switch basename {
+	case "index.js", "index.mjs", "index.cjs", "index.ts", "index.tsx", "index.vue":
+		return true
+	default:
+		return false
+	}
+}
 
 // invalidIgnore captures a single user-supplied `ignore` pattern that failed
 // to compile. The rule reports each one as its own diagnostic so the user can
@@ -63,37 +66,44 @@ type invalidIgnore struct {
 	err     error
 }
 
-// Options is the parsed shape of the user's rule configuration.
-type Options struct {
-	Cases                  []caseStyle
-	Ignores                []*regexp2.Regexp
-	InvalidIgnores         []invalidIgnore
-	MultipleFileExtensions bool
+// options is the parsed shape of the user's rule configuration. Cases use a
+// fixed-size array because the schema permits exactly five known styles; this
+// keeps the option parsing done for every file allocation-free unless ignore
+// patterns are configured.
+type options_filename_case struct {
+	cases                  [caseStyleCount]caseStyle
+	caseCount              int
+	ignores                []*esregexp.RegExp
+	invalidIgnores         []invalidIgnore
+	multipleFileExtensions bool
+	checkDirectories       bool
 }
 
-func parseOptions_filename_case(rawOpts any) Options {
-	opts := Options{
-		Cases:                  []caseStyle{caseByKey["kebabCase"]},
-		MultipleFileExtensions: true,
-	}
-	optsMap := utils.GetOptionsMap(rawOpts)
-	if optsMap == nil {
+func parseOptions_filename_case(rawOpts []any) options_filename_case {
+	opts := options_filename_case{caseCount: 1, multipleFileExtensions: true, checkDirectories: true}
+	opts.cases[0] = allCases[2] // kebabCase
+	if len(rawOpts) == 0 {
 		return opts
 	}
+	optsMap, _ := rawOpts[0].(map[string]any)
 
 	if v, ok := optsMap["case"].(string); ok {
-		if c, found := caseByKey[v]; found {
-			opts.Cases = []caseStyle{c}
+		if c, found := caseForKey(v); found {
+			opts.cases[0] = c
+			opts.caseCount = 1
 		}
 	} else if casesMap, ok := optsMap["cases"].(map[string]interface{}); ok {
-		var chosen []caseStyle
+		var chosen [caseStyleCount]caseStyle
+		chosenCount := 0
 		for _, c := range allCases {
 			if b, ok := casesMap[c.key].(bool); ok && b {
-				chosen = append(chosen, c)
+				chosen[chosenCount] = c
+				chosenCount++
 			}
 		}
-		if len(chosen) > 0 {
-			opts.Cases = chosen
+		if chosenCount > 0 {
+			opts.cases = chosen
+			opts.caseCount = chosenCount
 		}
 	}
 
@@ -103,19 +113,69 @@ func parseOptions_filename_case(rawOpts any) Options {
 			if !ok {
 				continue
 			}
-			if re, err := regexp2.Compile(s, reOpts); err == nil {
-				opts.Ignores = append(opts.Ignores, re)
+			if re, err := compileIgnoreRegexp(s); err == nil {
+				opts.ignores = append(opts.ignores, re)
 			} else {
-				opts.InvalidIgnores = append(opts.InvalidIgnores, invalidIgnore{pattern: s, err: err})
+				opts.invalidIgnores = append(opts.invalidIgnores, invalidIgnore{pattern: s, err: err})
 			}
 		}
 	}
 
 	if v, ok := optsMap["multipleFileExtensions"].(bool); ok {
-		opts.MultipleFileExtensions = v
+		opts.multipleFileExtensions = v
+	}
+	if v, ok := optsMap["checkDirectories"].(bool); ok {
+		opts.checkDirectories = v
 	}
 
 	return opts
+}
+
+func (o *options_filename_case) selectedCases() []caseStyle {
+	return o.cases[:o.caseCount]
+}
+
+// Compiling is considerably more expensive than matching, while a
+// configured ignore list is shared by every file. Cache compiled patterns at
+// rule scope so parallel files reuse them. The fixed-size FIFO bound prevents
+// long-lived API/LSP processes from retaining an unbounded stream of config
+// values; a compiled pattern is safe for concurrent use.
+const ignoreRegexpCacheCapacity = 128
+
+type compiledIgnoreRegexp struct {
+	regexp *esregexp.RegExp
+	err    error
+}
+
+var ignoreRegexpCache = struct {
+	sync.Mutex
+	entries map[string]compiledIgnoreRegexp
+	order   [ignoreRegexpCacheCapacity]string
+	count   int
+	next    int
+}{}
+
+func compileIgnoreRegexp(pattern string) (*esregexp.RegExp, error) {
+	ignoreRegexpCache.Lock()
+	defer ignoreRegexpCache.Unlock()
+
+	if cached, ok := ignoreRegexpCache.entries[pattern]; ok {
+		return cached.regexp, cached.err
+	}
+
+	re, err := esregexp.Compile(pattern, "u")
+	if ignoreRegexpCache.entries == nil {
+		ignoreRegexpCache.entries = make(map[string]compiledIgnoreRegexp, ignoreRegexpCacheCapacity)
+	}
+	if ignoreRegexpCache.count == ignoreRegexpCacheCapacity {
+		delete(ignoreRegexpCache.entries, ignoreRegexpCache.order[ignoreRegexpCache.next])
+	} else {
+		ignoreRegexpCache.count++
+	}
+	ignoreRegexpCache.order[ignoreRegexpCache.next] = pattern
+	ignoreRegexpCache.next = (ignoreRegexpCache.next + 1) % ignoreRegexpCacheCapacity
+	ignoreRegexpCache.entries[pattern] = compiledIgnoreRegexp{regexp: re, err: err}
+	return re, err
 }
 
 // nodeExtname mirrors Node.js `path.extname`. Returns the suffix from the
@@ -151,136 +211,106 @@ func nodeExtname(basename string) string {
 	return basename[lastDot:]
 }
 
-// splitWords reproduces change-case@5.4's `split()`. The exact upstream regex
-// pipeline is:
-//
-//  1. /([\p{Ll}\d])(\p{Lu})/gu       → insert delimiter before an uppercase
-//     that follows a lowercase or digit.
-//  2. /(\p{Lu})([\p{Lu}][\p{Ll}])/gu → insert delimiter between two
-//     uppercases when the second is the
-//     start of a TitleCase word
-//     (e.g. `XMLHttp` → `XML Http`).
-//  3. /[^\p{L}\d]+/giu               → collapse non-alphanumeric runs into
-//     the same delimiter.
-//
-// Then trim leading/trailing delimiters and split. We use rune `0` as the
-// internal delimiter (matching the upstream's `\0`).
-func splitWords(s string) []string {
-	runes := []rune(s)
+func splitWords(s string) []string { return unicornutil.SplitCaseWords(s) }
 
-	// Pass 1: lower/digit + upper → split.
-	var pass1 []rune
-	for i, r := range runes {
-		if i > 0 {
-			prev := runes[i-1]
-			if (unicode.IsLower(prev) || isASCIIDigit(prev)) && unicode.IsUpper(r) {
-				pass1 = append(pass1, 0)
-			}
-		}
-		pass1 = append(pass1, r)
+func toCamelCase(s string) string { return unicornutil.CamelCase(s) }
+
+func toCamelCaseWithAcronyms(s string) string {
+	if isCamelCaseWithAcronyms(s) {
+		return s
 	}
+	return toCamelCase(s)
+}
 
-	// Pass 2: upper + (upper + lower) → split between the first and second
-	// uppercase.
-	var pass2 []rune
-	for i, r := range pass1 {
-		if i > 0 && i < len(pass1)-1 {
-			prev, next := pass1[i-1], pass1[i+1]
-			if unicode.IsUpper(prev) && unicode.IsUpper(r) && unicode.IsLower(next) {
-				pass2 = append(pass2, 0)
-			}
-		}
-		pass2 = append(pass2, r)
+func isCamelCaseWithAcronyms(s string) bool {
+	if len(s) == 0 || !isASCIILower(s[0]) {
+		return false
 	}
-
-	// Pass 3: collapse runs of non-alphanumeric into one delimiter.
-	var stripped []rune
-	inDelim := false
-	for _, r := range pass2 {
-		if !unicode.IsLetter(r) && !isASCIIDigit(r) {
-			if !inDelim {
-				stripped = append(stripped, 0)
-				inDelim = true
-			}
+	for index := 1; index < len(s); index++ {
+		char := s[index]
+		if isASCIILower(char) || isASCIIByteDigit(char) {
 			continue
 		}
-		stripped = append(stripped, r)
-		inDelim = false
-	}
+		if !isASCIIUpper(char) {
+			return false
+		}
 
-	// Trim leading and trailing delimiters.
-	start, end := 0, len(stripped)
-	for start < end && stripped[start] == 0 {
-		start++
-	}
-	for end > start && stripped[end-1] == 0 {
-		end--
-	}
-	if start >= end {
-		return nil
-	}
-
-	var words []string
-	var cur []rune
-	for _, r := range stripped[start:end] {
-		if r == 0 {
-			if len(cur) > 0 {
-				words = append(words, string(cur))
-				cur = cur[:0]
-			}
+		uppercaseStart := index
+		for index+1 < len(s) && isASCIIUpper(s[index+1]) {
+			index++
+		}
+		if index == uppercaseStart {
 			continue
 		}
-		cur = append(cur, r)
+		if index+1 < len(s) && isASCIILower(s[index+1]) {
+			index--
+			continue
+		}
+		for index+1 < len(s) && isASCIIByteDigit(s[index+1]) {
+			index++
+		}
+		if index == len(s)-1 {
+			return true
+		}
+		if !isASCIIUpper(s[index+1]) {
+			return false
+		}
 	}
-	if len(cur) > 0 {
-		words = append(words, string(cur))
-	}
-	return words
+	return true
 }
 
-func isASCIIDigit(r rune) bool {
-	return r >= '0' && r <= '9'
+func isASCIILower(char byte) bool     { return char >= 'a' && char <= 'z' }
+func isASCIIUpper(char byte) bool     { return char >= 'A' && char <= 'Z' }
+func isASCIIByteDigit(char byte) bool { return char >= '0' && char <= '9' }
+
+func toPascalCase(s string) string { return unicornutil.PascalCase(s) }
+
+func toPascalCaseWithLeadingAcronym(s string) string {
+	if acronymEnd := leadingPascalAcronymEnd(s); acronymEnd > 0 {
+		suffix := s[acronymEnd:]
+		if toPascalCase(suffix) == suffix {
+			return s
+		}
+	}
+	return toPascalCase(s)
 }
 
-// pascalLikeTransform is change-case@5.4's `pascalCaseTransformFactory`:
-// when a non-first word starts with a digit, prepend `_` to keep the join
-// readable and round-trippable; otherwise capitalize the first letter.
-func pascalLikeTransform(word string, index int) string {
-	if word == "" {
-		return ""
+// leadingPascalAcronymEnd matches upstream's
+// /^[A-Z]{3,}(?=\d*[A-Z](?:[a-z]|\d+[a-z]))/ without routing source text
+// through a regexp engine.
+func leadingPascalAcronymEnd(s string) int {
+	for index := range len(s) {
+		char := s[index]
+		if !isASCIILower(char) && !isASCIIUpper(char) && !isASCIIByteDigit(char) {
+			return 0
+		}
 	}
-	runes := []rune(word)
-	char0 := runes[0]
-	rest := strings.ToLower(string(runes[1:]))
-	if index > 0 && isASCIIDigit(char0) {
-		return "_" + string(char0) + rest
-	}
-	return strings.ToUpper(string(char0)) + rest
-}
 
-func toCamelCase(s string) string {
-	words := splitWords(s)
-	if len(words) == 0 {
-		return ""
+	uppercaseEnd := 0
+	for uppercaseEnd < len(s) && isASCIIUpper(s[uppercaseEnd]) {
+		uppercaseEnd++
 	}
-	var sb strings.Builder
-	sb.WriteString(strings.ToLower(words[0]))
-	for i := 1; i < len(words); i++ {
-		sb.WriteString(pascalLikeTransform(words[i], i))
+	for acronymEnd := uppercaseEnd; acronymEnd >= 3; acronymEnd-- {
+		index := acronymEnd
+		for index < len(s) && isASCIIByteDigit(s[index]) {
+			index++
+		}
+		if index >= len(s) || !isASCIIUpper(s[index]) {
+			continue
+		}
+		index++
+		if index < len(s) && isASCIILower(s[index]) {
+			return acronymEnd
+		}
+		digitStart := index
+		for index < len(s) && isASCIIByteDigit(s[index]) {
+			index++
+		}
+		if index > digitStart && index < len(s) && isASCIILower(s[index]) {
+			return acronymEnd
+		}
 	}
-	return sb.String()
-}
-
-func toPascalCase(s string) string {
-	words := splitWords(s)
-	if len(words) == 0 {
-		return ""
-	}
-	var sb strings.Builder
-	for i, w := range words {
-		sb.WriteString(pascalLikeTransform(w, i))
-	}
-	return sb.String()
+	return 0
 }
 
 func toKebabCase(s string) string { return joinNoCase(splitWords(s), "-") }
@@ -290,11 +320,19 @@ func joinNoCase(words []string, delim string) string {
 	if len(words) == 0 {
 		return ""
 	}
-	parts := make([]string, len(words))
-	for i, w := range words {
-		parts[i] = strings.ToLower(w)
+	size := len(delim) * (len(words) - 1)
+	for _, word := range words {
+		size += len(word)
 	}
-	return strings.Join(parts, delim)
+	var sb strings.Builder
+	sb.Grow(size)
+	for i, w := range words {
+		if i > 0 {
+			sb.WriteString(delim)
+		}
+		sb.WriteString(ecmascript.StringToLowerCase(w))
+	}
+	return sb.String()
 }
 
 // filenameWord is one chunk of the filename produced by splitFilename: a run
@@ -321,6 +359,16 @@ func isIgnoredChar(r rune) bool {
 	return true
 }
 
+func appendFilenameWord(words []filenameWord, word string, ignored bool, invalidUTF8 bool) []filenameWord {
+	if invalidUTF8 {
+		// Match range-over-runes semantics from the original implementation:
+		// malformed bytes become U+FFFD instead of leaking invalid UTF-8 into a
+		// diagnostic suggestion. Valid filenames stay on the zero-copy path.
+		word = string([]rune(word))
+	}
+	return append(words, filenameWord{word: word, ignored: ignored})
+}
+
 // splitFilename mirrors the upstream helper of the same name. Leading
 // underscores are captured separately so they're preserved verbatim in the
 // rename suggestion.
@@ -331,89 +379,145 @@ func splitFilename(filename string) (leading string, words []filenameWord) {
 	}
 	leading = filename[:i]
 	tailing := filename[i:]
-
-	var hasLast, lastIgnored bool
-	var lastWord []rune
-	flush := func() {
-		if !hasLast {
-			return
-		}
-		words = append(words, filenameWord{word: string(lastWord), ignored: lastIgnored})
-		lastWord = lastWord[:0]
-		hasLast = false
+	if tailing == "" {
+		return leading, nil
 	}
-	for _, r := range tailing {
-		ig := isIgnoredChar(r)
-		if hasLast && lastIgnored == ig {
-			lastWord = append(lastWord, r)
+
+	wordStart := 0
+	var lastIgnored bool
+	wordHasInvalidUTF8 := false
+	hasLast := false
+	for pos, r := range tailing {
+		ignored := isIgnoredChar(r)
+		invalidUTF8 := false
+		if r == utf8.RuneError {
+			_, size := utf8.DecodeRuneInString(tailing[pos:])
+			invalidUTF8 = size == 1
+		}
+		if !hasLast {
+			lastIgnored = ignored
+			wordHasInvalidUTF8 = invalidUTF8
+			hasLast = true
 			continue
 		}
-		flush()
-		lastWord = append(lastWord[:0], r)
-		lastIgnored = ig
-		hasLast = true
+		if lastIgnored != ignored {
+			words = appendFilenameWord(words, tailing[wordStart:pos], lastIgnored, wordHasInvalidUTF8)
+			wordStart = pos
+			lastIgnored = ignored
+			wordHasInvalidUTF8 = invalidUTF8
+		} else if invalidUTF8 {
+			wordHasInvalidUTF8 = true
+		}
 	}
-	flush()
+	words = appendFilenameWord(words, tailing[wordStart:], lastIgnored, wordHasInvalidUTF8)
 	return leading, words
 }
 
-// validateFilename returns true when every non-ignored chunk already matches
-// at least one of the chosen case styles.
-func validateFilename(words []filenameWord, cases []caseStyle) bool {
-	for _, w := range words {
+type caseCandidates [caseStyleCount]string
+
+// validateFilename returns whether every non-ignored chunk already matches at
+// least one chosen case style. On failure it also returns the first invalid
+// chunk and the candidates already computed for it, so fixFilename does not
+// repeat those conversions.
+func validateFilename(words []filenameWord, cases []caseStyle) (valid bool, invalidWord int, candidates caseCandidates) {
+	for wordIndex, w := range words {
 		if w.ignored {
 			continue
 		}
-		ok := false
-		for _, c := range cases {
-			if c.fn(w.word) == w.word {
-				ok = true
+		for caseIndex, c := range cases {
+			candidate := c.fn(w.word)
+			if candidate == w.word {
+				candidates = caseCandidates{}
 				break
 			}
-		}
-		if !ok {
-			return false
+			candidates[caseIndex] = candidate
+			if caseIndex == len(cases)-1 {
+				return false, wordIndex, candidates
+			}
 		}
 	}
-	return true
+	return true, -1, caseCandidates{}
 }
 
 // fixFilename builds the deduplicated, ordered list of suggested filenames by
 // taking the cartesian product of each non-ignored chunk's case-conversion
-// candidates. The order matches change-case's left-to-right output so the
-// message reads `fooBar`, `FooBar`, `foo-bar` for cases ordered camel,
-// pascal, kebab.
-func fixFilename(words []filenameWord, cases []caseStyle, leading, trailing string) []string {
-	replacements := make([][]string, len(words))
-	for i, w := range words {
-		if w.ignored {
-			replacements[i] = []string{w.word}
-			continue
-		}
-		cand := make([]string, len(cases))
-		for j, c := range cases {
-			cand[j] = c.fn(w.word)
-		}
-		replacements[i] = cand
-	}
+// candidates. Candidate order follows allCases so output remains stable even
+// though the source configuration was decoded into a Go map.
+type filenameReplacements struct {
+	items [caseStyleCount]string
+	count int
+}
 
-	seen := map[string]bool{}
-	var out []string
-	var visit func(idx int, acc string)
-	visit = func(idx int, acc string) {
-		if idx == len(replacements) {
-			full := leading + acc + trailing
-			if !seen[full] {
-				seen[full] = true
-				out = append(out, full)
-			}
+func (r *filenameReplacements) add(candidate string) {
+	for i := range r.count {
+		if r.items[i] == candidate {
 			return
 		}
-		for _, item := range replacements[idx] {
-			visit(idx+1, acc+item)
+	}
+	r.items[r.count] = candidate
+	r.count++
+}
+
+func fixFilename(
+	words []filenameWord,
+	cases []caseStyle,
+	invalidWord int,
+	invalidCandidates caseCandidates,
+	leading string,
+	trailing string,
+) []string {
+	replacements := make([]filenameReplacements, len(words))
+	combinationCount := 1
+	maxFilenameLen := len(leading) + len(trailing)
+	for i, w := range words {
+		if w.ignored {
+			replacements[i].add(w.word)
+		} else {
+			for j, c := range cases {
+				candidate := invalidCandidates[j]
+				if i != invalidWord {
+					candidate = c.fn(w.word)
+				}
+				replacements[i].add(candidate)
+			}
+		}
+
+		// Case candidates contain only filename-relevant characters, while
+		// adjacent converted chunks are separated by a fixed ignored chunk.
+		// Removing duplicates inside each chunk therefore also guarantees that
+		// the complete cartesian-product outputs are unique, without a map.
+		maxReplacementLen := 0
+		for j := range replacements[i].count {
+			maxReplacementLen = max(maxReplacementLen, len(replacements[i].items[j]))
+		}
+		maxFilenameLen += maxReplacementLen
+		if combinationCount <= 256/replacements[i].count {
+			combinationCount *= replacements[i].count
+		} else {
+			combinationCount = 256
 		}
 	}
-	visit(0, "")
+
+	out := make([]string, 0, combinationCount)
+	buffer := make([]byte, 0, maxFilenameLen)
+	buffer = append(buffer, leading...)
+	var visit func(idx int)
+	visit = func(idx int) {
+		if idx == len(replacements) {
+			prefixLen := len(buffer)
+			buffer = append(buffer, trailing...)
+			out = append(out, string(buffer))
+			buffer = buffer[:prefixLen]
+			return
+		}
+		for i := range replacements[idx].count {
+			prefixLen := len(buffer)
+			buffer = append(buffer, replacements[idx].items[i]...)
+			visit(idx + 1)
+			buffer = buffer[:prefixLen]
+		}
+	}
+	visit(0)
 	return out
 }
 
@@ -431,41 +535,169 @@ func englishishJoin(items []string) string {
 	return strings.Join(items[:len(items)-1], ", ") + ", or " + items[len(items)-1]
 }
 
-func backtickList(items []string) []string {
-	out := make([]string, len(items))
-	for i, s := range items {
-		out[i] = "`" + s + "`"
+func englishishCaseNames(cases []caseStyle) string {
+	var names [caseStyleCount]string
+	for i, c := range cases {
+		names[i] = c.name
 	}
-	return out
+	return englishishJoin(names[:len(cases)])
 }
 
-func isLowerCase(s string) bool { return s == strings.ToLower(s) }
+func englishishBacktickJoin(items []string) string {
+	if len(items) == 0 {
+		return ""
+	}
+	size := 2 * len(items)
+	for _, item := range items {
+		size += len(item)
+	}
+	var sb strings.Builder
+	sb.Grow(size + 6*(len(items)-1))
+	for i, item := range items {
+		if i > 0 {
+			switch {
+			case i < len(items)-1:
+				sb.WriteString(", ")
+			case len(items) == 2:
+				sb.WriteString(" or ")
+			default:
+				sb.WriteString(", or ")
+			}
+		}
+		sb.WriteByte('`')
+		sb.WriteString(item)
+		sb.WriteByte('`')
+	}
+	return sb.String()
+}
+
+func isInsideCwd(relativePath string) bool {
+	return relativePath != "" &&
+		relativePath != ".." &&
+		!strings.HasPrefix(relativePath, "../") &&
+		!tspath.IsRootedDiskPath(relativePath)
+}
+
+// getCanonicalPOSIXPathSegments handles the hot path produced by the normal
+// lint planner: absolute, normalized POSIX filenames under an absolute,
+// normalized cwd. Less common path forms fall back to tspath below so their
+// Node-compatible normalization stays centralized there.
+func getCanonicalPOSIXPathSegments(fileName string, cwd string) ([]string, bool) {
+	if !isCanonicalAbsolutePOSIXPath(fileName) || !isCanonicalAbsolutePOSIXPath(cwd) {
+		return nil, false
+	}
+
+	basename := fileName[strings.LastIndexByte(fileName, '/')+1:]
+	if fileName == cwd {
+		return []string{basename}, true
+	}
+
+	var relative string
+	if cwd == "/" {
+		relative = fileName[1:]
+	} else {
+		if !strings.HasPrefix(fileName, cwd) || len(fileName) <= len(cwd) || fileName[len(cwd)] != '/' {
+			return []string{basename}, true
+		}
+		relative = fileName[len(cwd)+1:]
+	}
+	if relative == "" {
+		return []string{basename}, true
+	}
+	return strings.Split(relative, "/"), true
+}
+
+func isCanonicalAbsolutePOSIXPath(path string) bool {
+	if path == "/" {
+		return true
+	}
+	if len(path) < 2 || path[0] != '/' || path[len(path)-1] == '/' || strings.IndexByte(path, '\\') >= 0 {
+		return false
+	}
+
+	segmentStart := 1
+	for index := 1; index <= len(path); index++ {
+		if index < len(path) && path[index] != '/' {
+			continue
+		}
+		segment := path[segmentStart:index]
+		if segment == "" || segment == "." || segment == ".." || segment == "^" ||
+			len(segment) == 2 && tspath.IsVolumeCharacter(segment[0]) && segment[1] == ':' {
+			return false
+		}
+		segmentStart = index + 1
+	}
+	return true
+}
+
+func getPathSegments(fileName string, cwd string) []string {
+	if segments, ok := getCanonicalPOSIXPathSegments(fileName, cwd); ok {
+		return segments
+	}
+	return getPathSegmentsWithTspath(fileName, cwd)
+}
+
+func getPathSegmentsWithTspath(fileName string, cwd string) []string {
+	basename := tspath.GetBaseFileName(fileName)
+	if cwd == "" {
+		return []string{basename}
+	}
+	resolved := tspath.ResolvePath(cwd, fileName)
+	if (tspath.GetRootLength(cwd) > 0) != (tspath.GetRootLength(resolved) > 0) {
+		return []string{basename}
+	}
+	relative := tspath.GetRelativePathFromDirectory(cwd, resolved, tspath.ComparePathsOptions{
+		CurrentDirectory:          cwd,
+		UseCaseSensitiveFileNames: true,
+	})
+	if !isInsideCwd(relative) {
+		return []string{basename}
+	}
+	segments := strings.Split(relative, "/")
+	filtered := segments[:0]
+	for _, segment := range segments {
+		if segment != "." && segment != "" {
+			filtered = append(filtered, segment)
+		}
+	}
+	if len(filtered) == 0 {
+		return []string{basename}
+	}
+	return filtered
+}
+
+const (
+	filenameCaseRuleName       = "unicorn/filename-case"
+	messageIDFilenameCase      = "filename-case"
+	messageIDDirectoryCase     = "directory-case"
+	messageIDFilenameExtension = "filename-extension"
+)
 
 var FilenameCaseRule = rule.Rule{
-	Name: "unicorn/filename-case",
+	Name:   filenameCaseRuleName,
+	Schema: rule.NewSchema(schemaJSON_filename_case),
 	// The rule is purely filename-driven — it does not inspect any AST node.
 	// `Run` is invoked once per source file, so we do the work here and
 	// return an empty listener map. (The linter's visitor walks SourceFile
 	// children but never the SourceFile node itself, so a
 	// `ast.KindSourceFile` listener would silently never fire.)
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		if ctx.SourceFile == nil {
-			return rule.RuleListeners{}
+			return nil
 		}
 		fileName := ctx.SourceFile.FileName()
 		if fileName == "" {
-			return rule.RuleListeners{}
+			return nil
 		}
-		// `tspath.GetBaseFileName` normalizes `\` → `/` first, so a Windows
-		// path like `src\foo\bar.js` resolves the basename correctly.
-		basename := tspath.GetBaseFileName(fileName)
+		pathSegments := getPathSegments(fileName, ctx.ProcessCurrentDirectory())
+		basename := pathSegments[len(pathSegments)-1]
 		// Skip ESLint's stdin / inline-source virtual filenames.
 		if basename == "<input>" || basename == "<text>" {
-			return rule.RuleListeners{}
+			return nil
 		}
 
 		opts := parseOptions_filename_case(options)
+		reportRange := core.NewTextRange(0, 0)
 
 		// Configuration error: any malformed `ignore` pattern aborts
 		// case-checking on this file. Mirrors ESLint's behaviour, where
@@ -473,9 +705,12 @@ var FilenameCaseRule = rule.Rule{
 		// produces no further diagnostics until the config is fixed —
 		// returning case reports based on a partially-broken ignore list
 		// would be misleading.
-		if len(opts.InvalidIgnores) > 0 {
-			for _, bad := range opts.InvalidIgnores {
-				ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{
+		if len(opts.invalidIgnores) > 0 {
+			if ctx.DisableManager.IsRuleDisabled(filenameCaseRuleName, reportRange.Pos()) {
+				return nil
+			}
+			for _, bad := range opts.invalidIgnores {
+				ctx.ReportRange(reportRange, rule.RuleMessage{
 					Id: "invalidIgnorePattern",
 					Description: fmt.Sprintf(
 						"Invalid regular expression in `ignore` option: `%s`: %s",
@@ -483,22 +718,47 @@ var FilenameCaseRule = rule.Rule{
 					),
 				})
 			}
-			return rule.RuleListeners{}
+			return nil
 		}
 
-		if ignoredByDefault[basename] {
-			return rule.RuleListeners{}
-		}
-		for _, re := range opts.Ignores {
-			if matched, _ := re.MatchString(basename); matched {
-				return rule.RuleListeners{}
+		for _, segment := range pathSegments {
+			for _, re := range opts.ignores {
+				if re.TestOrTimeout(segment) {
+					return nil
+				}
 			}
+		}
+		cases := opts.selectedCases()
+		if opts.checkDirectories {
+			for _, directory := range pathSegments[:len(pathSegments)-1] {
+				if strings.HasPrefix(directory, "$") {
+					continue
+				}
+				leading, words := splitFilename(directory)
+				valid, invalidWord, invalidCandidates := validateFilename(words, cases)
+				if valid {
+					continue
+				}
+				if ctx.DisableManager.IsRuleDisabled(filenameCaseRuleName, reportRange.Pos()) {
+					return nil
+				}
+				renamed := fixFilename(words, cases, invalidWord, invalidCandidates, leading, "")
+				ctx.ReportRange(reportRange, rule.RuleMessage{
+					Id: messageIDDirectoryCase,
+					Description: "Directory name `" + directory + "` is not in " +
+						englishishCaseNames(cases) + ". Rename it to " + englishishBacktickJoin(renamed) + ".",
+				})
+				return nil
+			}
+		}
+		if isIgnoredByDefault(basename) {
+			return nil
 		}
 
 		ext := nodeExtname(basename)
-		filename := strings.TrimSuffix(basename, ext)
+		filename := basename[:len(basename)-len(ext)]
 		middle := ""
-		if opts.MultipleFileExtensions {
+		if opts.multipleFileExtensions {
 			if i := strings.IndexByte(filename, '.'); i >= 0 {
 				middle = filename[i:]
 				filename = filename[:i]
@@ -506,32 +766,39 @@ var FilenameCaseRule = rule.Rule{
 		}
 
 		leading, words := splitFilename(filename)
-		if validateFilename(words, opts.Cases) {
-			if !isLowerCase(ext) {
-				ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{
-					Id: "filenameExtension",
-					Description: fmt.Sprintf(
-						"File extension `%s` is not in lowercase. Rename it to `%s`.",
-						ext, filename+middle+strings.ToLower(ext),
-					),
+		valid, invalidWord, invalidCandidates := validateFilename(words, cases)
+		if strings.HasPrefix(filename, "$") {
+			valid = true
+		}
+		lowerExt := ecmascript.StringToLowerCase(ext)
+		if valid {
+			if ext != lowerExt {
+				if ctx.DisableManager.IsRuleDisabled(filenameCaseRuleName, reportRange.Pos()) {
+					return nil
+				}
+				ctx.ReportRange(reportRange, rule.RuleMessage{
+					Id: messageIDFilenameExtension,
+					Description: "File extension `" + ext + "` is not in lowercase. Rename it to `" +
+						filename + middle + lowerExt + "`.",
 				})
 			}
-			return rule.RuleListeners{}
+			return nil
 		}
 
-		renamed := fixFilename(words, opts.Cases, leading, middle+strings.ToLower(ext))
-		caseNames := make([]string, len(opts.Cases))
-		for i, c := range opts.Cases {
-			caseNames[i] = c.name
+		// A filename diagnostic has no optional fix/suggestion artifact for the
+		// deferred reporting APIs to gate. Check suppression here, after cheap
+		// validation but before building the potentially combinatorial rename
+		// list and message; ReportRange repeats only the cached lookup.
+		if ctx.DisableManager.IsRuleDisabled(filenameCaseRuleName, reportRange.Pos()) {
+			return nil
 		}
-		ctx.ReportRange(core.NewTextRange(0, 0), rule.RuleMessage{
-			Id: "filenameCase",
-			Description: fmt.Sprintf(
-				"Filename is not in %s. Rename it to %s.",
-				englishishJoin(caseNames),
-				englishishJoin(backtickList(renamed)),
-			),
+
+		renamed := fixFilename(words, cases, invalidWord, invalidCandidates, leading, middle+lowerExt)
+		ctx.ReportRange(reportRange, rule.RuleMessage{
+			Id: messageIDFilenameCase,
+			Description: "Filename is not in " + englishishCaseNames(cases) + ". Rename it to " +
+				englishishBacktickJoin(renamed) + ".",
 		})
-		return rule.RuleListeners{}
+		return nil
 	},
 }

@@ -29,63 +29,147 @@ func (e *SyntacticError) Error() string {
 
 func CreateCompilerHost(cwd string, fs vfs.FS) compiler.CompilerHost {
 	defaultLibraryPath := bundled.LibPath()
-	return compiler.NewCompilerHost(cwd, fs, defaultLibraryPath, nil, nil)
+	return compiler.NewCompilerHost(cwd, fs, defaultLibraryPath, nil, nil, nil)
+}
+
+func configNotFoundError(resolvedConfigPath string) error {
+	return fmt.Errorf("couldn't read tsconfig at %v", resolvedConfigPath)
 }
 
 func CreateProgram(singleThreaded bool, fs vfs.FS, cwd string, tsconfigPath string, host compiler.CompilerHost) (*compiler.Program, error) {
+	return createProgram(singleThreaded, fs, cwd, tsconfigPath, host, false)
+}
+
+// CreateProgramUsingProjectReferenceSources creates a Program that redirects
+// project-reference declaration outputs back to their source files. This is
+// the mode used by the TypeScript language service for live source analysis.
+func CreateProgramUsingProjectReferenceSources(singleThreaded bool, fs vfs.FS, cwd string, tsconfigPath string, host compiler.CompilerHost) (*compiler.Program, error) {
+	return createProgram(singleThreaded, fs, cwd, tsconfigPath, host, true)
+}
+
+func createProgram(singleThreaded bool, fs vfs.FS, cwd string, tsconfigPath string, host compiler.CompilerHost, useSourceOfProjectReference bool) (*compiler.Program, error) {
 	resolvedConfigPath := tspath.ResolvePath(cwd, tsconfigPath)
 	if !fs.FileExists(resolvedConfigPath) {
-		return nil, fmt.Errorf("couldn't read tsconfig at %v", resolvedConfigPath)
+		return nil, configNotFoundError(resolvedConfigPath)
 	}
 
 	configParseResult, _ := tsoptions.GetParsedCommandLineOfConfigFile(tsconfigPath, &core.CompilerOptions{}, nil, host, nil)
 
-	return createProgramFromConfig(singleThreaded, configParseResult, host)
+	return createProgramFromConfig(singleThreaded, configParseResult, host, useSourceOfProjectReference)
 }
 
 // CreateProgramLenient creates a tsconfig-backed Program but tolerates
-// syntactic errors. CLI/API plain lint uses this so the final lint target set
-// decides which syntax diagnostics are user-visible; type-check modes still
-// report diagnostics from the tsconfig-backed Program boundary.
+// syntactic errors. Callers that own diagnostic admission use this so their
+// final target set decides which syntax diagnostics are user-visible.
 func CreateProgramLenient(singleThreaded bool, fs vfs.FS, cwd string, tsconfigPath string, host compiler.CompilerHost) (*compiler.Program, error) {
 	resolvedConfigPath := tspath.ResolvePath(cwd, tsconfigPath)
 	if !fs.FileExists(resolvedConfigPath) {
-		return nil, fmt.Errorf("couldn't read tsconfig at %v", resolvedConfigPath)
+		return nil, configNotFoundError(resolvedConfigPath)
 	}
 
 	configParseResult, _ := tsoptions.GetParsedCommandLineOfConfigFile(tsconfigPath, &core.CompilerOptions{}, nil, host, nil)
 
-	return createProgramFromConfigLenient(singleThreaded, configParseResult, host)
+	return CreateProgramFromParsedConfigLenient(singleThreaded, configParseResult, host)
 }
 
 // CreateProgramFromOptions creates a program from in-memory compiler options and root file names,
 // without requiring a tsconfig file on disk.
 func CreateProgramFromOptions(singleThreaded bool, compilerOptions *core.CompilerOptions, rootFileNames []string, host compiler.CompilerHost) (*compiler.Program, error) {
-	configParseResult := tsoptions.NewParsedCommandLine(compilerOptions, rootFileNames, tspath.ComparePathsOptions{
+	configParseResult := tsoptions.NewParsedCommandLine(compilerOptions, rootFileNames, nil, tspath.ComparePathsOptions{
 		UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
 		CurrentDirectory:          host.GetCurrentDirectory(),
 	})
 
-	return createProgramFromConfig(singleThreaded, configParseResult, host)
+	return createProgramFromConfig(singleThreaded, configParseResult, host, false)
 }
 
-// CreateProgramFromOptionsLenient creates a program like CreateProgramFromOptions but
-// tolerates syntactic errors. This is used for fallback programs where the user's source
-// code may contain syntax errors (that's why they're running a linter).
+// CreateProgramFromOptionsLenient creates a Program like
+// CreateProgramFromOptions but leaves syntax-diagnostic admission to its
+// caller.
 func CreateProgramFromOptionsLenient(singleThreaded bool, compilerOptions *core.CompilerOptions, rootFileNames []string, host compiler.CompilerHost) (*compiler.Program, error) {
-	configParseResult := tsoptions.NewParsedCommandLine(compilerOptions, rootFileNames, tspath.ComparePathsOptions{
+	configParseResult := tsoptions.NewParsedCommandLine(compilerOptions, rootFileNames, nil, tspath.ComparePathsOptions{
 		UseCaseSensitiveFileNames: host.FS().UseCaseSensitiveFileNames(),
 		CurrentDirectory:          host.GetCurrentDirectory(),
 	})
 
-	return createProgramFromConfigLenient(singleThreaded, configParseResult, host)
+	return CreateProgramFromParsedConfigLenient(singleThreaded, configParseResult, host)
 }
 
-func createProgramFromConfigLenient(singleThreaded bool, config *tsoptions.ParsedCommandLine, host compiler.CompilerHost) (*compiler.Program, error) {
+// CreateProgramFromParsedConfigLenient creates and binds a Program from an
+// already parsed command line while tolerating source syntax errors. Program
+// loaders that own config parsing use this to preserve their cache boundary
+// without duplicating compiler construction.
+func CreateProgramFromParsedConfigLenient(singleThreaded bool, config *tsoptions.ParsedCommandLine, host compiler.CompilerHost) (*compiler.Program, error) {
+	return CreateProgramFromParsedConfigLenientWithCheckerPool(singleThreaded, config, host, false, nil)
+}
+
+// CreateProgramFromParsedConfigLenientWithProjectReferences enables the source
+// redirects used for configured-project discovery while preserving complete
+// roots and leaving syntax-diagnostic admission to the caller. Like the
+// TypeScript project service, it admits explicitly listed and triple-slash
+// referenced JavaScript sources without enabling allowJs for config globs.
+func CreateProgramFromParsedConfigLenientWithProjectReferences(singleThreaded bool, config *tsoptions.ParsedCommandLine, host compiler.CompilerHost) (*compiler.Program, error) {
+	return CreateProgramFromParsedConfigLenientWithCheckerPool(singleThreaded, config, host, true, nil)
+}
+
+// CreateProgramFromParsedConfigLenientWithCheckerPool creates and binds a
+// Program from an already parsed command line with an optional custom
+// CheckerPool factory. When useSourceOfProjectReference is true, project
+// reference source redirects mirror TypeScript project-service discovery.
+func CreateProgramFromParsedConfigLenientWithCheckerPool(
+	singleThreaded bool,
+	config *tsoptions.ParsedCommandLine,
+	host compiler.CompilerHost,
+	useSourceOfProjectReference bool,
+	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
+) (*compiler.Program, error) {
+	if useSourceOfProjectReference {
+		// Parsing must retain the authored extension filters. Clone only after
+		// roots are resolved so service options cannot leak into explicit Programs
+		// that share the caller's parsed-config cache.
+		options := *config.CompilerOptions()
+		options.AllowNonTsExtensions = core.TSTrue
+		config = config.WithFileNames(config.FileNames())
+		config.SetCompilerOptions(&options)
+		host = &rootProjectReferenceHost{
+			CompilerHost: host,
+			root:         config,
+			rootPath:     tspath.ToPath(config.ConfigName(), host.GetCurrentDirectory(), host.FS().UseCaseSensitiveFileNames()),
+		}
+	}
+	return createProgramFromParsedConfigLenient(singleThreaded, config, host, useSourceOfProjectReference, createCheckerPool)
+}
+
+// ts-go identifies a reference cycle back to the current project by its parsed
+// ConfigFile identity. Re-parsing that root would make its own sources look
+// like redirected reference sources and suppress their semantic diagnostics.
+// Other project reads continue through the caller's metadata/cache host.
+type rootProjectReferenceHost struct {
+	compiler.CompilerHost
+	root     *tsoptions.ParsedCommandLine
+	rootPath tspath.Path
+}
+
+func (host *rootProjectReferenceHost) GetResolvedProjectReference(fileName string, path tspath.Path) *tsoptions.ParsedCommandLine {
+	if path == host.rootPath {
+		return host.root
+	}
+	return host.CompilerHost.GetResolvedProjectReference(fileName, path)
+}
+
+func createProgramFromParsedConfigLenient(
+	singleThreaded bool,
+	config *tsoptions.ParsedCommandLine,
+	host compiler.CompilerHost,
+	useSourceOfProjectReference bool,
+	createCheckerPool func(*compiler.Program) compiler.CheckerPool,
+) (*compiler.Program, error) {
 	opts := compiler.ProgramOptions{
-		Config:         config,
-		SingleThreaded: core.TSTrue,
-		Host:           host,
+		Config:                      config,
+		SingleThreaded:              core.TSTrue,
+		Host:                        host,
+		UseSourceOfProjectReference: useSourceOfProjectReference,
+		CreateCheckerPool:           createCheckerPool,
 	}
 	if !singleThreaded {
 		opts.SingleThreaded = core.TSFalse
@@ -99,11 +183,12 @@ func createProgramFromConfigLenient(singleThreaded bool, config *tsoptions.Parse
 	return program, nil
 }
 
-func createProgramFromConfig(singleThreaded bool, config *tsoptions.ParsedCommandLine, host compiler.CompilerHost) (*compiler.Program, error) {
+func createProgramFromConfig(singleThreaded bool, config *tsoptions.ParsedCommandLine, host compiler.CompilerHost, useSourceOfProjectReference bool) (*compiler.Program, error) {
 	opts := compiler.ProgramOptions{
-		Config:         config,
-		SingleThreaded: core.TSTrue,
-		Host:           host,
+		Config:                      config,
+		SingleThreaded:              core.TSTrue,
+		Host:                        host,
+		UseSourceOfProjectReference: useSourceOfProjectReference,
 	}
 	if !singleThreaded {
 		opts.SingleThreaded = core.TSFalse
@@ -136,48 +221,4 @@ func createProgramFromConfig(singleThreaded bool, config *tsoptions.ParsedComman
 	// program.CreateCheckers()
 
 	return program, nil
-}
-
-// CollectProgramFiles collects all source file paths from the given programs
-// into a set for fast lookup. Also stores symlink-resolved paths to handle
-// platform differences (e.g. macOS /tmp → /private/tmp).
-func CollectProgramFiles(programs []*compiler.Program, fs vfs.FS, singleThreaded bool) map[string]struct{} {
-	// Pass 1: collect unique file names (serial — cheap map dedup).
-	fileSet := make(map[string]struct{})
-	var names []string
-	for _, prog := range programs {
-		for _, sf := range prog.GetSourceFiles() {
-			name := sf.FileName()
-			if _, ok := fileSet[name]; ok {
-				continue
-			}
-			fileSet[name] = struct{}{}
-			names = append(names, name)
-		}
-	}
-
-	// Pass 2: resolve each name's realpath so symlinked paths (pnpm stores,
-	// macOS /tmp→/private/tmp) also index into the set. Each Realpath is an
-	// independent syscall, the underlying cachedvfs cache is concurrent-safe,
-	// and workers write disjoint slice indices — so the resolves run on the
-	// shared WorkGroup, which honors --singleThreaded exactly like the
-	// lint/type-check phases (NewWorkGroup(true) runs the tasks serially).
-	resolved := make([]string, len(names))
-	wg := core.NewWorkGroup(singleThreaded)
-	for i := range names {
-		wg.Queue(func() {
-			if r := fs.Realpath(names[i]); r != names[i] {
-				resolved[i] = r
-			}
-		})
-	}
-	wg.RunAndWait()
-
-	// Merge resolved paths (serial — workers wrote disjoint slice indices).
-	for _, r := range resolved {
-		if r != "" {
-			fileSet[r] = struct{}{}
-		}
-	}
-	return fileSet
 }

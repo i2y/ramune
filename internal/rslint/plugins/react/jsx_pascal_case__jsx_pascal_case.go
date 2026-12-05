@@ -1,15 +1,18 @@
 package react_plugin
 
 import (
-	"regexp"
+	_ "embed"
 	"strings"
-	"unicode"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
+	"github.com/i2y/ramune/internal/rslint/utils/minimatch3"
 )
+
+//go:embed jsx_pascal_case__jsx_pascal_case.schema.json
+var schemaJSON_jsx_pascal_case []byte
 
 const (
 	msgUsePascalCase        = "Imported JSX component {{name}} must be in PascalCase"
@@ -23,35 +26,25 @@ type pascalCaseOptions struct {
 	ignore                 []compiledPattern
 }
 
-// compiledPattern pairs the raw ignore entry with its regex translation. The
-// raw string handles the exact-match fast path and the regex covers
-// minimatch-style globs (including extglob `+(a|b)`). `re` may be nil when
-// the pattern failed to compile — in that case only the exact-match arm
-// matches, which degrades gracefully on malformed input.
+// compiledPattern preserves the exact-name shortcut alongside minimatch.
 type compiledPattern struct {
-	raw string
-	re  *regexp.Regexp
+	raw     string
+	matcher *minimatch3.Matcher
 }
 
-func parseOptions_jsx_pascal_case(opts any) pascalCaseOptions {
+func parseOptions_jsx_pascal_case(opts []any) pascalCaseOptions {
 	cfg := pascalCaseOptions{}
-	optsMap := utils.GetOptionsMap(opts)
-	if optsMap == nil {
+	if len(opts) == 0 {
 		return cfg
 	}
-	if v, ok := optsMap["allowAllCaps"].(bool); ok {
-		cfg.allowAllCaps = v
-	}
-	if v, ok := optsMap["allowLeadingUnderscore"].(bool); ok {
-		cfg.allowLeadingUnderscore = v
-	}
-	if v, ok := optsMap["allowNamespace"].(bool); ok {
-		cfg.allowNamespace = v
-	}
+	optsMap, _ := opts[0].(map[string]interface{})
+	cfg.allowAllCaps, _ = optsMap["allowAllCaps"].(bool)
+	cfg.allowLeadingUnderscore, _ = optsMap["allowLeadingUnderscore"].(bool)
+	cfg.allowNamespace, _ = optsMap["allowNamespace"].(bool)
 	if raw, ok := optsMap["ignore"].([]interface{}); ok {
 		for _, entry := range raw {
 			if s, ok := entry.(string); ok {
-				cfg.ignore = append(cfg.ignore, compiledPattern{raw: s, re: reactutil.GlobToRegex(s)})
+				cfg.ignore = append(cfg.ignore, compiledPattern{raw: s, matcher: minimatch3.New(s, minimatch3.Options{NoGlobStar: true})})
 			}
 		}
 	}
@@ -67,19 +60,37 @@ func testDigit(r rune) bool {
 // True iff the rune is a cased letter in its upper form — excludes digits
 // and non-letter symbols (where upper == lower).
 func testUpperCase(r rune) bool {
-	return unicode.ToUpper(r) == r && unicode.ToLower(r) != r
+	// Upstream reads one UTF-16 code unit, and a lone surrogate has no case,
+	// so a character outside the BMP counts as neither upper nor lower case.
+	if r > 0xFFFF {
+		return false
+	}
+	c := string(r)
+	return ecmascript.StringToUpperCase(c) == c && ecmascript.StringToLowerCase(c) != c
 }
 
 // testLowerCase mirrors upstream `char === char.toLowerCase() && lowerCase !== char.toUpperCase()`.
 func testLowerCase(r rune) bool {
-	return unicode.ToLower(r) == r && unicode.ToUpper(r) != r
+	// Upstream reads one UTF-16 code unit, and a lone surrogate has no case,
+	// so a character outside the BMP counts as neither upper nor lower case.
+	if r > 0xFFFF {
+		return false
+	}
+	c := string(r)
+	return ecmascript.StringToLowerCase(c) == c && ecmascript.StringToUpperCase(c) != c
 }
 
 // isNonAlphaNumeric mirrors upstream
 // `char.toLowerCase() === char.toUpperCase() && !testDigit(char)` — true for
 // symbols like `_`, `-`, `$`, where upper and lower coincide, excluding digits.
 func isNonAlphaNumeric(r rune) bool {
-	return unicode.ToLower(r) == unicode.ToUpper(r) && !testDigit(r)
+	// Upstream reads one UTF-16 code unit, and a lone surrogate has no case,
+	// so a character outside the BMP counts as caseless, and no digit is one.
+	if r > 0xFFFF {
+		return true
+	}
+	c := string(r)
+	return ecmascript.StringToLowerCase(c) == ecmascript.StringToUpperCase(c) && !testDigit(r)
 }
 
 // testPascalCase returns true when `name` begins with an upper-case letter,
@@ -139,7 +150,7 @@ func ignoreCheck(patterns []compiledPattern, name string) bool {
 		if name == p.raw {
 			return true
 		}
-		if p.re != nil && p.re.MatchString(name) {
+		if p.matcher.Match(name) {
 			return true
 		}
 	}
@@ -147,9 +158,9 @@ func ignoreCheck(patterns []compiledPattern, name string) bool {
 }
 
 var JsxPascalCaseRule = rule.Rule{
-	Name: "react/jsx-pascal-case",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "react/jsx-pascal-case",
+	Schema: rule.NewSchema(schemaJSON_jsx_pascal_case),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		cfg := parseOptions_jsx_pascal_case(options)
 
 		check := func(element *ast.Node) {

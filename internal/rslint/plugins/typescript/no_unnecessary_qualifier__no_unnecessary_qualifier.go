@@ -27,6 +27,7 @@ import (
 //   - Upstream:  https://github.com/typescript-eslint/typescript-eslint/blob/main/packages/eslint-plugin/src/rules/no-unnecessary-qualifier.ts
 var NoUnnecessaryQualifierRule = rule.CreateRule(rule.Rule{
 	Name:             "no-unnecessary-qualifier",
+	Schema:           rule.EmptyArraySchema,
 	RequiresTypeInfo: true,
 	Run:              run_no_unnecessary_qualifier,
 })
@@ -93,7 +94,7 @@ func run_no_unnecessary_qualifier(ctx rule.RuleContext, options []any) rule.Rule
 		// reachable in scope at the qualifier's position and matches what
 		// the qualifier resolves to. tsgo's GetSymbolAtLocation handles
 		// Identifier / QualifiedName / PropertyAccessExpression natively
-		// (see typescript-go/internal/checker/checker.go getSymbolAtLocation
+		// (see typescript-go/tsc/internal/checker/checker.go getSymbolAtLocation
 		// switch on KindPropertyAccessExpression / KindQualifiedName), so we
 		// pass the qualifier node as-is — same as upstream's
 		// `services.getSymbolAtLocation(qualifier)`.

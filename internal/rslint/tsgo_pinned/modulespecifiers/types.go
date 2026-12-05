@@ -33,6 +33,12 @@ const (
 	ResultKindAmbient
 )
 
+type ModuleSpecifiersResult struct {
+	Specifiers          []string
+	Kind                ResultKind
+	AmbientModuleSymbol *ast.Symbol // used to construct an import attributes node, if one is needed
+}
+
 type ModulePath struct {
 	FileName        string
 	IsInNodeModules bool
@@ -44,6 +50,7 @@ type ModuleSpecifierGenerationHost interface {
 	GetSymlinkCache() *symlinks.KnownSymlinks
 	// GetFileIncludeReasons() any // !!! TODO: adapt new resolution cache model
 	CommonSourceDirectory() string
+	ContentMapperExtensions() []string
 	GetGlobalTypingsCacheLocation() string
 	UseCaseSensitiveFileNames() bool
 	GetCurrentDirectory() string

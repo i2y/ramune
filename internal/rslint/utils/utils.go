@@ -1,17 +1,20 @@
 package utils
 
 import (
+	"errors"
 	"iter"
 	"math"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
 func TrimNodeTextRange(sourceFile *ast.SourceFile, node *ast.Node) core.TextRange {
@@ -75,6 +78,81 @@ func TrimmedNodeText(sourceFile *ast.SourceFile, node *ast.Node) string {
 	return sourceFile.Text()[r.Pos():r.End()]
 }
 
+// IsESTreeLiteralKind reports whether kind maps to ESTree's Literal node.
+// Template literals are intentionally excluded: ESTree represents them with
+// TemplateLiteral even when they contain no substitutions.
+func IsESTreeLiteralKind(kind ast.Kind) bool {
+	switch kind {
+	case ast.KindStringLiteral,
+		ast.KindNumericLiteral,
+		ast.KindBigIntLiteral,
+		ast.KindRegularExpressionLiteral,
+		ast.KindTrueKeyword,
+		ast.KindFalseKeyword,
+		ast.KindNullKeyword:
+		return true
+	}
+	return false
+}
+
+// RangeEnclosingDelimiters widens the inner range [start, end) outward to the
+// nearest enclosing `open`/`close` delimiter pair and returns the widened
+// offsets. Given the span of a comma-separated list whose own range excludes
+// the surrounding brackets, it scans left from `start` to the `open` byte and
+// right from `end` to the `close` byte, both inclusive, tolerating comments or
+// whitespace between a delimiter and the list. Used to recover
+// bracket-delimited source such as `<T>` type-argument lists and `(…)`
+// parameter lists whose AST node ranges start after the opening bracket.
+//
+// ok is false when either delimiter is missing, so callers that build fixer
+// text never emit a silently truncated span.
+func RangeEnclosingDelimiters(text string, start, end int, open byte, closeCh byte) (int, int, bool) {
+	if start > len(text) {
+		start = len(text)
+	}
+	if start < 0 {
+		start = 0
+	}
+	if end < 0 {
+		end = 0
+	}
+	if end > len(text) {
+		end = len(text)
+	}
+
+	for start > 0 && text[start-1] != open {
+		start--
+	}
+	if start == 0 {
+		return 0, 0, false // no opening delimiter
+	}
+	start--
+
+	for end < len(text) && text[end] != closeCh {
+		end++
+	}
+	if end == len(text) {
+		return 0, 0, false // no closing delimiter
+	}
+	end++
+
+	if start > end {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
+// SliceEnclosingDelimiters returns the source text of the range computed by
+// RangeEnclosingDelimiters, including both delimiters. ok is false when either
+// delimiter is missing.
+func SliceEnclosingDelimiters(text string, start, end int, open byte, closeCh byte) (string, bool) {
+	start, end, ok := RangeEnclosingDelimiters(text, start, end, open, closeCh)
+	if !ok {
+		return "", false
+	}
+	return text[start:end], true
+}
+
 func GetCommentsInRange(sourceFile *ast.SourceFile, inRange core.TextRange) iter.Seq[ast.CommentRange] {
 	nodeFactory := ast.NewNodeFactory(ast.NodeFactoryHooks{})
 
@@ -123,28 +201,43 @@ func HasCommentInsideNode(sourceFile *ast.SourceFile, node *ast.Node) bool {
 	return hasComment
 }
 
-// HasCommentInSpan reports whether any parsed comment overlaps the half-open
-// source span [start, end). Unlike HasCommentsInRange, this scans the whole
-// file's comment table, so callers can use it for ESLint-style
-// commentsExistBetween checks over arbitrary token gaps.
-func HasCommentInSpan(sourceFile *ast.SourceFile, start int, end int) bool {
-	if sourceFile == nil || start >= end {
-		return false
-	}
-	if start < 0 {
-		start = 0
-	}
-	if end > len(sourceFile.Text()) {
-		end = len(sourceFile.Text())
+// CommentsInSpan returns a read-only view of the comments that overlap the
+// half-open source span [start, end). sourceComments must be sorted by
+// position — pass ctx.Comments.All(), which the linter builds lazily once per
+// file. The result aliases sourceComments and runs in O(log k + m), where m is
+// the number of returned comments.
+func CommentsInSpan(sourceComments []*ast.CommentRange, start int, end int) []*ast.CommentRange {
+	if start >= end {
+		return nil
 	}
 
-	found := false
-	ForEachComment(sourceFile.AsNode(), func(comment *ast.CommentRange) {
-		if comment.Pos() < end && comment.End() > start {
-			found = true
-		}
-	}, sourceFile)
-	return found
+	first := firstCommentOverlappingSpan(sourceComments, start)
+	if first == len(sourceComments) || sourceComments[first].Pos() >= end {
+		return nil
+	}
+	last := first + sort.Search(len(sourceComments)-first, func(i int) bool {
+		return sourceComments[first+i].Pos() >= end
+	})
+	return sourceComments[first:last]
+}
+
+// HasCommentInSpan reports whether any comment in sourceComments overlaps the
+// half-open source span [start, end). It has the same input contract as
+// CommentsInSpan and runs in O(log k).
+func HasCommentInSpan(sourceComments []*ast.CommentRange, start int, end int) bool {
+	if start >= end {
+		return false
+	}
+	first := firstCommentOverlappingSpan(sourceComments, start)
+	return first < len(sourceComments) && sourceComments[first].Pos() < end
+}
+
+func firstCommentOverlappingSpan(sourceComments []*ast.CommentRange, start int) int {
+	first := sort.Search(len(sourceComments), func(i int) bool { return sourceComments[i].Pos() >= start })
+	if first > 0 && sourceComments[first-1].End() > start {
+		return first - 1
+	}
+	return first
 }
 
 func TypeRecurser(t *checker.Type, predicate func(t *checker.Type) /* should stop */ bool) bool {
@@ -158,11 +251,6 @@ func TypeRecurser(t *checker.Type, predicate func(t *checker.Type) /* should sto
 	} else {
 		return predicate(t)
 	}
-}
-
-// SUPER DIRTY HACK FOR OPTIONAL FIELDS :(
-func Ref[T any](a T) *T {
-	return &a
 }
 
 func GetNumberIndexType(typeChecker *checker.Checker, t *checker.Type) *checker.Type {
@@ -180,7 +268,7 @@ func GetHeritageClauses(node *ast.Node) *ast.NodeList {
 	return nil
 }
 
-// Source: typescript-go/internal/core/core.go
+// Source: typescript-go/tsc/internal/core/core.go
 func Filter[T any](slice []T, f func(T) bool) []T {
 	for i, value := range slice {
 		if !f(value) {
@@ -197,7 +285,7 @@ func Filter[T any](slice []T, f func(T) bool) []T {
 	return slice
 }
 
-// Source: typescript-go/internal/core/core.go
+// Source: typescript-go/tsc/internal/core/core.go
 func FilterIndex[T any](slice []T, f func(T, int, []T) bool) []T {
 	for i, value := range slice {
 		if !f(value, i, slice) {
@@ -214,7 +302,7 @@ func FilterIndex[T any](slice []T, f func(T, int, []T) bool) []T {
 	return slice
 }
 
-// Source: typescript-go/internal/core/core.go
+// Source: typescript-go/tsc/internal/core/core.go
 func Map[T, U any](slice []T, f func(T) U) []U {
 	if len(slice) == 0 {
 		return nil
@@ -226,7 +314,7 @@ func Map[T, U any](slice []T, f func(T) U) []U {
 	return result
 }
 
-// Source: typescript-go/internal/core/core.go
+// Source: typescript-go/tsc/internal/core/core.go
 func Some[T any](slice []T, f func(T) bool) bool {
 	for _, value := range slice {
 		if f(value) {
@@ -236,7 +324,7 @@ func Some[T any](slice []T, f func(T) bool) bool {
 	return false
 }
 
-// Source: typescript-go/internal/core/core.go
+// Source: typescript-go/tsc/internal/core/core.go
 func Every[T any](slice []T, f func(T) bool) bool {
 	for _, value := range slice {
 		if !f(value) {
@@ -246,7 +334,7 @@ func Every[T any](slice []T, f func(T) bool) bool {
 	return true
 }
 
-// Source: typescript-go/internal/core/core.go
+// Source: typescript-go/tsc/internal/core/core.go
 func Flatten[T any](array [][]T) []T {
 	var result []T
 	for _, subArray := range array {
@@ -264,14 +352,23 @@ func Flatten[T any](array [][]T) []T {
 // `object-shorthand` rules, including Unicode identifier characters
 // (e.g. `Π`). ESLint's regex `/[^_$0-9]/u` pairs an ASCII-only digit range
 // with a Unicode-aware `toUpperCase()` check — we mirror that: the digit
-// prefix is strictly ASCII while the case test is `unicode.IsUpper`.
+// prefix is strictly ASCII while the case test is `c === c.toUpperCase()`,
+// which a character with no case of its own passes.
 func IsConstructorName(name string) bool {
-	for _, r := range name {
+	for i := 0; i < len(name); {
+		r, size := utf8.DecodeRuneInString(name[i:])
 		if r == '_' || r == '$' || (r >= '0' && r <= '9') {
+			i += size
 			continue
 		}
-		// First non-prefix rune: constructor iff uppercase.
-		return unicode.IsUpper(r)
+		// First non-prefix rune: constructor iff it is its own uppercase.
+		// ESLint indexes one UTF-16 code unit, and a lone surrogate is its own
+		// uppercase, so a character outside the BMP counts as one.
+		if r > 0xFFFF {
+			return true
+		}
+		first := name[i : i+size]
+		return ecmascript.StringToUpperCase(first) == first
 	}
 	return false
 }
@@ -318,40 +415,6 @@ func IsThisVoidParameter(param *ast.Node) bool {
 	return t != nil && t.Kind == ast.KindVoidKeyword
 }
 
-// Source: https://github.com/microsoft/typescript-go/blob/5652e65d5ae944375676d3955f9755e554576d41/internal/jsnum/string.go#L99
-func IsStrWhiteSpace(r rune) bool {
-	// This is different than stringutil.IsWhiteSpaceLike.
-
-	// https://tc39.es/ecma262/2024/multipage/ecmascript-language-lexical-grammar.html#prod-LineTerminator
-	// https://tc39.es/ecma262/2024/multipage/ecmascript-language-lexical-grammar.html#prod-WhiteSpace
-
-	switch r {
-	// LineTerminator
-	case '\n', '\r', 0x2028, 0x2029:
-		return true
-	// WhiteSpace
-	case '\t', '\v', '\f', 0xFEFF:
-		return true
-	}
-
-	// WhiteSpace
-	return unicode.Is(unicode.Zs, r)
-}
-
-// IsECMABlankLine reports whether s contains only ECMAScript WhiteSpace /
-// LineTerminator runes — matching JavaScript's `"".trim() === ""` check used
-// by rules like max-lines / max-lines-per-function for `skipBlankLines`.
-// Go's strings.TrimSpace diverges on U+FEFF (BOM) and U+0085 (NEL), so we
-// can't use it directly.
-func IsECMABlankLine(s string) bool {
-	for _, r := range s {
-		if !IsStrWhiteSpace(r) {
-			return false
-		}
-	}
-	return true
-}
-
 // LineContentEnd returns the byte position just past the last character of the
 // line whose successor starts at nextLineStart — i.e. nextLineStart with its
 // immediately-preceding ECMA line terminator (LF, CR, CRLF, LS, PS) stripped.
@@ -377,18 +440,14 @@ func LineContentEnd(text string, nextLineStart int) int {
 	return nextLineStart
 }
 
-// ExcludePaths contains path substrings that should be excluded from linting.
-// Used by RunLinterInProgram to skip files during program source file iteration.
-var ExcludePaths = []string{"/node_modules/", "bundled:"}
-
 // DefaultExcludeDirNames contains directory names that are always excluded
 // from file scanning. This is the single source of truth for default directory
-// exclusions used by lint target discovery and fallback Program roots.
+// exclusions used by lint-target discovery and source-only Program roots.
 // Aligned with JS-side SCAN_EXCLUDE_DIRS: new Set(['node_modules', '.git']).
 var DefaultExcludeDirNames = []string{"node_modules", ".git"}
 
 // DefaultIgnoreDirGlobs returns glob patterns derived from DefaultExcludeDirNames,
-// suitable for use with ignore pattern matching (e.g., DiscoverGapFiles).
+// suitable for use with lint-target ignore matching.
 func DefaultIgnoreDirGlobs() []string {
 	globs := make([]string, len(DefaultExcludeDirNames))
 	for i, name := range DefaultExcludeDirNames {
@@ -404,8 +463,6 @@ func Must[T any](v T, err error) T {
 	return v
 }
 
-// GetOptionsMap extracts a map[string]interface{} from rule options.
-// It handles both array format [{ option: value }] and direct object format { option: value }.
 // ExtractRegexPatternAndFlags splits a RegularExpressionLiteral's text (e.g. "/pattern/gi")
 // into the pattern and flags portions. Returns ("", "") for malformed input.
 func ExtractRegexPatternAndFlags(text string) (pattern string, flags string) {
@@ -419,43 +476,28 @@ func ExtractRegexPatternAndFlags(text string) (pattern string, flags string) {
 	return text[1 : lastSlash+1], text[lastSlash+2:]
 }
 
-func GetOptionsMap(opts any) map[string]interface{} {
-	if opts == nil {
-		return nil
-	}
-
-	var optsMap map[string]interface{}
-	if arr, ok := opts.([]interface{}); ok && len(arr) > 0 {
-		optsMap, _ = arr[0].(map[string]interface{})
-	} else {
-		optsMap, _ = opts.(map[string]interface{})
-	}
-
-	return optsMap
+// RegExpLiteralStringValue returns the value produced by
+// RegExp.prototype.toString for a regular-expression literal. JavaScript emits
+// flags in canonical order even when the source authored them differently.
+func RegExpLiteralStringValue(text string) string {
+	pattern, flags := ExtractRegexPatternAndFlags(text)
+	canonicalFlags := []byte(flags)
+	slices.Sort(canonicalFlags)
+	return "/" + pattern + "/" + string(canonicalFlags)
 }
 
-// ResolveLegacyMaxOption resolves ESLint's legacy maximum/max option shape.
-// It handles number forms (`3` / `[3]`) plus object forms (`{max: 3}` /
-// `[{maximum: 3}]`). `maximum` wins only when it coerces to a non-zero number;
-// otherwise `max` is used. If either key is present but neither yields a
-// numeric threshold, ESLint ends up comparing against `undefined`, which never
-// reports; MaxInt gives the same observable behavior in Go.
-func ResolveLegacyMaxOption(options any, defaultMax int) int {
-	if options == nil {
-		return defaultMax
-	}
-	if arr, ok := options.([]interface{}); ok {
-		if len(arr) == 0 {
-			return defaultMax
-		}
-		if n, ok := CoerceInt(arr[0]); ok {
-			return n
-		}
-	} else if n, ok := CoerceInt(options); ok {
+// ResolveLegacyMaxOption resolves ESLint's legacy maximum/max option shape:
+// the single option element is either a bare number (`3`) or an object
+// (`{max: 3}` / `{maximum: 3}`). `maximum` wins only when it coerces to a
+// non-zero number; otherwise `max` is used. If either key is present but
+// neither yields a numeric threshold, ESLint ends up comparing against
+// `undefined`, which never reports; MaxInt gives the same observable behavior
+// in Go.
+func ResolveLegacyMaxOption(option any, defaultMax int) int {
+	if n, ok := CoerceInt(option); ok {
 		return n
 	}
-
-	m := GetOptionsMap(options)
+	m, _ := option.(map[string]interface{})
 	if m == nil {
 		return defaultMax
 	}
@@ -497,26 +539,28 @@ func CoerceInt(v any) (int, bool) {
 	return 0, false
 }
 
-// GetOptionsString extracts a string option from the weakly-typed options parameter.
-// It handles both direct string format ("value") and array format (["value"]).
-func GetOptionsString(opts any) string {
-	if opts == nil {
-		return ""
-	}
-	if s, ok := opts.(string); ok {
-		return s
-	}
-	if arr, ok := opts.([]interface{}); ok && len(arr) > 0 {
-		if s, ok := arr[0].(string); ok {
-			return s
+// CoerceIntegral is [CoerceInt] for options declared as a JSON Schema
+// "integer": a fractional number is rejected rather than truncated, the way
+// ajv rejects it during config validation, so a rule reached through an entry
+// point that does not validate options (the Go rule tester, the library API)
+// falls back to its default instead of silently rounding.
+func CoerceIntegral(v any) (int, bool) {
+	switch n := v.(type) {
+	case float64:
+		if n != math.Trunc(n) {
+			return 0, false
+		}
+	case float32:
+		if float64(n) != math.Trunc(float64(n)) {
+			return 0, false
 		}
 	}
-	return ""
+	return CoerceInt(v)
 }
 
 // ToStringSlice converts a weakly-typed JSON array ([]interface{}) to []string,
 // extracting only the string elements. Returns nil if the input is nil, not an array,
-// or contains no strings. Useful for parsing rule options from JSON config.
+// or contains no strings. Useful for parsing serialized rule options.
 func ToStringSlice(val interface{}) []string {
 	if val == nil {
 		return nil
@@ -562,67 +606,103 @@ func NeedsLeadingSpaceForReplacement(src string, insertPos int, replacement stri
 	return scanner.IsIdentifierPart(prevRune)
 }
 
-// NaturalCompare compares two strings using natural sort order,
-// where embedded numeric segments are compared by their numeric value
-// (e.g., "a2" < "a10" instead of "a10" < "a2").
-// Returns -1 if a < b, 0 if a == b, 1 if a > b.
+// NaturalCompare ports the natural-compare package, which is what the rules
+// that offer a natural order sort by. It returns -1 if a sorts before b, 1 if
+// it sorts after, and 0 if the two sort alike.
+//
+// The package does not order characters by their code unit. It gives each one
+// a rank of its own, where `-` sits just below the digits, the digits below
+// the capitals and the capitals below the small letters, and everything
+// outside printable ASCII keeps its code unit — so `_` sorts before `B` rather
+// than after `Z`. A run of digits that starts with `1` through `9` is then
+// read as the number it spells, which is what makes `a2` sort before `a10`. A
+// run that starts with `0` is not a number, so `a01` sorts before `a1`.
+//
+// Two runs that spell numbers too large to tell apart as JavaScript numbers
+// sort alike, which is why a pair of unequal strings can still come back 0.
+//
+// https://github.com/litejs/natural-compare-lite
 func NaturalCompare(a, b string) int {
-	ra := []rune(a)
-	rb := []rune(b)
-	ai, bi := 0, 0
-	for ai < len(ra) && bi < len(rb) {
-		ca, cb := ra[ai], rb[bi]
-
-		if unicode.IsDigit(ca) && unicode.IsDigit(cb) {
-			na, nextA := extractRuneDigits(ra, ai)
-			nb, nextB := extractRuneDigits(rb, bi)
-			naTrimmed := strings.TrimLeft(na, "0")
-			nbTrimmed := strings.TrimLeft(nb, "0")
-			if naTrimmed == "" {
-				naTrimmed = "0"
-			}
-			if nbTrimmed == "" {
-				nbTrimmed = "0"
-			}
-			if len(naTrimmed) != len(nbTrimmed) {
-				if len(naTrimmed) < len(nbTrimmed) {
-					return -1
-				}
-				return 1
-			}
-			if naTrimmed < nbTrimmed {
-				return -1
-			}
-			if naTrimmed > nbTrimmed {
-				return 1
-			}
-			ai = nextA
-			bi = nextB
-		} else {
-			if ca < cb {
-				return -1
-			}
-			if ca > cb {
-				return 1
-			}
-			ai++
-			bi++
+	if a == b {
+		return 0
+	}
+	// natural-compare walks the string by the code units JavaScript indexes it
+	// by, so a character outside the basic plane compares as the first of the
+	// two it is written with.
+	left, right := ecmascript.StringCodeUnits(a), ecmascript.StringCodeUnits(b)
+	positionA, positionB := 0, 0
+	// The walk runs until b is spent, which only happens with a spent as
+	// well: any earlier difference has already been answered.
+	for rankB := float64(1); rankB != 0; {
+		rankA := naturalRank(left, positionA)
+		positionA++
+		rankB = naturalRank(right, positionB)
+		positionB++
+		// A rank in this range is a digit from `1` to `9`, so both sides
+		// carry a number rather than a character.
+		if rankA > 66 && rankA < 76 && rankB > 66 && rankB < 76 {
+			rankA, positionA = naturalNumber(left, positionA)
+			rankB, positionB = naturalNumber(right, positionB)
 		}
-	}
-
-	if ai < len(ra) {
-		return 1
-	}
-	if bi < len(rb) {
-		return -1
+		if rankA != rankB {
+			if rankA < rankB {
+				return -1
+			}
+			return 1
+		}
 	}
 	return 0
 }
 
-func extractRuneDigits(runes []rune, start int) (string, int) {
-	end := start
-	for end < len(runes) && unicode.IsDigit(runes[end]) {
+// naturalRank is the order natural-compare puts one code unit in. Past the end
+// of the string it answers 0, as it does for a NUL, which is what ends the
+// walk.
+func naturalRank(units []uint16, position int) float64 {
+	if position >= len(units) {
+		return 0
+	}
+	code := int(units[position])
+	switch {
+	case code < 45 || code > 127:
+		return float64(code)
+	case code < 46: // `-`
+		return 65
+	case code < 48: // `.` and `/`
+		return float64(code - 1)
+	case code < 58: // `0` through `9`
+		return float64(code + 18)
+	case code < 65:
+		return float64(code - 11)
+	case code < 91: // `A` through `Z`
+		return float64(code + 11)
+	case code < 97:
+		return float64(code - 37)
+	case code < 123: // `a` through `z`
+		return float64(code + 5)
+	default:
+		return float64(code - 63)
+	}
+}
+
+// naturalNumber reads out the digit run whose first digit the caller has just
+// stepped over, so position is the one after it. It returns the number the run
+// spells, read as JavaScript reads it, and the position just past the run.
+func naturalNumber(units []uint16, position int) (float64, int) {
+	end := position
+	// A `0` ranks 66, which is inside this range although it cannot start a
+	// run, so a number carries its trailing zeros.
+	for rank := naturalRank(units, end); rank > 65 && rank < 76; rank = naturalRank(units, end) {
 		end++
 	}
-	return string(runes[start:end]), end
+	digits := make([]byte, 0, end-position+1)
+	for _, unit := range units[position-1 : end] {
+		digits = append(digits, byte(unit))
+	}
+	// The run is nothing but digits, so the only reading that can fail is one
+	// too large for a float, which JavaScript answers with an infinity too.
+	value, err := strconv.ParseFloat(string(digits), 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return 0, end
+	}
+	return value, end
 }

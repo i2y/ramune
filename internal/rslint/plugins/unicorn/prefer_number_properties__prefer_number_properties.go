@@ -1,12 +1,19 @@
 package unicorn_plugin
 
 import (
+	_ "embed"
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
+	"github.com/i2y/ramune/internal/rslint/shim/core"
+	"github.com/i2y/ramune/internal/rslint/shim/scanner"
 	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed prefer_number_properties__prefer_number_properties.schema.json
+var schemaJSON_prefer_number_properties []byte
 
 const (
 	messageIDError_prefer_number_properties      = "error"
@@ -25,69 +32,57 @@ type globalReference_prefer_number_properties struct {
 	property    string
 }
 
-var safeGlobalProperties = map[string]bool{
-	"parseInt":   true,
-	"parseFloat": true,
-	"NaN":        true,
-	"Infinity":   true,
-	"isNaN":      false,
-	"isFinite":   false,
-}
-
-var globalObjectNames_prefer_number_properties = map[string]struct{}{
-	"globalThis": {},
-	"global":     {},
-	"window":     {},
-	"self":       {},
-}
-
 // https://github.com/sindresorhus/eslint-plugin-unicorn/blob/v64.0.0/docs/rules/prefer-number-properties.md
 var PreferNumberPropertiesRule = rule.Rule{
-	Name: "unicorn/prefer-number-properties",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "unicorn/prefer-number-properties",
+	Schema: rule.NewSchema(schemaJSON_prefer_number_properties),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		opts := parseOptions_prefer_number_properties(options)
 
 		report := func(ref globalReference_prefer_number_properties) {
-			if !enabled(ref.name, opts) {
-				return
-			}
 			if isLeftHandSide(ref.node) {
 				return
 			}
 
+			textRange := utils.TrimNodeTextRange(ctx.SourceFile, ref.node)
 			msg := buildErrorMessage(ref.property, ref.description)
-			fixes := buildFixes_prefer_number_properties(ctx.SourceFile, ref)
-			if safeGlobalProperties[ref.name] {
-				ctx.ReportRangeWithFixes(utils.TrimNodeTextRange(ctx.SourceFile, ref.node), msg, fixes...)
+			if isSafeGlobalProperty(ref.name) {
+				ctx.ReportRangeWithDeferredFixes(textRange, msg, func() []rule.RuleFix {
+					return buildFixes_prefer_number_properties(ctx.SourceFile, ref, textRange)
+				})
 				return
 			}
 
-			ctx.ReportRangeWithSuggestions(
-				utils.TrimNodeTextRange(ctx.SourceFile, ref.node),
-				msg,
-				rule.RuleSuggestion{
+			ctx.ReportRangeWithDeferredSuggestions(textRange, msg, func() []rule.RuleSuggestion {
+				return []rule.RuleSuggestion{{
 					Message:  buildSuggestionMessage(ref.property, ref.description),
-					FixesArr: fixes,
-				},
-			)
+					FixesArr: buildFixes_prefer_number_properties(ctx.SourceFile, ref, textRange),
+				}}
+			})
 		}
 
 		return rule.RuleListeners{
 			ast.KindIdentifier: func(node *ast.Node) {
 				name := node.AsIdentifier().Text
-				if !isTrackedGlobalName(name) || utils.IsNonReferenceIdentifier(node) || utils.IsShadowed(node, name) {
+				if !isTrackedGlobalName(name) || !enabled(name, opts) ||
+					!ctx.Globals.Access(name).IsDeclared() ||
+					utils.IsNonReferenceIdentifier(node) || isShadowed(&ctx, node, name) {
 					return
 				}
 				report(referenceFromNode(node, name))
 			},
 			ast.KindPropertyAccessExpression: func(node *ast.Node) {
-				if ref, ok := globalMemberReference(node); ok {
+				if ref, ok := globalMemberReference(&ctx, node, opts); ok {
 					report(ref)
 				}
 			},
 			ast.KindElementAccessExpression: func(node *ast.Node) {
-				if ref, ok := globalMemberReference(node); ok {
+				if ref, ok := globalMemberReference(&ctx, node, opts); ok {
+					report(ref)
+				}
+			},
+			ast.KindQualifiedName: func(node *ast.Node) {
+				if ref, ok := globalMemberReference(&ctx, node, opts); ok {
 					report(ref)
 				}
 			},
@@ -95,15 +90,15 @@ var PreferNumberPropertiesRule = rule.Rule{
 	},
 }
 
-func parseOptions_prefer_number_properties(options any) preferNumberPropertiesOptions {
+func parseOptions_prefer_number_properties(options []any) preferNumberPropertiesOptions {
 	opts := preferNumberPropertiesOptions{
 		checkInfinity: false,
 		checkNaN:      true,
 	}
-	optionsMap := utils.GetOptionsMap(options)
-	if optionsMap == nil {
+	if len(options) == 0 {
 		return opts
 	}
+	optionsMap, _ := options[0].(map[string]any)
 	if value, ok := optionsMap["checkInfinity"].(bool); ok {
 		opts.checkInfinity = value
 	}
@@ -124,8 +119,39 @@ func enabled(name string, opts preferNumberPropertiesOptions) bool {
 }
 
 func isTrackedGlobalName(name string) bool {
-	_, ok := safeGlobalProperties[name]
-	return ok
+	switch name {
+	case "parseInt", "parseFloat", "NaN", "Infinity", "isNaN", "isFinite":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSafeGlobalProperty(name string) bool {
+	switch name {
+	case "parseInt", "parseFloat", "NaN", "Infinity":
+		return true
+	default:
+		return false
+	}
+}
+
+func isGlobalObjectName(name string) bool {
+	switch name {
+	case "globalThis", "global", "window", "self":
+		return true
+	default:
+		return false
+	}
+}
+
+func isShadowed(ctx *rule.RuleContext, node *ast.Node, name string) bool {
+	if ctx.Refs != nil {
+		if symbol := ctx.Refs.Resolve(node); symbol != nil {
+			return utils.IsValueSymbolDeclaredInFile(symbol, ctx.SourceFile)
+		}
+	}
+	return utils.IsShadowed(node, name)
 }
 
 func referenceFromNode(node *ast.Node, name string) globalReference_prefer_number_properties {
@@ -147,18 +173,23 @@ func referenceFromNode(node *ast.Node, name string) globalReference_prefer_numbe
 	}
 }
 
-func globalMemberReference(node *ast.Node) (globalReference_prefer_number_properties, bool) {
+func globalMemberReference(ctx *rule.RuleContext, node *ast.Node, opts preferNumberPropertiesOptions) (globalReference_prefer_number_properties, bool) {
 	propertyName, ok := utils.AccessExpressionStaticName(node)
-	if !ok || !isTrackedGlobalName(propertyName) {
+	object, property := utils.MemberExpressionParts(node)
+	if node.Kind == ast.KindQualifiedName && property != nil {
+		propertyName, ok = property.AsIdentifier().Text, true
+	}
+	if !ok || !isTrackedGlobalName(propertyName) || !enabled(propertyName, opts) {
 		return globalReference_prefer_number_properties{}, false
 	}
 
-	object := utils.SkipAssertionsAndParens(utils.AccessExpressionObject(node))
+	object = utils.SkipAssertionsAndParens(object)
 	if object == nil || !ast.IsIdentifier(object) {
 		return globalReference_prefer_number_properties{}, false
 	}
 	objectName := object.AsIdentifier().Text
-	if _, ok := globalObjectNames_prefer_number_properties[objectName]; !ok || utils.IsShadowed(object, objectName) {
+	if !isGlobalObjectName(objectName) || !ctx.Globals.Access(objectName).IsDeclared() ||
+		isShadowed(ctx, object, objectName) {
 		return globalReference_prefer_number_properties{}, false
 	}
 
@@ -215,9 +246,8 @@ func buildSuggestionMessage(property, description string) rule.RuleMessage {
 	}
 }
 
-func buildFixes_prefer_number_properties(sf *ast.SourceFile, ref globalReference_prefer_number_properties) []rule.RuleFix {
+func buildFixes_prefer_number_properties(sf *ast.SourceFile, ref globalReference_prefer_number_properties, textRange core.TextRange) []rule.RuleFix {
 	replacement := "Number." + ref.property
-	textRange := utils.TrimNodeTextRange(sf, ref.node)
 
 	if ast.IsIdentifier(ref.node) {
 		if shorthand := ref.node.Parent; shorthand != nil && shorthand.Kind == ast.KindShorthandPropertyAssignment {
@@ -227,6 +257,28 @@ func buildFixes_prefer_number_properties(sf *ast.SourceFile, ref globalReference
 		}
 	}
 
-	replacement = utils.SafeReplacementText(sf, ref.node, replacement)
+	replacement = safeNumberReplacementText(sf, textRange, replacement)
 	return []rule.RuleFix{rule.RuleFixReplaceRange(textRange, replacement)}
+}
+
+// safeNumberReplacementText is the rule-specific fast path for
+// utils.SafeReplacementText. Every replacement starts and ends with an
+// identifier character, so only an immediately adjacent identifier character
+// can merge with it. Looking at the two boundary runes avoids scanning all
+// preceding tokens again for every reported reference.
+func safeNumberReplacementText(sf *ast.SourceFile, textRange core.TextRange, replacement string) string {
+	text := sf.Text()
+	if textRange.Pos() > 0 {
+		before, _ := utf8.DecodeLastRuneInString(text[:textRange.Pos()])
+		if scanner.IsIdentifierPart(before) {
+			replacement = " " + replacement
+		}
+	}
+	if textRange.End() < len(text) {
+		after, _ := utf8.DecodeRuneInString(text[textRange.End():])
+		if scanner.IsIdentifierPart(after) {
+			replacement += " "
+		}
+	}
+	return replacement
 }

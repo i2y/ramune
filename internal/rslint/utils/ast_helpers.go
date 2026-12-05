@@ -1,6 +1,8 @@
 package utils
 
 import (
+	"slices"
+
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 )
 
@@ -16,6 +18,130 @@ func SkipAssertionsAndParens(node *ast.Node) *ast.Node {
 		return nil
 	}
 	return ast.SkipOuterExpressions(node, skipTransparentKinds)
+}
+
+// TransparentExpression returns the wrapped expression for TypeScript syntax
+// that is erased and therefore preserves the JavaScript runtime value.
+// Parentheses are intentionally excluded because callers walking parent links
+// need to distinguish them, while descending callers can use ast.SkipParentheses.
+func TransparentExpression(node *ast.Node) (*ast.Node, bool) {
+	if node == nil {
+		return nil, false
+	}
+	switch node.Kind {
+	case ast.KindAsExpression, ast.KindTypeAssertionExpression,
+		ast.KindSatisfiesExpression, ast.KindNonNullExpression:
+		return node.Expression(), true
+	default:
+		return nil, false
+	}
+}
+
+// OutermostParenthesizedExpression returns node's outermost
+// ParenthesizedExpression wrapper, or node itself when it is not wrapped.
+// Unlike ast.WalkUpParenthesizedExpressions, this preserves the wrapper that
+// the containing non-parenthesized node sees as its direct child.
+func OutermostParenthesizedExpression(node *ast.Node) *ast.Node {
+	current := node
+	for current != nil && current.Parent != nil &&
+		ast.IsParenthesizedExpression(current.Parent) {
+		parent := current.Parent.AsParenthesizedExpression()
+		if parent == nil || parent.Expression != current {
+			break
+		}
+		current = current.Parent
+	}
+	return current
+}
+
+// OutermostTransparentExpression walks up through parentheses and erased
+// TypeScript expression wrappers (as, satisfies, !, <T>) to return the
+// outermost transparent wrapper node, or node itself when unwrapped.
+func OutermostTransparentExpression(node *ast.Node) *ast.Node {
+	current := node
+	for current != nil && current.Parent != nil {
+		parent := current.Parent
+		if parent.Kind == ast.KindParenthesizedExpression {
+			current = parent
+			continue
+		}
+		if expr, ok := TransparentExpression(parent); ok && expr == current {
+			current = parent
+			continue
+		}
+		break
+	}
+	return current
+}
+
+// IsPlainClassMember reports whether a tsgo class member maps to ESTree's
+// MethodDefinition or PropertyDefinition. Abstract members and auto-accessors
+// use TypeScript-specific ESTree node kinds instead.
+func IsPlainClassMember(member *ast.Node) bool {
+	return member != nil &&
+		!ast.HasSyntacticModifier(member, ast.ModifierFlagsAbstract|ast.ModifierFlagsAccessor)
+}
+
+// IsImportAttributeKey reports whether node is an import attribute key in a
+// static import/re-export or in a dynamic import options object. These keys
+// are fixed by the import-attributes protocol rather than freely chosen
+// identifier or property names.
+func IsImportAttributeKey(node *ast.Node) bool {
+	if node == nil || node.Parent == nil {
+		return false
+	}
+	parent := node.Parent
+
+	// import data from "./data.json" with { type: "json" }
+	if parent.Kind == ast.KindImportAttribute && parent.AsImportAttribute().Name() == node {
+		return true
+	}
+
+	// import("./data.json", { with: { type: "json" } })
+	switch parent.Kind {
+	case ast.KindPropertyAssignment, ast.KindShorthandPropertyAssignment,
+		ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
+	default:
+		return false
+	}
+	if parent.Name() != node {
+		return false
+	}
+	objectExpression := parent.Parent
+	if objectExpression == nil || objectExpression.Kind != ast.KindObjectLiteralExpression {
+		return false
+	}
+	outer := OutermostParenthesizedExpression(objectExpression)
+	container := outer.Parent
+	if container == nil {
+		return false
+	}
+	if container.Kind == ast.KindCallExpression {
+		call := container.AsCallExpression()
+		return call.Expression != nil && call.Expression.Kind == ast.KindImportKeyword &&
+			call.Arguments != nil && len(call.Arguments.Nodes) > 1 && call.Arguments.Nodes[1] == outer
+	}
+	if container.Kind == ast.KindPropertyAssignment && container.AsPropertyAssignment().Initializer == outer &&
+		!ast.IsComputedPropertyName(container.Name()) {
+		return IsImportAttributeKey(container.Name())
+	}
+	return false
+}
+
+// IsCommaOperator reports whether node is a BinaryExpression whose operator is
+// the comma token — tsgo's collapsed form of ESLint's SequenceExpression.
+func IsCommaOperator(node *ast.Node) bool {
+	if node == nil || node.Kind != ast.KindBinaryExpression {
+		return false
+	}
+	bin := node.AsBinaryExpression()
+	return bin != nil && bin.OperatorToken != nil && bin.OperatorToken.Kind == ast.KindCommaToken
+}
+
+// IsLooseEqualityOperator reports whether kind is the == or != token, as
+// opposed to their strict (===, !==) counterparts.
+func IsLooseEqualityOperator(kind ast.Kind) bool {
+	return kind == ast.KindEqualsEqualsToken || kind == ast.KindExclamationEqualsToken
 }
 
 // IsCallee checks if a node is the callee of a CallExpression or NewExpression,
@@ -69,12 +195,11 @@ func GetStaticStringValue(node *ast.Node) string {
 // astUtils.isSpecificId / isSpecificMemberAccess shape: outer parentheses and
 // optional chaining are transparent, TS-only assertion wrappers are not.
 //
-// globals is the config-declared `languageOptions.globals` / `/* global */`
-// set (ctx.Globals); when it explicitly turns the referenced name `off`,
-// the identifier no longer resolves to a known global and this returns
-// false. Pass nil to skip that check (e.g. for callers whose upstream ESLint
-// rule doesn't consult scope at all).
-func IsGlobalParseIntCallee(callee *ast.Node, globals map[string]bool) bool {
+// override returns the final explicitly authored access for a name. When it
+// turns the referenced name `off`, the identifier no longer resolves to a
+// known global. Pass nil to skip that check (e.g. for callers whose upstream
+// ESLint rule doesn't consult scope at all).
+func IsGlobalParseIntCallee(callee *ast.Node, override func(string) GlobalAccess) bool {
 	callee = ast.SkipParentheses(callee)
 	if callee == nil {
 		return false
@@ -84,38 +209,84 @@ func IsGlobalParseIntCallee(callee *ast.Node, globals map[string]bool) bool {
 		if callee.AsIdentifier().Text != "parseInt" || IsShadowed(callee, "parseInt") {
 			return false
 		}
-		return !isGlobalOff(globals, "parseInt")
+		return override == nil || override("parseInt") != GlobalAccessOff
 	}
 
 	if !IsSpecificMemberAccess(callee, "Number", "parseInt") {
 		return false
 	}
 
-	obj := memberAccessObject(callee)
+	obj := AccessExpressionObject(callee)
 	obj = ast.SkipParentheses(obj)
 	if obj == nil || !ast.IsIdentifier(obj) ||
 		obj.AsIdentifier().Text != "Number" || IsShadowed(obj, "Number") {
 		return false
 	}
-	return !isGlobalOff(globals, "Number")
+	return override == nil || override("Number") != GlobalAccessOff
 }
 
-// isGlobalOff reports whether globals explicitly un-declares name via an
-// `off` setting (e.g. `/* global Foo: off */`). A name absent from globals
-// is not considered off — it just falls back to the normal shadow check.
-func isGlobalOff(globals map[string]bool, name string) bool {
-	declared, ok := globals[name]
-	return ok && !declared
-}
+// globalObjectAliasNames are the well-known references to the global object
+// through which a built-in constructor can also be reached (`globalThis.Foo`,
+// `window.Foo`, …).
+var globalObjectAliasNames = [...]string{"globalThis", "window", "self", "global"}
 
-func memberAccessObject(node *ast.Node) *ast.Node {
-	switch node.Kind {
-	case ast.KindPropertyAccessExpression:
-		return node.AsPropertyAccessExpression().Expression
-	case ast.KindElementAccessExpression:
-		return node.AsElementAccessExpression().Expression
+// IsBuiltinGlobalCallee reports whether callee references the built-in global
+// named name — either directly (an unshadowed identifier) or through one of
+// the well-known global-object aliases (`globalThis.RegExp`, `window.RegExp`,
+// `self.RegExp`, `global.RegExp`). Outer parentheses and TS assertion
+// wrappers are transparent on both the callee and the alias receiver.
+//
+// isDeclaredGlobal reports whether a name resolves to a known global (i.e.
+// hasn't been turned `off` by a `/* global name: off */` comment or
+// languageOptions.globals entry); pass ctx.Globals.Access(name).IsDeclared.
+func IsBuiltinGlobalCallee(callee *ast.Node, name string, isDeclaredGlobal func(string) bool) bool {
+	callee = SkipAssertionsAndParens(callee)
+	if callee == nil {
+		return false
 	}
-	return nil
+
+	switch callee.Kind {
+	case ast.KindIdentifier:
+		if callee.AsIdentifier().Text != name || IsShadowed(callee, name) {
+			return false
+		}
+		return isDeclaredGlobal(name)
+	case ast.KindPropertyAccessExpression:
+		access := callee.AsPropertyAccessExpression()
+		if access == nil || access.Name() == nil || access.Name().Kind != ast.KindIdentifier {
+			return false
+		}
+		if access.Name().AsIdentifier().Text != name {
+			return false
+		}
+		return isGlobalObjectAlias(access.Expression, isDeclaredGlobal)
+	case ast.KindElementAccessExpression:
+		access := callee.AsElementAccessExpression()
+		if access == nil || access.ArgumentExpression == nil {
+			return false
+		}
+		value, ok := GetStaticExpressionValue(SkipAssertionsAndParens(access.ArgumentExpression))
+		if !ok || value != name {
+			return false
+		}
+		return isGlobalObjectAlias(access.Expression, isDeclaredGlobal)
+	}
+
+	return false
+}
+
+func isGlobalObjectAlias(node *ast.Node, isDeclaredGlobal func(string) bool) bool {
+	node = SkipAssertionsAndParens(node)
+	if node == nil || node.Kind != ast.KindIdentifier {
+		return false
+	}
+	name := node.AsIdentifier().Text
+	for _, alias := range globalObjectAliasNames {
+		if name == alias {
+			return !IsShadowed(node, name) && isDeclaredGlobal(name)
+		}
+	}
+	return false
 }
 
 // IsNonReferenceIdentifier checks if an identifier is NOT a value reference
@@ -144,7 +315,7 @@ func IsNonReferenceIdentifier(node *ast.Node) bool {
 
 	// export { local as exported }: only `local` can read a runtime value.
 	if parent.Kind == ast.KindExportSpecifier {
-		if ast.IsTypeOnlyImportOrExportDeclaration(parent) || isReExportSpecifier(parent) {
+		if ast.IsTypeOnlyImportOrExportDeclaration(parent) || IsReExportSpecifier(parent) {
 			return true
 		}
 		es := parent.AsExportSpecifier()
@@ -281,9 +452,9 @@ func IsUndefinedIdentifier(node *ast.Node) bool {
 	return node != nil && ast.IsIdentifier(node) && node.AsIdentifier().Text == "undefined"
 }
 
-// isReExportSpecifier checks if an ExportSpecifier is part of a re-export
+// IsReExportSpecifier checks if an ExportSpecifier is part of a re-export
 // declaration (export { ... } from 'mod').
-func isReExportSpecifier(exportSpec *ast.Node) bool {
+func IsReExportSpecifier(exportSpec *ast.Node) bool {
 	// ExportSpecifier → NamedExports → ExportDeclaration
 	namedExports := exportSpec.Parent
 	if namedExports == nil {
@@ -294,4 +465,315 @@ func isReExportSpecifier(exportSpec *ast.Node) bool {
 		return false
 	}
 	return exportDecl.AsExportDeclaration().ModuleSpecifier != nil
+}
+
+// IsClassExtendsHeritageClause reports whether an ExpressionWithTypeArguments
+// node sits inside a class (not interface) `extends` clause — a value
+// context, since the superclass expression is actually evaluated at runtime.
+// Every other heritage use (interface extends, class implements) is a pure
+// type position.
+func IsClassExtendsHeritageClause(node *ast.Node) bool {
+	parent := node.Parent
+	if parent == nil || parent.Kind != ast.KindHeritageClause {
+		return false
+	}
+	clause := parent.AsHeritageClause()
+	if clause.Token != ast.KindExtendsKeyword {
+		return false
+	}
+	grandparent := parent.Parent
+	return grandparent != nil &&
+		(grandparent.Kind == ast.KindClassDeclaration || grandparent.Kind == ast.KindClassExpression)
+}
+
+// IsHeritageQualifiedName identifies the dotted names that ESTree exposes as
+// MemberExpression in interface extends and class implements clauses. Ordinary
+// type references, type queries, and heritage type arguments stay type names.
+func IsHeritageQualifiedName(node *ast.Node) bool {
+	if node == nil || node.Kind != ast.KindQualifiedName {
+		return false
+	}
+	entity := node
+	for entity.Parent != nil && entity.Parent.Kind == ast.KindQualifiedName &&
+		entity.Parent.AsQualifiedName().Left == entity {
+		entity = entity.Parent
+	}
+	ref := entity.Parent
+	return ref != nil && ref.Kind == ast.KindTypeReference &&
+		ref.AsTypeReferenceNode().TypeName == entity &&
+		ref.Parent != nil && ref.Parent.Kind == ast.KindHeritageClause
+}
+
+// MemberExpressionParts returns the object and property of an ESTree-style
+// member access. A computed property is returned without unwrapping it. Both
+// results are nil for nodes outside these member-access shapes.
+func MemberExpressionParts(node *ast.Node) (object, property *ast.Node) {
+	if node == nil {
+		return nil, nil
+	}
+	switch node.Kind {
+	case ast.KindPropertyAccessExpression:
+		return node.AsPropertyAccessExpression().Expression, node.AsPropertyAccessExpression().Name()
+	case ast.KindElementAccessExpression:
+		return node.AsElementAccessExpression().Expression, node.AsElementAccessExpression().ArgumentExpression
+	case ast.KindQualifiedName:
+		if IsHeritageQualifiedName(node) {
+			return node.AsQualifiedName().Left, node.AsQualifiedName().Right
+		}
+	}
+	return nil, nil
+}
+
+// VisitDescendants walks node and everything beneath it, depth-first in source
+// order. Returning false from visit leaves that node's own children unvisited
+// and the walk carries on with its siblings, which is how a caller stops
+// descending into a subtree it has already accounted for.
+func VisitDescendants(node *ast.Node, visit func(*ast.Node) bool) {
+	if node == nil || !visit(node) {
+		return
+	}
+	node.ForEachChild(func(child *ast.Node) bool {
+		VisitDescendants(child, visit)
+		return false
+	})
+}
+
+// IsJSDocSyntaxNode reports whether node is the root of syntax that tsgo
+// synthesized from a JSDoc comment. Callers performing a depth-first walk can
+// prune the whole subtree as soon as this returns true; ordinary source nodes
+// do not require an ancestor walk.
+func IsJSDocSyntaxNode(node *ast.Node) bool {
+	return node != nil && (node.Flags&(ast.NodeFlagsJSDoc|ast.NodeFlagsReparsed) != 0 || ast.IsJSDocNode(node))
+}
+
+// IsJSDocCommentSyntax reports whether node was parsed inside or reparsed from
+// a JSDoc comment. Unlike IsJSDocSyntaxNode, it keeps source-authored
+// TypeScript JSDoc type syntax such as `?T`, `!T`, and `*` intact.
+func IsJSDocCommentSyntax(node *ast.Node) bool {
+	return node != nil && node.Flags&(ast.NodeFlagsJSDoc|ast.NodeFlagsReparsed) != 0
+}
+
+// JSDocTypeCastExpression returns the authored runtime expression inside
+// a JavaScript JSDoc @type or @satisfies cast. ESTree exposes only that
+// expression, while tsgo inserts AsExpression/SatisfiesExpression wrappers and
+// a reparsed type. Walkers should visit the returned expression instead.
+func JSDocTypeCastExpression(node *ast.Node) *ast.Node {
+	if ast.IsJSDocTypeAssertion(node) {
+		assertion := node.AsParenthesizedExpression().Expression
+		if assertion == nil || assertion.Kind != ast.KindAsExpression {
+			return nil
+		}
+		return assertion.AsAsExpression().Expression
+	}
+	if node == nil || !ast.IsInJSFile(node) {
+		return nil
+	}
+	switch node.Kind {
+	case ast.KindAsExpression:
+		expression := node.AsAsExpression()
+		if IsJSDocSyntaxNode(expression.Type) {
+			return expression.Expression
+		}
+	case ast.KindSatisfiesExpression:
+		expression := node.AsSatisfiesExpression()
+		if IsJSDocSyntaxNode(expression.Type) {
+			return expression.Expression
+		}
+	}
+	return nil
+}
+
+// IsJSDocTypeCastWrapper reports whether node is a wrapper that tsgo inserts
+// around a JavaScript JSDoc @type or @satisfies cast.
+func IsJSDocTypeCastWrapper(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	if ast.IsJSDocTypeAssertion(node) {
+		return true
+	}
+	if JSDocTypeCastExpression(node) != nil {
+		return true
+	}
+	return node.Kind == ast.KindAsExpression && node.Parent != nil && ast.IsJSDocTypeAssertion(node.Parent)
+}
+
+func estreeRuntimeExpression(node *ast.Node) (*ast.Node, bool) {
+	hadParentheses := false
+	for node != nil {
+		if node.Kind == ast.KindParenthesizedExpression {
+			parenthesized := node.AsParenthesizedExpression()
+			if parenthesized == nil {
+				return nil, hadParentheses
+			}
+			hadParentheses = true
+			node = parenthesized.Expression
+			continue
+		}
+		if node.Kind != ast.KindAsExpression && node.Kind != ast.KindSatisfiesExpression {
+			return node, hadParentheses
+		}
+		expression := JSDocTypeCastExpression(node)
+		if expression == nil {
+			return node, hadParentheses
+		}
+		node = expression
+	}
+	return nil, hadParentheses
+}
+
+// ESTreeRuntimeExpression removes syntax that ESTree does not expose around a
+// runtime expression: source parentheses and wrappers synthesized from JSDoc
+// @type/@satisfies casts. Authored TypeScript assertions remain intact.
+func ESTreeRuntimeExpression(node *ast.Node) *ast.Node {
+	expression, _ := estreeRuntimeExpression(node)
+	return expression
+}
+
+// ESTreeCallCallee converts a raw CallExpression.Expression to the node ESTree
+// exposes as its callee. Parentheses are normally transparent, except when
+// they terminate an optional chain: ESTree exposes that callee as a
+// ChainExpression, so callers looking for a direct Identifier or member access
+// must not match it. Wrappers synthesized from JavaScript JSDoc casts remain
+// transparent, while authored TypeScript assertions remain intact.
+//
+// Callers must pass the unprocessed CallExpression.Expression so this helper
+// can observe every authored parenthesis in the wrapper chain.
+func ESTreeCallCallee(node *ast.Node) *ast.Node {
+	expression, hadParentheses := estreeRuntimeExpression(node)
+	if expression != nil && hadParentheses && ast.IsOptionalChain(expression) {
+		return nil
+	}
+	return expression
+}
+
+// ESTreeParent returns the first parent that ESTree exposes, skipping source
+// parentheses and wrappers synthesized from JSDoc casts.
+func ESTreeParent(node *ast.Node) *ast.Node {
+	if node == nil {
+		return nil
+	}
+	parent := node.Parent
+	for parent != nil {
+		switch parent.Kind {
+		case ast.KindParenthesizedExpression:
+			parent = parent.Parent
+		case ast.KindAsExpression, ast.KindSatisfiesExpression:
+			if !IsJSDocTypeCastWrapper(parent) {
+				return parent
+			}
+			parent = parent.Parent
+		default:
+			return parent
+		}
+	}
+	return nil
+}
+
+// ESTreeMembers removes empty class elements, which tsgo exposes as
+// SemicolonClassElement nodes but ESTree omits from ClassBody.body. The common
+// no-semicolon path returns the AST-owned slice without allocating; filtering
+// clones into a separate backing array so callers cannot rewrite that list.
+func ESTreeMembers(members []*ast.Node) []*ast.Node {
+	for index, member := range members {
+		if member.Kind != ast.KindSemicolonClassElement {
+			continue
+		}
+		filtered := make([]*ast.Node, 0, len(members)-1)
+		filtered = append(filtered, members[:index]...)
+		for _, remaining := range members[index+1:] {
+			if remaining.Kind != ast.KindSemicolonClassElement {
+				filtered = append(filtered, remaining)
+			}
+		}
+		return filtered
+	}
+	return members
+}
+
+// ESTreeParameters returns only parameters authored in source. tsgo prepends
+// a reparsed `this` parameter for JSDoc @this, but ESTree keeps the tag solely
+// as a comment.
+func ESTreeParameters(node *ast.Node) []*ast.Node {
+	return slices.DeleteFunc(slices.Clone(node.Parameters()), IsJSDocSyntaxNode)
+}
+
+// ESTreeTypeParameters returns only type parameters authored in source. tsgo
+// materializes JSDoc @template tags on function-like nodes, while ESTree keeps
+// those tags solely as comments.
+func ESTreeTypeParameters(node *ast.Node) []*ast.Node {
+	return slices.DeleteFunc(slices.Clone(node.TypeParameters()), IsJSDocSyntaxNode)
+}
+
+// ESTreeType returns the source-authored type annotation, excluding a type
+// that tsgo copied from JSDoc onto an otherwise ordinary declaration.
+func ESTreeType(node *ast.Node) *ast.Node {
+	typeNode := node.Type()
+	if IsJSDocSyntaxNode(typeNode) {
+		return nil
+	}
+	return typeNode
+}
+
+// ESTreeModifierFlags excludes modifiers synthesized from JSDoc tags such as
+// @private and @override.
+func ESTreeModifierFlags(node *ast.Node) ast.ModifierFlags {
+	var flags ast.ModifierFlags
+	if modifiers := node.Modifiers(); modifiers != nil {
+		for _, modifier := range modifiers.Nodes {
+			if !IsJSDocSyntaxNode(modifier) {
+				flags |= ast.ModifierToFlag(modifier.Kind)
+			}
+		}
+	}
+	return flags
+}
+
+// IsInJSDocSyntax reports whether node came from syntax parsed inside a JSDoc
+// comment. TypeScript-Go deep-clones some of these nodes into the executable
+// tree, preserving NodeFlagsJSDoc on the cloned subtree. Espree and
+// typescript-eslint keep the same text as comments, so none of these names
+// are references for scope-sensitive rules like no-undef and no-undefined.
+func IsInJSDocSyntax(node *ast.Node) bool {
+	for current := node; current != nil; current = current.Parent {
+		if current.Flags&ast.NodeFlagsJSDoc != 0 || ast.IsJSDocNode(current) {
+			return true
+		}
+		if current.Kind == ast.KindSourceFile {
+			return false
+		}
+	}
+	return false
+}
+
+// IsImportTypeSyntax reports whether node belongs to the argument,
+// attributes, or qualifier of an ImportType. Type arguments are siblings of
+// those fields and remain references.
+func IsImportTypeSyntax(node *ast.Node) bool {
+	if node == nil || node.Parent == nil {
+		return false
+	}
+	if node.Kind == ast.KindIdentifier {
+		// Ordinary value identifiers are the dominant caller path. An
+		// ImportType can contain an identifier only through a type node, a
+		// qualified name, or its attributes, so avoid walking to SourceFile for
+		// every expression reference.
+		parentKind := node.Parent.Kind
+		if (parentKind < ast.KindFirstTypeNode || parentKind > ast.KindLastTypeNode) &&
+			parentKind != ast.KindQualifiedName &&
+			parentKind != ast.KindImportAttribute &&
+			parentKind != ast.KindImportAttributes {
+			return false
+		}
+	}
+	current := node
+	for current.Parent != nil && current.Parent.Kind != ast.KindImportType {
+		current = current.Parent
+	}
+	if current.Parent == nil || current.Parent.Kind != ast.KindImportType {
+		return false
+	}
+	importType := current.Parent.AsImportTypeNode()
+	return importType != nil &&
+		(importType.Argument == current || importType.Attributes == current || importType.Qualifier == current)
 }

@@ -1,14 +1,17 @@
 package react_plugin
 
 import (
+	_ "embed"
 	"slices"
 	"strings"
 
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
-	"github.com/i2y/ramune/internal/rslint/utils"
 )
+
+//go:embed forbid_dom_props__forbid_dom_props.schema.json
+var schemaJSON_forbid_dom_props []byte
 
 const (
 	msgPropIsForbidden_forbid_dom_props = `Prop "{{prop}}" is forbidden on DOM Nodes`
@@ -37,14 +40,13 @@ type forbidConfig_forbid_dom_props struct {
 	byProp map[string]*forbidEntry_forbid_dom_props
 }
 
-func parseOptions_forbid_dom_props(options any) *forbidConfig_forbid_dom_props {
+func parseOptions_forbid_dom_props(options []any) *forbidConfig_forbid_dom_props {
 	cfg := &forbidConfig_forbid_dom_props{byProp: map[string]*forbidEntry_forbid_dom_props{}}
 
 	var forbidList []interface{}
-	if optsMap := utils.GetOptionsMap(options); optsMap != nil {
-		if raw, ok := optsMap["forbid"].([]interface{}); ok {
-			forbidList = raw
-		}
+	if len(options) > 0 {
+		optsMap, _ := options[0].(map[string]interface{})
+		forbidList, _ = optsMap["forbid"].([]interface{})
 	}
 	// Upstream defaults to `DEFAULTS = []` — empty list. With `forbid: []`
 	// (or no options at all) the rule is effectively a no-op; both paths land
@@ -157,9 +159,9 @@ func stringLiteralValue_forbid_dom_props(attr *ast.Node) (string, bool) {
 }
 
 var ForbidDomPropsRule = rule.Rule{
-	Name: "react/forbid-dom-props",
-	Run: func(ctx rule.RuleContext, _options []any) rule.RuleListeners {
-		options := rule.LegacyUnwrapOptions(_options)
+	Name:   "react/forbid-dom-props",
+	Schema: rule.NewSchema(schemaJSON_forbid_dom_props),
+	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		cfg := parseOptions_forbid_dom_props(options)
 		// Empty config short-circuits the whole listener — matches the
 		// no-options / `forbid: []` path where upstream's Map iteration

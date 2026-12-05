@@ -1,12 +1,12 @@
 package react_plugin
 
 import (
-	"strings"
-
 	"github.com/i2y/ramune/internal/rslint/plugins/react/reactutil"
 	"github.com/i2y/ramune/internal/rslint/rule"
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/utils"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
+	scopeAnalysis "github.com/i2y/ramune/internal/rslint/utils/scopeanalysis"
 )
 
 // voidElements is the set of HTML void elements that cannot have children.
@@ -30,12 +30,14 @@ var voidElements = map[string]bool{
 }
 
 var VoidDomElementsNoChildrenRule = rule.Rule{
-	Name: "react/void-dom-elements-no-children",
+	Name:   "react/void-dom-elements-no-children",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
+		scopes := scopeAnalysis.For(ctx)
 		return rule.RuleListeners{
 			ast.KindCallExpression: func(node *ast.Node) {
 				call := node.AsCallExpression()
-				if !reactutil.IsCreateElementCall(call.Expression, reactutil.GetReactPragma(ctx.Settings)) {
+				if !reactutil.IsCreateElementCall(call.Expression, reactutil.GetReactPragma(ctx.Settings), scopes) {
 					return
 				}
 				args := call.Arguments
@@ -163,5 +165,5 @@ func getTagNameText_void_dom_elements_no_children(sourceFile *ast.SourceFile, ta
 	// For member expressions or other complex tag names, extract from source text
 	trimmed := utils.TrimNodeTextRange(sourceFile, tagName)
 	text := sourceFile.Text()[trimmed.Pos():trimmed.End()]
-	return strings.TrimSpace(text)
+	return ecmascript.StringTrim(text)
 }

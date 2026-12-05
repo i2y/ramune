@@ -7,12 +7,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/i2y/ramune/internal/rslint/shim/ast"
 	"github.com/i2y/ramune/internal/rslint/shim/checker"
-	"github.com/i2y/ramune/internal/rslint/shim/compiler"
 	"github.com/i2y/ramune/internal/rslint/shim/core"
 	"github.com/i2y/ramune/internal/rslint/shim/scanner"
+	"github.com/i2y/ramune/internal/rslint/utils/ecmascript"
 )
 
 type ConstraintTypeInfo struct {
@@ -192,11 +193,24 @@ func GetForStatementHeadLoc(
  * - `export default function() {}` → `function`
  */
 func GetFunctionHeadLoc(sourceFile *ast.SourceFile, node *ast.Node) core.TextRange {
-	parent := node.Parent
+	// ESTree exposes neither parentheses nor hosted JSDoc cast wrappers, so the
+	// function value still has the property that holds it as its parent.
+	parent := ESTreeParent(node)
 
 	switch node.Kind {
 	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor, ast.KindConstructor:
-		start := nodeStartSkippingDecorators(sourceFile, node)
+		start := NodeTextRangeSkippingDecorators(sourceFile, node)
+		// @typescript-eslint represents accessors directly owned by an
+		// interface or type literal as TSMethodSignature nodes. Its function-head
+		// helper searches the complete signature for the first real `(` token, so
+		// a parenthesized or call-expression computed key can end the range before
+		// the parameter list. Use the parsed token tree here: a raw scanner would
+		// misread `(` inside a regular-expression literal as punctuation.
+		if isTypeAccessorSignature(node) {
+			if parenPos := findFirstParsedOpenParenStart(sourceFile, node, start.Pos()); parenPos >= 0 {
+				return start.WithEnd(parenPos)
+			}
+		}
 		// Start scanning for the parameters `(` after any decorator factory
 		// (e.g. `@dec()`) and after the method name. Nameless constructors
 		// fall back to the first token after the decorators.
@@ -213,25 +227,17 @@ func GetFunctionHeadLoc(sourceFile *ast.SourceFile, node *ast.Node) core.TextRan
 		return start
 
 	case ast.KindArrowFunction:
-		if parent != nil && (parent.Kind == ast.KindPropertyDeclaration || parent.Kind == ast.KindPropertyAssignment) {
-			start := nodeStartSkippingDecorators(sourceFile, parent)
-			if parenPos := findOpenParenPos(sourceFile, node); parenPos >= 0 {
-				return start.WithEnd(parenPos)
-			}
-			af := node.AsArrowFunction()
-			if af.Parameters != nil && len(af.Parameters.Nodes) > 0 {
-				paramStart := scanner.GetRangeOfTokenAtPosition(sourceFile, af.Parameters.Nodes[0].Pos())
-				return start.WithEnd(paramStart.Pos())
-			}
-			return start.WithEnd(af.EqualsGreaterThanToken.Pos())
+		if holdsFunctionValue(parent) {
+			start := NodeTextRangeSkippingDecorators(sourceFile, parent)
+			return start.WithEnd(openingParenOfParamsPos(sourceFile, node))
 		}
 		af := node.AsArrowFunction()
 		arrowRange := scanner.GetRangeOfTokenAtPosition(sourceFile, af.EqualsGreaterThanToken.Pos())
 		return core.NewTextRange(arrowRange.Pos(), arrowRange.End())
 
 	case ast.KindFunctionExpression:
-		if parent != nil && (parent.Kind == ast.KindPropertyAssignment || parent.Kind == ast.KindPropertyDeclaration) {
-			start := nodeStartSkippingDecorators(sourceFile, parent)
+		if holdsFunctionValue(parent) {
+			start := NodeTextRangeSkippingDecorators(sourceFile, parent)
 			if parenPos := findOpenParenPos(sourceFile, node); parenPos >= 0 {
 				return start.WithEnd(parenPos)
 			}
@@ -250,7 +256,7 @@ func GetFunctionHeadLoc(sourceFile *ast.SourceFile, node *ast.Node) core.TextRan
 		return start
 
 	case ast.KindFunctionDeclaration:
-		start := findFunctionKeywordPos(sourceFile, node)
+		start := FindFunctionKeywordPos(sourceFile, node)
 		if parenPos := findOpenParenPos(sourceFile, node); parenPos >= 0 {
 			return core.NewTextRange(start, parenPos)
 		}
@@ -346,24 +352,175 @@ func IsStartOfExpressionStatement(sourceFile *ast.SourceFile, node *ast.Node) bo
 	return false
 }
 
-// NeedsPrecedingSemicolon mirrors ESLint's common ASI check for fixes that
-// make an expression-starter token begin a statement on a new line.
+// needsPrecedingSemicolonExemptPunctuator reports whether kind is one of the
+// punctuators that can never expect a semicolon before an opening
+// parenthesis/bracket — inserting one there would count as an empty
+// statement (`:`, `;`, `{`, `=>`), or the punctuator itself already forces
+// ASI regardless of what follows (postfix `++`, `--`).
+func needsPrecedingSemicolonExemptPunctuator(kind ast.Kind) bool {
+	switch kind {
+	case ast.KindColonToken, ast.KindSemicolonToken, ast.KindOpenBraceToken,
+		ast.KindEqualsGreaterThanToken, ast.KindPlusPlusToken, ast.KindMinusMinusToken:
+		return true
+	}
+	return false
+}
+
+// needsPrecedingSemicolonAfterCloseParen mirrors ESLint's ast-utils STATEMENTS
+// set: the header of these statements always requires a fresh Statement as
+// what follows (the body), so nothing there can extend the header into a call
+// — safe without an explicit semicolon. do-while is included even though its
+// parenthesized condition trails the body, since ASI always fires right after
+// it by grammar rule.
+func needsPrecedingSemicolonAfterCloseParen(prevNode *ast.Node) bool {
+	switch prevNode.Kind {
+	case ast.KindDoStatement, ast.KindForInStatement, ast.KindForOfStatement, ast.KindForStatement,
+		ast.KindIfStatement, ast.KindWhileStatement, ast.KindWithStatement:
+		return false
+	}
+	return true
+}
+
+// needsPrecedingSemicolonAfterCloseBrace mirrors ESLint's ast-utils check for
+// a closing `}`: only a brace ending an (anonymous) function-expression body,
+// a class expression, or an object literal is risky — each of those is a
+// value that a following `(` could attach to as a call, changing what the
+// code means. Every other `}` (block statement, function/class declaration
+// body, method body, import/export specifier list, ...) is safe.
+func needsPrecedingSemicolonAfterCloseBrace(prevNode *ast.Node) bool {
+	switch prevNode.Kind {
+	case ast.KindBlock:
+		return prevNode.Parent != nil && prevNode.Parent.Kind == ast.KindFunctionExpression
+	case ast.KindClassExpression, ast.KindObjectLiteralExpression:
+		return true
+	}
+	return false
+}
+
+// isNodeOrParentKind reports whether node itself, or its immediate parent, has
+// one of the given kinds. GetNodeAtPosition sometimes descends all the way to
+// a leaf child (whose parent is the construct of interest) and sometimes
+// stops at the construct itself — e.g. when a trailing leaf's range reaches
+// exactly to the end of its parent's range — so callers that care about a
+// specific enclosing construct must check both positions.
+func isNodeOrParentKind(node *ast.Node, kinds ...ast.Kind) bool {
+	for _, kind := range kinds {
+		if node.Kind == kind {
+			return true
+		}
+	}
+	if parent := node.Parent; parent != nil {
+		for _, kind := range kinds {
+			if parent.Kind == kind {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// needsPrecedingSemicolonAfterStringLiteral mirrors ESLint's DECLARATIONS
+// set: a module specifier string ending an import/export declaration can
+// never be continued by a punctuator, so it's safe without a semicolon.
+func needsPrecedingSemicolonAfterStringLiteral(prevNode *ast.Node) bool {
+	return !isNodeOrParentKind(prevNode, ast.KindExportDeclaration, ast.KindImportDeclaration)
+}
+
+// keywordStatementKind maps the reserved-word spelling of prevKind to the
+// node kind ESLint's NODE_TYPES_BY_KEYWORD associates with it. ok is false
+// for every other identifier/keyword.
+func keywordStatementKind(prevKind ast.Kind) (kind ast.Kind, ok bool) {
+	switch prevKind {
+	case ast.KindBreakKeyword:
+		return ast.KindBreakStatement, true
+	case ast.KindContinueKeyword:
+		return ast.KindContinueStatement, true
+	case ast.KindDebuggerKeyword:
+		return ast.KindDebuggerStatement, true
+	case ast.KindDoKeyword:
+		return ast.KindDoStatement, true
+	case ast.KindElseKeyword:
+		return ast.KindIfStatement, true
+	case ast.KindReturnKeyword:
+		return ast.KindReturnStatement, true
+	case ast.KindYieldKeyword:
+		return ast.KindYieldExpression, true
+	}
+	return ast.KindUnknown, false
+}
+
+// needsPrecedingSemicolonAfterIdentifierOrKeyword mirrors ESLint's
+// IDENTIFIER_OR_KEYWORD branch: an uninitialized variable-declarator name and
+// a break/continue label are always safe (nothing meaningful can attach to
+// them); a keyword whose associated statement/expression kind matches
+// prevNode (e.g. a bare `return` / `yield` / `debugger` / `do` / `else` /
+// `break` / `continue`, where ASI or the grammar already ends the construct
+// there) is also safe. Everything else — an ordinary identifier, or one of
+// these keyword spellings reused as a property/member name, whose prevNode is
+// therefore not the matching statement kind — defaults to needing one.
+func needsPrecedingSemicolonAfterIdentifierOrKeyword(prevKind ast.Kind, prevNode *ast.Node) bool {
+	declarator := prevNode
+	if prevNode.Kind != ast.KindVariableDeclaration && prevNode.Parent != nil {
+		declarator = prevNode.Parent
+	}
+	if declarator.Kind == ast.KindVariableDeclaration {
+		if vd := declarator.AsVariableDeclaration(); vd != nil && vd.Initializer == nil {
+			return false
+		}
+	}
+	if isNodeOrParentKind(prevNode, ast.KindBreakStatement, ast.KindContinueStatement) {
+		return false
+	}
+	if expected, ok := keywordStatementKind(prevKind); ok {
+		return prevNode.Kind != expected
+	}
+	return true
+}
+
+// NeedsPrecedingSemicolon mirrors ESLint's ast-utils `needsPrecedingSemicolon`:
+// whether a fix that makes an expression-starter token (an opening
+// parenthesis/bracket) begin a statement on a new line is safe without an
+// explicit leading `;`. A leading `(` can always continue certain preceding
+// constructs (e.g. a preceding function/class expression or object literal
+// becomes the callee of a new CallExpression) even across a line break, which
+// would silently change what the code means — this reports true whenever
+// that hazard exists.
+//
+// This omits ESLint's TypeScript-only exemptions (TSDeclareFunction,
+// TSImportEqualsDeclaration, ancestor type positions) and the uninitialized
+// class-field case: none of node's callers ever produce those shapes, and the
+// unhandled fallback (report true, prefer a semicolon) is always safe, only
+// ever adding a redundant character rather than producing wrong output.
 func NeedsPrecedingSemicolon(sourceFile *ast.SourceFile, node *ast.Node) bool {
 	nodeStart := TrimNodeTextRange(sourceFile, node).Pos()
-
-	scan := scanner.GetScannerForSourceFile(sourceFile, 0)
-	prevKind := ast.KindUnknown
-	for scan.Token() != ast.KindEndOfFile && scan.TokenStart() < nodeStart {
-		prevKind = scan.Token()
-		scan.Scan()
-	}
-	if prevKind == ast.KindUnknown || scan.TokenStart() != nodeStart || !scan.HasPrecedingLineBreak() {
+	current, ok := TokenAtOrAfter(sourceFile, nodeStart)
+	if !ok || current.Start != nodeStart {
 		return false
+	}
+	previous, ok := TokenBeforePosition(sourceFile, nodeStart)
+	if !ok || !ecmascript.ContainsLineTerminator(sourceFile.Text(), previous.End, nodeStart) {
+		return false
+	}
+	prevKind := previous.Kind
+	if needsPrecedingSemicolonExemptPunctuator(prevKind) {
+		return false
+	}
+
+	prevNode := ast.GetNodeAtPosition(sourceFile, previous.Start, false)
+	if prevNode == nil {
+		return true
 	}
 
 	switch prevKind {
-	case ast.KindSemicolonToken, ast.KindCloseBraceToken:
-		return false
+	case ast.KindCloseParenToken:
+		return needsPrecedingSemicolonAfterCloseParen(prevNode)
+	case ast.KindCloseBraceToken:
+		return needsPrecedingSemicolonAfterCloseBrace(prevNode)
+	case ast.KindStringLiteral:
+		return needsPrecedingSemicolonAfterStringLiteral(prevNode)
+	case ast.KindIdentifier, ast.KindBreakKeyword, ast.KindContinueKeyword, ast.KindDebuggerKeyword,
+		ast.KindDoKeyword, ast.KindElseKeyword, ast.KindReturnKeyword, ast.KindYieldKeyword:
+		return needsPrecedingSemicolonAfterIdentifierOrKeyword(prevKind, prevNode)
 	}
 	return true
 }
@@ -398,7 +555,7 @@ func GetFunctionNameWithKind(node *ast.Node) string {
 	isAsync := flags&ast.FunctionFlagsAsync != 0
 	isGenerator := flags&ast.FunctionFlagsGenerator != 0
 
-	parent := node.Parent
+	parent := ESTreeParent(node)
 	isStatic, isPrivate := false, false
 	// Direct class member (MethodDeclaration / GetAccessor / SetAccessor):
 	// modifiers and private-key live on the function-like node itself.
@@ -415,7 +572,8 @@ func GetFunctionNameWithKind(node *ast.Node) string {
 	// private-key live on the surrounding PropertyDeclaration. Mirrors ESLint
 	// v9's `parent.type === "PropertyDefinition" && parent.value === node`
 	// branch in `astUtils.getFunctionNameWithKind`.
-	if parent != nil && parent.Kind == ast.KindPropertyDeclaration {
+	if parent != nil && parent.Kind == ast.KindPropertyDeclaration &&
+		!ast.HasSyntacticModifier(parent, ast.ModifierFlagsAccessor) {
 		if grandparent := parent.Parent; grandparent != nil &&
 			(grandparent.Kind == ast.KindClassDeclaration || grandparent.Kind == ast.KindClassExpression) {
 			switch node.Kind {
@@ -463,11 +621,59 @@ func GetFunctionNameWithKind(node *ast.Node) string {
 		tokens = append(tokens, "function")
 	}
 
-	if name := getFunctionDisplayName(node); name != "" {
+	// Upstream reads the key of a `Property` / `MethodDefinition` /
+	// `PropertyDefinition` parent, but has no `AccessorProperty` case, so an
+	// auto-accessor's initializer is named only by whatever name it carries
+	// itself.
+	name := ""
+	if parent != nil && parent.Kind == ast.KindPropertyDeclaration &&
+		ast.HasSyntacticModifier(parent, ast.ModifierFlagsAccessor) {
+		if n := node.Name(); n != nil && n.Kind == ast.KindIdentifier {
+			name = n.AsIdentifier().Text
+		}
+	} else {
+		name = getFunctionDisplayName(node)
+	}
+	if name != "" {
 		tokens = append(tokens, fmt.Sprintf("'%s'", name))
 	}
 
 	return strings.Join(tokens, " ")
+}
+
+// IsES5Constructor mirrors ESLint's `astUtils.isES5Constructor`: a function
+// with a name of its own whose first character differs from its own lowercase
+// form is treated as an ES5-style constructor. Only a function declaration or
+// function expression can carry such a name; every other function-like node
+// (arrow, method, accessor) reports false.
+func IsES5Constructor(node *ast.Node) bool {
+	var name *ast.Node
+	switch node.Kind {
+	case ast.KindFunctionDeclaration:
+		name = node.AsFunctionDeclaration().Name()
+	case ast.KindFunctionExpression:
+		name = node.AsFunctionExpression().Name()
+	default:
+		return false
+	}
+	if name == nil || !ast.IsIdentifier(name) {
+		return false
+	}
+	return StartsWithUpperCase(name.AsIdentifier().Text)
+}
+
+// StartsWithUpperCase mirrors ESLint's `s[0] !== s[0].toLocaleLowerCase()`,
+// which reads the first UTF-16 code unit. A character counts when it has a
+// distinct lowercase form, so `Á` and the Roman numeral `Ⅰ` qualify while
+// `_` and `$` do not. A character outside the BMP is read as a lone surrogate,
+// which is its own lowercase form, so `𐐀` does not qualify.
+func StartsWithUpperCase(s string) bool {
+	r, size := utf8.DecodeRuneInString(s)
+	if r > 0xFFFF {
+		return false
+	}
+	first := s[:size]
+	return ecmascript.StringToLocaleLowerCase(first) != first
 }
 
 // GetFunctionNameWithKindCore mirrors ESLint core's astUtils.getFunctionNameWithKind.
@@ -476,10 +682,25 @@ func GetFunctionNameWithKind(node *ast.Node) string {
 // as complexity and max-params rely on that narrower behavior for message text.
 func GetFunctionNameWithKindCore(node *ast.Node) string {
 	if node.Kind == ast.KindConstructor {
-		return "constructor"
+		if !ast.HasSyntacticModifier(node, ast.ModifierFlagsStatic) {
+			return "constructor"
+		}
+		// tsgo parses a `static` member named `constructor` as a
+		// ConstructorDeclaration too, which every JS parser reads as an
+		// ordinary static method keyed `constructor`. A constructor's
+		// modifiers are not what ast.GetFunctionFlags looks at, so `async` is
+		// read here; `*constructor` parses as a method and never lands here.
+		tokens := []string{"static"}
+		if ast.HasSyntacticModifier(node, ast.ModifierFlagsAsync) {
+			tokens = append(tokens, "async")
+		}
+		return strings.Join(append(tokens, "method", "'constructor'"), " ")
 	}
 
-	parent := node.Parent
+	// ESTree exposes neither parentheses nor wrappers synthesized from JSDoc
+	// casts, so a function wrapped only in those nodes still has the surrounding
+	// property as its parent.
+	parent := ESTreeParent(node)
 	if parent == nil {
 		return "function"
 	}
@@ -487,7 +708,7 @@ func GetFunctionNameWithKindCore(node *ast.Node) string {
 	tokens := []string{}
 
 	isClassMember := isCoreDirectClassMember(node)
-	isClassFieldValue := isCoreClassFieldInitializer(node)
+	isClassFieldValue := isCoreClassFieldInitializer(node, parent)
 	if isClassMember || isClassFieldValue {
 		owner := node
 		if isClassFieldValue {
@@ -547,7 +768,7 @@ func GetFunctionNameWithKindCore(node *ast.Node) string {
 func appendCoreFunctionNameFromOwner(tokens *[]string, owner *ast.Node, node *ast.Node) {
 	if name := owner.Name(); name != nil {
 		if name.Kind == ast.KindPrivateIdentifier {
-			*tokens = append(*tokens, fmt.Sprintf("'%s'", name.AsPrivateIdentifier().Text))
+			*tokens = append(*tokens, name.AsPrivateIdentifier().Text)
 			return
 		}
 		if s, ok := GetStaticPropertyName(name); ok {
@@ -586,14 +807,17 @@ func isCoreDirectClassMember(node *ast.Node) bool {
 	return false
 }
 
-func isCoreClassFieldInitializer(node *ast.Node) bool {
-	parent := node.Parent
-	if parent == nil || parent.Kind != ast.KindPropertyDeclaration {
+func isCoreClassFieldInitializer(node *ast.Node, parent *ast.Node) bool {
+	if parent == nil ||
+		parent.Kind != ast.KindPropertyDeclaration ||
+		ast.HasSyntacticModifier(parent, ast.ModifierFlagsAccessor) {
 		return false
 	}
 	switch node.Kind {
 	case ast.KindArrowFunction, ast.KindFunctionExpression:
-		return parent.AsPropertyDeclaration().Initializer == node
+		initializer := parent.AsPropertyDeclaration().Initializer
+		return initializer != nil &&
+			(initializer == node || ESTreeRuntimeExpression(initializer) == node)
 	}
 	return false
 }
@@ -613,7 +837,7 @@ func getFunctionDisplayName(node *ast.Node) string {
 			return s
 		}
 	}
-	parent := node.Parent
+	parent := ESTreeParent(node)
 	if parent == nil {
 		return ""
 	}
@@ -660,11 +884,10 @@ func UpperCaseFirstASCII(s string) string {
 	return s
 }
 
-// nodeStartSkippingDecorators returns a TextRange whose start is the first
+// NodeTextRangeSkippingDecorators returns a TextRange whose start is the first
 // non-decorator token of the node. This matches ESLint's
-// getFunctionHeadLoc, which excludes leading decorators on MethodDefinition
-// and PropertyDefinition from the reported function head range.
-func nodeStartSkippingDecorators(sourceFile *ast.SourceFile, node *ast.Node) core.TextRange {
+// node ranges, which exclude leading decorators.
+func NodeTextRangeSkippingDecorators(sourceFile *ast.SourceFile, node *ast.Node) core.TextRange {
 	fallback := TrimNodeTextRange(sourceFile, node)
 	mods := node.Modifiers()
 	if mods == nil || len(mods.Nodes) == 0 {
@@ -681,6 +904,50 @@ func nodeStartSkippingDecorators(sourceFile *ast.SourceFile, node *ast.Node) cor
 	}
 	tokenAfter := scanner.GetRangeOfTokenAtPosition(sourceFile, lastDecoratorEnd)
 	return core.NewTextRange(tokenAfter.Pos(), fallback.End())
+}
+
+// holdsFunctionValue reports whether parent is the ESTree `Property` /
+// `PropertyDefinition` that holds the function as its value, i.e. one of the
+// node kinds upstream's getFunctionHeadLoc reports from the member's own start
+// rather than from the function. An auto-accessor is excluded: upstream models
+// it as `AccessorProperty`, a kind getFunctionHeadLoc has no case for, so its
+// initializer is reported as a plain function.
+func holdsFunctionValue(parent *ast.Node) bool {
+	if parent == nil {
+		return false
+	}
+	switch parent.Kind {
+	case ast.KindPropertyAssignment:
+		return true
+	case ast.KindPropertyDeclaration:
+		return !ast.HasSyntacticModifier(parent, ast.ModifierFlagsAccessor)
+	}
+	return false
+}
+
+// openingParenOfParamsPos mirrors ESLint's astUtils.getOpeningParenOfParams for
+// arrow functions: the first `(` of the arrow, except that a single-parameter
+// arrow takes the token immediately before that parameter instead — the `(`
+// that opens the list, or, for the parenless `x => …` form, whatever precedes
+// the arrow, so a wrapping `(` still counts while `async` leaves the parameter
+// itself as the boundary.
+func openingParenOfParamsPos(sourceFile *ast.SourceFile, node *ast.Node) int {
+	af := node.AsArrowFunction()
+	if af.Parameters == nil || len(af.Parameters.Nodes) != 1 {
+		// A type parameter constraint can hold the first `(`, as upstream's
+		// unfiltered token scan does too.
+		if parenPos := findOpenParenPos(sourceFile, node); parenPos >= 0 {
+			return parenPos
+		}
+		return af.EqualsGreaterThanToken.Pos()
+	}
+
+	paramStart := TrimNodeTextRange(sourceFile, af.Parameters.Nodes[0]).Pos()
+	if before, ok := TokenBeforePosition(sourceFile, paramStart); ok &&
+		before.Kind == ast.KindOpenParenToken {
+		return before.Start
+	}
+	return paramStart
 }
 
 // findOpenParenPos finds the position of the first '(' token in a function node.
@@ -700,22 +967,74 @@ func findOpenParenPosFrom(sourceFile *ast.SourceFile, start int, end int) int {
 	return -1
 }
 
-// findFunctionKeywordPos returns the start position of the function head,
-// skipping only `export` and `default` keywords. Other modifiers like `async`
+func isTypeAccessorSignature(node *ast.Node) bool {
+	if node.Kind != ast.KindGetAccessor && node.Kind != ast.KindSetAccessor {
+		return false
+	}
+	parent := node.Parent
+	return parent != nil &&
+		(parent.Kind == ast.KindInterfaceDeclaration || parent.Kind == ast.KindTypeLiteral)
+}
+
+// findFirstParsedOpenParenStart walks parser-owned children in source order. The
+// parsed tree preserves lexical context for regular expressions and templates,
+// unlike scanning an arbitrary source range from scratch.
+func findFirstParsedOpenParenStart(sourceFile *ast.SourceFile, node *ast.Node, minimum int) int {
+	sourceText := sourceFile.Text()
+	parenPos := -1
+	forEachToken(node, func(token *ast.Node) bool {
+		if token.Kind != ast.KindOpenParenToken || ast.NodeIsMissing(token) || token.Flags&ast.NodeFlagsSynthesized != 0 {
+			return false
+		}
+		trimmed := TrimNodeTextRange(sourceFile, token)
+		if trimmed.Pos() < minimum || trimmed.Pos() >= trimmed.End() ||
+			trimmed.End() > len(sourceText) || sourceText[trimmed.Pos()] != '(' {
+			return false
+		}
+		parenPos = trimmed.Pos()
+		return true
+	}, sourceFile)
+	return parenPos
+}
+
+// ESTreeFunctionRange returns a function's range, including a method's function
+// value but excluding its key, modifiers, and decorators.
+func ESTreeFunctionRange(sourceFile *ast.SourceFile, node *ast.Node) core.TextRange {
+	var start int
+	switch node.Kind {
+	case ast.KindMethodDeclaration, ast.KindGetAccessor, ast.KindSetAccessor:
+		start = scanner.SkipTrivia(sourceFile.Text(), node.Name().End())
+		if node.QuestionToken() != nil {
+			start = scanner.SkipTrivia(sourceFile.Text(), node.QuestionToken().End())
+		}
+	case ast.KindConstructor:
+		keywordStart := node.Pos()
+		if modifiers := node.Modifiers(); modifiers != nil {
+			keywordStart = modifiers.End()
+		}
+		keyword := scanner.GetRangeOfTokenAtPosition(sourceFile, keywordStart)
+		start = scanner.SkipTrivia(sourceFile.Text(), keyword.End())
+	default:
+		start = FindFunctionKeywordPos(sourceFile, node)
+	}
+	return core.NewTextRange(start, node.End())
+}
+
+// FindFunctionKeywordPos returns the start position of the function head,
+// skipping `export` and `default` keywords and decorators preceding them.
+// Decorators after those keywords and other modifiers like `async`
 // and `declare` are kept because they are part of the function signature
 // (matching ESLint's behavior where FunctionDeclaration.loc excludes export/default).
-func findFunctionKeywordPos(sourceFile *ast.SourceFile, node *ast.Node) int {
-	s := scanner.GetScannerForSourceFile(sourceFile, node.Pos())
-	end := node.End()
-	for s.TokenStart() < end {
-		tok := s.Token()
-		if tok == ast.KindExportKeyword || tok == ast.KindDefaultKeyword {
-			s.Scan()
-			continue
+func FindFunctionKeywordPos(sourceFile *ast.SourceFile, node *ast.Node) int {
+	start := node.Pos()
+	if modifiers := node.Modifiers(); modifiers != nil {
+		for _, modifier := range modifiers.Nodes {
+			if modifier.Kind == ast.KindExportKeyword || modifier.Kind == ast.KindDefaultKeyword {
+				start = modifier.End()
+			}
 		}
-		return s.TokenStart()
 	}
-	return TrimNodeTextRange(sourceFile, node).Pos()
+	return scanner.SkipTrivia(sourceFile.Text(), start)
 }
 
 var arrayPredicateFunctions = []string{"every", "filter", "find", "findIndex", "findLast", "findLastIndex", "some"}
@@ -746,9 +1065,8 @@ func IsRestParameterDeclaration(decl *ast.Declaration) bool {
 // GetDeclaration returns the first declaration of the symbol at `node`.
 //
 // Returns nil when `typeChecker` or `node` is nil. Rules with optional
-// type info (those that do not set `RequiresTypeInfo: true`) are scheduled
-// with a nil TypeChecker on "gap files" — files in the program but not in
-// `typeInfoFiles` (see internal/linter/linter.go). Rather than requiring
+// type info (those that do not set `RequiresTypeInfo: true`) may run in a
+// source generation that cannot provide a TypeChecker. Rather than requiring
 // every caller to nil-guard manually, this helper degrades gracefully:
 // no checker → no declaration → caller falls back to structural checks.
 // The `node == nil` guard mirrors the same convention already used by
@@ -808,6 +1126,9 @@ func IsUnsafeAssignment(
 	typeChecker *checker.Checker,
 	senderNode *ast.Node,
 ) (receiver *checker.Type, sender *checker.Type, unsafe bool) {
+	if t == receiverT {
+		return nil, nil, false
+	}
 	return isUnsafeAssignmentWorker(
 		t,
 		receiverT,
@@ -824,6 +1145,9 @@ func isUnsafeAssignmentWorker(
 	senderNode *ast.Node,
 	visited map[*checker.Type]*Set[*checker.Type],
 ) (*checker.Type, *checker.Type, bool) {
+	if t == receiver {
+		return nil, nil, false
+	}
 	if IsTypeAnyType(t) {
 		// Allow assignment of any ==> unknown.
 		if IsTypeUnknownType(receiver) {
@@ -846,7 +1170,7 @@ func isUnsafeAssignmentWorker(
 		visited[t] = NewSetFromItems(receiver)
 	}
 
-	if checker.IsNonDeferredTypeReference(t) && checker.IsNonDeferredTypeReference(receiver) {
+	if IsTypeReference(t) && IsTypeReference(receiver) {
 		// TODO - figure out how to handle cases like this,
 		// where the types are assignable, but not the same type
 		/*
@@ -895,6 +1219,36 @@ func isUnsafeAssignmentWorker(
 	}
 
 	return nil, nil, false
+}
+
+// IsGuaranteedSafeLiteral reports whether node is a primitive literal expression
+// whose checker type is guaranteed to be a non-`any`, non-TypeReference primitive
+// (never inside a `with` statement, JSDoc-reparsed clone, or non-expression position).
+func IsGuaranteedSafeLiteral(node *ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	switch node.Kind {
+	case ast.KindNumericLiteral,
+		ast.KindStringLiteral,
+		ast.KindNoSubstitutionTemplateLiteral,
+		ast.KindBigIntLiteral,
+		ast.KindTrueKeyword,
+		ast.KindFalseKeyword,
+		ast.KindNullKeyword:
+		if node.Parent == nil {
+			return false
+		}
+		if node.Kind == ast.KindNoSubstitutionTemplateLiteral &&
+			ast.IsTaggedTemplateExpression(node.Parent) &&
+			node.Parent.AsTaggedTemplateExpression().Template == node {
+			return false
+		}
+		return node.Flags&(ast.NodeFlagsInWithStatement|ast.NodeFlagsJSDoc) == 0 &&
+			ast.IsInExpressionContext(node)
+	default:
+		return false
+	}
 }
 
 /**
@@ -1025,16 +1379,14 @@ const (
 func DiscriminateAnyType(
 	t *checker.Type,
 	typeChecker *checker.Checker,
-	program *compiler.Program,
 	node *ast.Node,
 ) DiscriminatedAnyType {
-	return discriminateAnyTypeWorker(t, typeChecker, program, node, NewSetFromItems[*checker.Type]())
+	return discriminateAnyTypeWorker(t, typeChecker, node, NewSetFromItems[*checker.Type]())
 }
 
 func discriminateAnyTypeWorker(
 	t *checker.Type,
 	typeChecker *checker.Checker,
-	program *compiler.Program,
 	node *ast.Node,
 	// TODO(port): do we really need visited here?
 	visited *Set[*checker.Type],
@@ -1058,7 +1410,7 @@ func discriminateAnyTypeWorker(
 		if awaitedType == nil {
 			return false
 		}
-		awaitedAnyType := discriminateAnyTypeWorker(awaitedType, typeChecker, program, node, visited)
+		awaitedAnyType := discriminateAnyTypeWorker(awaitedType, typeChecker, node, visited)
 		return awaitedAnyType == DiscriminatedAnyTypeAny
 	})
 
@@ -1093,12 +1445,21 @@ func IsHigherPrecedenceThanAwait(node *ast.Node) bool {
 // EslintLikePrecedence returns a numeric precedence matching ESLint's
 // astUtils.getPrecedence so behavior parity holds for tsgo nodes that ESLint
 // classifies (e.g. ArrowFunction = 1, ConditionalExpression = 3). Returns -1
-// for TypeScript-only kinds (AsExpression, etc.) so the caller wraps them in
+// for TypeScript-only kinds (AsExpression, etc.) so callers wrap them in
 // parentheses defensively, matching ESLint's behavior on unknown node types.
 func EslintLikePrecedence(node *ast.Node) int {
 	if node == nil {
 		return -1
 	}
+
+	// ESTree represents the complete optional chain with a ChainExpression.
+	// tsgo marks chain links with NodeFlagsOptionalChain. Trailing non-null
+	// assertions belong to that chain too, including repeated assertions.
+	// Parentheses terminate a chain, so only skip non-null wrappers here.
+	if ast.IsOptionalChain(ast.SkipOuterExpressions(node, ast.OEKNonNullAssertions)) {
+		return 18
+	}
+
 	switch node.Kind {
 	case ast.KindArrowFunction:
 		return 1
@@ -1111,42 +1472,7 @@ func EslintLikePrecedence(node *ast.Node) int {
 		if bin.OperatorToken == nil {
 			return -1
 		}
-		op := bin.OperatorToken.Kind
-		if op == ast.KindCommaToken {
-			return 0
-		}
-		if ast.IsAssignmentOperator(op) {
-			return 1
-		}
-		switch op {
-		case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
-			return 4
-		case ast.KindAmpersandAmpersandToken:
-			return 5
-		case ast.KindBarToken:
-			return 6
-		case ast.KindCaretToken:
-			return 7
-		case ast.KindAmpersandToken:
-			return 8
-		case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
-			ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken:
-			return 9
-		case ast.KindLessThanToken, ast.KindLessThanEqualsToken,
-			ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
-			ast.KindInKeyword, ast.KindInstanceOfKeyword:
-			return 10
-		case ast.KindLessThanLessThanToken, ast.KindGreaterThanGreaterThanToken,
-			ast.KindGreaterThanGreaterThanGreaterThanToken:
-			return 11
-		case ast.KindPlusToken, ast.KindMinusToken:
-			return 12
-		case ast.KindAsteriskToken, ast.KindSlashToken, ast.KindPercentToken:
-			return 13
-		case ast.KindAsteriskAsteriskToken:
-			return 15
-		}
-		return 20
+		return EslintLikeBinaryOperatorPrecedence(bin.OperatorToken.Kind)
 	case ast.KindPrefixUnaryExpression:
 		op := node.AsPrefixUnaryExpression().Operator
 		if op == ast.KindPlusPlusToken || op == ast.KindMinusMinusToken {
@@ -1171,13 +1497,63 @@ func EslintLikePrecedence(node *ast.Node) int {
 		ast.KindClassExpression, ast.KindParenthesizedExpression,
 		ast.KindPropertyAccessExpression, ast.KindElementAccessExpression,
 		ast.KindTaggedTemplateExpression, ast.KindSpreadElement,
-		ast.KindMetaProperty:
+		ast.KindMetaProperty, ast.KindJsxElement,
+		ast.KindJsxSelfClosingElement, ast.KindJsxFragment:
 		return 20
 	}
 	// TypeScript-specific (AsExpression, SatisfiesExpression,
 	// TypeAssertionExpression, ...) and any other kind ESLint does not
 	// classify: return -1 to force wrapping for safety.
 	return -1
+}
+
+// EslintLikeBinaryOperatorPrecedence returns the precedence ESLint's
+// astUtils.getPrecedence assigns to a binary expression with the given operator
+// token, on the same scale as [EslintLikePrecedence]. Fixers that need the
+// precedence of an operator they are about to write — rather than of an
+// existing node — call this with the new operator, mirroring upstream's
+// `getPrecedence({ type: "BinaryExpression", operator })`.
+//
+// tsgo also models comma expressions and assignments as BinaryExpression; those
+// map to ESTree's SequenceExpression (0) and AssignmentExpression (1).
+func EslintLikeBinaryOperatorPrecedence(operator ast.Kind) int {
+	if operator == ast.KindCommaToken {
+		return 0
+	}
+	if ast.IsAssignmentOperator(operator) {
+		return 1
+	}
+	switch operator {
+	case ast.KindBarBarToken, ast.KindQuestionQuestionToken:
+		return 4
+	case ast.KindAmpersandAmpersandToken:
+		return 5
+	case ast.KindBarToken:
+		return 6
+	case ast.KindCaretToken:
+		return 7
+	case ast.KindAmpersandToken:
+		return 8
+	case ast.KindEqualsEqualsToken, ast.KindExclamationEqualsToken,
+		ast.KindEqualsEqualsEqualsToken, ast.KindExclamationEqualsEqualsToken:
+		return 9
+	case ast.KindLessThanToken, ast.KindLessThanEqualsToken,
+		ast.KindGreaterThanToken, ast.KindGreaterThanEqualsToken,
+		ast.KindInKeyword, ast.KindInstanceOfKeyword:
+		return 10
+	case ast.KindLessThanLessThanToken, ast.KindGreaterThanGreaterThanToken,
+		ast.KindGreaterThanGreaterThanGreaterThanToken:
+		return 11
+	case ast.KindPlusToken, ast.KindMinusToken:
+		return 12
+	case ast.KindAsteriskToken, ast.KindSlashToken, ast.KindPercentToken:
+		return 13
+	case ast.KindAsteriskAsteriskToken:
+		return 15
+	}
+	// Upstream's switch has no case for the remaining operators, so it falls
+	// through to the UnaryExpression case.
+	return 16
 }
 
 func IsStrongPrecedenceNode(innerNode *ast.Node) bool {
@@ -1288,44 +1664,88 @@ func GetPropertyInfo(sourceFile *ast.SourceFile, node *ast.Node) (*ast.Node, str
 	return property, propertyName
 }
 
-// IsInObjectLiteralMethod checks if a function node is defined as a method in an object literal.
-// This includes both shorthand method syntax ({ methodA() {} }) and property assignment syntax
-// ({ methodA: function() {} }). Returns true if the function is an object literal method.
-func IsInObjectLiteralMethod(functionNode *ast.Node) bool {
-	if functionNode == nil {
-		return false
-	}
-
-	parent := functionNode.Parent
-	if parent == nil {
-		return false
-	}
-
-	// Direct object literal (shorthand method syntax): { methodA() {} }
-	if ast.IsObjectLiteralExpression(parent) {
-		return true
-	}
-
-	// Property assignment syntax: { methodA: function() {} } or { methodA: () => {} }
-	if ast.IsPropertyAssignment(parent) || ast.IsShorthandPropertyAssignment(parent) || ast.IsMethodDeclaration(parent) {
-		grandParent := parent.Parent
-		if grandParent != nil && ast.IsObjectLiteralExpression(grandParent) {
-			return true
-		}
-	}
-
-	return false
-}
-
 // IsSymbolDeclaredInFile reports whether the given symbol has at least one
 // declaration in the specified source file. Use this to distinguish locally
 // declared symbols (shadowed) from globals provided by lib.d.ts.
+//
+// Declarations inside a `declare global` block or a module augmentation don't
+// count: they extend the augmented symbol rather than bind a name in the
+// enclosing file's scope, so a reference in that file still reaches the
+// ambient declaration.
 func IsSymbolDeclaredInFile(symbol *ast.Symbol, sf *ast.SourceFile) bool {
 	if symbol == nil {
 		return false
 	}
 	for _, decl := range symbol.Declarations {
-		if ast.GetSourceFileOfNode(decl) == sf {
+		if ast.GetSourceFileOfNode(decl) == sf && !isInAmbientAugmentation(decl) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsValueSymbolDeclaredInFile reports whether the given symbol has at least
+// one value-introducing declaration in the specified source file. Use this
+// where a local declaration only counts when it shadows a built-in *value*;
+// use IsSymbolDeclaredInFile when any local declaration counts.
+//
+// Only interfaces and type aliases are skipped as never value-introducing. A
+// file can locally re-open an ambient global's type this way — for example
+// `interface Map {}` in a global script — and declaration merging attaches
+// that type-only declaration to the same (checker-resolved) symbol as the
+// ambient value. The call site still resolves to the global value, not the
+// file's type-only declaration, so these don't count here.
+//
+// A namespace declaration counts unconditionally, even one with no
+// instantiated (value-producing) content of its own, matching how
+// typescript-eslint's scope analysis treats it: syntactically, any
+// `namespace`/`module` declaration can hold a value, so it's never treated as
+// type-only regardless of what it happens to contain.
+//
+// Augmentation declarations are skipped as well, for the reason
+// IsSymbolDeclaredInFile gives.
+func IsValueSymbolDeclaredInFile(symbol *ast.Symbol, sf *ast.SourceFile) bool {
+	return valueSymbolDeclaredInFile(symbol, sf, false)
+}
+
+// IsRuntimeValueSymbolDeclaredInFile is IsValueSymbolDeclaredInFile with
+// type-only imports excluded as well. Use it where a local declaration only
+// counts when the binding survives to runtime: `import type { x } from "m"`
+// and `import { type x } from "m"` name x in the type world only, so such a
+// file neither obtains the module's value nor shadows a global of that name.
+//
+// IsValueSymbolDeclaredInFile keeps counting them, because a caller asking
+// whether a name is locally declared at all is usually guarding against a
+// redeclaration the checker would flag, not against a runtime shadow.
+func IsRuntimeValueSymbolDeclaredInFile(symbol *ast.Symbol, sf *ast.SourceFile) bool {
+	return valueSymbolDeclaredInFile(symbol, sf, true)
+}
+
+func valueSymbolDeclaredInFile(symbol *ast.Symbol, sf *ast.SourceFile, skipTypeOnlyImports bool) bool {
+	if symbol == nil {
+		return false
+	}
+	for _, decl := range symbol.Declarations {
+		switch decl.Kind {
+		case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration:
+			continue
+		}
+		if skipTypeOnlyImports && ast.IsTypeOnlyImportDeclaration(decl) {
+			continue
+		}
+		if ast.GetSourceFileOfNode(decl) == sf && !isInAmbientAugmentation(decl) {
+			return true
+		}
+	}
+	return false
+}
+
+// isInAmbientAugmentation reports whether node sits inside a `declare global`
+// block or a `declare module "..."` augmentation.
+func isInAmbientAugmentation(node *ast.Node) bool {
+	for parent := node.Parent; parent != nil; parent = parent.Parent {
+		if parent.Kind == ast.KindModuleDeclaration &&
+			(ast.IsGlobalScopeAugmentation(parent) || ast.IsExternalModuleAugmentation(parent)) {
 			return true
 		}
 	}
@@ -1335,6 +1755,8 @@ func IsSymbolDeclaredInFile(symbol *ast.Symbol, sf *ast.SourceFile) bool {
 // GetStaticPropertyName extracts the static name from a property name node.
 // It handles Identifier, StringLiteral, NumericLiteral, and ComputedPropertyName
 // (with static string, numeric, BigInt, or template literal expressions).
+// Explicit-radix numeric literals use their source token when available because
+// tsgo's normalized NumericLiteral.Text no longer retains the digit sequence.
 // Returns the name and whether it's a static (non-computed or statically-computable) name.
 func GetStaticPropertyName(nameNode *ast.Node) (string, bool) {
 	switch nameNode.Kind {
@@ -1343,14 +1765,18 @@ func GetStaticPropertyName(nameNode *ast.Node) (string, bool) {
 	case ast.KindStringLiteral:
 		return nameNode.AsStringLiteral().Text, true
 	case ast.KindNumericLiteral:
-		return NormalizeNumericLiteral(nameNode.AsNumericLiteral().Text), true
+		return numericLiteralPropertyName(nameNode), true
+	case ast.KindBigIntLiteral:
+		return NormalizeBigIntLiteral(nameNode.AsBigIntLiteral().Text), true
 	case ast.KindComputedPropertyName:
-		expr := nameNode.AsComputedPropertyName().Expression
+		// ESLint's AST has no parenthesized-expression node, so `[('a')]`
+		// names the same static property as `['a']`.
+		expr := ast.SkipParentheses(nameNode.AsComputedPropertyName().Expression)
 		switch expr.Kind {
 		case ast.KindStringLiteral:
 			return expr.AsStringLiteral().Text, true
 		case ast.KindNumericLiteral:
-			return NormalizeNumericLiteral(expr.AsNumericLiteral().Text), true
+			return numericLiteralPropertyName(expr), true
 		case ast.KindBigIntLiteral:
 			return NormalizeBigIntLiteral(expr.AsBigIntLiteral().Text), true
 		case ast.KindNoSubstitutionTemplateLiteral:
@@ -1362,7 +1788,7 @@ func GetStaticPropertyName(nameNode *ast.Node) (string, bool) {
 		case ast.KindFalseKeyword:
 			return "false", true
 		case ast.KindRegularExpressionLiteral:
-			return expr.AsRegularExpressionLiteral().Text, true
+			return RegExpLiteralStringValue(expr.AsRegularExpressionLiteral().Text), true
 		}
 		return "", false
 	default:
@@ -1370,17 +1796,100 @@ func GetStaticPropertyName(nameNode *ast.Node) (string, bool) {
 	}
 }
 
+// numericLiteralPropertyName returns the static property name represented by a
+// tsgo NumericLiteral. NumericLiteral.Text is already normalized, so explicit
+// radix literals have lost the source digit sequence needed to reproduce the
+// property-name rounding above 2^53. TokenFlags let us recover the raw token
+// only for those literals; detached or synthesized nodes retain the existing
+// Text-based fallback.
+func numericLiteralPropertyName(node *ast.Node) string {
+	literal := node.AsNumericLiteral()
+	explicitRadix := literal.TokenFlags & (ast.TokenFlagsBinarySpecifier |
+		ast.TokenFlagsOctalSpecifier |
+		ast.TokenFlagsHexSpecifier)
+	if explicitRadix != 0 {
+		sourceFile := ast.GetSourceFileOfNode(node)
+		if sourceFile != nil && node.Pos() >= 0 && node.Pos() < node.End() && node.End() <= len(sourceFile.Text()) {
+			raw := scanner.GetSourceTextOfNodeFromSourceFile(sourceFile, node, false)
+			if value, ok := radixLiteralValue(raw); ok {
+				return ecmascript.NumberToString(value)
+			}
+		}
+	}
+	return NormalizeNumericLiteral(literal.Text)
+}
+
+// radixLiteralValue mirrors Acorn's readInt for an explicit binary, octal, or
+// hexadecimal literal. The multiplication and addition stay in separate
+// statements because JavaScript rounds each Number operation independently;
+// combining them permits a fused multiply-add with a different result.
+// Numeric separators do not contribute to the value.
+func radixLiteralValue(raw string) (float64, bool) {
+	if len(raw) < 3 || raw[0] != '0' {
+		return 0, false
+	}
+
+	var radix int
+	switch raw[1] {
+	case 'b', 'B':
+		radix = 2
+	case 'o', 'O':
+		radix = 8
+	case 'x', 'X':
+		radix = 16
+	default:
+		return 0, false
+	}
+
+	value := 0.0
+	digits := 0
+	previousSeparator := false
+	for i := 2; i < len(raw); i++ {
+		if raw[i] == '_' {
+			if digits == 0 || previousSeparator {
+				return 0, false
+			}
+			previousSeparator = true
+			continue
+		}
+		digit := radixDigitValue(raw[i])
+		if digit < 0 || digit >= radix {
+			return 0, false
+		}
+		value *= float64(radix)
+		value += float64(digit)
+		digits++
+		previousSeparator = false
+	}
+	return value, digits > 0 && !previousSeparator
+}
+
+func radixDigitValue(ch byte) int {
+	switch {
+	case ch >= '0' && ch <= '9':
+		return int(ch - '0')
+	case ch >= 'a' && ch <= 'f':
+		return int(ch-'a') + 10
+	case ch >= 'A' && ch <= 'F':
+		return int(ch-'A') + 10
+	default:
+		return -1
+	}
+}
+
 // NormalizeNumericLiteral parses a numeric literal text and returns its
-// normalized string representation, matching ESLint's String(node.value) behavior.
-// e.g., "0x1" -> "1", "1.0" -> "1", "1e2" -> "100"
+// ECMAScript Number string representation, matching ESLint's String(node.value)
+// behavior. For example, "0x1" -> "1", "1.0" -> "1", "1e2" -> "100",
+// "1e-7" -> "1e-7", and "1e21" -> "1e+21".
 func NormalizeNumericLiteral(text string) string {
-	// ParseFloat doesn't handle JS octal (0o) or binary (0b) prefixes.
-	// Use big.Int to handle arbitrary precision, then convert to float64
-	// to match JavaScript's String(Number(...)) behavior.
-	if len(text) > 2 && text[0] == '0' && (text[1] == 'o' || text[1] == 'O' || text[1] == 'b' || text[1] == 'B') {
+	// ParseFloat doesn't handle JS hex (0x), octal (0o) or binary (0b)
+	// prefixes — it only reads hexadecimal floats, which require a `p`
+	// exponent. Use big.Int to handle arbitrary precision, then convert to
+	// float64 to match JavaScript's String(Number(...)) behavior.
+	if len(text) > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X' || text[1] == 'o' || text[1] == 'O' || text[1] == 'b' || text[1] == 'B') {
 		if n, ok := new(big.Int).SetString(text, 0); ok {
 			f, _ := new(big.Float).SetInt(n).Float64()
-			return strconv.FormatFloat(f, 'f', -1, 64)
+			return ecmascript.NumberToString(f)
 		}
 		return text
 	}
@@ -1392,25 +1901,21 @@ func NormalizeNumericLiteral(text string) string {
 			return text
 		}
 	}
-	if math.IsInf(f, 1) {
-		return "Infinity"
-	}
-	if math.IsInf(f, -1) {
-		return "-Infinity"
-	}
-	return strconv.FormatFloat(f, 'f', -1, 64)
+	return ecmascript.NumberToString(f)
 }
 
 // NormalizeBigIntLiteral normalizes a BigInt literal to its decimal string
 // representation, matching ESLint's String(node.value) behavior.
 // e.g., "1n" -> "1", "0x1n" -> "1", "0o1n" -> "1", "0b1n" -> "1"
+//
+// Uses big.Int (not strconv.ParseInt) since BigInt literals are arbitrary
+// precision and routinely exceed int64, e.g. 0x10000000000000000n (2^64).
 func NormalizeBigIntLiteral(text string) string {
 	s := strings.TrimSuffix(text, "n")
-	i, err := strconv.ParseInt(s, 0, 64)
-	if err != nil {
-		return s
+	if n, ok := new(big.Int).SetString(s, 0); ok {
+		return n.String()
 	}
-	return strconv.FormatInt(i, 10)
+	return s
 }
 
 // GetStaticExpressionValue returns the static string value of a literal expression,
@@ -1424,14 +1929,19 @@ func NormalizeBigIntLiteral(text string) string {
 //
 // Supported node kinds:
 //   - StringLiteral: returns the string value
-//   - NumericLiteral: returns the normalized numeric string (e.g. "0x1" → "1")
+//   - NumericLiteral: returns the normalized numeric string (e.g. "0x1" → "1"),
+//     recovering explicit-radix source tokens when needed for exact JavaScript
+//     rounding above 2^53
 //   - NoSubstitutionTemplateLiteral: returns the template text
-//   - RegularExpressionLiteral: returns the source text (e.g. /foo/g),
-//     matching JavaScript's implicit toString coercion when used as a property key
+//   - RegularExpressionLiteral: returns RegExp.prototype.toString's canonical
+//     value (e.g. /foo/mi becomes /foo/im) for property-key coercion
+//   - NullKeyword / TrueKeyword / FalseKeyword: return "null" / "true" / "false"
+//   - BigIntLiteral: returns the normalized decimal string (e.g. "1n" → "1")
 //
 // This is the expression-level complement to [GetStaticPropertyName]:
 // use GetStaticPropertyName for property name nodes (object keys, class members),
 // and GetStaticExpressionValue for value positions (element access arguments, etc.).
+// Mirrors ESLint's `astUtils.getStaticStringValue`.
 func GetStaticExpressionValue(node *ast.Node) (string, bool) {
 	if node == nil {
 		return "", false
@@ -1440,11 +1950,19 @@ func GetStaticExpressionValue(node *ast.Node) (string, bool) {
 	case ast.KindStringLiteral:
 		return node.AsStringLiteral().Text, true
 	case ast.KindNumericLiteral:
-		return NormalizeNumericLiteral(node.AsNumericLiteral().Text), true
+		return numericLiteralPropertyName(node), true
 	case ast.KindNoSubstitutionTemplateLiteral:
 		return node.AsNoSubstitutionTemplateLiteral().Text, true
 	case ast.KindRegularExpressionLiteral:
-		return node.AsRegularExpressionLiteral().Text, true
+		return RegExpLiteralStringValue(node.AsRegularExpressionLiteral().Text), true
+	case ast.KindNullKeyword:
+		return "null", true
+	case ast.KindTrueKeyword:
+		return "true", true
+	case ast.KindFalseKeyword:
+		return "false", true
+	case ast.KindBigIntLiteral:
+		return NormalizeBigIntLiteral(node.AsBigIntLiteral().Text), true
 	}
 	return "", false
 }
@@ -1453,58 +1971,132 @@ func GetStaticExpressionValue(node *ast.Node) (string, bool) {
 // It recursively compares member expression chains (PropertyAccessExpression,
 // ElementAccessExpression), walking through the object/property structure.
 //
+// disableStaticComputedKey mirrors ESLint's astUtils.isSameReference parameter
+// of the same name. When false (the common case), a.b and a['b'] (and a[0] /
+// a['0']) compare equal via their shared static property name. When true, that
+// fast path is skipped and a.b / a['b'] are compared structurally instead —
+// same access-expression Kind (non-computed vs computed) and the same
+// property node — so a.b and a['b'] are no longer considered the same
+// reference even though they name the same runtime property. ESLint rules use
+// `true` for backward compatibility in specific contexts (e.g. operator-assignment).
+//
 // Behavior details:
-//   - Parenthesized expressions and type assertions (as, <T>) are transparently
-//     unwrapped on both sides via [ast.SkipOuterExpressions].
+//   - Parenthesized expressions and type assertions (as, <T>, satisfies, the
+//     non-null `!` operator) are transparently unwrapped on both sides via
+//     [ast.SkipOuterExpressions].
 //   - Optional chaining is ignored: a.b and a?.b are considered the same reference,
 //     matching ESLint's isSameReference semantics.
-//   - Cross-syntax comparison is supported via static property names:
-//     a.b and a['b'] are the same reference; a[0] and a['0'] likewise.
+//   - When disableStaticComputedKey is false, cross-syntax comparison is
+//     supported via static property names: a.b and a['b'] are the same
+//     reference; a[0] and a['0'] likewise.
+//   - `this` and `super` each compare equal to themselves, so this.a / this.a
+//     and super.a / super.a are the same reference.
 //   - For non-static element access (a[x]), falls back to comparing the argument
-//     nodes structurally (same Kind + same Identifier/ThisKeyword).
+//     nodes recursively (same Kind + same Identifier/ThisKeyword/literal value).
 //   - Function calls break the chain: a.b() and a.b() are NOT the same reference,
 //     because each call may return a different value.
 //
 // This implements the same logic as ESLint's astUtils.isSameReference combined
 // with astUtils.getStaticPropertyName, adapted for the TypeScript AST.
-func IsSameReference(left, right *ast.Node) bool {
-	left = ast.SkipOuterExpressions(left, ast.OEKParentheses|ast.OEKTypeAssertions)
-	right = ast.SkipOuterExpressions(right, ast.OEKParentheses|ast.OEKTypeAssertions)
+func IsSameReference(left, right *ast.Node, disableStaticComputedKey bool) bool {
+	left = ast.SkipOuterExpressions(left, ast.OEKParentheses|ast.OEKAssertions)
+	right = ast.SkipOuterExpressions(right, ast.OEKParentheses|ast.OEKAssertions)
 
 	if left == nil || right == nil {
 		return false
 	}
 
-	// Base cases: Identifier and ThisKeyword.
+	// Base cases: Identifier, PrivateIdentifier, ThisKeyword, SuperKeyword, and literal keys
+	// (e.g. `x[0]` vs `x[0]`, reached recursively when disableStaticComputedKey
+	// skips the static-name fast path below).
 	if left.Kind == ast.KindIdentifier && right.Kind == ast.KindIdentifier {
 		return left.AsIdentifier().Text == right.AsIdentifier().Text
 	}
-	if left.Kind == ast.KindThisKeyword && right.Kind == ast.KindThisKeyword {
+	if left.Kind == ast.KindPrivateIdentifier && right.Kind == ast.KindPrivateIdentifier {
+		return left.AsPrivateIdentifier().Text == right.AsPrivateIdentifier().Text
+	}
+	if left.Kind == right.Kind &&
+		(left.Kind == ast.KindThisKeyword || left.Kind == ast.KindSuperKeyword) {
 		return true
+	}
+	if left.Kind == right.Kind &&
+		(left.Kind == ast.KindNullKeyword || left.Kind == ast.KindTrueKeyword || left.Kind == ast.KindFalseKeyword) {
+		return true
+	}
+	if left.Kind == right.Kind && isSameReferenceLiteralKind(left.Kind) {
+		return sameReferenceLiteralValue(left, right)
 	}
 
 	// Member expression comparison.
 	if ast.IsAccessExpression(left) && ast.IsAccessExpression(right) {
-		// Try static property name comparison first (handles cross-type: a.b vs a['b']).
-		leftName, leftOK := AccessExpressionStaticName(left)
-		if leftOK {
-			rightName, rightOK := AccessExpressionStaticName(right)
-			if rightOK && leftName == rightName {
-				return IsSameReference(AccessExpressionObject(left), AccessExpressionObject(right))
+		if !disableStaticComputedKey {
+			// Try static property name comparison first (handles cross-type: a.b vs a['b']).
+			leftName, leftOK := AccessExpressionStaticName(left)
+			if leftOK {
+				rightName, rightOK := AccessExpressionStaticName(right)
+				if rightOK && leftName == rightName {
+					return IsSameReference(AccessExpressionObject(left), AccessExpressionObject(right), disableStaticComputedKey)
+				}
+				return false
 			}
-			return false
 		}
 
-		// Non-static: fall back to same-kind, same-index comparison (e.g. a[x] = a[x]).
-		if left.Kind == right.Kind && left.Kind == ast.KindElementAccessExpression {
-			leftArg := left.AsElementAccessExpression().ArgumentExpression
-			rightArg := right.AsElementAccessExpression().ArgumentExpression
-			if isSameSimpleNode(leftArg, rightArg) {
-				return IsSameReference(left.AsElementAccessExpression().Expression, right.AsElementAccessExpression().Expression)
-			}
+		// Non-static (or disabled): same computed-ness (same Kind), same object,
+		// and the same property node (e.g. a[x] = a[x], or a.b = a.b when disabled).
+		if left.Kind != right.Kind {
+			return false
+		}
+		if !IsSameReference(AccessExpressionObject(left), AccessExpressionObject(right), disableStaticComputedKey) {
+			return false
+		}
+		switch left.Kind {
+		case ast.KindPropertyAccessExpression:
+			return IsSameReference(left.AsPropertyAccessExpression().Name(), right.AsPropertyAccessExpression().Name(), disableStaticComputedKey)
+		case ast.KindElementAccessExpression:
+			return IsSameReference(left.AsElementAccessExpression().ArgumentExpression, right.AsElementAccessExpression().ArgumentExpression, disableStaticComputedKey)
 		}
 	}
 
+	return false
+}
+
+// isSameReferenceLiteralKind reports whether kind is one of the node kinds
+// [sameReferenceLiteralValue] handles. This intentionally excludes
+// NoSubstitutionTemplateLiteral even though [ast.IsLiteralKind] considers it a
+// literal: ESTree gives a no-substitution template literal (a backtick string
+// with no interpolation) its own "TemplateLiteral" type, distinct from
+// "Literal", and ESLint's isSameReference switch has no case for
+// "TemplateLiteral" — it falls through to `default: return false`. So two
+// matching no-substitution template-literal computed keys are NOT the same
+// reference when disableStaticComputedKey skips the static-name fast path,
+// matching upstream.
+func isSameReferenceLiteralKind(kind ast.Kind) bool {
+	switch kind {
+	case ast.KindStringLiteral, ast.KindNumericLiteral, ast.KindBigIntLiteral, ast.KindRegularExpressionLiteral:
+		return true
+	}
+	return false
+}
+
+// sameReferenceLiteralValue compares two same-Kind literal nodes by value, for
+// use as a property key in [IsSameReference]. Unlike [AreNodesStructurallyEqual],
+// this only needs the leaf-literal cases: a literal can never contain a nested
+// access expression worth recursing into. Callers must first confirm
+// [isSameReferenceLiteralKind] to stay aligned with ESLint's isSameReference,
+// which has no "TemplateLiteral" case.
+func sameReferenceLiteralValue(left, right *ast.Node) bool {
+	switch left.Kind {
+	case ast.KindStringLiteral:
+		return left.AsStringLiteral().Text == right.AsStringLiteral().Text
+	case ast.KindNumericLiteral:
+		leftValue, leftOK := GetStaticExpressionValue(left)
+		rightValue, rightOK := GetStaticExpressionValue(right)
+		return leftOK && rightOK && leftValue == rightValue
+	case ast.KindBigIntLiteral:
+		return NormalizeBigIntLiteral(left.AsBigIntLiteral().Text) == NormalizeBigIntLiteral(right.AsBigIntLiteral().Text)
+	case ast.KindRegularExpressionLiteral:
+		return left.Text() == right.Text()
+	}
 	return false
 }
 
@@ -1512,17 +2104,48 @@ func IsSameReference(left, right *ast.Node) bool {
 // (PropertyAccessExpression or ElementAccessExpression), or ("", false) if not static.
 // Element access arguments are unwrapped through parentheses and TS assertions
 // because ESTree-based helpers treat those wrappers as transparent.
+//
+// A private name has no static name: ESLint's getStaticPropertyName accepts a
+// dotted key only when it is an `Identifier`, and ESTree gives `#x` its own
+// `PrivateIdentifier` type, so upstream falls through to its string-value
+// branch and answers null. That keeps `obj.#x` and `obj['#x']` in separate
+// equivalence classes, as the language does.
 func AccessExpressionStaticName(node *ast.Node) (string, bool) {
 	switch node.Kind {
 	case ast.KindPropertyAccessExpression:
 		name := node.AsPropertyAccessExpression().Name()
-		if name != nil {
+		if name != nil && name.Kind != ast.KindPrivateIdentifier {
 			return name.Text(), true
 		}
 	case ast.KindElementAccessExpression:
 		return GetStaticExpressionValue(SkipAssertionsAndParens(node.AsElementAccessExpression().ArgumentExpression))
 	}
 	return "", false
+}
+
+// IsIntegerElementAccess reports whether node is an element access whose key
+// is a numeric literal with a finite integer JavaScript Number value.
+// Parentheses around the key are transparent because ESTree discards them;
+// unary signs and TypeScript assertion wrappers remain distinct expressions.
+func IsIntegerElementAccess(node *ast.Node) bool {
+	if node == nil || !ast.IsElementAccessExpression(node) {
+		return false
+	}
+
+	argument := node.AsElementAccessExpression().ArgumentExpression
+	if argument == nil {
+		return false
+	}
+	argument = ast.SkipParentheses(argument)
+	if !ast.IsNumericLiteral(argument) {
+		return false
+	}
+
+	value, err := strconv.ParseFloat(argument.AsNumericLiteral().Text, 64)
+	if err != nil || math.IsInf(value, 0) || math.IsNaN(value) {
+		return false
+	}
+	return value == math.Trunc(value)
 }
 
 // AccessExpressionObject returns the object expression of an access expression.
@@ -1534,21 +2157,6 @@ func AccessExpressionObject(node *ast.Node) *ast.Node {
 		return node.AsElementAccessExpression().Expression
 	}
 	return nil
-}
-
-// isSameSimpleNode checks if two nodes are the same simple reference (Identifier or ThisKeyword).
-// Used as a fallback for comparing non-static element access arguments like a[x] vs a[x].
-func isSameSimpleNode(left, right *ast.Node) bool {
-	if left == nil || right == nil || left.Kind != right.Kind {
-		return false
-	}
-	switch left.Kind {
-	case ast.KindIdentifier:
-		return left.AsIdentifier().Text == right.AsIdentifier().Text
-	case ast.KindThisKeyword:
-		return true
-	}
-	return false
 }
 
 // CollectBindingNames recursively extracts all identifier names from a binding
@@ -1566,26 +2174,99 @@ func CollectBindingNames(nameNode *ast.Node, callback func(ident *ast.Node, name
 			callback(nameNode, name)
 		}
 
-	case ast.KindObjectBindingPattern:
-		nameNode.ForEachChild(func(child *ast.Node) bool {
-			if child.Kind == ast.KindBindingElement {
+	case ast.KindObjectBindingPattern, ast.KindArrayBindingPattern:
+		bp := nameNode.AsBindingPattern()
+		if bp == nil || bp.Elements == nil {
+			return
+		}
+		for _, child := range bp.Elements.Nodes {
+			if child != nil && child.Kind == ast.KindBindingElement {
 				bindingElem := child.AsBindingElement()
 				if bindingElem != nil && bindingElem.Name() != nil {
 					CollectBindingNames(bindingElem.Name(), callback)
 				}
 			}
-			return false
-		})
+		}
+	}
+}
 
-	case ast.KindArrayBindingPattern:
-		nameNode.ForEachChild(func(child *ast.Node) bool {
-			if child.Kind == ast.KindBindingElement {
-				bindingElem := child.AsBindingElement()
-				if bindingElem != nil && bindingElem.Name() != nil {
-					CollectBindingNames(bindingElem.Name(), callback)
-				}
+// GetESTreeBindingIdentifierRange returns the source range that TSESTree gives
+// to a declaration identifier. TSESTree folds a non-rest parameter's optional
+// marker/type annotation and a variable's definite-assignment marker/type
+// annotation into the Identifier range, while tsgo stores those pieces on the
+// parent declaration. Binding-pattern identifiers and rest parameters retain
+// the plain identifier range.
+func GetESTreeBindingIdentifierRange(sourceFile *ast.SourceFile, identifier *ast.Node) core.TextRange {
+	if identifier == nil {
+		return core.TextRange{}
+	}
+	textRange := TrimNodeTextRange(sourceFile, identifier)
+	if identifier.Kind != ast.KindIdentifier || identifier.Parent == nil {
+		return textRange
+	}
+
+	end := textRange.End()
+	switch identifier.Parent.Kind {
+	case ast.KindVariableDeclaration:
+		declaration := identifier.Parent.AsVariableDeclaration()
+		if declaration == nil || declaration.Name() != identifier {
+			return textRange
+		}
+		if declaration.ExclamationToken != nil && declaration.ExclamationToken.End() > end {
+			end = declaration.ExclamationToken.End()
+		}
+		if declaration.Type != nil && declaration.Type.End() > end {
+			end = declaration.Type.End()
+		}
+
+	case ast.KindParameter:
+		parameter := identifier.Parent.AsParameterDeclaration()
+		if parameter == nil || parameter.Name() != identifier || parameter.DotDotDotToken != nil {
+			return textRange
+		}
+		if parameter.QuestionToken != nil && parameter.QuestionToken.End() > end {
+			end = parameter.QuestionToken.End()
+		}
+		if parameter.Type != nil && parameter.Type.End() > end {
+			end = parameter.Type.End()
+		}
+	}
+
+	return core.NewTextRange(textRange.Pos(), end)
+}
+
+// ForEachVariableDeclarationBinding visits every identifier bound by a
+// VariableDeclarationList in source order. The declaration argument is the
+// top-level VariableDeclaration that owns the identifier, including when the
+// identifier is nested inside an object or array binding pattern.
+func ForEachVariableDeclarationBinding(declarationList *ast.Node, callback func(declaration *ast.Node, identifier *ast.Node, name string)) {
+	if declarationList == nil || callback == nil {
+		return
+	}
+	if declarationList.Kind != ast.KindVariableDeclarationList {
+		return
+	}
+	list := declarationList.AsVariableDeclarationList()
+	if list == nil || list.Declarations == nil {
+		return
+	}
+	for _, declaration := range list.Declarations.Nodes {
+		if declaration == nil || declaration.Kind != ast.KindVariableDeclaration {
+			continue
+		}
+		variable := declaration.AsVariableDeclaration()
+		if variable == nil || variable.Name() == nil {
+			continue
+		}
+		nameNode := variable.Name()
+		if nameNode.Kind == ast.KindIdentifier {
+			if name := nameNode.AsIdentifier().Text; name != "" {
+				callback(declaration, nameNode, name)
 			}
-			return false
+			continue
+		}
+		CollectBindingNames(nameNode, func(identifier *ast.Node, name string) {
+			callback(declaration, identifier, name)
 		})
 	}
 }
@@ -1943,10 +2624,11 @@ func AreNodesStructurallyEqual(a, b *ast.Node) bool {
 	return true
 }
 
-// HasSameTokens reports whether two nodes produce the same token stream when
-// viewed at the raw-source level — matching ESLint's
-// `sourceCode.getTokens(a)` vs `sourceCode.getTokens(b)` semantics, which
-// preserves the original source form of each literal. Unlike
+// HasSameTokens reports whether two nodes produce the same parser token stream,
+// matching ESLint's `sourceCode.getTokens(a)` vs `sourceCode.getTokens(b)`
+// semantics. Literal spellings remain source-sensitive; Identifier,
+// PrivateIdentifier, and JSXText values follow the parser dialect exposed for
+// the source file (Espree for JS/JSX, typescript-eslint for TS/TSX). Unlike
 // [AreNodesStructurallyEqual], this helper distinguishes:
 //
 //   - `'a'` vs `"a"` (different quote style)
@@ -1956,8 +2638,8 @@ func AreNodesStructurallyEqual(a, b *ast.Node) bool {
 //
 // Implementation: we recurse on the AST using [ast.SkipParentheses] and
 // [ast.Node.ForEachChild]. At leaf nodes (no children — identifiers,
-// literals, keyword tokens) we compare the raw source slice via
-// [scanner.GetSourceTextOfNodeFromSourceFile]. For composite nodes we
+// literals, keyword tokens) we compare their parser-visible token values. For
+// composite nodes we
 // recurse on children pairwise AND scan the "gaps" between children
 // (and before/after the first/last child) with [scanner.Scanner] to pick
 // up punctuation, keyword tokens, and operators that tsgo's ForEachChild
@@ -1988,16 +2670,54 @@ func HasSameTokens(sourceFile *ast.SourceFile, a, b *ast.Node) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return hasSameTokens(sourceFile, ast.SkipParentheses(a), ast.SkipParentheses(b))
+	return hasSameTokens(sourceFile, ast.SkipParentheses(a), ast.SkipParentheses(b), compareParserIdentifierValues)
 }
+
+// HasSameTokensWithDecodedIdentifiers compares the same token structure as
+// [HasSameTokens], but treats escaped Identifier and PrivateIdentifier
+// spellings with the same decoded text as equal in every script kind. It is
+// intended for semantic safety checks where an identifier escape cannot
+// change the meaning of generated code; it does not model TypeScript parser
+// token equality.
+func HasSameTokensWithDecodedIdentifiers(sourceFile *ast.SourceFile, a, b *ast.Node) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return hasSameTokens(sourceFile, ast.SkipParentheses(a), ast.SkipParentheses(b), compareDecodedIdentifierValues)
+}
+
+type identifierTokenComparison uint8
+
+const (
+	compareParserIdentifierValues identifierTokenComparison = iota
+	compareDecodedIdentifierValues
+)
 
 // hasSameTokens is the recursive core. It does NOT call SkipParentheses
 // on its inputs — parens nested inside a compound expression are visible
 // tokens in ESLint's per-node getTokens view (e.g. `(x).y` has tokens
 // `[(, x, ), ., y]`), so a recursive paren strip would collapse them.
-func hasSameTokens(sf *ast.SourceFile, a, b *ast.Node) bool {
+func hasSameTokens(sf *ast.SourceFile, a, b *ast.Node, identifiers identifierTokenComparison) bool {
 	if a == nil || b == nil {
 		return a == b
+	}
+	if isJSXTextKind(a.Kind) || isJSXTextKind(b.Kind) {
+		if !isJSXTextKind(a.Kind) || !isJSXTextKind(b.Kind) {
+			return false
+		}
+		left := sf.Text()[a.Pos():a.End()]
+		right := sf.Text()[b.Pos():b.End()]
+		switch sf.ScriptKind {
+		case core.ScriptKindJS, core.ScriptKindJSX:
+			return ecmascript.JSXTextTokenValuesEqual(left, right)
+		case core.ScriptKindTS, core.ScriptKindTSX:
+			// @typescript-eslint/parser exposes the unmodified source spelling.
+			return left == right
+		default:
+			// Preserve the previous raw-text and exact-kind behavior for script
+			// kinds that do not map to either supported parser dialect.
+			return a.Kind == b.Kind && left == right
+		}
 	}
 	if a.Kind != b.Kind {
 		return false
@@ -2020,6 +2740,22 @@ func hasSameTokens(sf *ast.SourceFile, a, b *ast.Node) bool {
 		switch a.Kind {
 		case ast.KindArrayLiteralExpression, ast.KindObjectLiteralExpression:
 			return sameTokensInRange(sf, a.Pos(), a.End(), b.Pos(), b.End())
+		case ast.KindIdentifier:
+			if a.AsIdentifier().Text != b.AsIdentifier().Text {
+				return false
+			}
+			return identifiers == compareDecodedIdentifierValues ||
+				!usesRawIdentifierTokenValues(sf) ||
+				scanner.GetSourceTextOfNodeFromSourceFile(sf, a, false) ==
+					scanner.GetSourceTextOfNodeFromSourceFile(sf, b, false)
+		case ast.KindPrivateIdentifier:
+			if a.AsPrivateIdentifier().Text != b.AsPrivateIdentifier().Text {
+				return false
+			}
+			return identifiers == compareDecodedIdentifierValues ||
+				!usesRawIdentifierTokenValues(sf) ||
+				scanner.GetSourceTextOfNodeFromSourceFile(sf, a, false) ==
+					scanner.GetSourceTextOfNodeFromSourceFile(sf, b, false)
 		}
 		return scanner.GetSourceTextOfNodeFromSourceFile(sf, a, false) ==
 			scanner.GetSourceTextOfNodeFromSourceFile(sf, b, false)
@@ -2044,12 +2780,20 @@ func hasSameTokens(sf *ast.SourceFile, a, b *ast.Node) bool {
 		if !sameTokensInRange(sf, prevA, aKids[i].Pos(), prevB, bKids[i].Pos()) {
 			return false
 		}
-		if !hasSameTokens(sf, aKids[i], bKids[i]) {
+		if !hasSameTokens(sf, aKids[i], bKids[i], identifiers) {
 			return false
 		}
 		prevA, prevB = aKids[i].End(), bKids[i].End()
 	}
 	return sameTokensInRange(sf, prevA, a.End(), prevB, b.End())
+}
+
+func usesRawIdentifierTokenValues(sourceFile *ast.SourceFile) bool {
+	return sourceFile.ScriptKind == core.ScriptKindTS || sourceFile.ScriptKind == core.ScriptKindTSX
+}
+
+func isJSXTextKind(kind ast.Kind) bool {
+	return kind == ast.KindJsxText || kind == ast.KindJsxTextAllWhiteSpaces
 }
 
 func collectKids(n *ast.Node) []*ast.Node {

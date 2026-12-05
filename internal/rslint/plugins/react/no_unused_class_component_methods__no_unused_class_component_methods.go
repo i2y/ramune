@@ -150,7 +150,7 @@ func (ci *classInfo_no_unused_class_component_methods) markUsed(name string) {
 // the ParenthesizedExpression wrapper, so we must walk up through any number
 // of paren wrappers before checking the assignment shape — otherwise we'd
 // mis-classify `(this.foo) = 1` (a definition) as a use.
-func isAssignmentTarget(access *ast.Node) bool {
+func isAssignmentTarget_no_unused_class_component_methods(access *ast.Node) bool {
 	cur := access
 	parent := cur.Parent
 	for parent != nil && parent.Kind == ast.KindParenthesizedExpression {
@@ -203,7 +203,7 @@ func (ci *classInfo_no_unused_class_component_methods) handlePropertyAccess(node
 		return
 	}
 	name := nameNode.AsIdentifier().Text
-	if isAssignmentTarget(node) {
+	if isAssignmentTarget_no_unused_class_component_methods(node) {
 		ci.addProperty(nameNode, name)
 	} else {
 		ci.markUsed(name)
@@ -222,7 +222,7 @@ func (ci *classInfo_no_unused_class_component_methods) handleElementAccess(node 
 	if inner == nil {
 		return
 	}
-	if isAssignmentTarget(node) {
+	if isAssignmentTarget_no_unused_class_component_methods(node) {
 		ci.addProperty(inner, name)
 	} else {
 		ci.markUsed(name)
@@ -424,7 +424,8 @@ func getClassName(classNode *ast.Node) string {
 }
 
 var NoUnusedClassComponentMethodsRule = rule.Rule{
-	Name: "react/no-unused-class-component-methods",
+	Name:   "react/no-unused-class-component-methods",
+	Schema: rule.EmptyArraySchema,
 	Run: func(ctx rule.RuleContext, options []any) rule.RuleListeners {
 		pragma := reactutil.GetReactPragma(ctx.Settings)
 		createClass := reactutil.GetReactCreateClass(ctx.Settings)
