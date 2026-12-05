@@ -313,18 +313,29 @@ func isExtractableObjectTypeWith(ck *checker.Checker, t *checker.Type, visited m
 // isExtractableConstInit gates a top-level `const X = <init>` declaration.
 // The initializer's checker-inferred type must satisfy isExtractableType,
 // which subsumes primitive literals, nullable singles (`T | null`), and
-// uniform-primitive literal unions. The body walker doesn't traverse
-// initializers (emit-once at package level), so a type-shape check on
-// the inferred type is enough.
-func isExtractableConstInit(ck *checker.Checker, init *ast.Node) *Reason {
+// uniform-primitive literal unions. The emitter writes the initializer
+// itself as a Go package-level value, so the expression must also pass the
+// body walker, with no parameters or locals in scope: an extractable type
+// alone would let `Array.from({ length: n }, f)` or
+// `parseInt((globalThis as any).x, 10)` through to Go.
+func isExtractableConstInit(ck *checker.Checker, reg *Registry, init *ast.Node) *Reason {
 	if init == nil {
 		return &Reason{Code: reasonMissingBody, Detail: "const without initializer"}
 	}
 	if ck == nil {
 		return &Reason{Code: reasonAnyType, Detail: "no checker"}
 	}
-	t := ck.GetTypeAtLocation(init)
-	return isExtractableType(ck, t)
+	if r := isExtractableType(ck, ck.GetTypeAtLocation(init)); r != nil {
+		return r
+	}
+	ctx := &bodyCtx{
+		ck:             ck,
+		topLevelFuncs:  reg.Funcs,
+		topLevelConsts: reg.Consts,
+		staticMethods:  reg.Statics,
+		localNames:     map[string]bool{},
+	}
+	return checkExpr(init, ctx)
 }
 
 // arrayElementType returns T when t is `Array<T>` / `ReadonlyArray<T>` /

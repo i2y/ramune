@@ -179,7 +179,7 @@ func Pick(sf *ast.SourceFile, ck *checker.Checker, opts Options) Result {
 					ok = false
 					break
 				}
-				if r := isExtractableConstInit(ck, vd.Initializer); r != nil {
+				if r := isExtractableConstInit(ck, reg, vd.Initializer); r != nil {
 					ok = false
 					break
 				}

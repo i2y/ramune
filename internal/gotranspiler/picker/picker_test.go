@@ -974,6 +974,29 @@ export function scale(x: number): number { return x * cfg.factor; }
 	}
 }
 
+// A top-level const is emitted as a Go value, so its initializer must be an
+// expression the body walker accepts, not only one of an extractable type.
+func TestPicker_Rejects_ConstInitOutsideExprSubset(t *testing.T) {
+	src := `
+const ys = Array.from({ length: 4 }, (_, i) => i * 2);
+const port = parseInt((globalThis as any).PORT ?? "3001", 10);
+const K = 10;
+const K2 = K * 2;
+export function scale(x: number): number { return x * K2; }
+`
+	res := pickOne(t, src)
+	for _, name := range []string{"ys", "port"} {
+		if c, ok := byName(res, name); ok && c.Extracted {
+			t.Errorf("expected const `%s` not extracted", name)
+		}
+	}
+	for _, name := range []string{"K", "K2", "scale"} {
+		if c, ok := byName(res, name); !ok || !c.Extracted {
+			t.Errorf("expected `%s` extracted; got %+v", name, c.Reason)
+		}
+	}
+}
+
 func TestPicker_Accepts_ChainedArrayAccess(t *testing.T) {
 	src := `
 export function firstWord(s: string): string { return s.split(" ")[0]; }
