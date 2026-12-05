@@ -798,7 +798,9 @@ func (r *Runtime) NewObject(props map[string]any) (*Value, error) {
 	var val *Value
 	var err error
 	r.dispatch(func() {
-		obj := r.jsObjectMake(r.ctx, 0, 0)
+		roots := jsTempRoots{r: r}
+		defer roots.release()
+		obj := roots.keep(r.jsObjectMake(r.ctx, 0, 0))
 		if obj == 0 {
 			err = &JSError{Context: "NewObject", Message: "JSObjectMake returned NULL"}
 			return
@@ -826,9 +828,11 @@ func (r *Runtime) NewArray(items ...any) (*Value, error) {
 	var val *Value
 	var err error
 	r.dispatch(func() {
+		roots := jsTempRoots{r: r}
+		defer roots.release()
 		jsArgs := make([]uintptr, len(items))
 		for i, item := range items {
-			jsVal, e := r.goToJS(item)
+			jsVal, e := roots.conv(item)
 			if e != nil {
 				err = fmt.Errorf("ramune: NewArray item %d: %w", i, e)
 				return
@@ -886,6 +890,10 @@ func (r *Runtime) drainUnprotectQueue() {
 // getExceptionInfo extracts message and stack trace from a JS exception value.
 // Must be called on the dedicated JSC goroutine.
 func (r *Runtime) getExceptionInfo(exc uintptr) (msg, stack string) {
+	// exc is fresh, and converting it runs JS (toString, the stack
+	// getter) that can collect it, so keep it alive (see jsTempRoots).
+	r.jsValueProtect(r.ctx, exc)
+	defer r.jsValueUnprotect(r.ctx, exc)
 	msg = r.jsValueToGoString(exc)
 
 	// Try to read .stack property if the exception is an object.

@@ -64,12 +64,14 @@ func (p *RuntimePool) workerLoop(rt *Runtime, ch <-chan poolHTTPReq) {
 func (p *RuntimePool) handleRequest(r *Runtime, req poolHTTPReq) httpResponse {
 	r.drainUnprotectQueue()
 
-	methodJS, _ := r.goToJS(req.method)
-	urlJS, _ := r.goToJS(req.url)
-	bodyJS, _ := r.goToJS(req.body)
+	roots := jsTempRoots{r: r}
+	defer roots.release()
+	methodJS, _ := roots.conv(req.method)
+	urlJS, _ := roots.conv(req.url)
+	bodyJS, _ := roots.conv(req.body)
 
 	hdCode := r.jsStringCreateWithUTF8CString("(" + req.headersJSON + ")")
-	headersJS := r.jsEvaluateScript(r.ctx, hdCode, 0, 0, 0, nil)
+	headersJS := roots.keep(r.jsEvaluateScript(r.ctx, hdCode, 0, 0, 0, nil))
 	r.jsStringRelease(hdCode)
 	if headersJS == 0 {
 		headersJS = r.jsValueMakeNull(r.ctx)

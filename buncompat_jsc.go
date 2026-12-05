@@ -92,14 +92,16 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 	// Build arguments as JSC values and call the handler function directly.
 	// This avoids JS source parsing and compilation per request.
 	bodyEnc, bodyB64 := encodeBodyForJS(req.Body)
-	methodJS, _ := r.goToJS(req.Method)
-	urlJS, _ := r.goToJS(req.URL)
-	bodyJS, _ := r.goToJS(bodyEnc)
+	roots := jsTempRoots{r: r}
+	defer roots.release()
+	methodJS, _ := roots.conv(req.Method)
+	urlJS, _ := roots.conv(req.URL)
+	bodyJS, _ := roots.conv(bodyEnc)
 	bodyB64JS := r.jsValueMakeBoolean(r.ctx, bodyB64)
 
 	// Parse pre-marshaled headers JSON to a JS object.
 	hdCode := r.jsStringCreateWithUTF8CString("(" + req.HeadersJSON + ")")
-	headersJS := r.jsEvaluateScript(r.ctx, hdCode, 0, 0, 0, nil)
+	headersJS := roots.keep(r.jsEvaluateScript(r.ctx, hdCode, 0, 0, 0, nil))
 	r.jsStringRelease(hdCode)
 	if headersJS == 0 {
 		headersJS = r.jsValueMakeNull(r.ctx)

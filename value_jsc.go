@@ -478,9 +478,11 @@ func (v *Value) Call(args ...any) (*Value, error) {
 			return
 		}
 
+		roots := jsTempRoots{r: v.rt}
+		defer roots.release()
 		jsArgs := make([]uintptr, len(args))
 		for i, arg := range args {
-			jsVal, e := v.rt.goToJS(arg)
+			jsVal, e := roots.conv(arg)
 			if e != nil {
 				err = fmt.Errorf("ramune: Call arg %d: %w", i, e)
 				return

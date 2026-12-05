@@ -21,7 +21,53 @@ const (
 	jsTypeSymbol    int32 = 6
 )
 
-// goToJS converts a Go value to a JSValueRef.
+// jsTempRoots keeps the JS values Go holds between two JSC calls alive.
+// JSC finds its roots by scanning the native thread stack conservatively,
+// and never sees goroutine stacks or the Go heap, so a value that only Go
+// refers to can be freed by any call that allocates; using it afterwards
+// reads freed memory. Keep each value as soon as it is created, and release
+// them once JSC holds them (after the call they are arguments to, for
+// example). Use it on the engine thread only.
+type jsTempRoots struct {
+	r    *Runtime
+	vals []uintptr
+}
+
+// keep protects v until release.
+func (t *jsTempRoots) keep(v uintptr) uintptr {
+	if v != 0 {
+		t.r.jsValueProtect(t.r.ctx, v)
+		t.vals = append(t.vals, v)
+	}
+	return v
+}
+
+// conv converts v with goToJS and keeps the result when it is a new
+// cell. Booleans, numbers and null are not cells, and a *Value or *JSFunc
+// is already protected, so those skip the two extra JSC calls.
+func (t *jsTempRoots) conv(v any) (uintptr, error) {
+	jv, err := t.r.goToJS(v)
+	if err != nil {
+		return 0, err
+	}
+	switch v.(type) {
+	case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32,
+		float32, float64, *Value, *JSFunc:
+		return jv, nil
+	}
+	return t.keep(jv), nil
+}
+
+// release unprotects every kept value.
+func (t *jsTempRoots) release() {
+	for _, v := range t.vals {
+		t.r.jsValueUnprotect(t.r.ctx, v)
+	}
+	t.vals = t.vals[:0]
+}
+
+// goToJS converts a Go value to a JSValueRef. The result is not protected:
+// keep it with jsTempRoots if another JSC call can run before JSC holds it.
 // Must be called with rt.mu held.
 func (r *Runtime) goToJS(v any) (uintptr, error) {
 	switch val := v.(type) {

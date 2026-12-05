@@ -39,9 +39,11 @@ func (f *JSFunc) Call(args ...any) (any, error) {
 	var result any
 	var err error
 	f.rt.dispatch(func() {
+		roots := jsTempRoots{r: f.rt}
+		defer roots.release()
 		jsArgs := make([]uintptr, len(args))
 		for i, arg := range args {
-			jsVal, e := f.rt.goToJS(arg)
+			jsVal, e := roots.conv(arg)
 			if e != nil {
 				err = fmt.Errorf("ramune: JSFunc.Call arg %d: %w", i, e)
 				return
@@ -65,6 +67,8 @@ func (f *JSFunc) Call(args ...any) (any, error) {
 			return
 		}
 
+		// Converting ret takes several calls and can run JS.
+		roots.keep(ret)
 		result = f.rt.jsToGoCallback(ret)
 	})
 	return result, err

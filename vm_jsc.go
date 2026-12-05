@@ -86,7 +86,12 @@ func (r *Runtime) installVM() error {
 			return nil, &JSError{Context: "vm.runInContext", Message: "JavaScript exception occurred"}
 		}
 
-		// Convert result from the isolated context.
+		// Convert result from the isolated context. The conversion
+		// evaluates code, so keep result alive meanwhile (see
+		// jsTempRoots); on Linux the context has its own VM, so protect
+		// it through that context.
+		r.jsValueProtect(ctx, result)
+		defer r.jsValueUnprotect(ctx, result)
 		return r.jsValueToGoFromContext(ctx, result), nil
 	}); err != nil {
 		return err
