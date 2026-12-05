@@ -19,7 +19,14 @@ const wptDir = "test/wpt"
 // wptSkipByEngine lists test files that hang or panic on a specific backend
 // and must be skipped to let the rest of the suite complete. Entries are
 // tracked as bugs to fix rather than permanent skips.
-var wptSkipByEngine = map[string]map[string]string{}
+var wptSkipByEngine = map[string]map[string]string{
+	"jsc": {
+		// The JSC heap collector thread crashes (SIGTRAP) part way
+		// through this file's ~8,600 deriveBits/deriveKey subtests; each
+		// quarter of them passes on its own.
+		"pbkdf2.https.any.js": "JSC GC thread crash under sustained load",
+	},
+}
 
 // wptResult collects results from a single WPT test assertion.
 type wptResult struct {
@@ -170,6 +177,12 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 		});
 		globalThis.__wpt_tests = new Set();
 		add_test_state_callback(function(test) { __wpt_tests.add(test); });
+		// idlharness decides which interfaces must exist from the global's
+		// interface, and a WinterTC global corresponds to a worker's. This
+		// comes after testharness.js, which would otherwise expect to talk
+		// to a parent page the way a worker does.
+		globalThis.DedicatedWorkerGlobalScope = function DedicatedWorkerGlobalScope() { throw new TypeError('Illegal constructor'); };
+		Object.defineProperty(DedicatedWorkerGlobalScope, Symbol.hasInstance, { value: function(v) { return v === globalThis; } });
 	`
 
 	// Build final script: shim -> testharness.js -> hooks -> META scripts -> test
@@ -231,6 +244,10 @@ func parseMetaScripts(src, testDir string) []string {
 	var paths []string
 	for _, m := range matches {
 		p := strings.TrimSpace(m[1])
+		// The WPT server serves the WebIDL parser under this name.
+		if p == "/resources/WebIDLParser.js" {
+			p = "/resources/webidl2/lib/webidl2.js"
+		}
 		if strings.HasPrefix(p, "/") {
 			// Absolute WPT path.
 			paths = append(paths, filepath.Join(wptDir, p))
@@ -248,15 +265,13 @@ type wptCategory struct {
 	Files []string // .any.js file paths
 }
 
-// discoverWPTTests finds .any.js files under a WPT directory.
-// Skips .https.any.js (requires TLS context) and idlharness tests (require IDL parser).
+// discoverWPTTests finds .any.js files under a WPT directory, including
+// .https.any.js ones: a server runtime has no insecure context that hides
+// APIs, so "https" only names how the WPT server serves the test.
 func discoverWPTTests(dir string) []string {
 	var files []string
 	_ = filepath.Walk(filepath.Join(wptDir, dir), func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() || !strings.HasSuffix(path, ".any.js") {
-			return nil
-		}
-		if strings.Contains(path, ".https.any.js") || strings.Contains(filepath.Base(path), "idlharness") {
 			return nil
 		}
 		files = append(files, path)
@@ -311,6 +326,13 @@ func TestWPT(t *testing.T) {
 		{"fetch/api/body", discoverWPTTests("fetch/api/body")},
 		{"console", discoverWPTTests("console")},
 		{"webidl", discoverWPTTests("webidl")},
+		{"WebCryptoAPI", discoverWPTTests("WebCryptoAPI")},
+		// WebIDL checks of interfaces whose other tests are not run here.
+		{"idlharness", []string{
+			filepath.Join(wptDir, "dom", "idlharness.any.js"),
+			filepath.Join(wptDir, "FileAPI", "idlharness.any.js"),
+			filepath.Join(wptDir, "fetch", "api", "idlharness.https.any.js"),
+		}},
 	}
 
 	var totalPass, totalFail, totalSkip int
