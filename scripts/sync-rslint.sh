@@ -4,7 +4,8 @@ set -euo pipefail
 # Sync rslint packages for ramune lint.
 # Copies linter packages from third_party/rslint/internal/
 # and shim packages from third_party/rslint/shim/
-# into internal/rslint/ with import path rewriting.
+# into internal/rslint/ with import path rewriting, then merges the
+# one-package-per-rule directories into their registry packages.
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -108,5 +109,19 @@ find "$DST/shim" -name '*.go' -exec sed -i '' \
 
 # Copy LICENSE
 cp "$RSLINT_SRC/LICENSE" "$DST/LICENSE"
+
+# --- Merge rule packages into their registries ---
+# Every Go package that refers to tsgo's AST types compiles its own ~43 MB of
+# generic instantiations, so one package per rule (~460 of them) cost ~20 GB
+# of build cache. scripts/mergerules folds each registry's rules into the
+# registry package. It type-checks the tree, so go.mod must be tidy first.
+(cd "$ROOT_DIR" && go mod tidy)
+groups=("internal/rslint/rules=internal/rslint/rules")
+for rules_dir in "$DST/plugins"/*/rules; do
+    [ -d "$rules_dir" ] || continue
+    plugin="$(basename "$(dirname "$rules_dir")")"
+    groups+=("internal/rslint/plugins/$plugin=internal/rslint/plugins/$plugin/rules")
+done
+(cd "$ROOT_DIR" && go run ./scripts/mergerules -skip fixtures "${groups[@]}")
 
 echo "Synced $(find "$DST" -name '*.go' | wc -l | tr -d ' ') Go files to $DST"
