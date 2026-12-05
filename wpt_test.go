@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/i2y/ramune"
 )
@@ -50,14 +51,13 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 	metaScripts := parseMetaScripts(string(testSrc), filepath.Dir(testPath))
 
 	// Load META script sources.
-	var metaSrc strings.Builder
+	var metaSrcs []string
 	for _, sp := range metaScripts {
 		data, err := os.ReadFile(sp)
 		if err != nil {
 			t.Skipf("cannot read META script %s: %v", sp, err)
 		}
-		metaSrc.Write(data)
-		metaSrc.WriteByte('\n')
+		metaSrcs = append(metaSrcs, string(data))
 	}
 
 	// The configuration the CLI and the Workers runtime use. Console output
@@ -195,6 +195,11 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 		});
 		globalThis.__wpt_tests = new Set();
 		add_test_state_callback(function(test) { __wpt_tests.add(test); });
+		// The page's scripts run one at a time, and the shell environment
+		// would take the page as loaded after the first. As in a dedicated
+		// worker, the harness instead waits for done(), which the runner
+		// calls after the test script, as WPT's worker wrapper does.
+		setup({ explicit_done: true });
 		// idlharness decides which interfaces must exist from the global's
 		// interface, and a WinterTC global corresponds to a worker's. This
 		// comes after testharness.js, which would otherwise expect to talk
@@ -203,28 +208,54 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 		Object.defineProperty(DedicatedWorkerGlobalScope, Symbol.hasInstance, { value: function(v) { return v === globalThis; } });
 	`
 
-	// Build final script: shim -> testharness.js -> hooks -> META scripts -> test
-	var script strings.Builder
-	script.WriteString(shim)
-	script.WriteByte('\n')
-	script.Write(harness)
-	script.WriteByte('\n')
-	script.WriteString(hooks)
-	script.WriteByte('\n')
-	script.WriteString(metaSrc.String())
-	script.Write(testSrc)
-
-	if err := r.Exec(script.String()); err != nil {
-		// A file that throws while loading is a failure of the file: its
-		// remaining tests never registered.
-		t.Logf("WPT exec error: %v", err)
-		mu.Lock()
-		results = append(results, wptResult{Status: 1, Name: "(load error)", Message: err.Error()})
-		mu.Unlock()
+	// The scripts of the test page, in its order: shim, testharness.js,
+	// hooks, the META scripts, the test. Each runs as a script of its own,
+	// as each is a script element of the page: a "use strict" directive at
+	// the top of one applies to that script alone.
+	scripts := append([]string{shim, string(harness), hooks}, metaSrcs...)
+	scripts = append(scripts, string(testSrc), "done();")
+	for _, script := range scripts {
+		if err := r.Exec(script); err != nil {
+			// A script that throws while loading is a failure of the file:
+			// what it would have registered never ran. As in a browser,
+			// the page's other scripts still run.
+			t.Logf("WPT exec error: %v", err)
+			mu.Lock()
+			results = append(results, wptResult{Status: 1, Name: "(load error)", Message: err.Error()})
+			mu.Unlock()
+		}
 	}
 
 	// Run event loop for async/promise tests.
 	_ = r.RunEventLoop()
+
+	// A browser keeps a test page alive while its tests run, so a timer
+	// that does not keep a server runtime's event loop alive, such as
+	// AbortSignal.timeout()'s, still fires there. While tests are pending
+	// and such timers are set, keep the loop running until the next of
+	// them, within the WPT runner's timeout for a test file.
+	pageDeadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(pageDeadline) {
+		mu.Lock()
+		done := completionDone
+		mu.Unlock()
+		if done {
+			break
+		}
+		next, err := r.Eval("__eventLoop.nextDelay()")
+		if err != nil {
+			break
+		}
+		delay, err := next.Float64()
+		next.Close()
+		if err != nil || delay < 0 {
+			break
+		}
+		if err := r.Exec(fmt.Sprintf("setTimeout(function() {}, %v)", delay)); err != nil {
+			break
+		}
+		_ = r.RunEventLoop()
+	}
 
 	// If completion callback never fired, call done() manually.
 	mu.Lock()
