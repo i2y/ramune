@@ -320,7 +320,7 @@ class Event {
 			trusted: false
 		});
 		Object.defineProperty(this, 'isTrusted', {
-			get: eventIsTrustedGetter, enumerable: false, configurable: false
+			get: eventIsTrustedGetter, enumerable: true, configurable: false
 		});
 	}
 	get type() { return eventStateOf(this, 'type getter').type; }
@@ -388,7 +388,7 @@ Object.defineProperty(Event.prototype, 'constructor', {
 	var desc = Object.getOwnPropertyDescriptor(Event.prototype, name);
 	defineAccessor(Event.prototype, name, desc.get, desc.set);
 });
-[['composedPath', 0], ['stopPropagation', 0], ['stopImmediatePropagation', 0], ['preventDefault', 0], ['initEvent', 3]].forEach(function(pair) {
+[['composedPath', 0], ['stopPropagation', 0], ['stopImmediatePropagation', 0], ['preventDefault', 0], ['initEvent', 1]].forEach(function(pair) {
 	setLength(Event.prototype[pair[0]], pair[1]);
 	defineMethod(Event.prototype, pair[0], Event.prototype[pair[0]]);
 });
@@ -418,7 +418,7 @@ class CustomEvent extends Event {
 }
 var customEventStates = new WeakMap();
 setLength(CustomEvent, 1);
-setLength(CustomEvent.prototype.initCustomEvent, 4);
+setLength(CustomEvent.prototype.initCustomEvent, 1);
 defineToStringTag(CustomEvent.prototype, 'CustomEvent');
 Object.defineProperty(CustomEvent.prototype, 'constructor', {
 	value: CustomEvent, writable: true, enumerable: false, configurable: true
