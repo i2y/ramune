@@ -3,6 +3,7 @@ package ramune
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	goruntime "runtime"
 	"strings"
 )
@@ -54,17 +55,22 @@ func (r *Runtime) installNodeCompat() error {
 	}); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_file_exists", goFileExists); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_mkdir", goMkdir); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_environ", func(args []any) (any, error) {
-		if r.perms != nil && r.perms.Env == PermDenied && len(r.perms.EnvVars) == 0 {
-			return "{}", nil // sandbox: return empty env
+	// existsSync reports a path it may not read as missing, as it does
+	// every other failure.
+	if err := r.registerFuncLocked("__go_file_exists", func(args []any) (any, error) {
+		if r.checkPathArg(args, pathAccess{arg: 0, read: true}) != nil {
+			return false, nil
 		}
-		return goEnviron(args)
+		return goFileExists(args)
+	}); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_mkdir", r.withPathChecks(goMkdir, pathAccess{arg: 0, write: true})); err != nil {
+		return err
+	}
+	// process.env lists only the variables scripts may read.
+	if err := r.registerFuncLocked("__go_environ", func(args []any) (any, error) {
+		return environJSON(func(name string) bool { return r.perms.CheckEnv(name) == nil }), nil
 	}); err != nil {
 		return err
 	}
@@ -280,19 +286,40 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.registerFuncLocked("__go_url_parse", goUrlParse); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_chmod", goChmod); err != nil {
+	if err := r.registerFuncLocked("__go_chmod", r.withPathChecks(goChmod, pathAccess{arg: 0, write: true})); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_rename", goRename); err != nil {
+	// Renaming makes a file readable at its new path: it needs read access
+	// to the old path as well.
+	if err := r.registerFuncLocked("__go_rename", r.withPathChecks(goRename,
+		pathAccess{arg: 0, read: true, write: true}, pathAccess{arg: 1, write: true})); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_cp_sync", goCpSync); err != nil {
+	if err := r.registerFuncLocked("__go_cp_sync", r.withPathChecks(goCpSync,
+		pathAccess{arg: 0, read: true}, pathAccess{arg: 1, write: true})); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_symlink", goSymlink); err != nil {
+	// A symbolic link opens its target to whoever may use the link, so
+	// making one needs read and write access to the target too.
+	if err := r.registerFuncLocked("__go_symlink", func(args []any) (any, error) {
+		if err := r.checkPathArg(args, pathAccess{arg: 1, write: true}); err != nil {
+			return nil, err
+		}
+		if len(args) >= 2 {
+			target, _ := args[0].(string)
+			link, _ := args[1].(string)
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(link), target)
+			}
+			if err := r.checkPathArg([]any{target}, pathAccess{arg: 0, read: true, write: true}); err != nil {
+				return nil, err
+			}
+		}
+		return goSymlink(args)
+	}); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_readlink", goReadlink); err != nil {
+	if err := r.registerFuncLocked("__go_readlink", r.withPathChecks(goReadlink, pathAccess{arg: 0, read: true})); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_hrtime", goHrtime); err != nil {

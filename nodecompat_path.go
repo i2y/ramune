@@ -88,16 +88,18 @@ func goPathIsAbsolute(args []any) (any, error) {
 	return filepath.IsAbs(p), nil
 }
 
-func goEnviron(args []any) (any, error) {
+// environJSON is the environment, as a JSON object, without the variables
+// allow rejects.
+func environJSON(allow func(name string) bool) string {
 	env := os.Environ()
 	result := make(map[string]string, len(env))
 	for _, e := range env {
-		if idx := strings.IndexByte(e, '='); idx >= 0 {
+		if idx := strings.IndexByte(e, '='); idx >= 0 && allow(e[:idx]) {
 			result[e[:idx]] = e[idx+1:]
 		}
 	}
 	out, _ := json.Marshal(result)
-	return string(out), nil
+	return string(out)
 }
 
 func goGetenv(args []any) (any, error) {

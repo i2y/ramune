@@ -24,6 +24,7 @@ type cdpManager struct {
 	events    []cdpEvent
 	nextID    int
 	wakeFn    func()
+	checkRun  func(cmd string) error // the Runtime's run permission
 }
 
 type cdpInstance struct {
@@ -99,6 +100,11 @@ type cdpCreateOpts struct {
 func (m *cdpManager) create(opts cdpCreateOpts) (int, error) {
 	chromePath, err := findChrome()
 	if err != nil {
+		return 0, err
+	}
+	// Chrome reads files and reaches the network on its own: running it
+	// needs the permission any other program does.
+	if err := m.checkRun(chromePath); err != nil {
 		return 0, err
 	}
 
@@ -514,6 +520,7 @@ func (inst *cdpInstance) close() {
 
 func (r *Runtime) installCDP() error {
 	mgr := newCDPManager(r.Wake)
+	mgr.checkRun = func(cmd string) error { return r.perms.CheckRun(cmd) }
 	r.customTickMgrs = append(r.customTickMgrs, mgr)
 
 	if err := r.registerFuncLocked("__go_cdp_create", func(args []any) (any, error) {

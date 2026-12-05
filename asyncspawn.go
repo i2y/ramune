@@ -364,7 +364,7 @@ func (r *Runtime) installAsyncSpawn() error {
 	pm.wakeFn = r.Wake
 	r.procMgr = pm
 
-	if err := r.registerFuncLocked("__go_async_spawn", goAsyncSpawn(pm)); err != nil {
+	if err := r.registerFuncLocked("__go_async_spawn", r.withRunCheck(goAsyncSpawn(pm))); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_async_spawn_write", goAsyncSpawnWrite(pm)); err != nil {
@@ -402,9 +402,12 @@ func asyncSpawnJSSource() string {
 		try {
 			pid = __go_async_spawn(cmd, argsJSON, optsJSON);
 		} catch(e) {
+			// The permission policy refuses the command, as Node's
+			// permission model does, at once.
+			if (String(e).indexOf('PermissionDenied') === 0) throw e;
 			// Fall back to deferred sync spawn if async spawn fails.
 			if (typeof console !== 'undefined' && console.error) {
-				console.error('[ramune] async spawn failed for ' + cmd + ': ' + e.message + ', falling back to sync');
+				console.error('[ramune] async spawn failed for ' + cmd + ': ' + String(e) + ', falling back to sync');
 			}
 			return origSpawn(cmd, args, opts);
 		}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -27,7 +28,7 @@ type Permissions struct {
 	ReadPaths  []string // allowed read paths (empty = all if granted)
 	WritePaths []string // allowed write paths
 	NetHosts   []string // allowed network hosts, each with a port or not (empty = all if granted)
-	EnvVars    []string // allowed env var names
+	EnvVars    []string // allowed env var names (empty = all if granted)
 	RunCmds    []string // allowed commands
 }
 
@@ -124,28 +125,38 @@ func splitNetAddress(address string) (host, port string) {
 	return strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(address, "["), "]")), ""
 }
 
-// CheckEnv checks if accessing the given env var is allowed.
+// CheckEnv checks if reading the environment variable name is allowed.
+// When EnvVars lists names, only they are, compared without case on Windows,
+// whose variable names have none.
 func (p *Permissions) CheckEnv(name string) error {
-	if p == nil || p.Env == PermGranted {
+	if p == nil {
 		return nil
 	}
 	if len(p.EnvVars) == 0 {
+		if p.Env == PermGranted {
+			return nil
+		}
 		return fmt.Errorf("PermissionDenied: env access to '%s'. Use --allow-env to grant", name)
 	}
 	for _, allowed := range p.EnvVars {
-		if name == allowed {
+		if name == allowed || runtime.GOOS == "windows" && strings.EqualFold(name, allowed) {
 			return nil
 		}
 	}
 	return fmt.Errorf("PermissionDenied: env access to '%s'", name)
 }
 
-// CheckRun checks if running the given command is allowed.
+// CheckRun checks if running the given command is allowed. When RunCmds
+// lists commands, only they are: a program as it is named, or a whole shell
+// command line.
 func (p *Permissions) CheckRun(cmd string) error {
-	if p == nil || p.Run == PermGranted {
+	if p == nil {
 		return nil
 	}
 	if len(p.RunCmds) == 0 {
+		if p.Run == PermGranted {
+			return nil
+		}
 		return fmt.Errorf("PermissionDenied: run '%s'. Use --allow-run to grant", cmd)
 	}
 	for _, allowed := range p.RunCmds {
@@ -154,6 +165,65 @@ func (p *Permissions) CheckRun(cmd string) error {
 		}
 	}
 	return fmt.Errorf("PermissionDenied: run '%s'", cmd)
+}
+
+// pathAccess is the access a GoFunc needs to the path that is its argument
+// at index arg.
+type pathAccess struct {
+	arg         int
+	read, write bool
+}
+
+// withPathChecks wraps fn so that it runs only when the Runtime's policy
+// allows each access fn needs to its path arguments.
+func (r *Runtime) withPathChecks(fn GoFunc, accesses ...pathAccess) GoFunc {
+	return func(args []any) (any, error) {
+		for _, a := range accesses {
+			if err := r.checkPathArg(args, a); err != nil {
+				return nil, err
+			}
+		}
+		return fn(args)
+	}
+}
+
+// checkPathArg checks the access a to the path argument it names. An
+// argument that is not a string names no file to check: the functions
+// wrapped take only strings as paths.
+func (r *Runtime) checkPathArg(args []any, a pathAccess) error {
+	if a.arg >= len(args) {
+		return nil
+	}
+	path, ok := args[a.arg].(string)
+	if !ok {
+		return nil
+	}
+	if a.read {
+		if err := r.perms.CheckRead(path); err != nil {
+			return err
+		}
+	}
+	if a.write {
+		if err := r.perms.CheckWrite(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// withRunCheck wraps fn, whose first argument is the command it runs, so
+// that it runs only commands the Runtime's policy allows.
+func (r *Runtime) withRunCheck(fn GoFunc) GoFunc {
+	return func(args []any) (any, error) {
+		if len(args) > 0 {
+			if cmd, ok := args[0].(string); ok {
+				if err := r.perms.CheckRun(cmd); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return fn(args)
+	}
 }
 
 // DeniesFS reports whether the policy forbids filesystem access in either

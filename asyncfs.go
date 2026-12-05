@@ -42,6 +42,17 @@ func newFSManager() *fsManager {
 	return &fsManager{}
 }
 
+// deny delivers err, a refusal of the Runtime's permission policy, as the
+// result of operation id instead of running it.
+func (fm *fsManager) deny(id int, kind string, err error) {
+	fm.mu.Lock()
+	fm.events = append(fm.events, fsEvent{ID: id, Kind: kind, Err: true, Data: err.Error(), Code: "ERR_ACCESS_DENIED"})
+	fm.mu.Unlock()
+	if fm.wakeFn != nil {
+		fm.wakeFn()
+	}
+}
+
 func (fm *fsManager) readFile(id int, path string) {
 	fm.pending.Add(1)
 	go func() {
@@ -165,6 +176,10 @@ func (r *Runtime) installAsyncFS() error {
 		}
 		id := int(args[0].(float64))
 		path, _ := args[1].(string)
+		if err := r.perms.CheckRead(path); err != nil {
+			fm.deny(id, "readFile", err)
+			return nil, nil
+		}
 		fm.readFile(id, path)
 		return nil, nil
 	}); err != nil {
@@ -177,6 +192,10 @@ func (r *Runtime) installAsyncFS() error {
 		id := int(args[0].(float64))
 		path, _ := args[1].(string)
 		data, _ := args[2].(string)
+		if err := r.perms.CheckWrite(path); err != nil {
+			fm.deny(id, "writeFile", err)
+			return nil, nil
+		}
 		fm.writeFile(id, path, data)
 		return nil, nil
 	}); err != nil {
@@ -188,6 +207,10 @@ func (r *Runtime) installAsyncFS() error {
 		}
 		id := int(args[0].(float64))
 		path, _ := args[1].(string)
+		if err := r.perms.CheckRead(path); err != nil {
+			fm.deny(id, "stat", err)
+			return nil, nil
+		}
 		fm.stat(id, path)
 		return nil, nil
 	}); err != nil {
@@ -199,6 +222,10 @@ func (r *Runtime) installAsyncFS() error {
 		}
 		id := int(args[0].(float64))
 		path, _ := args[1].(string)
+		if err := r.perms.CheckRead(path); err != nil {
+			fm.deny(id, "readdir", err)
+			return nil, nil
+		}
 		fm.readdir(id, path)
 		return nil, nil
 	}); err != nil {

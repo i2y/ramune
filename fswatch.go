@@ -149,6 +149,9 @@ func (r *Runtime) installFSWatch() error {
 			return nil, fmt.Errorf("fs.watch: path required")
 		}
 		path, _ := args[0].(string)
+		if err := r.perms.CheckRead(path); err != nil {
+			return nil, err
+		}
 		id, err := wm.watch(path)
 		if err != nil {
 			return nil, err

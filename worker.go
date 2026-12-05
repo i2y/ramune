@@ -67,7 +67,10 @@ func goWorkerCreate(wm *workerManager) GoFunc {
 			}
 		}
 
-		// Read the worker script.
+		// Read the worker script, as the parent may.
+		if err := wm.parent.perms.CheckRead(filename); err != nil {
+			return nil, fmt.Errorf("Worker: %w", err)
+		}
 		code, err := os.ReadFile(filename)
 		if err != nil {
 			return nil, fmt.Errorf("Worker: %w", err)
@@ -91,7 +94,8 @@ func goWorkerCreate(wm *workerManager) GoFunc {
 		go func() {
 			defer close(w.done)
 
-			rt, err := newInternal(NodeCompat(), WithFetch())
+			// The worker may do only what its parent may.
+			rt, err := newInternal(NodeCompat(), WithFetch(), WithPermissions(wm.parent.perms))
 			if err != nil {
 				w.msgToParent <- fmt.Sprintf(`{"__error":%q}`, err.Error())
 				return

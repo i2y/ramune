@@ -33,13 +33,13 @@ var jsEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`, "\r", `\r`
 func (r *Runtime) installBunCompat() error {
 	r.bunSrv = &bunServerState{rt: r}
 
-	if err := r.registerFuncLocked("__go_bun_file_read", goBunFileRead); err != nil {
+	if err := r.registerFuncLocked("__go_bun_file_read", r.withPathChecks(goBunFileRead, pathAccess{arg: 0, read: true})); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_bun_file_write", goBunFileWrite); err != nil {
+	if err := r.registerFuncLocked("__go_bun_file_write", r.withPathChecks(goBunFileWrite, pathAccess{arg: 0, write: true})); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_bun_file_size", goBunFileSize); err != nil {
+	if err := r.registerFuncLocked("__go_bun_file_size", r.withPathChecks(goBunFileSize, pathAccess{arg: 0, read: true})); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_bun_password_hash", goBunPasswordHash); err != nil {

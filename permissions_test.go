@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -245,5 +247,162 @@ func TestFetchHonorsNetPermissions(t *testing.T) {
 	defer v.Close()
 	if s, _ := v.GoString(); !strings.Contains(s, "PermissionDenied: network access to '127.0.0.1:"+port+"'") {
 		t.Errorf("http.request: got %q", s)
+	}
+}
+
+// A policy holds for every API that reaches the filesystem, the environment
+// or other programs: async fs, Bun's file APIs, fs.watch and the sync calls
+// that create, move, link or change files, as well as process.env and spawn.
+func TestSandboxCoversEveryFileAPI(t *testing.T) {
+	secretDir, allowedDir := t.TempDir(), t.TempDir()
+	secret := filepath.Join(secretDir, "secret.txt")
+	if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(allowedDir, "allowed.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	perms := ramune.SandboxPermissions()
+	perms.ReadPaths = []string{allowedDir}
+	perms.WritePaths = []string{allowedDir}
+	r, err := ramune.New(ramune.NodeCompat(), ramune.WithPermissions(perms))
+	if err != nil {
+		t.Skipf("runtime not available: %v", err)
+	}
+	defer r.Close()
+
+	v, err := r.EvalAsync(fmt.Sprintf(`(async function() {
+		var fs = require('fs'), secretDir = %q, secret = %q, allowedDir = %q;
+		var results = [];
+		async function denied(name, fn) {
+			try {
+				await fn();
+				results.push(name + ': allowed');
+			} catch (e) {
+				var message = String(e && e.message || e);
+				if (message.indexOf('PermissionDenied') < 0) results.push(name + ': ' + message);
+			}
+		}
+		function callback(fn) {
+			return new Promise(function(resolve, reject) { fn(function(e, v) { e ? reject(e) : resolve(v); }); });
+		}
+		await denied('fs.promises.readFile', function() { return fs.promises.readFile(secret, 'utf8'); });
+		await denied('fs.readFile', function() { return callback(function(cb) { fs.readFile(secret, 'utf8', cb); }); });
+		await denied('fs.promises.writeFile', function() { return fs.promises.writeFile(secretDir + '/new.txt', 'x'); });
+		await denied('fs.stat', function() { return callback(function(cb) { fs.stat(secret, cb); }); });
+		await denied('fs.readdir', function() { return callback(function(cb) { fs.readdir(secretDir, cb); }); });
+		await denied('fs.mkdirSync', function() { fs.mkdirSync(secretDir + '/sub'); });
+		await denied('fs.renameSync', function() { fs.renameSync(secret, allowedDir + '/stolen.txt'); });
+		await denied('fs.cpSync', function() { fs.cpSync(secretDir, allowedDir + '/copy'); });
+		await denied('fs.chmodSync', function() { fs.chmodSync(secret, 438); });
+		await denied('fs.symlinkSync', function() { fs.symlinkSync(secret, allowedDir + '/link'); });
+		await denied('fs.readlinkSync', function() { fs.readlinkSync(secret); });
+		await denied('fs.watch', function() { fs.watch(secretDir); });
+		await denied('Bun.file', function() { return Bun.file(secret).text(); });
+		await denied('Bun.write', function() { return Bun.write(secretDir + '/bun.txt', 'x'); });
+		await denied('child_process.spawn', function() { require('child_process').spawn('echo', ['hi']); });
+		var code = await fs.promises.readFile(secret).then(function() { return 'read'; }, function(e) { return e.code; });
+		if (code !== 'ERR_ACCESS_DENIED') results.push('error code: ' + code);
+		if (fs.existsSync(secret)) results.push('existsSync reports a file it may not read');
+		if (!fs.existsSync(allowedDir + '/allowed.txt')) results.push('existsSync misses an allowed file');
+		if (await fs.promises.readFile(allowedDir + '/allowed.txt', 'utf8') !== 'ok') results.push('allowed read failed');
+		if (Object.keys(process.env).length !== 0) results.push('process.env lists variables');
+		return results.join('\n');
+	})()`, secretDir, secret, allowedDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if s, _ := v.GoString(); s != "" {
+		t.Errorf("not denied as expected:\n%s", s)
+	}
+	for _, p := range []string{"new.txt", "sub", "bun.txt"} {
+		if _, err := os.Lstat(filepath.Join(secretDir, p)); err == nil {
+			t.Errorf("%s was created", p)
+		}
+	}
+	for _, p := range []string{"stolen.txt", "copy", "link"} {
+		if _, err := os.Lstat(filepath.Join(allowedDir, p)); err == nil {
+			t.Errorf("%s was created", p)
+		}
+	}
+	if info, err := os.Stat(secret); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("secret changed: %v %v", info, err)
+	}
+}
+
+// Listing names in EnvVars or RunCmds allows only those names, also when
+// the permission is granted, as the CLI's --allow-env=NAME and
+// --allow-run=NAME grant it.
+func TestAllowListsRestrictGrantedPermissions(t *testing.T) {
+	t.Setenv("RAMUNE_TEST_ALLOWED", "yes")
+	t.Setenv("RAMUNE_TEST_SECRET", "no")
+	perms := ramune.AllPermissions()
+	perms.EnvVars = []string{"RAMUNE_TEST_ALLOWED"}
+	perms.RunCmds = []string{"echo"}
+	r, err := ramune.New(ramune.NodeCompat(), ramune.WithPermissions(perms))
+	if err != nil {
+		t.Skipf("runtime not available: %v", err)
+	}
+	defer r.Close()
+	v, err := r.Eval(`
+		var results = [];
+		if (Object.keys(process.env).join() !== 'RAMUNE_TEST_ALLOWED') results.push('keys: ' + Object.keys(process.env).join());
+		if (process.env.RAMUNE_TEST_ALLOWED !== 'yes') results.push('allowed variable: ' + process.env.RAMUNE_TEST_ALLOWED);
+		if (process.env.RAMUNE_TEST_SECRET !== undefined) results.push('other variable: ' + process.env.RAMUNE_TEST_SECRET);
+		var cp = require('child_process');
+		if (String(cp.spawnSync('echo', ['hi']).stdout).trim() !== 'hi') results.push('listed command did not run');
+		try { cp.spawnSync('ls', ['/']); results.push('unlisted command ran'); } catch (e) {
+			if (String(e).indexOf('PermissionDenied') < 0) results.push('unlisted command: ' + String(e));
+		}
+		results.join('\n');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if s, _ := v.GoString(); s != "" {
+		t.Errorf("%s", s)
+	}
+}
+
+// A worker runs under its parent's policy.
+func TestWorkerInheritsPermissions(t *testing.T) {
+	scriptDir, secretDir := t.TempDir(), t.TempDir()
+	secret := filepath.Join(secretDir, "secret.txt")
+	if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(scriptDir, "worker.js")
+	if err := os.WriteFile(script, []byte(fmt.Sprintf(`
+		var parentPort = require('worker_threads').parentPort;
+		try { require('fs').readFileSync(%q, 'utf8'); parentPort.postMessage('read the secret'); }
+		catch (e) { parentPort.postMessage(String(e && e.message || e)); }
+	`, secret)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	perms := ramune.SandboxPermissions()
+	perms.ReadPaths = []string{scriptDir}
+	r, err := ramune.New(ramune.NodeCompat(), ramune.WithPermissions(perms))
+	if err != nil {
+		t.Skipf("runtime not available: %v", err)
+	}
+	defer r.Close()
+	v, err := r.EvalAsync(fmt.Sprintf(`new Promise(function(resolve) {
+		var Worker = require('worker_threads').Worker;
+		var denied = new Worker(%q);
+		denied.on('message', function() { resolve('started a worker from a file it may not read'); });
+		denied.on('error', function(e) {
+			if (String(e).indexOf('PermissionDenied') < 0) { resolve('unexpected error: ' + String(e)); return; }
+			var w = new Worker(%q);
+			w.on('message', function(message) { w.terminate(); resolve(message); });
+		});
+	})`, secret, script))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if s, _ := v.GoString(); !strings.Contains(s, "PermissionDenied: read access to '"+secret+"'") {
+		t.Errorf("got %q", s)
 	}
 }
