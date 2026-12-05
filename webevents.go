@@ -8,7 +8,10 @@ func (r *Runtime) installWebEvents() error {
 	if err := r.execLocked(webEventsJSSource()); err != nil {
 		return err
 	}
-	return r.execLocked(webMessagingJSSource())
+	if err := r.execLocked(webMessagingJSSource()); err != nil {
+		return err
+	}
+	return r.reportUnhandledRejections()
 }
 
 func webEventsJSSource() string {
@@ -970,6 +973,26 @@ function reportException(exception) {
 	}
 }
 
+// HTML "notify about rejected promises": the engine reports each rejected
+// promise that still has no handler once the microtask queue is empty. The
+// unhandledrejection event fires in a task, and a rejection that no listener
+// cancels is reported to the console. Neither engine tells when a handler is
+// added later, so rejectionhandled is never fired.
+function notifyUnhandledRejection(promise, reason) {
+	function fire() {
+		var event = new PromiseRejectionEvent('unhandledrejection', {
+			promise: promise,
+			reason: reason,
+			cancelable: true
+		});
+		if (dispatchEventImpl(globalThis, event, true) && typeof console !== 'undefined' && console.error) {
+			console.error('Uncaught (in promise)', reason);
+		}
+	}
+	if (globalThis.__eventLoop && typeof __eventLoop.queueTask === 'function') __eventLoop.queueTask(fire);
+	else fire();
+}
+
 defineGlobal('reportError', function reportError(exception) {
 	if (arguments.length === 0) throw new TypeError("Failed to execute 'reportError': 1 argument required");
 	reportException(exception);
@@ -992,6 +1015,7 @@ defineGlobal('queueMicrotask', function queueMicrotask(callback) {
 Object.defineProperty(globalThis, '__webEvents', {
 	value: {
 		reportException: reportException,
+		unhandledRejection: notifyUnhandledRejection,
 		dispatchEvent: dispatchEventImpl,
 		defineEventHandlerAttribute: defineEventHandlerAttribute,
 		eventTargetStates: eventTargetStates,

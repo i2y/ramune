@@ -601,6 +601,24 @@ func (r *Runtime) entry() (context.Context, func()) {
 
 func (r *Runtime) leave() { r.depth-- }
 
+// reportUnhandledRejections has the VM pass each promise that is rejected
+// without a handler to __webEvents.unhandledRejection once the pending jobs
+// ran. Must be called on the engine goroutine, after the web events are
+// installed.
+func (r *Runtime) reportUnhandledRejections() error {
+	notify, err := r.evaluate("__webEvents.unhandledRejection")
+	if err != nil {
+		return err
+	}
+	r.vm.SetUnhandledRejection(func(promise, reason ekuma.Value) {
+		ctx, leave := r.entry()
+		defer leave()
+		// notify only queues a task, and reports what goes wrong in it.
+		_, _ = notify.Invoke(ctx, promise, reason)
+	})
+	return nil
+}
+
 // evaluate parses and evaluates code. Must be called on the engine goroutine.
 func (r *Runtime) evaluate(code string) (ekuma.Value, error) {
 	ctx, leave := r.entry()

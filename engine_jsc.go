@@ -182,6 +182,9 @@ type Runtime struct {
 	jsObjectGetArrayBufferByteLength func(uintptr, uintptr, *uintptr) uint64
 	jsValueGetTypedArrayType         func(uintptr, uintptr, *uintptr) int32
 
+	// --- Private API (optional, nil if unsupported) ---
+	jsGlobalContextSetUnhandledRejectionCallback func(uintptr, uintptr, *uintptr)
+
 	callbacks          []uintptr           // prevent GC of purego callbacks
 	jsonStringifyFn    uintptr             // cached JSON.stringify JSObjectRef
 	jsonParseFn        uintptr             // cached JSON.parse JSObjectRef
@@ -350,6 +353,7 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 		return
 	}
 	r.bindTypedArrayFunctions()
+	r.bindUnhandledRejectionCallback()
 
 	// Create JSC context. Platform-specific strategy:
 	// - macOS: JSContextGroupCreate + JSGlobalContextCreateInGroup to bypass
@@ -1072,6 +1076,39 @@ func (r *Runtime) bindTypedArrayFunctions() {
 	purego.RegisterLibFunc(&r.jsObjectGetArrayBufferBytesPtr, r.handle, "JSObjectGetArrayBufferBytesPtr")
 	purego.RegisterLibFunc(&r.jsObjectGetArrayBufferByteLength, r.handle, "JSObjectGetArrayBufferByteLength")
 	purego.RegisterLibFunc(&r.jsValueGetTypedArrayType, r.handle, "JSValueGetTypedArrayType")
+}
+
+// bindUnhandledRejectionCallback binds JSGlobalContextSetUnhandledRejectionCallback,
+// which is JavaScriptCore private API; it stays nil where the library lacks it.
+func (r *Runtime) bindUnhandledRejectionCallback() {
+	defer func() {
+		if v := recover(); v != nil {
+			r.jsGlobalContextSetUnhandledRejectionCallback = nil
+		}
+	}()
+	purego.RegisterLibFunc(&r.jsGlobalContextSetUnhandledRejectionCallback, r.handle, "JSGlobalContextSetUnhandledRejectionCallback")
+}
+
+// reportUnhandledRejections has JavaScriptCore pass each promise that is
+// rejected without a handler to __webEvents.unhandledRejection once the
+// microtask queue is empty. Where the library lacks the callback API, such
+// rejections stay unreported. Must be called with rt.mu held, after the web
+// events are installed.
+func (r *Runtime) reportUnhandledRejections() error {
+	if r.jsGlobalContextSetUnhandledRejectionCallback == nil {
+		return nil
+	}
+	fn, err := r.evalScriptLocked("__webEvents.unhandledRejection", "unhandled rejections")
+	if err != nil {
+		return err
+	}
+	var exc uintptr
+	r.jsGlobalContextSetUnhandledRejectionCallback(r.ctx, r.jsValueToObject(r.ctx, fn, nil), &exc)
+	if exc != 0 {
+		msg, _ := r.getExceptionInfo(exc)
+		return fmt.Errorf("JSGlobalContextSetUnhandledRejectionCallback: %s", msg)
+	}
+	return nil
 }
 
 // drainUnprotectQueue is kept for legacy compatibility but should

@@ -1,7 +1,9 @@
 package ramune_test
 
 import (
+	"bytes"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/i2y/ramune"
@@ -511,4 +513,45 @@ func TestWebEventsNotInstalledInBareRuntime(t *testing.T) {
 	if got, _ := v.GoString(); got != "undefined,undefined,undefined,undefined" {
 		t.Fatalf("got %s", got)
 	}
+}
+
+// HTML "notify about rejected promises": a promise rejected without a handler
+// fires unhandledrejection on the global once the microtask queue is empty,
+// and a rejection that no listener cancels is reported to the console.
+func TestUnhandledRejectionEvent(t *testing.T) {
+	var stderr bytes.Buffer
+	r := newWebEventsRuntime(t, ramune.NodeCompat(), ramune.WithStderr(&stderr))
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var seen = [];
+		globalThis.addEventListener('unhandledrejection', function(ev) {
+			seen.push(String(ev.reason) + ':' + (ev instanceof PromiseRejectionEvent) + ':' + ev.cancelable + ':' + (ev.promise instanceof Promise));
+			if (ev.reason === 'quiet') ev.preventDefault();
+		});
+		var handled = Promise.reject('handled');
+		handled.catch(function() {});
+		Promise.reject('quiet');
+		Promise.reject('loud');
+		(async function() { throw new Error('async'); })();
+		new Promise(function(_, reject) { setTimeout(function() { reject('later'); }, 0); });
+		setTimeout(function() {
+			checkEq(seen.join(','), 'quiet:true:true:true,loud:true:true:true,Error: async:true:true:true,later:true:true:true', 'unhandledrejection events');
+		}, 20);
+	`)
+	out := stderr.String()
+	if !strings.Contains(out, "Uncaught (in promise) loud") || strings.Contains(out, "quiet") || strings.Contains(out, "handled") {
+		t.Fatalf("console report: %q", out)
+	}
+}
+
+func TestUnhandledRejectionHandlerAttribute(t *testing.T) {
+	r := newWebEventsRuntime(t, ramune.WithWinterTC(), ramune.WithStderr(io.Discard))
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		var reasons = [];
+		globalThis.onunhandledrejection = function(ev) { reasons.push(ev.reason); return false; };
+		Promise.reject(1);
+		Promise.reject(2).then(function() {});
+		setTimeout(function() { checkEq(reasons.join(','), '1,2', 'onunhandledrejection'); }, 20);
+	`)
 }
