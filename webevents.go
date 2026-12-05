@@ -165,6 +165,78 @@ for (var dei = 0; dei < domExceptionConstantNames.length; dei++) {
 }
 defineGlobal('DOMException', DOMException);
 
+// --- QuotaExceededError ---
+// https://webidl.spec.whatwg.org/#quotaexceedederror
+
+var quotaExceededStates = new WeakMap();
+
+// https://webidl.spec.whatwg.org/#js-double: a finite number.
+function webIDLDouble(value, what) {
+	var x = +value;
+	if (x !== x || x === Infinity || x === -Infinity) throw new TypeError(what + ' is not a finite number');
+	return x;
+}
+
+function QuotaExceededError(message, options) {
+	if (!new.target) throw new TypeError("Failed to construct 'QuotaExceededError': please use the 'new' operator");
+	message = message === undefined ? '' : webIDLString(message);
+	// The QuotaExceededErrorOptions dictionary: its members in order.
+	var quota = null, requested = null;
+	if (options !== undefined && options !== null) {
+		if (typeof options !== 'object' && typeof options !== 'function') {
+			throw new TypeError('QuotaExceededErrorOptions is not an object');
+		}
+		var quotaValue = options.quota;
+		if (quotaValue !== undefined) quota = webIDLDouble(quotaValue, 'quota');
+		var requestedValue = options.requested;
+		if (requestedValue !== undefined) requested = webIDLDouble(requestedValue, 'requested');
+	}
+	if (quota !== null && quota < 0) throw new RangeError('quota must not be negative');
+	if (requested !== null && requested < 0) throw new RangeError('requested must not be negative');
+	if (quota !== null && requested !== null && requested < quota) {
+		throw new RangeError('requested must not be less than quota');
+	}
+	var self = Reflect.construct(DOMException, [message, 'QuotaExceededError'], new.target);
+	quotaExceededStates.set(self, { quota: quota, requested: requested });
+	return self;
+}
+QuotaExceededError.prototype = Object.create(DOMException.prototype);
+Object.defineProperty(QuotaExceededError, 'prototype', {
+	value: QuotaExceededError.prototype, writable: false, enumerable: false, configurable: false
+});
+Object.defineProperty(QuotaExceededError.prototype, 'constructor', {
+	value: QuotaExceededError, writable: true, enumerable: false, configurable: true
+});
+Object.setPrototypeOf(QuotaExceededError, DOMException);
+defineAccessor(QuotaExceededError.prototype, 'quota', function quota() {
+	var state = quotaExceededStates.get(this);
+	if (!state) throw new TypeError('QuotaExceededError quota getter called on an incompatible object');
+	return state.quota;
+});
+defineAccessor(QuotaExceededError.prototype, 'requested', function requested() {
+	var state = quotaExceededStates.get(this);
+	if (!state) throw new TypeError('QuotaExceededError requested getter called on an incompatible object');
+	return state.requested;
+});
+Object.defineProperty(QuotaExceededError, 'length', { value: 0, configurable: true });
+Object.defineProperty(QuotaExceededError, 'name', { value: 'QuotaExceededError', configurable: true });
+defineToStringTag(QuotaExceededError.prototype, 'QuotaExceededError');
+defineGlobal('QuotaExceededError', QuotaExceededError);
+
+// The serialization and deserialization steps of DOMException and of
+// QuotaExceededError, which adds its quota and requested: a copy of value, or
+// undefined when value is not one of them.
+function cloneDOMException(value) {
+	var state = domExceptionStates.get(value);
+	if (!state) return undefined;
+	var quotaState = quotaExceededStates.get(value);
+	if (!quotaState) return new DOMException(state.message, state.name);
+	var options = {};
+	if (quotaState.quota !== null) options.quota = quotaState.quota;
+	if (quotaState.requested !== null) options.requested = quotaState.requested;
+	return new QuotaExceededError(state.message, options);
+}
+
 // --- Event ---
 
 var eventStates = new WeakMap();
@@ -1028,6 +1100,7 @@ Object.defineProperty(globalThis, '__webEvents', {
 		defineToStringTag: defineToStringTag,
 		dictionaryObject: dictionaryObject,
 		setLength: setLength,
+		cloneDOMException: cloneDOMException,
 		dataCloneError: function(message) { return new DOMException(message || 'The object could not be cloned.', 'DataCloneError'); },
 		invalidStateError: function(message) { return new DOMException(message || 'The object is in an invalid state.', 'InvalidStateError'); }
 	},

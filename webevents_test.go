@@ -233,6 +233,47 @@ func TestDOMExceptionConformance(t *testing.T) {
 	`)
 }
 
+// QuotaExceededError is the DOMException subclass that carries the quota and
+// the requested amount (WebIDL), and structuredClone keeps both.
+func TestQuotaExceededError(t *testing.T) {
+	r := newWebEventsRuntime(t, ramune.WithWinterTC())
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		checkEq(Object.getPrototypeOf(QuotaExceededError), DOMException, 'constructor inherits DOMException');
+		checkEq(Object.getPrototypeOf(QuotaExceededError.prototype), DOMException.prototype, 'prototype chain');
+		checkEq(QuotaExceededError.length, 0, 'length');
+		var e = new QuotaExceededError('full', { quota: 10, requested: 12 });
+		check(e instanceof DOMException, 'instanceof DOMException');
+		checkEq(e.name, 'QuotaExceededError', 'name');
+		checkEq(e.message, 'full', 'message');
+		checkEq(e.code, 22, 'code');
+		checkEq(e.quota, 10, 'quota');
+		checkEq(e.requested, 12, 'requested');
+		var bare = new QuotaExceededError();
+		checkEq(bare.message, '', 'default message');
+		checkEq(bare.quota, null, 'quota defaults to null');
+		checkEq(bare.requested, null, 'requested defaults to null');
+		function errorName(fn) { try { fn(); return 'no error'; } catch (err) { return err.name; } }
+		checkEq(errorName(function() { new QuotaExceededError('', { quota: -1 }); }), 'RangeError', 'negative quota');
+		checkEq(errorName(function() { new QuotaExceededError('', { requested: -1 }); }), 'RangeError', 'negative requested');
+		checkEq(errorName(function() { new QuotaExceededError('', { quota: 5, requested: 4 }); }), 'RangeError',
+			'requested below quota');
+		checkEq(errorName(function() { new QuotaExceededError('', { quota: NaN }); }), 'TypeError', 'NaN quota');
+		checkEq(errorName(function() { QuotaExceededError(); }), 'TypeError', 'call without new');
+		checkEq(errorName(function() {
+			Object.getOwnPropertyDescriptor(QuotaExceededError.prototype, 'quota').get.call(new DOMException());
+		}), 'TypeError', 'quota getter brand check');
+		var copy = structuredClone(e);
+		check(copy !== e && copy instanceof QuotaExceededError, 'clone is a QuotaExceededError');
+		checkEq(copy.message + ':' + copy.quota + ':' + copy.requested, 'full:10:12', 'clone keeps its state');
+		var partial = structuredClone(new QuotaExceededError('', { requested: 3 }));
+		checkEq(partial.quota + ':' + partial.requested, 'null:3', 'clone keeps a missing quota');
+		var plain = structuredClone(new DOMException('m', 'AbortError'));
+		check(!(plain instanceof QuotaExceededError) && plain.name === 'AbortError' && plain.message === 'm',
+			'a DOMException clones as a DOMException');
+	`)
+}
+
 func TestStructuredCloneConformance(t *testing.T) {
 	r := newWebEventsRuntime(t)
 	defer r.Close()

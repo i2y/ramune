@@ -193,9 +193,8 @@ function copyErrorStack(input, output) {
 }
 
 function cloneError(value, memory) {
-	var output;
-	if (value instanceof DOMException) {
-		output = new DOMException(value.message, value.name);
+	var output = web.cloneDOMException(value);
+	if (output !== undefined) {
 		memory.set(value, output);
 		copyErrorStack(value, output);
 		return output;
@@ -251,6 +250,8 @@ function isKnownPlatformObject(value) {
 	}
 	return false;
 }
+
+var platformObjectSerializers = [];
 
 var typedArrayName = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
 var typedArrayConstructors = {
@@ -375,6 +376,11 @@ function serializeValue(value, memory) {
 		return regexpCopy;
 	}
 	if (value instanceof DOMException || isError(value)) return cloneError(value, memory);
+
+	for (var psi = 0; psi < platformObjectSerializers.length; psi++) {
+		var platformClone = platformObjectSerializers[psi](value, memory);
+		if (platformClone !== undefined) return platformClone;
+	}
 
 	if (typeof webInternal.isBlob === 'function' && webInternal.isBlob(value)) {
 		var blobCopy = webInternal.cloneBlob(value);
@@ -583,6 +589,9 @@ defineGlobal('structuredClone', Object.defineProperty(function structuredClone(v
 // to tests of the serialization algorithm. They are not enumerable web API.
 Object.defineProperty(web, 'serializeWithTransfer', {
 	value: serializeWithTransfer, writable: false, enumerable: false, configurable: true
+});
+Object.defineProperty(web, 'registerPlatformObjectSerializer', {
+	value: function(fn) { platformObjectSerializers.push(fn); }, writable: false, enumerable: false, configurable: true
 });
 Object.defineProperty(web, 'isMessagePort', {
 	value: function(value) { return portStates.has(value); }, writable: false, enumerable: false, configurable: true
