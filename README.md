@@ -1204,13 +1204,13 @@ Ramune's Web API implementations are validated against the [Web Platform Tests](
 make test-wpt   # run WPT conformance tests
 ```
 
-The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 53301 (88.2%): it also fails the tests that need `WebAssembly`, which it lacks, those of the `console` namespace object's shape, and the one that needs an immutable global prototype.
+The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 53336 (88.3%): it also fails the tests that need `WebAssembly`, which it lacks, those of the `console` namespace object's shape, and the one that needs an immutable global prototype.
 
 Most of the remaining failures fall into a few groups:
 
 - `.tentative` tests of drafts: all 5978 WebCryptoAPI failures (the Modern Algorithms draft, Ed448 and X448).
 - Blob and File types parsed as MIME types (mimesniff), which the File API has not adopted ([w3c/FileAPI#43](https://github.com/w3c/FileAPI/issues/43)).
-- Forbidden request headers, which a server runtime does not restrict, and tests that need the WPT server's Python handlers or an HTTP cache (most of fetch/api/headers and fetch/api/request).
+- Forbidden request headers, which a server runtime does not restrict (most of fetch/api/headers), and the HTTP cache, which `fetch()` does not keep (most of fetch/api/request).
 - `XMLHttpRequest`, workers, and `SharedArrayBuffer` made from shared `WebAssembly.Memory`, which embedded JavaScriptCore does not support.
 - URLPattern features newer than the bundled urlpattern-polyfill.
 
@@ -1233,9 +1233,9 @@ Most of the remaining failures fall into a few groups:
 | html/webappapis/timers | 10 | 10 | 100% |
 | html/webappapis/microtask-queuing | 6 | 6 | 100% |
 | html/webappapis/structured-clone | 133 | 134 | 99.3% |
-| fetch/api/headers | 147 | 286 | 51.4% |
+| fetch/api/headers | 178 | 286 | 62.2% |
 | fetch/api/request | 296 | 427 | 69.3% |
-| fetch/api/response | 225 | 231 | 97.4% |
+| fetch/api/response | 229 | 231 | 99.1% |
 | fetch/api/body | 23 | 23 | 100% |
 | fetch/api (idlharness) | 149 | 150 | 99.3% |
 | fetch/data-urls | 154 | 154 | 100% |
@@ -1245,7 +1245,7 @@ Most of the remaining failures fall into a few groups:
 | console | 51 | 51 | 100% |
 | webidl | 298 | 303 | 98.3% |
 | WebCryptoAPI | 29989 | 35967 | 83.4% |
-| **Total** | **53334** | **60425** | **88.3%** |
+| **Total** | **53369** | **60425** | **88.3%** |
 
 WPT checkout is required (`test/wpt/`). See `make test-wpt` output for setup instructions.
 

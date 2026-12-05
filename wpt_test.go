@@ -178,6 +178,64 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 							['content-type', 'text/plain']
 						], url, false);
 					});
+				},
+				// fetch/api/resources/inspect-headers.py: the request headers
+				// that the headers parameter names (|-separated), as
+				// x-request-<name> headers, and with cors, the headers of a
+				// CORS response.
+				'fetch/api/resources/inspect-headers.py': function(request, url) {
+					var query = new URL(url).searchParams, list = [], checked = [];
+					// Python looks a name up without validating it, so an
+					// empty or invalid one is only absent.
+					var received = new Map();
+					request.headers.forEach(function(value, name) { received.set(name, value); });
+					if (query.has('headers')) {
+						checked = query.get('headers').split('|');
+						checked.forEach(function(name) {
+							var value = received.get(name.toLowerCase());
+							if (value !== undefined) list.push(['x-request-' + name, value]);
+						});
+					}
+					if (query.has('cors')) {
+						var origin = request.headers.get('origin');
+						list.push(['access-control-allow-origin', origin === null ? '*' : origin]);
+						list.push(['access-control-allow-credentials', 'true']);
+						list.push(['access-control-allow-methods', 'GET, POST, HEAD']);
+						list.push(['access-control-expose-headers', checked.map(function(name) { return 'x-request-' + name; }).join(', ')]);
+						list.push(['access-control-allow-headers', query.has('allow_headers') ? query.get('allow_headers') : Array.from(received.keys()).join(', ')]);
+					}
+					list.push(['content-type', 'text/plain']);
+					return Promise.resolve(webInternal.createFetchResponse(webInternal.streams.createBytesStream(new Uint8Array(0)), 200, 'OK', list, url, false));
+				},
+				// fetch/api/resources/trickle.py: after ms milliseconds (500
+				// by default) the head, with Content-Type text/plain unless
+				// notype is given; then count (50) lines of TEST_TRICKLE, ms
+				// apart, and the end ms after the last.
+				'fetch/api/resources/trickle.py': function(request, url) {
+					var query = new URL(url).searchParams;
+					var ms = query.has('ms') ? Number(query.get('ms')) : 500;
+					var count = query.has('count') ? parseInt(query.get('count'), 10) : 50;
+					var line = new TextEncoder().encode('TEST_TRICKLE\n');
+					return request.arrayBuffer().then(function() {
+						return new Promise(function(resolve) { setTimeout(resolve, ms); });
+					}).then(function() {
+						var sent = 0, timer;
+						var body = new ReadableStream({
+							type: 'bytes',
+							start: function(controller) {
+								function next() {
+									if (sent === count) { controller.close(); return; }
+									controller.enqueue(line.slice());
+									sent++;
+									timer = setTimeout(next, ms);
+								}
+								timer = setTimeout(next, ms);
+							},
+							cancel: function() { clearTimeout(timer); }
+						});
+						return webInternal.createFetchResponse(body, 200, 'OK',
+							query.has('notype') ? [] : [['content-type', 'text/plain']], url, false);
+					});
 				}
 			};
 			globalThis.fetch = function fetch(input, init) {
