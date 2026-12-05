@@ -189,6 +189,7 @@ type Runtime struct {
 	jsonStringifyFn    uintptr             // cached JSON.stringify JSObjectRef
 	jsonParseFn        uintptr             // cached JSON.parse JSObjectRef
 	copyBytesFn        uintptr             // copies a buffer's bytes into a new Uint8Array (bytes_jsc.go)
+	runTaskFn          uintptr             // cached __eventLoop.runTask (eventloop_jsc.go)
 	goFuncs            []GoFunc            // registered Go functions (ID dispatch)
 	dispatcherReady    bool                // single dispatcher callback created
 	nativeMethodSeq    int                 // counter for unique native method callback names
@@ -737,6 +738,10 @@ func (r *Runtime) Close() error {
 			if r.copyBytesFn != 0 {
 				r.jsValueUnprotect(r.ctx, r.copyBytesFn)
 				r.copyBytesFn = 0
+			}
+			if r.runTaskFn != 0 {
+				r.jsValueUnprotect(r.ctx, r.runTaskFn)
+				r.runTaskFn = 0
 			}
 			if r.poolHandleFn != 0 {
 				r.jsValueUnprotect(r.ctx, r.poolHandleFn)

@@ -285,3 +285,136 @@ func TestEvalAsyncChainedPromises(t *testing.T) {
 		t.Fatalf("got %f, want 21 (10*2+1)", f)
 	}
 }
+
+// HTML's event loop performs a microtask checkpoint after every task: the
+// promise jobs a timer or a queued task schedules run before the next task.
+func TestMicrotaskCheckpointAfterEachTask(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+
+	if err := r.Exec(`
+		globalThis.order = [];
+		setTimeout(function() {
+			order.push('timeout 1');
+			Promise.resolve().then(function() { order.push('microtask 1'); });
+		}, 0);
+		setTimeout(function() {
+			order.push('timeout 2');
+			Promise.resolve().then(function() { order.push('microtask 2'); });
+		}, 0);
+		setImmediate(function() {
+			order.push('immediate 1');
+			queueMicrotask(function() { order.push('microtask 3'); });
+		});
+		setImmediate(function() { order.push('immediate 2'); });
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RunEventLoop(); err != nil {
+		t.Fatal(err)
+	}
+	want := `["immediate 1","microtask 3","immediate 2","timeout 1","microtask 1","timeout 2","microtask 2"]`
+	if got := mustEvalString(t, r, "JSON.stringify(order)"); got != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+}
+
+// A task queued by a task, or a timer due at once, runs without the loop
+// waiting for a poll interval in between.
+func TestReadyTasksRunWithoutWaiting(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+
+	if err := r.Exec(`
+		globalThis.hops = 0;
+		(function hop() { if (++hops < 200) setImmediate(hop); })();
+	`); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := r.RunEventLoop(); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("200 chained immediates took %v", elapsed)
+	}
+	if got := mustEvalString(t, r, "String(hops)"); got != "200" {
+		t.Fatalf("hops = %s, want 200", got)
+	}
+}
+
+// HTML clamps a timer set in a timer task nested more than five deep to at
+// least 4 ms, so a chain of zero-delay timers does not keep the loop busy.
+func TestNestedTimersAreClamped(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+
+	if err := r.Exec(`
+		globalThis.hops = 0;
+		(function hop() { if (++hops < 20) setTimeout(hop, 0); })();
+	`); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := r.RunEventLoop(); err != nil {
+		t.Fatal(err)
+	}
+	// The timers set from the sixth hop on are nested more than five deep:
+	// 14 of them, at 4 ms or more each.
+	if elapsed := time.Since(start); elapsed < 14*4*time.Millisecond {
+		t.Fatalf("20 nested zero-delay timers took %v, want at least 56ms", elapsed)
+	}
+	if got := mustEvalString(t, r, "String(hops)"); got != "20" {
+		t.Fatalf("hops = %s, want 20", got)
+	}
+}
+
+// Timers due together run the earliest due first, not in the order they were
+// set, and a timer an earlier one clears does not run.
+func TestDueTimersRunInDueOrder(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+
+	if err := r.Exec(`
+		globalThis.order = [];
+		var cleared;
+		setTimeout(function() { order.push('20ms'); }, 20);
+		setTimeout(function() { order.push('10ms'); clearTimeout(cleared); }, 10);
+		cleared = setTimeout(function() { order.push('cleared'); }, 15);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Millisecond)
+	if err := r.RunEventLoop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustEvalString(t, r, "JSON.stringify(order)"); got != `["10ms","20ms"]` {
+		t.Fatalf("got %s, want [\"10ms\",\"20ms\"]", got)
+	}
+}
+
+// clearTimeout and clearInterval reach only the timers scripts set: the
+// timer behind AbortSignal.timeout() is the runtime's own.
+func TestClearTimeoutLeavesInternalTimers(t *testing.T) {
+	r, err := ramune.New(ramune.WithWinterTC())
+	if err != nil {
+		t.Skipf("engine not available: %v", err)
+	}
+	defer r.Close()
+
+	if err := r.Exec(`
+		globalThis.aborted = false;
+		var signal = AbortSignal.timeout(10);
+		signal.onabort = function() { aborted = true; };
+		for (var id = 0; id < 1000; id++) { clearTimeout(id); clearInterval(id); }
+		setTimeout(function() {}, 50);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RunEventLoop(); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustEvalString(t, r, "String(aborted)"); got != "true" {
+		t.Fatal("AbortSignal.timeout() did not abort after clearTimeout of every id")
+	}
+}

@@ -170,7 +170,6 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 		// Unlike the old tight loop (1000 iterations), this respects
 		// setTimeout delays by sleeping between ticks when timers are pending.
 		checkCode := `globalThis['` + asyncKey + `']`
-		tickJS := r.jsStringCreate("__eventLoop.tick()")
 		checkJS := r.jsStringCreate(checkCode)
 		nextDelayJS := r.jsStringCreate("__eventLoop.nextDelay()")
 
@@ -184,7 +183,7 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 				r.sockMgr.processEvents(r)
 			}
 
-			r.jsEvaluateScript(r.ctx, tickJS, 0, 0, 0, nil)
+			r.runTasksLocked()
 			checkResult := r.jsEvaluateScript(r.ctx, checkJS, 0, 0, 0, nil)
 
 			if checkResult != 0 && !r.jsValueIsNull(r.ctx, checkResult) && !r.jsValueIsUndefined(r.ctx, checkResult) {
@@ -209,7 +208,6 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 			}
 		}
 
-		r.jsStringRelease(tickJS)
 		r.jsStringRelease(checkJS)
 		r.jsStringRelease(nextDelayJS)
 

@@ -7,7 +7,8 @@ import (
 )
 
 // pendingPollDefault is the wakeCh poll interval used when hasPendingLocked
-// reports work in flight but no JS-side timer drives the next deadline.
+// reports work in flight but no JS-side timer drives the next deadline. A
+// task or timer that is ready, a delay of zero, runs in the next turn at once.
 // Without it, the loop spins as fast as r.dispatch can complete (which is
 // JS-eval bounded). Wake() is called by every async manager and the native
 // Promise bridge, so this is mostly just a safety-net cap if Wake races.
@@ -38,7 +39,7 @@ func (r *Runtime) Tick() (bool, error) {
 	var err error
 	r.dispatch(func() {
 		r.tickManagers()
-		if e := r.execLocked("__eventLoop.tick()"); e != nil {
+		if e := r.runTasksLocked(); e != nil {
 			err = e
 			return
 		}
@@ -46,6 +47,19 @@ func (r *Runtime) Tick() (bool, error) {
 		pending = r.hasPendingLocked()
 	})
 	return pending, err
+}
+
+// runTasksLocked runs a turn of the event loop: the tasks queued before it
+// began, then the timers due. Each task runs in a call into the engine of its
+// own, and the engine runs the microtasks a task queued before that call
+// returns: HTML's event loop performs a microtask checkpoint after every task.
+func (r *Runtime) runTasksLocked() error {
+	for {
+		ran, err := r.runTaskLocked()
+		if err != nil || !ran {
+			return err
+		}
+	}
 }
 
 // tickManagers drains events from all async I/O managers.
@@ -126,14 +140,14 @@ func (r *Runtime) RunEventLoopFor(timeout time.Duration) error {
 
 		r.dispatch(func() {
 			r.tickManagers()
-			if e := r.execLocked("__eventLoop.tick()"); e != nil {
+			if e := r.runTasksLocked(); e != nil {
 				err = e
 				return
 			}
 			pending = r.hasPendingLocked()
 			if pending {
 				delay = r.nextDelayLocked()
-				if delay <= 0 {
+				if delay < 0 {
 					delay = pendingPollDefault
 				}
 			}
@@ -214,7 +228,7 @@ func (r *Runtime) awaitAsyncResult(timeout time.Duration) (*Value, error) {
 				return
 			}
 
-			if e := r.execLocked("__eventLoop.tick()"); e != nil {
+			if e := r.runTasksLocked(); e != nil {
 				evalErr = e
 				return
 			}
@@ -228,7 +242,7 @@ func (r *Runtime) awaitAsyncResult(timeout time.Duration) (*Value, error) {
 			pending = r.hasPendingLocked()
 			if pending {
 				delay = r.nextDelayLocked()
-				if delay <= 0 {
+				if delay < 0 {
 					delay = pendingPollDefault
 				}
 			}
@@ -294,14 +308,14 @@ func (r *Runtime) RunEventLoopWithContext(ctx context.Context) error {
 
 		r.dispatch(func() {
 			r.tickManagers()
-			if e := r.execLocked("__eventLoop.tick()"); e != nil {
+			if e := r.runTasksLocked(); e != nil {
 				err = e
 				return
 			}
 			pending = r.hasPendingLocked()
 			if pending {
 				delay = r.nextDelayLocked()
-				if delay <= 0 {
+				if delay < 0 {
 					delay = pendingPollDefault
 				}
 			}
@@ -409,7 +423,7 @@ func (r *Runtime) awaitAsyncResultWithContext(ctx context.Context, timeout time.
 				return
 			}
 
-			if e := r.execLocked("__eventLoop.tick()"); e != nil {
+			if e := r.runTasksLocked(); e != nil {
 				evalErr = e
 				return
 			}
@@ -423,7 +437,7 @@ func (r *Runtime) awaitAsyncResultWithContext(ctx context.Context, timeout time.
 			pending = r.hasPendingLocked()
 			if pending {
 				delay = r.nextDelayLocked()
-				if delay <= 0 {
+				if delay < 0 {
 					delay = pendingPollDefault
 				}
 			}
@@ -553,6 +567,16 @@ func eventLoopJSSource() string {
 	var __timers = {};
 	var __nextId = 1;
 	var __immediates = [];
+	// HTML's timer nesting level of the task running: one more than the
+	// level its setTimeout or setInterval was called at, and zero in every
+	// other task.
+	var __timerNestingLevel = 0;
+	// The turn of the event loop running: the tasks queued before it began,
+	// then the timers due once those have run. __turnTasks is null between
+	// turns, and __turnTimers until the timers' part of the turn.
+	var __turnTasks = null;
+	var __turnTimers = null;
+	var __turnIndex = 0;
 
 	function report(exception) {
 		if (globalThis.__webEvents && globalThis.__webEvents.reportException) {
@@ -586,39 +610,116 @@ func eventLoopJSSource() string {
 		return function() { (0, eval)(source); };
 	}
 
+	// HTML's timer initialization steps for setTimeout and setInterval. A
+	// timer set in a timer task nested more than five deep waits at least
+	// 4 ms, so that a chain of timers does not keep the loop busy.
+	function initializeTimer(fn, timeout, repeat) {
+		var id = __nextId++;
+		setTimer({ id: id, fn: fn, interval: repeat, keepAlive: true, internal: false }, timeout, __timerNestingLevel);
+		return id;
+	}
+	function setTimer(t, timeout, nesting) {
+		if (nesting > 5 && timeout < 4) timeout = 4;
+		t.fireAt = Date.now() + timeout;
+		t.delay = timeout;
+		t.nesting = nesting + 1;
+		__timers[t.id] = t;
+	}
+
+	// schedule runs fn after delay milliseconds, as other standards' "run
+	// steps after a timeout" does: without the nesting of timers, and out of
+	// reach of clearTimeout.
 	function schedule(fn, delay, keepAlive) {
 		var id = __nextId++;
-		__timers[id] = { fn: fn, fireAt: Date.now() + delay, delay: delay, interval: false, keepAlive: keepAlive !== false };
+		__timers[id] = { id: id, fn: fn, fireAt: Date.now() + delay, delay: delay, interval: false, keepAlive: keepAlive !== false, internal: true, nesting: 0 };
 		return id;
 	}
 
-	globalThis.__eventLoop = {
-		tick: function() {
-			// Process queued tasks (including immediates) first.
-			var imms = __immediates.slice();
-			__immediates = [];
-			for (var i = 0; i < imms.length; i++) {
-				try { imms[i](); } catch(e) { report(e); }
-			}
+	function clearTimer(id) {
+		var key = +id | 0;
+		var t = __timers[key];
+		if (t && !t.internal) delete __timers[key];
+	}
 
-			// Process ready timers.
-			var now = Date.now();
-			var ids = Object.keys(__timers);
-			for (var i = 0; i < ids.length; i++) {
-				var id = ids[i];
-				var t = __timers[id];
-				if (t && now >= t.fireAt) {
-					if (t.interval) {
-						t.fireAt = now + t.delay;
-					} else {
-						delete __timers[id];
-					}
-					try { t.fn(); } catch(e) { report(e); }
-				}
+	// runTask runs the next task of the event loop's turn, beginning a turn
+	// if none is running, and reports whether there was one. A turn runs the
+	// tasks queued before it began, in order, then the timers due, the
+	// earliest due first. The Go side calls runTask until it reports none,
+	// each time in a call into the engine of its own, which runs the
+	// microtasks the task queued before it returns: HTML's event loop
+	// performs a microtask checkpoint after every task.
+	function runTask() {
+		if (__turnTasks === null) {
+			__turnTasks = __immediates;
+			__immediates = [];
+			__turnTimers = null;
+			__turnIndex = 0;
+		}
+		if (__turnTimers === null) {
+			if (__turnIndex < __turnTasks.length) {
+				var task = __turnTasks[__turnIndex];
+				__turnTasks[__turnIndex++] = null;
+				try { task(); } catch (e) { report(e); }
+				return true;
 			}
+			__turnTimers = dueTimers();
+			__turnIndex = 0;
+		}
+		while (__turnIndex < __turnTimers.length) {
+			var t = __turnTimers[__turnIndex++];
+			// A timer cleared by an earlier task of the turn does not run.
+			if (__timers[t.id] !== t) continue;
+			runTimer(t);
+			return true;
+		}
+		__turnTasks = null;
+		__turnTimers = null;
+		return false;
+	}
+
+	// dueTimers lists the timers due now in the order HTML runs them: the
+	// earliest due first, and those due together in the order they were set.
+	function dueTimers() {
+		var now = Date.now();
+		var due = [];
+		var ids = Object.keys(__timers);
+		for (var i = 0; i < ids.length; i++) {
+			var t = __timers[ids[i]];
+			if (now >= t.fireAt) due.push(t);
+		}
+		due.sort(function(a, b) { return a.fireAt - b.fireAt || a.id - b.id; });
+		return due;
+	}
+
+	function runTimer(t) {
+		if (!t.interval) delete __timers[t.id];
+		__timerNestingLevel = t.nesting;
+		try {
+			t.fn();
+		} catch (e) {
+			report(e);
+		} finally {
+			// An interval is set again once its callback has run, nested one
+			// deeper, unless the callback cleared it.
+			if (t.interval && __timers[t.id] === t) setTimer(t, t.delay, t.nesting);
+			__timerNestingLevel = 0;
+		}
+	}
+
+	// turnPending reports whether the turn running has queued tasks left.
+	function turnPending() {
+		return __turnTasks !== null && __turnTimers === null && __turnIndex < __turnTasks.length;
+	}
+
+	globalThis.__eventLoop = {
+		runTask: runTask,
+		// tick runs a whole turn in one call, without the microtask
+		// checkpoints between its tasks that runTask's caller performs.
+		tick: function() {
+			while (runTask()) {}
 		},
 		hasPending: function() {
-			if (__immediates.length > 0) return true;
+			if (__immediates.length > 0 || turnPending()) return true;
 			var ids = Object.keys(__timers);
 			for (var i = 0; i < ids.length; i++) {
 				if (__timers[ids[i]].keepAlive) return true;
@@ -626,7 +727,7 @@ func eventLoopJSSource() string {
 			return false;
 		},
 		nextDelay: function() {
-			if (__immediates.length > 0) return 0;
+			if (__immediates.length > 0 || turnPending()) return 0;
 			var now = Date.now();
 			var min = Infinity;
 			var ids = Object.keys(__timers);
@@ -655,20 +756,17 @@ func eventLoopJSSource() string {
 		if (arguments.length === 0) throw new TypeError("Failed to execute 'setTimeout': 1 argument required");
 		var args = Array.prototype.slice.call(arguments, 2);
 		var fn = makeCallback(handler, args);
-		return schedule(fn, toTimeout(timeout), true);
+		return initializeTimer(fn, toTimeout(timeout), false);
 	};
-	globalThis.clearTimeout = function clearTimeout(id) { delete __timers[id]; };
+	globalThis.clearTimeout = function clearTimeout(id) { clearTimer(id); };
 
 	globalThis.setInterval = function setInterval(handler, timeout) {
 		if (arguments.length === 0) throw new TypeError("Failed to execute 'setInterval': 1 argument required");
 		var args = Array.prototype.slice.call(arguments, 2);
 		var fn = makeCallback(handler, args);
-		var delay = toTimeout(timeout);
-		var id = __nextId++;
-		__timers[id] = { fn: fn, fireAt: Date.now() + delay, delay: delay, interval: true, keepAlive: true };
-		return id;
+		return initializeTimer(fn, toTimeout(timeout), true);
 	};
-	globalThis.clearInterval = function clearInterval(id) { delete __timers[id]; };
+	globalThis.clearInterval = function clearInterval(id) { clearTimer(id); };
 
 	globalThis.setImmediate = function setImmediate(fn) {
 		if (typeof fn !== 'function') return 0;

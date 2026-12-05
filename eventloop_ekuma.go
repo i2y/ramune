@@ -22,6 +22,16 @@ func (r *Runtime) nextDelayLocked() time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
+// runTaskLocked runs the next task of the event loop's turn and reports
+// whether there was one: see runTasksLocked.
+func (r *Runtime) runTaskLocked() (bool, error) {
+	result, err := r.evalScriptLocked("__eventLoop.runTask()", "Exec")
+	if err != nil {
+		return false, err
+	}
+	return result.Truthy(), nil
+}
+
 // evalBoolLocked evaluates a JS expression and returns its boolean value.
 func (r *Runtime) evalBoolLocked(code string) bool {
 	result, err := r.evaluate(code)

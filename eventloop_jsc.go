@@ -25,6 +25,36 @@ func (r *Runtime) nextDelayLocked() time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
+// runTaskLocked runs the next task of the event loop's turn and reports
+// whether there was one: see runTasksLocked. It calls __eventLoop.runTask
+// directly, which the engine does faster than it evaluates a call to it.
+// When the call returns, the engine has run the microtasks the task queued.
+func (r *Runtime) runTaskLocked() (bool, error) {
+	if r.runTaskFn == 0 {
+		fn, err := r.evalScriptLocked("__eventLoop.runTask", "Exec")
+		if err != nil {
+			return false, err
+		}
+		if !r.jsValueIsObject(r.ctx, fn) {
+			return false, &JSError{Context: "Exec", Message: "__eventLoop.runTask is not a function"}
+		}
+		r.jsValueProtect(r.ctx, fn)
+		r.runTaskFn = fn
+	}
+	r.drainUnprotectQueue()
+	var exc uintptr
+	fn := r.jsValueToObject(r.ctx, r.runTaskFn, nil)
+	result := r.jsObjectCallAsFunction(r.ctx, fn, 0, 0, nil, &exc)
+	if result == 0 {
+		if exc != 0 {
+			msg, stack := r.getExceptionInfo(exc)
+			return false, &JSError{Context: "Exec", Message: msg, Stack: stack}
+		}
+		return false, &JSError{Context: "Exec", Message: "JavaScript exception occurred"}
+	}
+	return r.jsValueToBoolean(r.ctx, result), nil
+}
+
 // evalBoolLocked evaluates a JS expression and returns its boolean value.
 func (r *Runtime) evalBoolLocked(code string) bool {
 	jsStr := r.jsStringCreate(code)

@@ -158,7 +158,7 @@ func (s *bunServerState) awaitResponse(r *Runtime) (string, bool) {
 		if r.sockMgr != nil {
 			r.sockMgr.processEvents(r)
 		}
-		r.evaluate("__eventLoop.tick()")
+		r.runTasksLocked()
 		if settled {
 			break
 		}
