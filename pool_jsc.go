@@ -69,7 +69,7 @@ func (p *RuntimePool) handleRequest(r *Runtime, req poolHTTPReq) httpResponse {
 	bodyJS, _ := r.goToJS(req.body)
 
 	hdCode := r.jsStringCreateWithUTF8CString("(" + req.headersJSON + ")")
-	headersJS := r.jsEvaluateScript(r.ctx, hdCode, 0, 0, 0, 0)
+	headersJS := r.jsEvaluateScript(r.ctx, hdCode, 0, 0, 0, nil)
 	r.jsStringRelease(hdCode)
 	if headersJS == 0 {
 		headersJS = r.jsValueMakeNull(r.ctx)
@@ -80,9 +80,9 @@ func (p *RuntimePool) handleRequest(r *Runtime, req poolHTTPReq) httpResponse {
 		return httpResponse{Status: 500, Body: "handler not installed"}
 	}
 
-	fnObj := r.jsValueToObject(r.ctx, fnPtr, 0)
+	fnObj := r.jsValueToObject(r.ctx, fnPtr, nil)
 	args := []uintptr{methodJS, urlJS, bodyJS, headersJS}
-	result := r.jsObjectCallAsFunction(r.ctx, fnObj, 0, uint64(len(args)), args, 0)
+	result := r.jsObjectCallAsFunction(r.ctx, fnObj, 0, uint64(len(args)), args, nil)
 
 	if result == 0 {
 		return httpResponse{Status: 500, Body: "handler error"}
@@ -109,7 +109,7 @@ func (p *RuntimePool) handleRequest(r *Runtime, req poolHTTPReq) httpResponse {
 func (p *RuntimePool) cacheHandlerRef(r *Runtime) {
 	global := r.jsContextGetGlobalObject(r.ctx)
 	name := r.jsStringCreateWithUTF8CString("__poolHandleFast")
-	fn := r.jsObjectGetProperty(r.ctx, global, name, 0)
+	fn := r.jsObjectGetProperty(r.ctx, global, name, nil)
 	r.jsStringRelease(name)
 	if fn != 0 && !r.jsValueIsUndefined(r.ctx, fn) {
 		r.jsValueProtect(r.ctx, fn)

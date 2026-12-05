@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/i2y/ramune"
@@ -1812,5 +1814,57 @@ func TestRegisterFuncMany(t *testing.T) {
 	f, _ := v.Float64()
 	if f != 149.0 {
 		t.Fatalf("got %f, want 149 (0+50+99)", f)
+	}
+}
+
+// growStack recurses deep enough to make the calling goroutine's stack grow.
+//
+//go:noinline
+func growStack(n int) int {
+	var buf [256]byte
+	buf[n%len(buf)] = byte(n)
+	if n == 0 {
+		return int(buf[0])
+	}
+	return growStack(n-1) + int(buf[(n*7)%len(buf)])
+}
+
+// A Go callback can grow the engine goroutine's stack, and a GC can shrink
+// it, while the engine is still inside the script that called the callback.
+// The script's exception must still reach the caller, and the script must
+// run once.
+func TestExceptionAfterStackMoveInCallback(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+	if err := r.RegisterFunc("growStack", func(args []any) (any, error) {
+		return growStack(4000), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RegisterFunc("collect", func(args []any) (any, error) {
+		runtime.GC()
+		runtime.GC()
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 5 {
+		if err := r.Exec(`globalThis.runs = 0`); err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("boom %d", i)
+		err := r.Exec(fmt.Sprintf(`runs++; const v%d = 1; growStack(); collect(); throw new Error(%q)`, i, want))
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("run %d: got error %v, want one containing %q", i, err, want)
+		}
+		v, err := r.Eval(`runs`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, _ := v.Float64()
+		v.Close()
+		if n != 1 {
+			t.Errorf("run %d: the script ran %v times, want 1", i, n)
+		}
 	}
 }

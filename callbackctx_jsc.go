@@ -2,15 +2,13 @@
 
 package ramune
 
-import "unsafe"
-
 // EvalFloat64 evaluates JS code and returns the result as float64.
 func (cc *CallbackContext) EvalFloat64(code string) (float64, error) {
 	result, err := cc.rt.evalScriptLocked(code, "CallbackEval")
 	if err != nil {
 		return 0, err
 	}
-	return cc.rt.jsValueToNumber(cc.rt.ctx, result, 0), nil
+	return cc.rt.jsValueToNumber(cc.rt.ctx, result, nil), nil
 }
 
 // EvalString evaluates JS code and returns the result as string.
@@ -52,7 +50,7 @@ func (cc *CallbackContext) GetProperty(name string) (any, error) {
 	propName := cc.rt.jsStringCreateWithUTF8CString(name)
 	defer cc.rt.jsStringRelease(propName)
 	var exc uintptr
-	val := cc.rt.jsObjectGetProperty(cc.rt.ctx, global, propName, uintptr(unsafe.Pointer(&exc)))
+	val := cc.rt.jsObjectGetProperty(cc.rt.ctx, global, propName, &exc)
 	if val == 0 {
 		return nil, nil
 	}
@@ -68,7 +66,7 @@ func (cc *CallbackContext) SetProperty(name string, value any) error {
 	if err != nil {
 		return err
 	}
-	cc.rt.jsObjectSetProperty(cc.rt.ctx, global, propName, jsVal, 0, 0)
+	cc.rt.jsObjectSetProperty(cc.rt.ctx, global, propName, jsVal, 0, nil)
 	return nil
 }
 

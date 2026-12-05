@@ -573,11 +573,10 @@ func runCmd(args []string) {
 	} else {
 		// Wrap the entry's CJS output in an IIFE so its top-level
 		// `let`/`const` declarations are function-scoped instead of
-		// landing in the realm's global lexical environment. Without
-		// this, the JSC eval-retry-on-NULL path can trip "Can't create
-		// duplicate variable" when re-parsing the same source. Globals
-		// like `exports`, `require`, `module` remain visible via lexical
-		// lookup — the IIFE is just a scope barrier for the user code.
+		// landing in the realm's global lexical environment, where a
+		// later script declaring the same name would fail. Globals like
+		// `exports`, `require`, `module` remain visible via lexical
+		// lookup; the IIFE is just a scope barrier for the user code.
 		wrapped := "(function(){" + string(code) + "\n})();"
 		if err := rt.Exec(wrapped); err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)

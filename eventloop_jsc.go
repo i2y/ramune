@@ -4,7 +4,6 @@ package ramune
 
 import (
 	"time"
-	"unsafe"
 )
 
 // drainMicrotasks is a no-op for JSC (microtasks run inline during eval).
@@ -15,11 +14,11 @@ func (r *Runtime) drainMicrotasks() {}
 func (r *Runtime) nextDelayLocked() time.Duration {
 	jsStr := r.jsStringCreateWithUTF8CString("__eventLoop.nextDelay()")
 	defer r.jsStringRelease(jsStr)
-	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, 0)
+	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, nil)
 	if result == 0 {
 		return -1
 	}
-	ms := r.jsValueToNumber(r.ctx, result, 0)
+	ms := r.jsValueToNumber(r.ctx, result, nil)
 	if ms < 0 {
 		return -1
 	}
@@ -30,7 +29,7 @@ func (r *Runtime) nextDelayLocked() time.Duration {
 func (r *Runtime) evalBoolLocked(code string) bool {
 	jsStr := r.jsStringCreateWithUTF8CString(code)
 	defer r.jsStringRelease(jsStr)
-	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, 0)
+	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, nil)
 	if result == 0 {
 		return false
 	}
@@ -41,7 +40,7 @@ func (r *Runtime) evalBoolLocked(code string) bool {
 func (r *Runtime) evalIsUndefinedLocked(code string) bool {
 	jsStr := r.jsStringCreateWithUTF8CString(code)
 	defer r.jsStringRelease(jsStr)
-	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, 0)
+	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, nil)
 	if result == 0 {
 		return true
 	}
@@ -53,7 +52,7 @@ func (r *Runtime) evalStringLocked(code string) string {
 	jsStr := r.jsStringCreateWithUTF8CString(code)
 	defer r.jsStringRelease(jsStr)
 	var exc uintptr
-	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, uintptr(unsafe.Pointer(&exc)))
+	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, &exc)
 	if result == 0 {
 		return ""
 	}

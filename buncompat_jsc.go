@@ -71,14 +71,14 @@ func (s *bunServerState) ensureHandlerCached(r *Runtime) {
 	global := r.jsContextGetGlobalObject(r.ctx)
 
 	fastName := r.jsStringCreateWithUTF8CString("__bunHandleFast")
-	s.handlers.fast = r.jsObjectGetProperty(r.ctx, global, fastName, 0)
+	s.handlers.fast = r.jsObjectGetProperty(r.ctx, global, fastName, nil)
 	if s.handlers.fast != 0 {
 		r.jsValueProtect(r.ctx, s.handlers.fast)
 	}
 	r.jsStringRelease(fastName)
 
 	handleName := r.jsStringCreateWithUTF8CString("__bunHandle")
-	s.handlers.handle = r.jsObjectGetProperty(r.ctx, global, handleName, 0)
+	s.handlers.handle = r.jsObjectGetProperty(r.ctx, global, handleName, nil)
 	if s.handlers.handle != 0 {
 		r.jsValueProtect(r.ctx, s.handlers.handle)
 	}
@@ -99,7 +99,7 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 
 	// Parse pre-marshaled headers JSON to a JS object.
 	hdCode := r.jsStringCreateWithUTF8CString("(" + req.HeadersJSON + ")")
-	headersJS := r.jsEvaluateScript(r.ctx, hdCode, 0, 0, 0, 0)
+	headersJS := r.jsEvaluateScript(r.ctx, hdCode, 0, 0, 0, nil)
 	r.jsStringRelease(hdCode)
 	if headersJS == 0 {
 		headersJS = r.jsValueMakeNull(r.ctx)
@@ -108,13 +108,13 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 	var result uintptr
 	if s.wsEnabled && s.handlers.handle != 0 {
 		reqIDJS := r.jsValueMakeNumber(r.ctx, float64(req.ID))
-		fnObj := r.jsValueToObject(r.ctx, s.handlers.handle, 0)
+		fnObj := r.jsValueToObject(r.ctx, s.handlers.handle, nil)
 		args := []uintptr{reqIDJS, methodJS, urlJS, bodyJS, headersJS, bodyB64JS}
-		result = r.jsObjectCallAsFunction(r.ctx, fnObj, 0, uint64(len(args)), args, 0)
+		result = r.jsObjectCallAsFunction(r.ctx, fnObj, 0, uint64(len(args)), args, nil)
 	} else if s.handlers.fast != 0 {
-		fnObj := r.jsValueToObject(r.ctx, s.handlers.fast, 0)
+		fnObj := r.jsValueToObject(r.ctx, s.handlers.fast, nil)
 		args := []uintptr{methodJS, urlJS, bodyJS, headersJS, bodyB64JS}
-		result = r.jsObjectCallAsFunction(r.ctx, fnObj, 0, uint64(len(args)), args, 0)
+		result = r.jsObjectCallAsFunction(r.ctx, fnObj, 0, uint64(len(args)), args, nil)
 	} else {
 		// Fallback to eval (first request before cache is ready).
 		b64Flag := "false"
@@ -123,7 +123,7 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 		}
 		code := `__bunHandleFast("` + escJS(req.Method) + `","` + escJS(req.URL) + `","` + escJS(bodyEnc) + `",` + req.HeadersJSON + `,` + b64Flag + `)`
 		jsStr := r.jsStringCreateWithUTF8CString(code)
-		result = r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, 0)
+		result = r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, nil)
 		r.jsStringRelease(jsStr)
 	}
 
@@ -153,12 +153,12 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 			`function(e){globalThis['` + asyncKey + `']='500\n{}\n'+String(e);});` +
 			`delete globalThis.__bunPendingPromise;`
 		setupJS := r.jsStringCreateWithUTF8CString(setupCode)
-		setupResult := r.jsEvaluateScript(r.ctx, setupJS, 0, 0, 0, 0)
+		setupResult := r.jsEvaluateScript(r.ctx, setupJS, 0, 0, 0, nil)
 		r.jsStringRelease(setupJS)
 
 		if setupResult == 0 {
 			cleanJS := r.jsStringCreateWithUTF8CString("delete globalThis.__bunPendingPromise")
-			r.jsEvaluateScript(r.ctx, cleanJS, 0, 0, 0, 0)
+			r.jsEvaluateScript(r.ctx, cleanJS, 0, 0, 0, nil)
 			r.jsStringRelease(cleanJS)
 			s.respond(req.ID, httpResponse{Status: 500, Body: "async setup failed"})
 			return
@@ -182,21 +182,21 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 				r.sockMgr.processEvents(r)
 			}
 
-			r.jsEvaluateScript(r.ctx, tickJS, 0, 0, 0, 0)
-			checkResult := r.jsEvaluateScript(r.ctx, checkJS, 0, 0, 0, 0)
+			r.jsEvaluateScript(r.ctx, tickJS, 0, 0, 0, nil)
+			checkResult := r.jsEvaluateScript(r.ctx, checkJS, 0, 0, 0, nil)
 
 			if checkResult != 0 && !r.jsValueIsNull(r.ctx, checkResult) && !r.jsValueIsUndefined(r.ctx, checkResult) {
 				raw = r.jsValueToGoString(checkResult)
 				cleanJS := r.jsStringCreateWithUTF8CString("delete globalThis['" + asyncKey + "']")
-				r.jsEvaluateScript(r.ctx, cleanJS, 0, 0, 0, 0)
+				r.jsEvaluateScript(r.ctx, cleanJS, 0, 0, 0, nil)
 				r.jsStringRelease(cleanJS)
 				break
 			}
 
 			// Check next timer delay and sleep if needed.
-			delayResult := r.jsEvaluateScript(r.ctx, nextDelayJS, 0, 0, 0, 0)
+			delayResult := r.jsEvaluateScript(r.ctx, nextDelayJS, 0, 0, 0, nil)
 			if delayResult != 0 {
-				ms := r.jsValueToNumber(r.ctx, delayResult, 0)
+				ms := r.jsValueToNumber(r.ctx, delayResult, nil)
 				if ms > 0 {
 					d := time.Duration(ms) * time.Millisecond
 					if d > 100*time.Millisecond {
@@ -213,7 +213,7 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 
 		if raw == "__async__" {
 			cleanJS := r.jsStringCreateWithUTF8CString("delete globalThis['" + asyncKey + "']")
-			r.jsEvaluateScript(r.ctx, cleanJS, 0, 0, 0, 0)
+			r.jsEvaluateScript(r.ctx, cleanJS, 0, 0, 0, nil)
 			r.jsStringRelease(cleanJS)
 			raw = "500\n{}\nasync handler timeout"
 		}

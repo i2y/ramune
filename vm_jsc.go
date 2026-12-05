@@ -5,7 +5,6 @@ package ramune
 import (
 	"fmt"
 	"runtime"
-	"unsafe"
 )
 
 // vmManager manages isolated JS contexts for the vm module.
@@ -72,11 +71,11 @@ func (r *Runtime) installVM() error {
 		defer r.jsStringRelease(jsStr)
 
 		var exc uintptr
-		result := r.jsEvaluateScript(ctx, jsStr, 0, 0, 0, uintptr(unsafe.Pointer(&exc)))
+		result := r.jsEvaluateScript(ctx, jsStr, 0, 0, 0, &exc)
 		if result == 0 {
 			if exc != 0 {
 				// Extract error from the isolated context.
-				excStr := r.jsValueToStringCopy(ctx, exc, 0)
+				excStr := r.jsValueToStringCopy(ctx, exc, nil)
 				if excStr != 0 {
 					msg := r.jsStringToGo(excStr)
 					r.jsStringRelease(excStr)
@@ -123,9 +122,9 @@ func (r *Runtime) jsValueToGoFromContext(ctx, val uintptr) any {
 	case 2: // kJSTypeBoolean
 		return r.jsValueToBoolean(ctx, val)
 	case 3: // kJSTypeNumber
-		return r.jsValueToNumber(ctx, val, 0)
+		return r.jsValueToNumber(ctx, val, nil)
 	case 4: // kJSTypeString
-		jsStr := r.jsValueToStringCopy(ctx, val, 0)
+		jsStr := r.jsValueToStringCopy(ctx, val, nil)
 		if jsStr == 0 {
 			return ""
 		}
@@ -147,22 +146,22 @@ func (r *Runtime) jsonStringifyInContext(ctx, val uintptr) string {
 	script := r.jsStringCreateWithUTF8CString("JSON")
 	defer r.jsStringRelease(script)
 	var exc uintptr
-	jsonObj := r.jsEvaluateScript(ctx, script, 0, 0, 0, uintptr(unsafe.Pointer(&exc)))
+	jsonObj := r.jsEvaluateScript(ctx, script, 0, 0, 0, &exc)
 	if jsonObj == 0 {
 		return ""
 	}
 	strName := r.jsStringCreateWithUTF8CString("stringify")
 	defer r.jsStringRelease(strName)
-	stringifyFn := r.jsObjectGetProperty(ctx, jsonObj, strName, 0)
+	stringifyFn := r.jsObjectGetProperty(ctx, jsonObj, strName, nil)
 	if stringifyFn == 0 {
 		return ""
 	}
 	args := []uintptr{val}
-	result := r.jsObjectCallAsFunction(ctx, stringifyFn, 0, 1, args, 0)
+	result := r.jsObjectCallAsFunction(ctx, stringifyFn, 0, 1, args, nil)
 	if result == 0 {
 		return ""
 	}
-	jsStr := r.jsValueToStringCopy(ctx, result, 0)
+	jsStr := r.jsValueToStringCopy(ctx, result, nil)
 	if jsStr == 0 {
 		return ""
 	}

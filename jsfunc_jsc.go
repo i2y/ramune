@@ -5,7 +5,6 @@ package ramune
 import (
 	"fmt"
 	"sync/atomic"
-	"unsafe"
 )
 
 // JSFunc wraps a JavaScript function reference, allowing it to be called from Go.
@@ -54,7 +53,7 @@ func (f *JSFunc) Call(args ...any) (any, error) {
 		ret := f.rt.jsObjectCallAsFunction(
 			f.rt.ctx, f.ptr, 0,
 			uint64(len(jsArgs)), jsArgs,
-			uintptr(unsafe.Pointer(&exc)),
+			&exc,
 		)
 		if ret == 0 {
 			if exc != 0 {

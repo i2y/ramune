@@ -71,13 +71,13 @@ func (r *Runtime) goToJS(v any) (uintptr, error) {
 			return 0, fmt.Errorf("ramune: TypedArray API not available")
 		}
 		var exc uintptr
-		obj := r.jsObjectMakeTypedArray(r.ctx, jsTypedArrayTypeUint8Array, uint64(len(val)), uintptr(unsafe.Pointer(&exc)))
+		obj := r.jsObjectMakeTypedArray(r.ctx, jsTypedArrayTypeUint8Array, uint64(len(val)), &exc)
 		if exc != 0 {
 			msg := r.jsValueToGoString(exc)
 			return 0, fmt.Errorf("ramune: JSObjectMakeTypedArray: %s", msg)
 		}
 		if len(val) > 0 {
-			bytesPtr := r.jsObjectGetTypedArrayBytesPtr(r.ctx, obj, 0)
+			bytesPtr := r.jsObjectGetTypedArrayBytesPtr(r.ctx, obj, nil)
 			if bytesPtr != 0 {
 				dst := unsafe.Slice((*byte)(unsafe.Pointer(bytesPtr)), len(val))
 				copy(dst, val)
@@ -164,7 +164,7 @@ func (r *Runtime) promiseToJS(rv reflect.Value) (uintptr, error) {
 				tmpName := fmt.Sprintf("__pval_%d", seq)
 				jsKey := r.jsStringCreateWithUTF8CString(tmpName)
 				globalObj := r.jsContextGetGlobalObject(r.ctx)
-				r.jsObjectSetProperty(r.ctx, globalObj, jsKey, jsVal, 0, 0)
+				r.jsObjectSetProperty(r.ctx, globalObj, jsKey, jsVal, 0, nil)
 				r.jsStringRelease(jsKey)
 				r.execLocked(fmt.Sprintf("globalThis.%s(globalThis.%s);delete globalThis.%s;delete globalThis.%s;delete globalThis.%s;",
 					resolveName, tmpName, resolveName, rejectName, tmpName))
@@ -185,11 +185,11 @@ func (r *Runtime) ensureJSONParse() {
 	global := r.jsContextGetGlobalObject(r.ctx)
 	jsonName := r.jsStringCreateWithUTF8CString("JSON")
 	defer r.jsStringRelease(jsonName)
-	jsonObj := r.jsObjectGetProperty(r.ctx, global, jsonName, 0)
+	jsonObj := r.jsObjectGetProperty(r.ctx, global, jsonName, nil)
 
 	parseName := r.jsStringCreateWithUTF8CString("parse")
 	defer r.jsStringRelease(parseName)
-	fn := r.jsObjectGetProperty(r.ctx, jsonObj, parseName, 0)
+	fn := r.jsObjectGetProperty(r.ctx, jsonObj, parseName, nil)
 
 	r.jsValueProtect(r.ctx, fn)
 	r.jsonParseFn = fn
@@ -205,7 +205,7 @@ func (r *Runtime) jsonParseToJS(v any) (uintptr, error) {
 		return 0, fmt.Errorf("ramune: json.Marshal: %w", err)
 	}
 	r.ensureJSONParse()
-	fnObj := r.jsValueToObject(r.ctx, r.jsonParseFn, 0)
+	fnObj := r.jsValueToObject(r.ctx, r.jsonParseFn, nil)
 	if fnObj == 0 {
 		return 0, fmt.Errorf("ramune: JSON.parse not available")
 	}
@@ -214,7 +214,7 @@ func (r *Runtime) jsonParseToJS(v any) (uintptr, error) {
 	r.jsStringRelease(jsStr)
 	args := []uintptr{jsVal}
 	var exc uintptr
-	result := r.jsObjectCallAsFunction(r.ctx, fnObj, 0, 1, args, uintptr(unsafe.Pointer(&exc)))
+	result := r.jsObjectCallAsFunction(r.ctx, fnObj, 0, 1, args, &exc)
 	if exc != 0 {
 		msg := r.jsValueToGoString(exc)
 		return 0, fmt.Errorf("ramune: JSON.parse: %s", msg)
@@ -263,7 +263,7 @@ func (r *Runtime) jsToGo(ptr uintptr) (any, error) {
 	case jsTypeBoolean:
 		return r.jsValueToBoolean(r.ctx, ptr), nil
 	case jsTypeNumber:
-		return r.jsValueToNumber(r.ctx, ptr, 0), nil
+		return r.jsValueToNumber(r.ctx, ptr, nil), nil
 	case jsTypeString:
 		return r.jsValueToGoString(ptr), nil
 	default:

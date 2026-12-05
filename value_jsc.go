@@ -94,7 +94,7 @@ func (v *Value) Float64() (float64, error) {
 	}
 	var n float64
 	v.rt.dispatch(func() {
-		n = v.rt.jsValueToNumber(v.rt.ctx, v.ptr, 0)
+		n = v.rt.jsValueToNumber(v.rt.ctx, v.ptr, nil)
 	})
 	runtime.KeepAlive(v)
 	return n, nil
@@ -130,7 +130,7 @@ func (v *Value) Bytes() ([]byte, error) {
 	var result []byte
 	var err error
 	v.rt.dispatch(func() {
-		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, 0)
+		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, nil)
 		runtime.KeepAlive(v)
 		if obj == 0 {
 			err = &JSError{Context: "Bytes", Message: "value is not an object"}
@@ -140,9 +140,9 @@ func (v *Value) Bytes() ([]byte, error) {
 		// Try TypedArray first.
 		if v.rt.jsObjectGetTypedArrayBytesPtr != nil {
 			var exc uintptr
-			bytesPtr := v.rt.jsObjectGetTypedArrayBytesPtr(v.rt.ctx, obj, uintptr(unsafe.Pointer(&exc)))
+			bytesPtr := v.rt.jsObjectGetTypedArrayBytesPtr(v.rt.ctx, obj, &exc)
 			if bytesPtr != 0 && exc == 0 {
-				byteLen := v.rt.jsObjectGetTypedArrayByteLength(v.rt.ctx, obj, 0)
+				byteLen := v.rt.jsObjectGetTypedArrayByteLength(v.rt.ctx, obj, nil)
 				if byteLen == 0 {
 					result = []byte{}
 					return
@@ -157,9 +157,9 @@ func (v *Value) Bytes() ([]byte, error) {
 		// Try ArrayBuffer.
 		if v.rt.jsObjectGetArrayBufferBytesPtr != nil {
 			var exc uintptr
-			bytesPtr := v.rt.jsObjectGetArrayBufferBytesPtr(v.rt.ctx, obj, uintptr(unsafe.Pointer(&exc)))
+			bytesPtr := v.rt.jsObjectGetArrayBufferBytesPtr(v.rt.ctx, obj, &exc)
 			if bytesPtr != 0 && exc == 0 {
-				byteLen := v.rt.jsObjectGetArrayBufferByteLength(v.rt.ctx, obj, 0)
+				byteLen := v.rt.jsObjectGetArrayBufferByteLength(v.rt.ctx, obj, nil)
 				if byteLen == 0 {
 					result = []byte{}
 					return
@@ -231,7 +231,7 @@ func (v *Value) IsFunction() bool {
 	}
 	var result bool
 	v.rt.dispatch(func() {
-		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, 0)
+		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, nil)
 		runtime.KeepAlive(v)
 		if obj == 0 {
 			return
@@ -249,7 +249,7 @@ func (v *Value) Keys() ([]string, error) {
 	var result []string
 	var err error
 	v.rt.dispatch(func() {
-		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, 0)
+		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, nil)
 		runtime.KeepAlive(v)
 		if obj == 0 {
 			err = &JSError{Context: "Keys", Message: "value is not an object"}
@@ -281,7 +281,7 @@ func (v *Value) Len() (int, error) {
 	var n int
 	var err error
 	v.rt.dispatch(func() {
-		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, 0)
+		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, nil)
 		runtime.KeepAlive(v)
 		if obj == 0 {
 			err = &JSError{Context: "Len", Message: "value is not an object"}
@@ -290,11 +290,11 @@ func (v *Value) Len() (int, error) {
 
 		jsName := v.rt.jsStringCreateWithUTF8CString("length")
 		defer v.rt.jsStringRelease(jsName)
-		prop := v.rt.jsObjectGetProperty(v.rt.ctx, obj, jsName, 0)
+		prop := v.rt.jsObjectGetProperty(v.rt.ctx, obj, jsName, nil)
 		if prop == 0 || v.rt.jsValueIsUndefined(v.rt.ctx, prop) {
 			return
 		}
-		n = int(v.rt.jsValueToNumber(v.rt.ctx, prop, 0))
+		n = int(v.rt.jsValueToNumber(v.rt.ctx, prop, nil))
 	})
 	return n, err
 }
@@ -306,14 +306,14 @@ func (v *Value) Has(name string) bool {
 	}
 	var result bool
 	v.rt.dispatch(func() {
-		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, 0)
+		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, nil)
 		runtime.KeepAlive(v)
 		if obj == 0 {
 			return
 		}
 		jsName := v.rt.jsStringCreateWithUTF8CString(name)
 		defer v.rt.jsStringRelease(jsName)
-		prop := v.rt.jsObjectGetProperty(v.rt.ctx, obj, jsName, 0)
+		prop := v.rt.jsObjectGetProperty(v.rt.ctx, obj, jsName, nil)
 		result = prop != 0 && !v.rt.jsValueIsUndefined(v.rt.ctx, prop)
 	})
 	return result
@@ -326,7 +326,7 @@ func (v *Value) Delete(name string) error {
 	}
 	var err error
 	v.rt.dispatch(func() {
-		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, 0)
+		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, nil)
 		runtime.KeepAlive(v)
 		if obj == 0 {
 			err = &JSError{Context: "Delete", Message: "value is not an object"}
@@ -334,7 +334,7 @@ func (v *Value) Delete(name string) error {
 		}
 		jsName := v.rt.jsStringCreateWithUTF8CString(name)
 		defer v.rt.jsStringRelease(jsName)
-		v.rt.jsObjectDeleteProperty(v.rt.ctx, obj, jsName, 0)
+		v.rt.jsObjectDeleteProperty(v.rt.ctx, obj, jsName, nil)
 	})
 	return err
 }
@@ -346,12 +346,12 @@ func (v *Value) Index(i int) *Value {
 	}
 	var result *Value
 	v.rt.dispatch(func() {
-		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, 0)
+		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, nil)
 		runtime.KeepAlive(v)
 		if obj == 0 {
 			return
 		}
-		prop := v.rt.jsObjectGetPropertyAtIndex(v.rt.ctx, obj, uint32(i), 0)
+		prop := v.rt.jsObjectGetPropertyAtIndex(v.rt.ctx, obj, uint32(i), nil)
 		if prop == 0 || v.rt.jsValueIsUndefined(v.rt.ctx, prop) {
 			return
 		}
@@ -407,14 +407,14 @@ func (v *Value) Attr(name string) *Value {
 	}
 	var result *Value
 	v.rt.dispatch(func() {
-		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, 0)
+		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, nil)
 		runtime.KeepAlive(v)
 		if obj == 0 {
 			return
 		}
 		jsName := v.rt.jsStringCreateWithUTF8CString(name)
 		defer v.rt.jsStringRelease(jsName)
-		prop := v.rt.jsObjectGetProperty(v.rt.ctx, obj, jsName, 0)
+		prop := v.rt.jsObjectGetProperty(v.rt.ctx, obj, jsName, nil)
 		if prop == 0 || v.rt.jsValueIsUndefined(v.rt.ctx, prop) {
 			return
 		}
@@ -430,7 +430,7 @@ func (v *Value) SetAttr(name string, val any) error {
 	}
 	var err error
 	v.rt.dispatch(func() {
-		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, 0)
+		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, nil)
 		runtime.KeepAlive(v)
 		if obj == 0 {
 			err = &JSError{Context: "SetAttr", Message: "value is not an object"}
@@ -443,7 +443,7 @@ func (v *Value) SetAttr(name string, val any) error {
 		}
 		jsName := v.rt.jsStringCreateWithUTF8CString(name)
 		defer v.rt.jsStringRelease(jsName)
-		v.rt.jsObjectSetProperty(v.rt.ctx, obj, jsName, jsVal, 0, 0)
+		v.rt.jsObjectSetProperty(v.rt.ctx, obj, jsName, jsVal, 0, nil)
 	})
 	return err
 }
@@ -471,7 +471,7 @@ func (v *Value) Call(args ...any) (*Value, error) {
 	var val *Value
 	var err error
 	v.rt.dispatch(func() {
-		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, 0)
+		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, nil)
 		runtime.KeepAlive(v)
 		if obj == 0 {
 			err = &JSError{Context: "Call", Message: "value is not callable"}
@@ -494,7 +494,7 @@ func (v *Value) Call(args ...any) (*Value, error) {
 		}
 
 		var exc uintptr
-		result := v.rt.jsObjectCallAsFunction(v.rt.ctx, obj, 0, uint64(len(jsArgs)), argsPtr, uintptr(unsafe.Pointer(&exc)))
+		result := v.rt.jsObjectCallAsFunction(v.rt.ctx, obj, 0, uint64(len(jsArgs)), argsPtr, &exc)
 		if result == 0 {
 			if exc != 0 {
 				msg, stack := v.rt.getExceptionInfo(exc)
@@ -513,7 +513,7 @@ func (v *Value) Call(args ...any) (*Value, error) {
 // jsValueToGoString converts a JSValueRef to a Go string.
 // Must be called on the dedicated JSC goroutine.
 func (r *Runtime) jsValueToGoString(ptr uintptr) string {
-	jsStr := r.jsValueToStringCopy(r.ctx, ptr, 0)
+	jsStr := r.jsValueToStringCopy(r.ctx, ptr, nil)
 	if jsStr == 0 {
 		return "<error>"
 	}

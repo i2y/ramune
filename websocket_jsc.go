@@ -35,7 +35,7 @@ func (s *bunServerState) processWSEvents(r *Runtime) {
 		}
 
 		jsStr := r.jsStringCreateWithUTF8CString(code)
-		r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, 0)
+		r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, nil)
 		r.jsStringRelease(jsStr)
 	}
 }

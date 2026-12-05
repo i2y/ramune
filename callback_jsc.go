@@ -44,13 +44,13 @@ func (r *Runtime) registerFuncLocked(name string, fn GoFunc) error {
 	defer r.jsStringRelease(code)
 
 	var exc uintptr
-	fnObj := r.jsEvaluateScript(r.ctx, code, 0, 0, 0, uintptr(unsafe.Pointer(&exc)))
+	fnObj := r.jsEvaluateScript(r.ctx, code, 0, 0, 0, &exc)
 	if fnObj == 0 {
 		return &JSError{Context: "RegisterFunc", Message: "failed to create wrapper"}
 	}
 
 	global := r.jsContextGetGlobalObject(r.ctx)
-	r.jsObjectSetProperty(r.ctx, global, jsName, fnObj, 0, 0)
+	r.jsObjectSetProperty(r.ctx, global, jsName, fnObj, 0, nil)
 
 	return nil
 }
@@ -72,7 +72,7 @@ func (r *Runtime) ensureDispatcher() error {
 
 		// Get function ID from first argument.
 		idPtr := *(*uintptr)(unsafe.Pointer(argv))
-		id := int(r.jsValueToNumber(r.ctx, idPtr, 0))
+		id := int(r.jsValueToNumber(r.ctx, idPtr, nil))
 
 		if id < 0 || id >= len(r.goFuncs) {
 			return r.jsValueMakeUndefined(r.ctx)
@@ -114,7 +114,7 @@ func (r *Runtime) ensureDispatcher() error {
 
 	fnObj := r.jsObjectMakeFunctionWithCallback(r.ctx, dispatchName, cb)
 	global := r.jsContextGetGlobalObject(r.ctx)
-	r.jsObjectSetProperty(r.ctx, global, dispatchName, fnObj, 0, 0)
+	r.jsObjectSetProperty(r.ctx, global, dispatchName, fnObj, 0, nil)
 
 	r.dispatcherReady = true
 	return nil
@@ -130,20 +130,20 @@ func (r *Runtime) jsArrayToGoSlice(arrPtr uintptr) []any {
 	lengthName := r.jsStringCreateWithUTF8CString("length")
 	defer r.jsStringRelease(lengthName)
 
-	obj := r.jsValueToObject(r.ctx, arrPtr, 0)
+	obj := r.jsValueToObject(r.ctx, arrPtr, nil)
 	if obj == 0 {
 		return nil
 	}
 
-	lengthVal := r.jsObjectGetProperty(r.ctx, obj, lengthName, 0)
+	lengthVal := r.jsObjectGetProperty(r.ctx, obj, lengthName, nil)
 	if lengthVal == 0 {
 		return nil
 	}
-	length := int(r.jsValueToNumber(r.ctx, lengthVal, 0))
+	length := int(r.jsValueToNumber(r.ctx, lengthVal, nil))
 
 	result := make([]any, length)
 	for i := 0; i < length; i++ {
-		elem := r.jsObjectGetPropertyAtIndex(r.ctx, obj, uint32(i), 0)
+		elem := r.jsObjectGetPropertyAtIndex(r.ctx, obj, uint32(i), nil)
 		result[i] = r.jsToGoCallback(elem)
 	}
 	return result
@@ -164,12 +164,12 @@ func (r *Runtime) jsToGoCallback(ptr uintptr) any {
 	case jsTypeBoolean:
 		return r.jsValueToBoolean(r.ctx, ptr)
 	case jsTypeNumber:
-		return r.jsValueToNumber(r.ctx, ptr, 0)
+		return r.jsValueToNumber(r.ctx, ptr, nil)
 	case jsTypeString:
 		return r.jsValueToGoString(ptr)
 	default:
 		// Function: wrap as *JSFunc for callable access from Go.
-		obj := r.jsValueToObject(r.ctx, ptr, 0)
+		obj := r.jsValueToObject(r.ctx, ptr, nil)
 		if obj != 0 && r.jsObjectIsFunction(r.ctx, obj) {
 			return r.newJSFunc(obj)
 		}
@@ -187,11 +187,11 @@ func (r *Runtime) ensureJSONStringify() {
 	global := r.jsContextGetGlobalObject(r.ctx)
 	jsonName := r.jsStringCreateWithUTF8CString("JSON")
 	defer r.jsStringRelease(jsonName)
-	jsonObj := r.jsObjectGetProperty(r.ctx, global, jsonName, 0)
+	jsonObj := r.jsObjectGetProperty(r.ctx, global, jsonName, nil)
 
 	strName := r.jsStringCreateWithUTF8CString("stringify")
 	defer r.jsStringRelease(strName)
-	fn := r.jsObjectGetProperty(r.ctx, jsonObj, strName, 0)
+	fn := r.jsObjectGetProperty(r.ctx, jsonObj, strName, nil)
 
 	r.jsValueProtect(r.ctx, fn)
 	r.jsonStringifyFn = fn
@@ -202,13 +202,13 @@ func (r *Runtime) ensureJSONStringify() {
 func (r *Runtime) jsObjectToGo(ptr uintptr) any {
 	r.ensureJSONStringify()
 
-	fnObj := r.jsValueToObject(r.ctx, r.jsonStringifyFn, 0)
+	fnObj := r.jsValueToObject(r.ctx, r.jsonStringifyFn, nil)
 	if fnObj == 0 {
 		return r.jsValueToGoString(ptr)
 	}
 
 	args := []uintptr{ptr}
-	result := r.jsObjectCallAsFunction(r.ctx, fnObj, 0, 1, args, 0)
+	result := r.jsObjectCallAsFunction(r.ctx, fnObj, 0, 1, args, nil)
 	if result == 0 {
 		return r.jsValueToGoString(ptr)
 	}

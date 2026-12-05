@@ -112,8 +112,14 @@ type Runtime struct {
 	jsGlobalContextRelease       func(uintptr)
 	jsContextGetGlobalObject     func(uintptr) uintptr
 
+	// The JSValueRef* exception parameters are typed *uintptr, never uintptr:
+	// passing &exc as a typed pointer makes the compiler put exc on the heap.
+	// JSC writes the exception when the call returns, and a Go callback that
+	// ran during the call can have grown or shrunk the goroutine stack, so a
+	// stack address converted to uintptr would point at the old stack.
+
 	// --- Evaluation ---
-	jsEvaluateScript func(uintptr, uintptr, uintptr, uintptr, int32, uintptr) uintptr
+	jsEvaluateScript func(uintptr, uintptr, uintptr, uintptr, int32, *uintptr) uintptr
 
 	// --- GC ---
 	jsGarbageCollect func(uintptr)
@@ -142,23 +148,23 @@ type Runtime struct {
 
 	// --- Value conversion ---
 	jsValueToBoolean    func(uintptr, uintptr) bool
-	jsValueToNumber     func(uintptr, uintptr, uintptr) float64
-	jsValueToStringCopy func(uintptr, uintptr, uintptr) uintptr
-	jsValueToObject     func(uintptr, uintptr, uintptr) uintptr
+	jsValueToNumber     func(uintptr, uintptr, *uintptr) float64
+	jsValueToStringCopy func(uintptr, uintptr, *uintptr) uintptr
+	jsValueToObject     func(uintptr, uintptr, *uintptr) uintptr
 
 	// --- Value protection ---
 	jsValueProtect   func(uintptr, uintptr)
 	jsValueUnprotect func(uintptr, uintptr)
 
 	// --- Object ---
-	jsObjectGetProperty               func(uintptr, uintptr, uintptr, uintptr) uintptr
-	jsObjectSetProperty               func(uintptr, uintptr, uintptr, uintptr, uint32, uintptr)
-	jsObjectCallAsFunction            func(uintptr, uintptr, uintptr, uint64, []uintptr, uintptr) uintptr
+	jsObjectGetProperty               func(uintptr, uintptr, uintptr, *uintptr) uintptr
+	jsObjectSetProperty               func(uintptr, uintptr, uintptr, uintptr, uint32, *uintptr)
+	jsObjectCallAsFunction            func(uintptr, uintptr, uintptr, uint64, []uintptr, *uintptr) uintptr
 	jsObjectMake                      func(uintptr, uintptr, uintptr) uintptr
-	jsObjectMakeArray                 func(uintptr, uint64, []uintptr, uintptr) uintptr
+	jsObjectMakeArray                 func(uintptr, uint64, []uintptr, *uintptr) uintptr
 	jsObjectMakeFunctionWithCallback  func(uintptr, uintptr, uintptr) uintptr
-	jsObjectDeleteProperty            func(uintptr, uintptr, uintptr, uintptr) bool
-	jsObjectGetPropertyAtIndex        func(uintptr, uintptr, uint32, uintptr) uintptr
+	jsObjectDeleteProperty            func(uintptr, uintptr, uintptr, *uintptr) bool
+	jsObjectGetPropertyAtIndex        func(uintptr, uintptr, uint32, *uintptr) uintptr
 	jsObjectCopyPropertyNames         func(uintptr, uintptr) uintptr
 	jsPropertyNameArrayGetCount       func(uintptr) uint64
 	jsPropertyNameArrayGetNameAtIndex func(uintptr, uint64) uintptr
@@ -167,11 +173,11 @@ type Runtime struct {
 	jsValueIsArray                    func(uintptr, uintptr) bool
 
 	// --- TypedArray / ArrayBuffer (optional, nil if unsupported) ---
-	jsObjectMakeTypedArray           func(uintptr, int32, uint64, uintptr) uintptr
-	jsObjectGetTypedArrayBytesPtr    func(uintptr, uintptr, uintptr) uintptr
-	jsObjectGetTypedArrayByteLength  func(uintptr, uintptr, uintptr) uint64
-	jsObjectGetArrayBufferBytesPtr   func(uintptr, uintptr, uintptr) uintptr
-	jsObjectGetArrayBufferByteLength func(uintptr, uintptr, uintptr) uint64
+	jsObjectMakeTypedArray           func(uintptr, int32, uint64, *uintptr) uintptr
+	jsObjectGetTypedArrayBytesPtr    func(uintptr, uintptr, *uintptr) uintptr
+	jsObjectGetTypedArrayByteLength  func(uintptr, uintptr, *uintptr) uint64
+	jsObjectGetArrayBufferBytesPtr   func(uintptr, uintptr, *uintptr) uintptr
+	jsObjectGetArrayBufferByteLength func(uintptr, uintptr, *uintptr) uint64
 
 	callbacks          []uintptr           // prevent GC of purego callbacks
 	jsonStringifyFn    uintptr             // cached JSON.stringify JSObjectRef
@@ -720,10 +726,7 @@ func (r *Runtime) EvalWithContext(ctx context.Context, code string) (*Value, err
 	return r.Eval(code)
 }
 
-// evalScriptLocked evaluates JS with retry on transient NULL.
-// JSC can return NULL without an exception when Go's GC interferes
-// with JSC internals. Retrying once after draining the unprotect
-// queue resolves these transient failures.
+// evalScriptLocked evaluates JS and returns its result or its exception.
 // Must be called on the dedicated JSC goroutine.
 func (r *Runtime) evalScriptLocked(code, context string) (uintptr, error) {
 	r.drainUnprotectQueue()
@@ -731,22 +734,13 @@ func (r *Runtime) evalScriptLocked(code, context string) (uintptr, error) {
 	defer r.jsStringRelease(jsStr)
 
 	var exc uintptr
-	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, uintptr(unsafe.Pointer(&exc)))
+	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, &exc)
 	if result == 0 {
 		if exc != 0 {
 			msg, stack := r.getExceptionInfo(exc)
 			return 0, &JSError{Context: context, Message: msg, Stack: stack}
 		}
-		r.drainUnprotectQueue()
-		exc = 0
-		result = r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, uintptr(unsafe.Pointer(&exc)))
-		if result == 0 {
-			if exc != 0 {
-				msg, stack := r.getExceptionInfo(exc)
-				return 0, &JSError{Context: context, Message: msg, Stack: stack}
-			}
-			return 0, &JSError{Context: context, Message: "JavaScript exception occurred"}
-		}
+		return 0, &JSError{Context: context, Message: "JavaScript exception occurred"}
 	}
 	return result, nil
 }
@@ -811,7 +805,7 @@ func (r *Runtime) NewObject(props map[string]any) (*Value, error) {
 				return
 			}
 			jsKey := r.jsStringCreateWithUTF8CString(key)
-			r.jsObjectSetProperty(r.ctx, obj, jsKey, jsVal, 0, 0)
+			r.jsObjectSetProperty(r.ctx, obj, jsKey, jsVal, 0, nil)
 			r.jsStringRelease(jsKey)
 		}
 		val = r.newValue(obj)
@@ -837,7 +831,7 @@ func (r *Runtime) NewArray(items ...any) (*Value, error) {
 			jsArgs[i] = jsVal
 		}
 		var exc uintptr
-		arr := r.jsObjectMakeArray(r.ctx, uint64(len(jsArgs)), jsArgs, uintptr(unsafe.Pointer(&exc)))
+		arr := r.jsObjectMakeArray(r.ctx, uint64(len(jsArgs)), jsArgs, &exc)
 		if exc != 0 {
 			msg := r.jsValueToGoString(exc)
 			err = &JSError{Context: "NewArray", Message: msg}
@@ -893,13 +887,13 @@ func (r *Runtime) getExceptionInfo(exc uintptr) (msg, stack string) {
 	if !r.jsValueIsObject(r.ctx, exc) {
 		return msg, ""
 	}
-	obj := r.jsValueToObject(r.ctx, exc, 0)
+	obj := r.jsValueToObject(r.ctx, exc, nil)
 	if obj == 0 {
 		return msg, ""
 	}
 	stackName := r.jsStringCreateWithUTF8CString("stack")
 	defer r.jsStringRelease(stackName)
-	stackVal := r.jsObjectGetProperty(r.ctx, obj, stackName, 0)
+	stackVal := r.jsObjectGetProperty(r.ctx, obj, stackName, nil)
 	if stackVal == 0 || r.jsValueIsUndefined(r.ctx, stackVal) {
 		return msg, ""
 	}
@@ -918,7 +912,7 @@ func (r *Runtime) NewUint8Array(data []byte) (*Value, error) {
 	var err error
 	r.dispatch(func() {
 		var exc uintptr
-		obj := r.jsObjectMakeTypedArray(r.ctx, jsTypedArrayTypeUint8Array, uint64(len(data)), uintptr(unsafe.Pointer(&exc)))
+		obj := r.jsObjectMakeTypedArray(r.ctx, jsTypedArrayTypeUint8Array, uint64(len(data)), &exc)
 		if exc != 0 {
 			msg := r.jsValueToGoString(exc)
 			err = &JSError{Context: "NewUint8Array", Message: msg}
@@ -929,7 +923,7 @@ func (r *Runtime) NewUint8Array(data []byte) (*Value, error) {
 			return
 		}
 		if len(data) > 0 {
-			bytesPtr := r.jsObjectGetTypedArrayBytesPtr(r.ctx, obj, 0)
+			bytesPtr := r.jsObjectGetTypedArrayBytesPtr(r.ctx, obj, nil)
 			if bytesPtr == 0 {
 				err = &JSError{Context: "NewUint8Array", Message: "failed to get TypedArray bytes pointer"}
 				return
