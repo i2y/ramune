@@ -68,6 +68,7 @@ type Runtime struct {
 	bunSrv             *bunServerState
 	poolHandleFn       ekuma.Value // __poolHandleFast, once a RuntimePool looks it up
 	customTickMgrs     []TickManager
+	webcryptoKeys      *webcryptoKeyCache // parsed CryptoKey material, by material
 	gcConfig           GCConfig
 	perms              *Permissions
 	stdout             io.Writer
@@ -475,6 +476,9 @@ func (r *Runtime) dispatch(fn func()) {
 func (r *Runtime) Close() error {
 	r.closeOnce.Do(func() {
 		r.closed.Store(true)
+		if r.webcryptoKeys != nil {
+			r.webcryptoKeys.clear()
+		}
 		if r.fetchMgr != nil {
 			r.fetchMgr.closeAll()
 		}

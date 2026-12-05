@@ -211,6 +211,7 @@ type Runtime struct {
 	fetchMgr           *fetchManager       // streaming fetch request manager
 	bunSrv             *bunServerState     // Bun.serve() state
 	customTickMgrs     []TickManager       // user-registered event loop managers
+	webcryptoKeys      *webcryptoKeyCache  // parsed CryptoKey material, by material
 	gcConfig           GCConfig            // GC configuration
 	perms              *Permissions        // permission policy
 	stdout             io.Writer           // console.log output
@@ -660,6 +661,9 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 func (r *Runtime) Close() error {
 	r.closeOnce.Do(func() {
 		r.closed.Store(true)
+		if r.webcryptoKeys != nil {
+			r.webcryptoKeys.clear()
+		}
 		if r.fetchMgr != nil {
 			r.fetchMgr.closeAll()
 		}

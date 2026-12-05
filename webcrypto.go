@@ -1,66 +1,26 @@
 package ramune
 
 import (
-	gocrypto "crypto"
-	"crypto/aes"
-	gocipher "crypto/cipher"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/rsa"
-	"crypto/subtle"
-	"crypto/x509"
-	"encoding/base64"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"hash"
-	"math/big"
-	"strings"
-
-	"golang.org/x/crypto/hkdf"
-	"golang.org/x/crypto/pbkdf2"
 )
 
-// installWebCrypto sets up globalThis.crypto.subtle.
-// Must be called with rt.mu held, after installNodeCompat.
+// installWebCrypto installs the Web Cryptography API
+// (https://w3c.github.io/webcrypto/): crypto, Crypto, SubtleCrypto and
+// CryptoKey. The operations run in Go. A CryptoKey keeps its key's material
+// (see webcryptoMaterial) in a private field and passes it to them, so a key
+// lives exactly as long as the objects that hold it. Installing it again is a
+// no-op.
 func (r *Runtime) installWebCrypto() error {
-	if err := r.registerFuncLocked("__go_subtle_digest", subtleSafe("__go_subtle_digest", goSubtleDigest)); err != nil {
-		return err
+	if r.webcryptoKeys != nil {
+		return nil
 	}
-	if err := r.registerFuncLocked("__go_subtle_generate_key", subtleSafe("__go_subtle_generate_key", goSubtleGenerateKey)); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_subtle_sign", subtleSafe("__go_subtle_sign", goSubtleSign)); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_subtle_verify", subtleSafe("__go_subtle_verify", goSubtleVerify)); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_subtle_encrypt", subtleSafe("__go_subtle_encrypt", goSubtleEncrypt)); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_subtle_decrypt", subtleSafe("__go_subtle_decrypt", goSubtleDecrypt)); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_subtle_import_key", subtleSafe("__go_subtle_import_key", goSubtleImportKey)); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_subtle_export_key", subtleSafe("__go_subtle_export_key", goSubtleExportKey)); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_subtle_derive_bits", subtleSafe("__go_subtle_derive_bits", goSubtleDeriveBits)); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_crypto_random_fill", goCryptoRandomFill); err != nil {
+	if err := webcryptoGoCallbacks(r); err != nil {
 		return err
 	}
 	return r.execLocked(webCryptoJSSource())
 }
 
-// goCryptoRandomFill: args [n] → n random bytes (a Uint8Array in JS).
-// getRandomValues caps n at 65536.
 func goCryptoRandomFill(args []any) (any, error) {
 	n, _ := args[0].(float64)
 	if n < 0 || n > 65536 {
@@ -73,283 +33,8 @@ func goCryptoRandomFill(args []any) (any, error) {
 	return buf, nil
 }
 
-// --- Go callbacks ---
-
-// goSubtleDigest: args [algorithm, dataHex] → hex
-func goSubtleDigest(args []any) (any, error) {
-	if len(args) < 2 {
-		return nil, fmt.Errorf("digest: algorithm and data required")
-	}
-	algo, _ := args[0].(string)
-	dataHex, _ := args[1].(string)
-	data, err := hex.DecodeString(dataHex)
-	if err != nil {
-		return nil, err
-	}
-	h, err := subtleHashFunc(algo)
-	if err != nil {
-		return nil, err
-	}
-	h.Write(data)
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// goSubtleGenerateKey: args [algorithmJSON] → JSON key material
-func goSubtleGenerateKey(args []any) (any, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("generateKey: algorithm required")
-	}
-	var alg struct {
-		Name       string `json:"name"`
-		Hash       string `json:"hash"`
-		Length     int    `json:"length"`
-		ModulusLen int    `json:"modulusLength"`
-		NamedCurve string `json:"namedCurve"`
-		PublicExp  int    `json:"publicExponent"`
-	}
-	json.Unmarshal([]byte(args[0].(string)), &alg)
-
-	switch strings.ToUpper(alg.Name) {
-	case "AES-GCM", "AES-CBC", "AES-CTR":
-		length := alg.Length
-		if length == 0 {
-			length = 256
-		}
-		key := make([]byte, length/8)
-		rand.Read(key)
-		return `{"type":"secret","raw":"` + hex.EncodeToString(key) + `","algorithm":"` + alg.Name + `"}`, nil
-
-	case "HMAC":
-		hashName := alg.Hash
-		if hashName == "" {
-			hashName = "SHA-256"
-		}
-		length := alg.Length
-		if length == 0 {
-			switch strings.ToUpper(hashName) {
-			case "SHA-1":
-				length = 160
-			case "SHA-256":
-				length = 256
-			case "SHA-384":
-				length = 384
-			case "SHA-512":
-				length = 512
-			default:
-				length = 256
-			}
-		}
-		key := make([]byte, length/8)
-		rand.Read(key)
-		return `{"type":"secret","raw":"` + hex.EncodeToString(key) + `","algorithm":"HMAC","hash":"` + hashName + `"}`, nil
-
-	case "RSASSA-PKCS1-V1_5", "RSA-PSS", "RSA-OAEP":
-		bits := alg.ModulusLen
-		if bits == 0 {
-			bits = 2048
-		}
-		privKey, err := rsa.GenerateKey(rand.Reader, bits)
-		if err != nil {
-			return nil, err
-		}
-		privDER, _ := x509.MarshalPKCS8PrivateKey(privKey)
-		pubDER, _ := x509.MarshalPKIXPublicKey(&privKey.PublicKey)
-		hashName := alg.Hash
-		if hashName == "" {
-			hashName = "SHA-256"
-		}
-		out := map[string]any{
-			"type": "rsa", "algorithm": alg.Name, "hash": hashName,
-			"privateRaw": hex.EncodeToString(privDER),
-			"publicRaw":  hex.EncodeToString(pubDER),
-		}
-		b, _ := json.Marshal(out)
-		return string(b), nil
-
-	case "ECDSA", "ECDH":
-		curve, err := getCurve(alg.NamedCurve)
-		if err != nil {
-			return nil, err
-		}
-		privKey, err := ecdsa.GenerateKey(curve, rand.Reader)
-		if err != nil {
-			return nil, err
-		}
-		privDER, _ := x509.MarshalPKCS8PrivateKey(privKey)
-		pubDER, _ := x509.MarshalPKIXPublicKey(&privKey.PublicKey)
-		out := map[string]any{
-			"type": "ec", "algorithm": alg.Name, "namedCurve": alg.NamedCurve,
-			"privateRaw": hex.EncodeToString(privDER),
-			"publicRaw":  hex.EncodeToString(pubDER),
-		}
-		b, _ := json.Marshal(out)
-		return string(b), nil
-	}
-	return nil, fmt.Errorf("generateKey: unsupported algorithm %s", alg.Name)
-}
-
-// goSubtleSign: args [algorithmJSON, keyJSON, dataHex] → hex signature
-func goSubtleSign(args []any) (any, error) {
-	if len(args) < 3 {
-		return nil, fmt.Errorf("sign: algorithm, key, data required")
-	}
-	var alg struct {
-		Name string `json:"name"`
-		Hash string `json:"hash"`
-	}
-	json.Unmarshal([]byte(args[0].(string)), &alg)
-	var keyData struct {
-		Type       string `json:"type"`
-		Raw        string `json:"raw"`
-		PrivateRaw string `json:"privateRaw"`
-		Hash       string `json:"hash"`
-	}
-	json.Unmarshal([]byte(args[1].(string)), &keyData)
-	dataHex, _ := args[2].(string)
-	data, _ := hex.DecodeString(dataHex)
-
-	hashName := alg.Hash
-	if hashName == "" {
-		hashName = keyData.Hash
-	}
-	if hashName == "" {
-		hashName = "SHA-256"
-	}
-
-	switch strings.ToUpper(alg.Name) {
-	case "HMAC":
-		rawKey, _ := hex.DecodeString(keyData.Raw)
-		hf, err := subtleHashConstructor(hashName)
-		if err != nil {
-			return nil, err
-		}
-		mac := hmac.New(hf, rawKey)
-		mac.Write(data)
-		return hex.EncodeToString(mac.Sum(nil)), nil
-
-	case "RSASSA-PKCS1-V1_5":
-		privDER, _ := hex.DecodeString(keyData.PrivateRaw)
-		key, err := x509.ParsePKCS8PrivateKey(privDER)
-		if err != nil {
-			return nil, err
-		}
-		rsaKey, ok := key.(*rsa.PrivateKey)
-		if !ok {
-			return nil, fmt.Errorf("sign: not an RSA key")
-		}
-		digest, ha, err := subtleHashData(hashName, data)
-		if err != nil {
-			return nil, err
-		}
-		sig, err := rsa.SignPKCS1v15(rand.Reader, rsaKey, ha, digest)
-		if err != nil {
-			return nil, err
-		}
-		return hex.EncodeToString(sig), nil
-
-	case "ECDSA":
-		privDER, _ := hex.DecodeString(keyData.PrivateRaw)
-		key, err := x509.ParsePKCS8PrivateKey(privDER)
-		if err != nil {
-			return nil, err
-		}
-		ecKey, ok := key.(*ecdsa.PrivateKey)
-		if !ok {
-			return nil, fmt.Errorf("sign: not an EC key")
-		}
-		h, _, err := subtleHashData(hashName, data)
-		if err != nil {
-			return nil, err
-		}
-		sig, err := ecdsa.SignASN1(rand.Reader, ecKey, h)
-		if err != nil {
-			return nil, err
-		}
-		return hex.EncodeToString(sig), nil
-	}
-	return nil, fmt.Errorf("sign: unsupported algorithm %s", alg.Name)
-}
-
-// goSubtleVerify: args [algorithmJSON, keyJSON, signatureHex, dataHex] → bool
-func goSubtleVerify(args []any) (any, error) {
-	if len(args) < 4 {
-		return nil, fmt.Errorf("verify: algorithm, key, signature, data required")
-	}
-	var alg struct {
-		Name string `json:"name"`
-		Hash string `json:"hash"`
-	}
-	json.Unmarshal([]byte(args[0].(string)), &alg)
-	var keyData struct {
-		Type      string `json:"type"`
-		Raw       string `json:"raw"`
-		PublicRaw string `json:"publicRaw"`
-		Hash      string `json:"hash"`
-	}
-	json.Unmarshal([]byte(args[1].(string)), &keyData)
-	sigHex, _ := args[2].(string)
-	dataHex, _ := args[3].(string)
-	sig, _ := hex.DecodeString(sigHex)
-	data, _ := hex.DecodeString(dataHex)
-
-	hashName := alg.Hash
-	if hashName == "" {
-		hashName = keyData.Hash
-	}
-	if hashName == "" {
-		hashName = "SHA-256"
-	}
-
-	switch strings.ToUpper(alg.Name) {
-	case "HMAC":
-		rawKey, _ := hex.DecodeString(keyData.Raw)
-		hf, err := subtleHashConstructor(hashName)
-		if err != nil {
-			return nil, err
-		}
-		mac := hmac.New(hf, rawKey)
-		mac.Write(data)
-		return hmac.Equal(sig, mac.Sum(nil)), nil
-
-	case "RSASSA-PKCS1-V1_5":
-		pubDER, _ := hex.DecodeString(keyData.PublicRaw)
-		pub, err := x509.ParsePKIXPublicKey(pubDER)
-		if err != nil {
-			return nil, err
-		}
-		rsaPub, ok := pub.(*rsa.PublicKey)
-		if !ok {
-			return nil, fmt.Errorf("verify: not an RSA key")
-		}
-		h, ha, err := subtleHashData(hashName, data)
-		if err != nil {
-			return nil, err
-		}
-		return rsa.VerifyPKCS1v15(rsaPub, ha, h, sig) == nil, nil
-
-	case "ECDSA":
-		pubDER, _ := hex.DecodeString(keyData.PublicRaw)
-		pub, err := x509.ParsePKIXPublicKey(pubDER)
-		if err != nil {
-			return nil, err
-		}
-		ecPub, ok := pub.(*ecdsa.PublicKey)
-		if !ok {
-			return nil, fmt.Errorf("verify: not an EC key")
-		}
-		h, _, err := subtleHashData(hashName, data)
-		if err != nil {
-			return nil, err
-		}
-		return ecdsa.VerifyASN1(ecPub, h, sig), nil
-	}
-	return nil, fmt.Errorf("verify: unsupported algorithm %s", alg.Name)
-}
-
-// subtleSafe turns a panic in a WebCrypto operation into an OperationError.
-// Go's crypto packages panic on parameters that WebCrypto reports as errors
-// (an IV of the wrong size, for example). The operations check those
-// parameters first; this keeps a missed case from aborting the process.
+// subtleSafe keeps a missed invalid input in a crypto package from taking the
+// process down; validation errors are reported as OperationError instead.
 func subtleSafe(name string, fn func([]any) (any, error)) func([]any) (any, error) {
 	return func(args []any) (res any, err error) {
 		defer func() {
@@ -361,785 +46,1243 @@ func subtleSafe(name string, fn func([]any) (any, error)) func([]any) (any, erro
 	}
 }
 
-// aesParams holds the AesGcmParams, AesCbcParams and AesCtrParams members,
-// with BufferSource members as hex.
-type aesParams struct {
-	Name           string `json:"name"`
-	Iv             string `json:"iv"`
-	Counter        string `json:"counter"`
-	Length         int    `json:"length"`
-	TagLength      *int   `json:"tagLength"`
-	AdditionalData string `json:"additionalData"`
-}
-
-// goSubtleEncrypt: args [algorithmJSON, keyJSON, dataHex] → hex ciphertext
-func goSubtleEncrypt(args []any) (any, error) { return subtleAES(args, true) }
-
-// goSubtleDecrypt: args [algorithmJSON, keyJSON, dataHex] → hex plaintext
-func goSubtleDecrypt(args []any) (any, error) { return subtleAES(args, false) }
-
-func subtleAES(args []any, encrypt bool) (any, error) {
-	op := "decrypt"
-	if encrypt {
-		op = "encrypt"
-	}
-	if len(args) < 3 {
-		return nil, fmt.Errorf("TypeError: %s: algorithm, key, data required", op)
-	}
-	algJSON, _ := args[0].(string)
-	keyJSON, _ := args[1].(string)
-	dataHex, _ := args[2].(string)
-	var alg aesParams
-	if err := json.Unmarshal([]byte(algJSON), &alg); err != nil {
-		return nil, fmt.Errorf("TypeError: %s: invalid algorithm: %v", op, err)
-	}
-	var keyData struct {
-		Raw string `json:"raw"`
-	}
-	json.Unmarshal([]byte(keyJSON), &keyData)
-	data, _ := hex.DecodeString(dataHex)
-	rawKey, _ := hex.DecodeString(keyData.Raw)
-
-	var out []byte
-	var err error
-	switch strings.ToUpper(alg.Name) {
-	case "AES-GCM", "AES-CBC", "AES-CTR":
-		block, cerr := aes.NewCipher(rawKey)
-		if cerr != nil {
-			return nil, fmt.Errorf("OperationError: %s: %v", op, cerr)
-		}
-		switch strings.ToUpper(alg.Name) {
-		case "AES-GCM":
-			out, err = aesGCM(block, alg, data, encrypt)
-		case "AES-CBC":
-			out, err = aesCBC(block, alg, data, encrypt)
-		default:
-			out, err = aesCTR(block, alg, data)
-		}
-	default:
-		return nil, fmt.Errorf("NotSupportedError: %s: unsupported algorithm %s", op, alg.Name)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return hex.EncodeToString(out), nil
-}
-
-// aesGCM implements AES-GCM (WebCrypto §29): any non-empty IV, the
-// additional data, and tags of 32 to 128 bits.
-func aesGCM(block gocipher.Block, alg aesParams, data []byte, encrypt bool) ([]byte, error) {
-	iv, err := hex.DecodeString(alg.Iv)
-	if err != nil || len(iv) == 0 {
-		return nil, fmt.Errorf("OperationError: AES-GCM: the iv must not be empty")
-	}
-	tagBits := 128
-	if alg.TagLength != nil {
-		tagBits = *alg.TagLength
-	}
-	switch tagBits {
-	case 32, 64, 96, 104, 112, 120, 128:
-	default:
-		return nil, fmt.Errorf("OperationError: AES-GCM: invalid tagLength %d", tagBits)
-	}
-	tagLen := tagBits / 8
-	aad, _ := hex.DecodeString(alg.AdditionalData)
-	aead, err := gocipher.NewGCMWithNonceSize(block, len(iv))
-	if err != nil {
-		return nil, fmt.Errorf("OperationError: AES-GCM: %v", err)
-	}
-	if encrypt {
-		// A shorter tag is the leftmost bits of the full one
-		// (NIST SP 800-38D §7.1).
-		return aead.Seal(nil, iv, data, aad)[:len(data)+tagLen], nil
-	}
-	if len(data) < tagLen {
-		return nil, fmt.Errorf("OperationError: AES-GCM: the data is shorter than the tag")
-	}
-	if tagLen == aead.Overhead() {
-		out, err := aead.Open(nil, iv, data, aad)
-		if err != nil {
-			return nil, fmt.Errorf("OperationError: AES-GCM: %v", err)
-		}
-		return out, nil
-	}
-	// Go's GCM only checks full 16-byte tags. Encryption and decryption
-	// apply the same keystream, so sealing the ciphertext gives the
-	// plaintext, and sealing that gives the ciphertext with the full tag
-	// over the additional data and the ciphertext.
-	ct, tag := data[:len(data)-tagLen], data[len(data)-tagLen:]
-	plain := aead.Seal(nil, iv, ct, nil)[:len(ct)]
-	full := aead.Seal(nil, iv, plain, aad)
-	if subtle.ConstantTimeCompare(full[len(plain):len(plain)+tagLen], tag) != 1 {
-		return nil, fmt.Errorf("OperationError: AES-GCM: authentication failed")
-	}
-	return plain, nil
-}
-
-// aesCBC implements AES-CBC with PKCS#7 padding (WebCrypto §28).
-func aesCBC(block gocipher.Block, alg aesParams, data []byte, encrypt bool) ([]byte, error) {
-	iv, err := hex.DecodeString(alg.Iv)
-	if err != nil || len(iv) != aes.BlockSize {
-		return nil, fmt.Errorf("OperationError: AES-CBC: the iv must be 16 bytes")
-	}
-	if encrypt {
-		padded := pkcs7Pad(data, aes.BlockSize)
-		out := make([]byte, len(padded))
-		gocipher.NewCBCEncrypter(block, iv).CryptBlocks(out, padded)
-		return out, nil
-	}
-	if len(data) == 0 || len(data)%aes.BlockSize != 0 {
-		return nil, fmt.Errorf("OperationError: AES-CBC: the data is not a whole number of blocks")
-	}
-	out := make([]byte, len(data))
-	gocipher.NewCBCDecrypter(block, iv).CryptBlocks(out, data)
-	p := int(out[len(out)-1])
-	if p == 0 || p > aes.BlockSize {
-		return nil, fmt.Errorf("OperationError: AES-CBC: invalid padding")
-	}
-	for _, b := range out[len(out)-p:] {
-		if int(b) != p {
-			return nil, fmt.Errorf("OperationError: AES-CBC: invalid padding")
-		}
-	}
-	return out[:len(out)-p], nil
-}
-
-// aesCTR implements AES-CTR (WebCrypto §27): CTR mode (NIST SP 800-38A
-// §6.5) whose counter is the rightmost alg.Length bits of the counter
-// block, incremented modulo 2^length (Appendix B.1).
-func aesCTR(block gocipher.Block, alg aesParams, data []byte) ([]byte, error) {
-	counter, err := hex.DecodeString(alg.Counter)
-	if err != nil || len(counter) != aes.BlockSize {
-		return nil, fmt.Errorf("OperationError: AES-CTR: the counter must be 16 bytes")
-	}
-	if alg.Length <= 0 || alg.Length > 128 {
-		return nil, fmt.Errorf("OperationError: AES-CTR: length must be between 1 and 128")
-	}
-	out := make([]byte, len(data))
-	if alg.Length == 128 {
-		gocipher.NewCTR(block, counter).XORKeyStream(out, data)
-		return out, nil
-	}
-	ks := make([]byte, aes.BlockSize)
-	for off := 0; off < len(data); off += aes.BlockSize {
-		block.Encrypt(ks, counter)
-		for i := 0; i < aes.BlockSize && off+i < len(data); i++ {
-			out[off+i] = data[off+i] ^ ks[i]
-		}
-		incrementCounterBits(counter, alg.Length)
-	}
-	return out, nil
-}
-
-// incrementCounterBits adds one to the integer in the rightmost bits bits of
-// the big-endian block, modulo 2^bits, leaving the other bits alone.
-func incrementCounterBits(block []byte, bits int) {
-	for i := len(block) - 1; i >= 0 && bits > 0; i-- {
-		mask := byte(0xff)
-		if bits < 8 {
-			mask = byte(1)<<bits - 1
-		}
-		v := (block[i]&mask + 1) & mask
-		block[i] = block[i]&^mask | v
-		if v != 0 {
-			return
-		}
-		bits -= 8
-	}
-}
-
-// goSubtleImportKey: args [format, keyDataHex, algorithmJSON] → JSON key
-func goSubtleImportKey(args []any) (any, error) {
-	if len(args) < 3 {
-		return nil, fmt.Errorf("importKey: format, keyData, algorithm required")
-	}
-	format, _ := args[0].(string)
-	keyHex, _ := args[1].(string)
-	var alg struct {
-		Name       string `json:"name"`
-		Hash       string `json:"hash"`
-		NamedCurve string `json:"namedCurve"`
-	}
-	json.Unmarshal([]byte(args[2].(string)), &alg)
-
-	switch format {
-	case "raw":
-		out := map[string]any{
-			"type": "secret", "raw": keyHex, "algorithm": alg.Name,
-		}
-		if alg.Hash != "" {
-			out["hash"] = alg.Hash
-		}
-		b, _ := json.Marshal(out)
-		return string(b), nil
-
-	case "jwk":
-		keyJSON, _ := hex.DecodeString(keyHex)
-		var jwk map[string]any
-		json.Unmarshal(keyJSON, &jwk)
-		kty, _ := jwk["kty"].(string)
-
-		switch strings.ToUpper(kty) {
-		case "OCT":
-			// Symmetric key
-			kStr, _ := jwk["k"].(string)
-			raw, _ := base64.RawURLEncoding.DecodeString(kStr)
-			out := map[string]any{
-				"type": "secret", "raw": hex.EncodeToString(raw), "algorithm": alg.Name,
-			}
-			if alg.Hash != "" {
-				out["hash"] = alg.Hash
-			}
-			b, _ := json.Marshal(out)
-			return string(b), nil
-		case "RSA":
-			return importJWKRSA(jwk, alg.Name, alg.Hash)
-		case "EC":
-			return importJWKEC(jwk, alg.Name, alg.NamedCurve)
-		}
-		return nil, fmt.Errorf("importKey: unsupported JWK kty %s", kty)
-
-	case "pkcs8":
-		keyDER, _ := hex.DecodeString(keyHex)
-		key, err := x509.ParsePKCS8PrivateKey(keyDER)
-		if err != nil {
-			return nil, err
-		}
-		switch key.(type) {
-		case *rsa.PrivateKey:
-			out := map[string]any{
-				"type": "rsa", "algorithm": alg.Name, "hash": alg.Hash,
-				"privateRaw": keyHex,
-			}
-			pubDER, _ := x509.MarshalPKIXPublicKey(&key.(*rsa.PrivateKey).PublicKey)
-			out["publicRaw"] = hex.EncodeToString(pubDER)
-			b, _ := json.Marshal(out)
-			return string(b), nil
-		case *ecdsa.PrivateKey:
-			out := map[string]any{
-				"type": "ec", "algorithm": alg.Name, "namedCurve": alg.NamedCurve,
-				"privateRaw": keyHex,
-			}
-			pubDER, _ := x509.MarshalPKIXPublicKey(&key.(*ecdsa.PrivateKey).PublicKey)
-			out["publicRaw"] = hex.EncodeToString(pubDER)
-			b, _ := json.Marshal(out)
-			return string(b), nil
-		}
-		return nil, fmt.Errorf("importKey: unsupported PKCS8 key type")
-
-	case "spki":
-		keyDER, _ := hex.DecodeString(keyHex)
-		pub, err := x509.ParsePKIXPublicKey(keyDER)
-		if err != nil {
-			return nil, err
-		}
-		switch pub.(type) {
-		case *rsa.PublicKey:
-			out := map[string]any{
-				"type": "rsa", "algorithm": alg.Name, "hash": alg.Hash,
-				"publicRaw": keyHex,
-			}
-			b, _ := json.Marshal(out)
-			return string(b), nil
-		case *ecdsa.PublicKey:
-			out := map[string]any{
-				"type": "ec", "algorithm": alg.Name, "namedCurve": alg.NamedCurve,
-				"publicRaw": keyHex,
-			}
-			b, _ := json.Marshal(out)
-			return string(b), nil
-		}
-		return nil, fmt.Errorf("importKey: unsupported SPKI key type")
-	}
-	return nil, fmt.Errorf("importKey: unsupported format %s", format)
-}
-
-// goSubtleExportKey: args [format, keyJSON] → hex
-func goSubtleExportKey(args []any) (any, error) {
-	if len(args) < 2 {
-		return nil, fmt.Errorf("exportKey: format and key required")
-	}
-	format, _ := args[0].(string)
-	var keyData map[string]any
-	json.Unmarshal([]byte(args[1].(string)), &keyData)
-
-	switch format {
-	case "raw":
-		raw, _ := keyData["raw"].(string)
-		return raw, nil
-	case "pkcs8":
-		raw, _ := keyData["privateRaw"].(string)
-		return raw, nil
-	case "spki":
-		raw, _ := keyData["publicRaw"].(string)
-		return raw, nil
-	case "jwk":
-		return exportJWK(keyData)
-	}
-	return nil, fmt.Errorf("exportKey: unsupported format %s", format)
-}
-
-// goSubtleDeriveBits: args [algorithmJSON, keyJSON, length] → hex
-func goSubtleDeriveBits(args []any) (any, error) {
-	if len(args) < 3 {
-		return nil, fmt.Errorf("deriveBits: algorithm, key, length required")
-	}
-	var alg struct {
-		Name       string   `json:"name"`
-		Hash       string   `json:"hash"`
-		Salt       string   `json:"salt"`
-		Info       string   `json:"info"`
-		Iterations *float64 `json:"iterations"`
-	}
-	json.Unmarshal([]byte(args[0].(string)), &alg)
-	var keyData struct {
-		Raw string `json:"raw"`
-	}
-	json.Unmarshal([]byte(args[1].(string)), &keyData)
-	length, _ := args[2].(float64)
-	// HKDF and PBKDF2 derive whole bytes; PBKDF2 also rejects zero.
-	if length < 0 || length != float64(int(length)) || int(length)%8 != 0 ||
-		(length == 0 && strings.EqualFold(alg.Name, "PBKDF2")) {
-		return nil, fmt.Errorf("OperationError: deriveBits: invalid length %v", length)
-	}
-	byteLen := int(length) / 8
-
-	rawKey, _ := hex.DecodeString(keyData.Raw)
-
-	switch strings.ToUpper(alg.Name) {
-	case "HKDF":
-		hashName := alg.Hash
-		if hashName == "" {
-			hashName = "SHA-256"
-		}
-		hf, err := subtleHashConstructor(hashName)
-		if err != nil {
-			return nil, err
-		}
-		salt, _ := hex.DecodeString(alg.Salt)
-		info, _ := hex.DecodeString(alg.Info)
-		reader := hkdf.New(hf, rawKey, salt, info)
-		out := make([]byte, byteLen)
-		if _, err := reader.Read(out); err != nil {
-			return nil, err
-		}
-		return hex.EncodeToString(out), nil
-
-	case "PBKDF2":
-		hashName := alg.Hash
-		if hashName == "" {
-			hashName = "SHA-256"
-		}
-		hf, err := subtleHashConstructor(hashName)
-		if err != nil {
-			return nil, err
-		}
-		salt, _ := hex.DecodeString(alg.Salt)
-		if alg.Iterations == nil {
-			return nil, fmt.Errorf("TypeError: deriveBits: PBKDF2 requires iterations")
-		}
-		iterations := int(*alg.Iterations)
-		if iterations <= 0 {
-			return nil, fmt.Errorf("OperationError: deriveBits: iterations must be positive")
-		}
-		out := pbkdf2.Key(rawKey, salt, iterations, byteLen, hf)
-		return hex.EncodeToString(out), nil
-	}
-	return nil, fmt.Errorf("NotSupportedError: deriveBits: unsupported algorithm %s", alg.Name)
-}
-
-// --- Helpers ---
-
-// normalizeHashAlgo converts Web Crypto hash names (e.g. "SHA-256") to the
-// lowercase form used by newHashFunc/newHashConstructor in nodecompat_crypto.go.
-func normalizeHashAlgo(algo string) string {
-	return strings.ToLower(algo)
-}
-
-// checkSubtleHash accepts the WebCrypto hash names (SHA-1, SHA-256, SHA-384,
-// SHA-512, ASCII case-insensitive); anything else is a NotSupportedError.
-func checkSubtleHash(algo string) error {
-	switch strings.ToUpper(algo) {
-	case "SHA-1", "SHA-256", "SHA-384", "SHA-512":
-		return nil
-	}
-	return fmt.Errorf("NotSupportedError: unsupported hash algorithm %q", algo)
-}
-
-func subtleHashFunc(algo string) (hash.Hash, error) {
-	if err := checkSubtleHash(algo); err != nil {
-		return nil, err
-	}
-	return newHashFunc(normalizeHashAlgo(algo))
-}
-
-func subtleHashConstructor(algo string) (func() hash.Hash, error) {
-	if err := checkSubtleHash(algo); err != nil {
-		return nil, err
-	}
-	return newHashConstructor(normalizeHashAlgo(algo))
-}
-
-func subtleHashData(algo string, data []byte) ([]byte, gocrypto.Hash, error) {
-	h, err := subtleHashFunc(algo)
-	if err != nil {
-		return nil, 0, err
-	}
-	h.Write(data)
-	// Map to crypto.Hash for RSA operations.
-	var ch gocrypto.Hash
-	switch strings.ToUpper(strings.ReplaceAll(algo, "-", "")) {
-	case "SHA1":
-		ch = gocrypto.SHA1
-	case "SHA256":
-		ch = gocrypto.SHA256
-	case "SHA384":
-		ch = gocrypto.SHA384
-	case "SHA512":
-		ch = gocrypto.SHA512
-	}
-	return h.Sum(nil), ch, nil
-}
-
-func getCurve(name string) (elliptic.Curve, error) {
-	switch strings.ToUpper(strings.ReplaceAll(name, "-", "")) {
-	case "P256":
-		return elliptic.P256(), nil
-	case "P384":
-		return elliptic.P384(), nil
-	case "P521":
-		return elliptic.P521(), nil
-	default:
-		return nil, fmt.Errorf("unsupported curve: %s", name)
-	}
-}
-
-func importJWKRSA(jwk map[string]any, algorithm, hashName string) (string, error) {
-	// Parse JWK RSA key components
-	nB64, _ := jwk["n"].(string)
-	eB64, _ := jwk["e"].(string)
-	nBytes, _ := base64.RawURLEncoding.DecodeString(nB64)
-	eBytes, _ := base64.RawURLEncoding.DecodeString(eB64)
-
-	n := new(big.Int).SetBytes(nBytes)
-	e := int(new(big.Int).SetBytes(eBytes).Int64())
-
-	pub := &rsa.PublicKey{N: n, E: e}
-	pubDER, _ := x509.MarshalPKIXPublicKey(pub)
-	out := map[string]any{
-		"type": "rsa", "algorithm": algorithm, "hash": hashName,
-		"publicRaw": hex.EncodeToString(pubDER),
-	}
-
-	// If private key components present
-	if dB64, ok := jwk["d"].(string); ok && dB64 != "" {
-		dBytes, _ := base64.RawURLEncoding.DecodeString(dB64)
-		pB64, _ := jwk["p"].(string)
-		qB64, _ := jwk["q"].(string)
-		pBytes, _ := base64.RawURLEncoding.DecodeString(pB64)
-		qBytes, _ := base64.RawURLEncoding.DecodeString(qB64)
-
-		privKey := &rsa.PrivateKey{
-			PublicKey: *pub,
-			D:         new(big.Int).SetBytes(dBytes),
-			Primes:    []*big.Int{new(big.Int).SetBytes(pBytes), new(big.Int).SetBytes(qBytes)},
-		}
-		privKey.Precompute()
-		privDER, _ := x509.MarshalPKCS8PrivateKey(privKey)
-		out["privateRaw"] = hex.EncodeToString(privDER)
-	}
-
-	b, _ := json.Marshal(out)
-	return string(b), nil
-}
-
-func importJWKEC(jwk map[string]any, algorithm, namedCurve string) (string, error) {
-	crv, _ := jwk["crv"].(string)
-	if namedCurve == "" {
-		namedCurve = crv
-	}
-	curve, err := getCurve(namedCurve)
-	if err != nil {
-		return "", err
-	}
-
-	xB64, _ := jwk["x"].(string)
-	yB64, _ := jwk["y"].(string)
-	xBytes, _ := base64.RawURLEncoding.DecodeString(xB64)
-	yBytes, _ := base64.RawURLEncoding.DecodeString(yB64)
-
-	pub := &ecdsa.PublicKey{
-		Curve: curve,
-		X:     new(big.Int).SetBytes(xBytes),
-		Y:     new(big.Int).SetBytes(yBytes),
-	}
-	pubDER, _ := x509.MarshalPKIXPublicKey(pub)
-	out := map[string]any{
-		"type": "ec", "algorithm": algorithm, "namedCurve": namedCurve,
-		"publicRaw": hex.EncodeToString(pubDER),
-	}
-
-	if dB64, ok := jwk["d"].(string); ok && dB64 != "" {
-		dBytes, _ := base64.RawURLEncoding.DecodeString(dB64)
-		privKey := &ecdsa.PrivateKey{
-			PublicKey: *pub,
-			D:         new(big.Int).SetBytes(dBytes),
-		}
-		privDER, _ := x509.MarshalPKCS8PrivateKey(privKey)
-		out["privateRaw"] = hex.EncodeToString(privDER)
-	}
-
-	b, _ := json.Marshal(out)
-	return string(b), nil
-}
-
-func exportJWK(keyData map[string]any) (string, error) {
-	keyType, _ := keyData["type"].(string)
-	switch keyType {
-	case "secret":
-		raw, _ := keyData["raw"].(string)
-		rawBytes, _ := hex.DecodeString(raw)
-		jwk := map[string]any{
-			"kty": "oct",
-			"k":   base64.RawURLEncoding.EncodeToString(rawBytes),
-		}
-		b, _ := json.Marshal(jwk)
-		return hex.EncodeToString(b), nil
-	}
-	return "", fmt.Errorf("exportKey jwk: unsupported key type %s", keyType)
-}
-
-// --- JS polyfill ---
-
 func webCryptoJSSource() string {
 	return `
 (function() {
-	if (globalThis.crypto && globalThis.crypto.subtle) return;
+'use strict';
+var web = globalThis.__webEvents;
+var defineGlobal = web.defineGlobal;
+var defineAccessor = web.defineAccessor;
+var defineMethod = web.defineMethod;
+var defineToStringTag = web.defineToStringTag;
+var setLength = web.setLength;
+var webIDLString = web.webIDLString;
+var jsonStringify = JSON.stringify;
+var jsonParse = JSON.parse;
+var utf8Encoder = new TextEncoder();
+var utf8Decoder = new TextDecoder();
+var call = Function.prototype.call.bind(Function.prototype.call);
+var emptyBytes = new Uint8Array(0);
 
-	function toHex(buf) {
-		if (typeof buf === 'string') return buf;
-		// Only the bytes a view covers, not its whole buffer.
-		var u8 = ArrayBuffer.isView(buf) ? new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength) : new Uint8Array(buf);
-		var hex = '';
-		for (var i = 0; i < u8.length; i++) {
-			var b = u8[i].toString(16);
-			hex += b.length < 2 ? '0' + b : b;
-		}
-		return hex;
-	}
+function typeError(message) {
+	return new TypeError(message);
+}
 
-	function fromHex(hex) {
-		var arr = new Uint8Array(hex.length / 2);
-		for (var i = 0; i < hex.length; i += 2) {
-			arr[i/2] = parseInt(hex.substr(i, 2), 16);
-		}
-		return arr.buffer;
-	}
+function domException(name, message) {
+	return new DOMException(message, name);
+}
 
-	function normalizeAlgorithm(alg) {
-		if (typeof alg === 'string') return { name: alg };
-		var out = { name: alg.name };
-		if (alg.hash) out.hash = typeof alg.hash === 'string' ? alg.hash : alg.hash.name;
-		if (alg.iv) out.iv = toHex(alg.iv);
-		if (alg.counter) out.counter = toHex(alg.counter);
-		if (alg.length !== undefined) out.length = alg.length;
-		if (alg.tagLength !== undefined) out.tagLength = alg.tagLength;
-		if (alg.additionalData !== undefined) out.additionalData = toHex(alg.additionalData);
-		if (alg.modulusLength) out.modulusLength = alg.modulusLength;
-		if (alg.publicExponent) out.publicExponent = alg.publicExponent[0] || 65537;
-		if (alg.namedCurve) out.namedCurve = alg.namedCurve;
-		if (alg.salt) out.salt = toHex(alg.salt);
-		if (alg.info) out.info = toHex(alg.info);
-		if (alg.iterations !== undefined) out.iterations = alg.iterations;
-		return out;
-	}
+// --- Go operations ---
 
-	// The key checks the WebCrypto operations make before they run: a
-	// CryptoKey, for the requested algorithm, with the requested usage.
-	function checkKey(key, algName, usage) {
-		if (!(key instanceof CryptoKey)) throw new TypeError("parameter is not of type 'CryptoKey'");
-		if (algName !== undefined && String(key.algorithm && key.algorithm.name).toUpperCase() !== String(algName).toUpperCase()) {
-			throw new DOMException('The key is not a ' + algName + ' key', 'InvalidAccessError');
-		}
-		if (!Array.isArray(key.usages) || key.usages.indexOf(usage) < 0) {
-			throw new DOMException("The key does not allow '" + usage + "'", 'InvalidAccessError');
-		}
-	}
+var goErrorPattern = new RegExp('^(TypeError|NotSupportedError|SyntaxError|InvalidAccessError|DataError|' +
+	'OperationError|QuotaExceededError|TypeMismatchError): ([\\s\\S]*)$');
 
-	function CryptoKey(type, extractable, usages, algorithm, _internal) {
-		this.type = type;
-		this.extractable = extractable;
-		this.usages = usages;
-		this.algorithm = algorithm;
-		this._internal = _internal;
-	}
+// The error a Go operation reports is a message that starts with the name of
+// the exception to throw.
+function goException(e) {
+	var message = typeof e === 'string' ? e : (e && e.message !== undefined ? String(e.message) : String(e));
+	var match = goErrorPattern.exec(message);
+	if (!match) return domException('OperationError', message);
+	return match[1] === 'TypeError' ? typeError(match[2]) : domException(match[1], match[2]);
+}
 
-	var subtle = {
-		digest: function(algorithm, data) {
-			var alg = normalizeAlgorithm(algorithm);
-			var hex = __go_subtle_digest(alg.name, toHex(data));
-			return Promise.resolve(fromHex(hex));
-		},
-
-		generateKey: function(algorithm, extractable, keyUsages) {
-			var alg = normalizeAlgorithm(algorithm);
-			var raw = __go_subtle_generate_key(JSON.stringify(alg));
-			var keyInfo = JSON.parse(raw);
-
-			if (keyInfo.type === 'secret') {
-				return Promise.resolve(new CryptoKey('secret', extractable, keyUsages, alg, keyInfo));
-			}
-			// Key pair
-			var pubKey = new CryptoKey('public', true, keyUsages.filter(function(u) { return u === 'verify' || u === 'encrypt'; }), alg, keyInfo);
-			var privKey = new CryptoKey('private', extractable, keyUsages.filter(function(u) { return u === 'sign' || u === 'decrypt'; }), alg, keyInfo);
-			return Promise.resolve({ publicKey: pubKey, privateKey: privKey });
-		},
-
-		sign: function(algorithm, key, data) {
-			var alg = normalizeAlgorithm(algorithm);
-			checkKey(key, alg.name, 'sign');
-			var hex = __go_subtle_sign(JSON.stringify(alg), JSON.stringify(key._internal), toHex(data));
-			return Promise.resolve(fromHex(hex));
-		},
-
-		verify: function(algorithm, key, signature, data) {
-			var alg = normalizeAlgorithm(algorithm);
-			checkKey(key, alg.name, 'verify');
-			var result = __go_subtle_verify(JSON.stringify(alg), JSON.stringify(key._internal), toHex(signature), toHex(data));
-			return Promise.resolve(result === true || result === 'true');
-		},
-
-		encrypt: function(algorithm, key, data) {
-			var alg = normalizeAlgorithm(algorithm);
-			checkKey(key, alg.name, 'encrypt');
-			var hex = __go_subtle_encrypt(JSON.stringify(alg), JSON.stringify(key._internal), toHex(data));
-			return Promise.resolve(fromHex(hex));
-		},
-
-		decrypt: function(algorithm, key, data) {
-			var alg = normalizeAlgorithm(algorithm);
-			checkKey(key, alg.name, 'decrypt');
-			var hex = __go_subtle_decrypt(JSON.stringify(alg), JSON.stringify(key._internal), toHex(data));
-			return Promise.resolve(fromHex(hex));
-		},
-
-		importKey: function(format, keyData, algorithm, extractable, keyUsages) {
-			var alg = normalizeAlgorithm(algorithm);
-			var hex;
-			if (format === 'jwk') {
-				hex = toHex(new TextEncoder().encode(JSON.stringify(keyData)));
-			} else if (format === 'raw') {
-				hex = toHex(keyData);
-			} else {
-				hex = toHex(keyData);
-			}
-			var raw = __go_subtle_import_key(format, hex, JSON.stringify(alg));
-			var keyInfo = JSON.parse(raw);
-			var type = keyInfo.privateRaw ? 'private' : (keyInfo.publicRaw ? 'public' : 'secret');
-			return Promise.resolve(new CryptoKey(type, extractable, keyUsages, alg, keyInfo));
-		},
-
-		exportKey: function(format, key) {
-			if (!(key instanceof CryptoKey)) throw new TypeError("parameter 2 is not of type 'CryptoKey'");
-			if (!key.extractable) throw new DOMException('The key is not extractable', 'InvalidAccessError');
-			var hex = __go_subtle_export_key(format, JSON.stringify(key._internal));
-			if (format === 'jwk') {
-				var jsonStr = new TextDecoder().decode(new Uint8Array(fromHex(hex)));
-				return Promise.resolve(JSON.parse(jsonStr));
-			}
-			return Promise.resolve(fromHex(hex));
-		},
-
-		deriveBits: function(algorithm, baseKey, length) {
-			var alg = normalizeAlgorithm(algorithm);
-			checkKey(baseKey, alg.name, 'deriveBits');
-			return Promise.resolve(fromHex(__go_subtle_derive_bits(JSON.stringify(alg), JSON.stringify(baseKey._internal), length)));
-		},
-
-		deriveKey: function(algorithm, baseKey, derivedKeyAlgorithm, extractable, keyUsages) {
-			var alg = normalizeAlgorithm(algorithm);
-			var dkAlg = normalizeAlgorithm(derivedKeyAlgorithm);
-			var bits = dkAlg.length || 256;
-			checkKey(baseKey, alg.name, 'deriveKey');
-			var rawBits = fromHex(__go_subtle_derive_bits(JSON.stringify(alg), JSON.stringify(baseKey._internal), bits));
-			return subtle.importKey('raw', rawBits, derivedKeyAlgorithm, extractable, keyUsages);
+function goOperation(name) {
+	var fn = globalThis[name];
+	delete globalThis[name];
+	return function() {
+		try {
+			return fn.apply(undefined, arguments);
+		} catch (e) {
+			throw goException(e);
 		}
 	};
+}
 
-	// Go reports errors as "Name: message", where Name is the DOMException
-	// name (or TypeError) the operation fails with.
-	var _subtleErrorNames = { OperationError: 1, NotSupportedError: 1, InvalidAccessError: 1, DataError: 1, SyntaxError: 1 };
-	function subtleError(e) {
-		if (e instanceof TypeError || e instanceof DOMException) return e;
-		var msg = typeof e === 'string' ? e : (e && e.message !== undefined ? String(e.message) : String(e));
-		var m = /^(\w+): ([\s\S]*)$/.exec(msg);
-		if (m && m[1] === 'TypeError') return new TypeError(m[2]);
-		if (m && _subtleErrorNames[m[1]]) return new DOMException(m[2], m[1]);
-		return new DOMException(msg, 'OperationError');
+var go = {
+	digest: goOperation('__go_wc_digest'),
+	generateKey: goOperation('__go_wc_generate'),
+	sign: goOperation('__go_wc_sign'),
+	verify: goOperation('__go_wc_verify'),
+	encrypt: goOperation('__go_wc_encrypt'),
+	decrypt: goOperation('__go_wc_decrypt'),
+	rsaEncrypt: goOperation('__go_wc_rsa_encrypt'),
+	rsaDecrypt: goOperation('__go_wc_rsa_decrypt'),
+	deriveBits: goOperation('__go_wc_derive'),
+	importKey: goOperation('__go_wc_import'),
+	exportKey: goOperation('__go_wc_export'),
+	randomFill: goOperation('__go_crypto_random_fill')
+};
+
+// --- WebIDL conversions ---
+
+function getter(prototype, name) {
+	var descriptor = Object.getOwnPropertyDescriptor(prototype, name);
+	return descriptor ? descriptor.get : undefined;
+}
+
+var typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+var typedArrayBuffer = getter(typedArrayPrototype, 'buffer');
+var typedArrayByteOffset = getter(typedArrayPrototype, 'byteOffset');
+var typedArrayByteLength = getter(typedArrayPrototype, 'byteLength');
+var typedArrayName = getter(typedArrayPrototype, Symbol.toStringTag);
+var dataViewBuffer = getter(DataView.prototype, 'buffer');
+var dataViewByteOffset = getter(DataView.prototype, 'byteOffset');
+var dataViewByteLength = getter(DataView.prototype, 'byteLength');
+var arrayBufferByteLength = getter(ArrayBuffer.prototype, 'byteLength');
+var arrayBufferResizable = getter(ArrayBuffer.prototype, 'resizable');
+
+function isObject(value) {
+	return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+function asciiLowercase(s) {
+	return s.replace(/[A-Z]/g, function(c) {
+		return String.fromCharCode(c.charCodeAt(0) + 32);
+	});
+}
+
+function requireArguments(count, required, method) {
+	if (count < required) {
+		throw typeError("Failed to execute '" + method + "': " + required + ' arguments required, but only ' +
+			count + ' present');
 	}
-	Object.keys(subtle).forEach(function(name) {
-		var op = subtle[name];
-		subtle[name] = function() {
-			try {
-				return Promise.resolve(op.apply(this, arguments)).catch(function(e) { throw subtleError(e); });
-			} catch (e) {
-				return Promise.reject(subtleError(e));
+}
+
+// An ArrayBuffer has an [[ArrayBufferData]] internal slot that is not shared.
+function isArrayBuffer(value) {
+	try {
+		call(arrayBufferByteLength, value);
+		return true;
+	} catch (notArrayBuffer) {
+		return false;
+	}
+}
+
+function isTypedArray(value) {
+	return call(typedArrayName, value) !== undefined;
+}
+
+// A buffer a BufferSource may view: neither shared nor resizable.
+function isPlainArrayBuffer(buffer) {
+	return isArrayBuffer(buffer) && !(arrayBufferResizable && call(arrayBufferResizable, buffer));
+}
+
+function viewedBuffer(view) {
+	return isTypedArray(view) ? call(typedArrayBuffer, view) : call(dataViewBuffer, view);
+}
+
+// https://webidl.spec.whatwg.org/#BufferSource
+function isBufferSource(value) {
+	if (ArrayBuffer.isView(value)) return isPlainArrayBuffer(viewedBuffer(value));
+	return isPlainArrayBuffer(value);
+}
+
+function bufferSource(value, what) {
+	if (!isBufferSource(value)) throw typeError(what + ' is not a BufferSource');
+	return value;
+}
+
+// https://webidl.spec.whatwg.org/#dfn-get-buffer-source-copy
+function copyBytes(source) {
+	var buffer, offset, length;
+	if (ArrayBuffer.isView(source)) {
+		try {
+			if (isTypedArray(source)) {
+				buffer = call(typedArrayBuffer, source);
+				offset = call(typedArrayByteOffset, source);
+				length = call(typedArrayByteLength, source);
+			} else {
+				buffer = call(dataViewBuffer, source);
+				offset = call(dataViewByteOffset, source);
+				length = call(dataViewByteLength, source);
+			}
+		} catch (detached) {
+			return new Uint8Array(0);
+		}
+	} else {
+		buffer = source;
+		offset = 0;
+		length = call(arrayBufferByteLength, source);
+	}
+	var out = new Uint8Array(length);
+	if (length > 0) out.set(new Uint8Array(buffer, offset, length));
+	return out;
+}
+
+// The ArrayBuffer of bytes that came from Go.
+function arrayBuffer(bytes) {
+	if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) return bytes.buffer;
+	return bytes.slice().buffer;
+}
+
+// https://webidl.spec.whatwg.org/#abstract-opdef-converttoint for an
+// [EnforceRange] unsigned integer type whose largest value is max.
+function enforceRange(value, max, what) {
+	var x = +value;
+	if (x !== x || x === Infinity || x === -Infinity) throw typeError(what + ' is not a finite number');
+	x = Math.trunc(x) + 0;
+	if (x < 0 || x > max) throw typeError(what + ' is outside the range from 0 to ' + max);
+	return x;
+}
+
+// https://webidl.spec.whatwg.org/#es-unsigned-long
+function unsignedLong(value) {
+	var x = +value;
+	if (x !== x || x === Infinity || x === -Infinity) return 0;
+	x = Math.trunc(x) % 4294967296;
+	return x < 0 ? x + 4294967296 : x + 0;
+}
+
+// https://webidl.spec.whatwg.org/#es-sequence: the values an iterable
+// object yields, each converted with convert.
+function sequence(value, what, convert) {
+	if (!isObject(value)) throw typeError(what + ' is not a sequence');
+	var method = value[Symbol.iterator];
+	if (typeof method !== 'function') throw typeError(what + ' is not iterable');
+	var iterator = call(method, value);
+	if (!isObject(iterator)) throw typeError(what + ' has an iterator that is not an object');
+	var next = iterator.next;
+	var out = [];
+	for (;;) {
+		var result = call(next, iterator);
+		if (!isObject(result)) throw typeError(what + ' has an iterator result that is not an object');
+		if (result.done) return out;
+		out.push(convert(result.value));
+	}
+}
+
+// AlgorithmIdentifier and HashAlgorithmIdentifier: (object or DOMString).
+function algorithmIdentifier(value) {
+	return isObject(value) ? value : webIDLString(value);
+}
+
+var keyUsageValues = ['encrypt', 'decrypt', 'sign', 'verify', 'deriveKey', 'deriveBits', 'wrapKey', 'unwrapKey'];
+
+function keyUsage(value) {
+	var usage = webIDLString(value);
+	if (keyUsageValues.indexOf(usage) < 0) throw typeError("'" + usage + "' is not a valid KeyUsage");
+	return usage;
+}
+
+function keyUsages(value) {
+	return sequence(value, 'keyUsages', keyUsage);
+}
+
+var keyFormatValues = ['raw', 'spki', 'pkcs8', 'jwk'];
+
+function keyFormat(value) {
+	var format = webIDLString(value);
+	if (keyFormatValues.indexOf(format) < 0) throw typeError("'" + format + "' is not a valid KeyFormat");
+	return format;
+}
+
+// https://w3c.github.io/webcrypto/#JsonWebKey-dictionary: its members in the
+// order WebIDL converts them.
+var jsonWebKeyMembers = [
+	['alg', 'string'], ['crv', 'string'], ['d', 'string'], ['dp', 'string'], ['dq', 'string'], ['e', 'string'],
+	['ext', 'boolean'], ['k', 'string'], ['key_ops', 'strings'], ['kty', 'string'], ['n', 'string'],
+	['oth', 'primes'], ['p', 'string'], ['q', 'string'], ['qi', 'string'], ['use', 'string'], ['x', 'string'],
+	['y', 'string']
+];
+var otherPrimesInfoMembers = ['d', 'r', 't'];
+
+function otherPrimesInfo(value) {
+	if (value !== undefined && value !== null && !isObject(value)) {
+		throw typeError('An oth member is not an RsaOtherPrimesInfo');
+	}
+	var out = {};
+	for (var i = 0; i < otherPrimesInfoMembers.length; i++) {
+		var name = otherPrimesInfoMembers[i];
+		var member = value == null ? undefined : value[name];
+		if (member !== undefined) out[name] = webIDLString(member);
+	}
+	return out;
+}
+
+// https://webidl.spec.whatwg.org/#es-dictionary for JsonWebKey.
+function jsonWebKey(value) {
+	if (value !== undefined && value !== null && !isObject(value)) throw typeError('keyData is not a JsonWebKey');
+	var out = {};
+	if (value === undefined || value === null) return out;
+	for (var i = 0; i < jsonWebKeyMembers.length; i++) {
+		var name = jsonWebKeyMembers[i][0];
+		var member = value[name];
+		if (member === undefined) continue;
+		switch (jsonWebKeyMembers[i][1]) {
+		case 'string':
+			out[name] = webIDLString(member);
+			break;
+		case 'boolean':
+			out[name] = !!member;
+			break;
+		case 'strings':
+			out[name] = sequence(member, name, webIDLString);
+			break;
+		case 'primes':
+			out[name] = sequence(member, name, otherPrimesInfo);
+			break;
+		}
+	}
+	return out;
+}
+
+// (BufferSource or JsonWebKey): which of the two keyData is, and its value.
+function keyData(value) {
+	if (isObject(value)) {
+		if (ArrayBuffer.isView(value) || isArrayBuffer(value) || isSharedArrayBuffer(value)) {
+			return { isJWK: false, value: bufferSource(value, 'keyData') };
+		}
+		return { isJWK: true, value: jsonWebKey(value) };
+	}
+	if (value === undefined || value === null) return { isJWK: true, value: jsonWebKey(value) };
+	throw typeError('keyData is not a BufferSource or a JsonWebKey');
+}
+
+var sharedArrayBufferByteLength = typeof SharedArrayBuffer === 'function' ?
+	getter(SharedArrayBuffer.prototype, 'byteLength') : undefined;
+
+function isSharedArrayBuffer(value) {
+	if (!sharedArrayBufferByteLength) return false;
+	try {
+		call(sharedArrayBufferByteLength, value);
+		return true;
+	} catch (notShared) {
+		return false;
+	}
+}
+
+// The JsonWebKey dictionary converted to an ECMAScript object, from a JWK Go
+// exported.
+function jsonWebKeyObject(jwk) {
+	var out = {};
+	for (var i = 0; i < jsonWebKeyMembers.length; i++) {
+		var name = jsonWebKeyMembers[i][0];
+		if (jwk[name] === undefined) continue;
+		out[name] = name === 'key_ops' ? Array.prototype.slice.call(jwk[name]) : jwk[name];
+	}
+	return out;
+}
+
+// The JSON text of a JWK that exportKey made, whose members are strings,
+// booleans and arrays of strings. Serializing them directly keeps toJSON
+// methods on the prototypes out of it.
+function jsonWebKeyText(jwk) {
+	var members = [];
+	for (var i = 0; i < jsonWebKeyMembers.length; i++) {
+		var name = jsonWebKeyMembers[i][0];
+		var value = jwk[name];
+		if (value === undefined) continue;
+		var text;
+		if (typeof value === 'boolean') {
+			text = value ? 'true' : 'false';
+		} else if (typeof value === 'string') {
+			text = jsonStringify(value);
+		} else {
+			var items = [];
+			for (var j = 0; j < value.length; j++) items.push(jsonStringify(value[j]));
+			text = '[' + items.join(',') + ']';
+		}
+		members.push(jsonStringify(name) + ':' + text);
+	}
+	return '{' + members.join(',') + '}';
+}
+
+// https://w3c.github.io/webcrypto/#concept-parse-a-jwk
+function parseJWK(bytes) {
+	var result;
+	try {
+		result = jsonParse(utf8Decoder.decode(bytes));
+	} catch (e) {
+		throw domException('DataError', 'The unwrapped key is not a JSON Web Key');
+	}
+	if (!isObject(result)) throw domException('DataError', 'The unwrapped key is not a JSON Web Key');
+	var key = jsonWebKey(result);
+	if (key.kty === undefined) throw domException('DataError', 'The unwrapped JSON Web Key has no kty member');
+	return key;
+}
+
+// --- Algorithm normalization ---
+
+// https://w3c.github.io/webcrypto/#dfn-supportedAlgorithms: the algorithms
+// registered for each operation, with the dictionary type of their
+// parameters.
+var aesCipher = { 'AES-CTR': 'AesCtrParams', 'AES-CBC': 'AesCbcParams', 'AES-GCM': 'AesGcmParams' };
+var cipherAlgorithms = {
+	'RSA-OAEP': 'RsaOaepParams',
+	'AES-CTR': aesCipher['AES-CTR'],
+	'AES-CBC': aesCipher['AES-CBC'],
+	'AES-GCM': aesCipher['AES-GCM']
+};
+var signatureAlgorithms = {
+	'RSASSA-PKCS1-v1_5': 'Algorithm',
+	'RSA-PSS': 'RsaPssParams',
+	'ECDSA': 'EcdsaParams',
+	'HMAC': 'Algorithm',
+	'Ed25519': 'Algorithm'
+};
+var supportedAlgorithms = {
+	encrypt: cipherAlgorithms,
+	decrypt: cipherAlgorithms,
+	sign: signatureAlgorithms,
+	verify: signatureAlgorithms,
+	digest: { 'SHA-1': 'Algorithm', 'SHA-256': 'Algorithm', 'SHA-384': 'Algorithm', 'SHA-512': 'Algorithm' },
+	generateKey: {
+		'RSASSA-PKCS1-v1_5': 'RsaHashedKeyGenParams',
+		'RSA-PSS': 'RsaHashedKeyGenParams',
+		'RSA-OAEP': 'RsaHashedKeyGenParams',
+		'ECDSA': 'EcKeyGenParams',
+		'ECDH': 'EcKeyGenParams',
+		'AES-CTR': 'AesKeyGenParams',
+		'AES-CBC': 'AesKeyGenParams',
+		'AES-GCM': 'AesKeyGenParams',
+		'AES-KW': 'AesKeyGenParams',
+		'HMAC': 'HmacKeyGenParams',
+		'Ed25519': 'Algorithm',
+		'X25519': 'Algorithm'
+	},
+	deriveBits: {
+		'ECDH': 'EcdhKeyDeriveParams',
+		'X25519': 'EcdhKeyDeriveParams',
+		'HKDF': 'HkdfParams',
+		'PBKDF2': 'Pbkdf2Params'
+	},
+	importKey: {
+		'RSASSA-PKCS1-v1_5': 'RsaHashedImportParams',
+		'RSA-PSS': 'RsaHashedImportParams',
+		'RSA-OAEP': 'RsaHashedImportParams',
+		'ECDSA': 'EcKeyImportParams',
+		'ECDH': 'EcKeyImportParams',
+		'AES-CTR': 'Algorithm',
+		'AES-CBC': 'Algorithm',
+		'AES-GCM': 'Algorithm',
+		'AES-KW': 'Algorithm',
+		'HMAC': 'HmacImportParams',
+		'Ed25519': 'Algorithm',
+		'X25519': 'Algorithm',
+		'HKDF': 'Algorithm',
+		'PBKDF2': 'Algorithm'
+	},
+	'get key length': {
+		'AES-CTR': 'AesDerivedKeyParams',
+		'AES-CBC': 'AesDerivedKeyParams',
+		'AES-GCM': 'AesDerivedKeyParams',
+		'AES-KW': 'AesDerivedKeyParams',
+		'HMAC': 'HmacImportParams',
+		'HKDF': 'Algorithm',
+		'PBKDF2': 'Algorithm'
+	},
+	wrapKey: { 'AES-KW': 'Algorithm' },
+	unwrapKey: { 'AES-KW': 'Algorithm' }
+};
+
+// The parameter dictionaries: the dictionary each inherits from, and the
+// members it adds in the order WebIDL converts them, with their types and
+// whether they are required. Every integer member is [EnforceRange].
+var dictionaries = {
+	Algorithm: { parent: null, members: [] },
+	AesCbcParams: { parent: 'Algorithm', members: [['iv', 'BufferSource', true]] },
+	AesCtrParams: { parent: 'Algorithm', members: [['counter', 'BufferSource', true], ['length', 'octet', true]] },
+	AesDerivedKeyParams: { parent: 'Algorithm', members: [['length', 'unsigned short', true]] },
+	AesGcmParams: {
+		parent: 'Algorithm',
+		members: [['additionalData', 'BufferSource', false], ['iv', 'BufferSource', true], ['tagLength', 'octet', false]]
+	},
+	AesKeyGenParams: { parent: 'Algorithm', members: [['length', 'unsigned short', true]] },
+	EcdhKeyDeriveParams: { parent: 'Algorithm', members: [['public', 'CryptoKey', true]] },
+	EcdsaParams: { parent: 'Algorithm', members: [['hash', 'HashAlgorithmIdentifier', true]] },
+	EcKeyGenParams: { parent: 'Algorithm', members: [['namedCurve', 'DOMString', true]] },
+	EcKeyImportParams: { parent: 'Algorithm', members: [['namedCurve', 'DOMString', true]] },
+	HkdfParams: {
+		parent: 'Algorithm',
+		members: [['hash', 'HashAlgorithmIdentifier', true], ['info', 'BufferSource', true], ['salt', 'BufferSource', true]]
+	},
+	HmacImportParams: {
+		parent: 'Algorithm',
+		members: [['hash', 'HashAlgorithmIdentifier', true], ['length', 'unsigned long', false]]
+	},
+	HmacKeyGenParams: {
+		parent: 'Algorithm',
+		members: [['hash', 'HashAlgorithmIdentifier', true], ['length', 'unsigned long', false]]
+	},
+	Pbkdf2Params: {
+		parent: 'Algorithm',
+		members: [
+			['hash', 'HashAlgorithmIdentifier', true],
+			['iterations', 'unsigned long', true],
+			['salt', 'BufferSource', true]
+		]
+	},
+	RsaHashedImportParams: { parent: 'Algorithm', members: [['hash', 'HashAlgorithmIdentifier', true]] },
+	RsaHashedKeyGenParams: { parent: 'RsaKeyGenParams', members: [['hash', 'HashAlgorithmIdentifier', true]] },
+	RsaKeyGenParams: {
+		parent: 'Algorithm',
+		members: [['modulusLength', 'unsigned long', true], ['publicExponent', 'BigInteger', true]]
+	},
+	RsaOaepParams: { parent: 'Algorithm', members: [['label', 'BufferSource', false]] },
+	RsaPssParams: { parent: 'Algorithm', members: [['saltLength', 'unsigned long', true]] }
+};
+
+function convertMember(type, value, what) {
+	switch (type) {
+	case 'DOMString':
+		return webIDLString(value);
+	case 'BufferSource':
+		return bufferSource(value, what);
+	case 'octet':
+		return enforceRange(value, 255, what);
+	case 'unsigned short':
+		return enforceRange(value, 65535, what);
+	case 'unsigned long':
+		return enforceRange(value, 4294967295, what);
+	case 'HashAlgorithmIdentifier':
+		return algorithmIdentifier(value);
+	case 'BigInteger':
+		// typedef Uint8Array BigInteger
+		if (!ArrayBuffer.isView(value) || call(typedArrayName, value) !== 'Uint8Array' ||
+			!isPlainArrayBuffer(viewedBuffer(value))) {
+			throw typeError(what + ' is not a Uint8Array');
+		}
+		return value;
+	case 'CryptoKey':
+		if (!isCryptoKey(value)) throw typeError(what + ' is not a CryptoKey');
+		return value;
+	}
+	throw typeError('unknown member type ' + type);
+}
+
+// https://w3c.github.io/webcrypto/#algorithm-normalization-normalize-an-algorithm
+function normalizeAlgorithm(op, alg) {
+	if (!isObject(alg)) return normalizeAlgorithm(op, { name: alg });
+	// Convert alg to the Algorithm dictionary.
+	var algName = alg.name;
+	if (algName === undefined) throw typeError('The algorithm name is required');
+	algName = webIDLString(algName);
+	var registered = supportedAlgorithms[op];
+	var desiredType;
+	var lower = asciiLowercase(algName);
+	for (var name in registered) {
+		if (asciiLowercase(name) === lower) {
+			algName = name;
+			desiredType = registered[name];
+			break;
+		}
+	}
+	if (desiredType === undefined) {
+		throw domException('NotSupportedError', "The algorithm '" + algName + "' is not supported for " + op);
+	}
+	// Convert alg to desiredType: the members of the dictionaries it
+	// inherits from first. Like browsers, and as the web platform tests
+	// expect, this does not read the name member a second time.
+	var chain = [];
+	for (var type = desiredType; type !== null; type = dictionaries[type].parent) chain.unshift(dictionaries[type]);
+	var normalized = {};
+	var i, j, member;
+	for (i = 0; i < chain.length; i++) {
+		for (j = 0; j < chain[i].members.length; j++) {
+			member = chain[i].members[j];
+			var value = alg[member[0]];
+			if (value === undefined) {
+				if (member[2]) throw typeError('The ' + member[0] + ' member of ' + algName + ' parameters is required');
+				continue;
+			}
+			normalized[member[0]] = convertMember(member[1], value, member[0]);
+		}
+	}
+	normalized.name = algName;
+	for (i = 0; i < chain.length; i++) {
+		for (j = 0; j < chain[i].members.length; j++) {
+			member = chain[i].members[j];
+			if (normalized[member[0]] === undefined) continue;
+			if (member[1] === 'BufferSource') normalized[member[0]] = copyBytes(normalized[member[0]]);
+			else if (member[1] === 'HashAlgorithmIdentifier') {
+				normalized[member[0]] = normalizeAlgorithm('digest', normalized[member[0]]);
+			}
+		}
+	}
+	return normalized;
+}
+
+// --- Keys ---
+
+// The usages each algorithm's keys can have: secret keys, and the public and
+// private keys of a pair.
+var secretUsages = {
+	'AES-CTR': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
+	'AES-CBC': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
+	'AES-GCM': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
+	'AES-KW': ['wrapKey', 'unwrapKey'],
+	'HMAC': ['sign', 'verify'],
+	'HKDF': ['deriveKey', 'deriveBits'],
+	'PBKDF2': ['deriveKey', 'deriveBits']
+};
+var publicUsages = {
+	'RSASSA-PKCS1-v1_5': ['verify'],
+	'RSA-PSS': ['verify'],
+	'RSA-OAEP': ['encrypt', 'wrapKey'],
+	'ECDSA': ['verify'],
+	'ECDH': [],
+	'Ed25519': ['verify'],
+	'X25519': []
+};
+var privateUsages = {
+	'RSASSA-PKCS1-v1_5': ['sign'],
+	'RSA-PSS': ['sign'],
+	'RSA-OAEP': ['decrypt', 'unwrapKey'],
+	'ECDSA': ['sign'],
+	'ECDH': ['deriveKey', 'deriveBits'],
+	'Ed25519': ['sign'],
+	'X25519': ['deriveKey', 'deriveBits']
+};
+
+// The formats each algorithm imports keys from.
+var rsaFormats = ['spki', 'pkcs8', 'jwk'];
+var curveFormats = ['spki', 'pkcs8', 'jwk', 'raw'];
+var importFormats = {
+	'AES-CTR': ['raw', 'jwk'],
+	'AES-CBC': ['raw', 'jwk'],
+	'AES-GCM': ['raw', 'jwk'],
+	'AES-KW': ['raw', 'jwk'],
+	'HMAC': ['raw', 'jwk'],
+	'HKDF': ['raw'],
+	'PBKDF2': ['raw'],
+	'RSASSA-PKCS1-v1_5': rsaFormats,
+	'RSA-PSS': rsaFormats,
+	'RSA-OAEP': rsaFormats,
+	'ECDSA': curveFormats,
+	'ECDH': curveFormats,
+	'Ed25519': curveFormats,
+	'X25519': curveFormats
+};
+
+// The formats each algorithm exports keys to, with the type of key a format
+// holds (null: any).
+var secretExport = { raw: 'secret', jwk: 'secret' };
+var rsaExport = { spki: 'public', pkcs8: 'private', jwk: null };
+var curveExport = { spki: 'public', pkcs8: 'private', jwk: null, raw: 'public' };
+var exportFormats = {
+	'AES-CTR': secretExport,
+	'AES-CBC': secretExport,
+	'AES-GCM': secretExport,
+	'AES-KW': secretExport,
+	'HMAC': secretExport,
+	'RSASSA-PKCS1-v1_5': rsaExport,
+	'RSA-PSS': rsaExport,
+	'RSA-OAEP': rsaExport,
+	'ECDSA': curveExport,
+	'ECDH': curveExport,
+	'Ed25519': curveExport,
+	'X25519': curveExport
+};
+
+// The usage intersection of usages and allowed, in the order of the
+// KeyUsage enumeration: https://w3c.github.io/webcrypto/#concept-usage-intersection
+function usageIntersection(usages, allowed) {
+	return keyUsageValues.filter(function(usage) {
+		return usages.indexOf(usage) >= 0 && allowed.indexOf(usage) >= 0;
+	});
+}
+
+function checkUsages(usages, allowed, name) {
+	for (var i = 0; i < usages.length; i++) {
+		if (allowed.indexOf(usages[i]) < 0) {
+			throw domException('SyntaxError', "A " + name + " key cannot have the usage '" + usages[i] + "'");
+		}
+	}
+}
+
+// The [[algorithm]] of a key converted to an ECMAScript object: the members
+// of its KeyAlgorithm dictionary in WebIDL order.
+function keyAlgorithmObject(algorithm) {
+	var out = { name: algorithm.name };
+	if (algorithm.modulusLength !== undefined) {
+		out.modulusLength = algorithm.modulusLength;
+		out.publicExponent = new Uint8Array(algorithm.publicExponent);
+	}
+	if (algorithm.hash !== undefined) out.hash = { name: algorithm.hash.name };
+	if (algorithm.namedCurve !== undefined) out.namedCurve = algorithm.namedCurve;
+	if (algorithm.length !== undefined) out.length = algorithm.length;
+	return out;
+}
+
+// https://w3c.github.io/webcrypto/#cryptokey-interface
+var keyToken = {};
+var keyInternals;
+
+class CryptoKey {
+	// The key's material, which only Go reads: see webcryptoMaterial.
+	#material;
+	#type;
+	#extractable;
+	#algorithm;
+	#usages;
+	#algorithmObject;
+	#usagesObject;
+
+	constructor(token, type, extractable, algorithm, usages, material) {
+		if (token !== keyToken) throw new TypeError('Illegal constructor');
+		this.#type = type;
+		this.#extractable = extractable;
+		this.#algorithm = algorithm;
+		this.#usages = usages;
+		this.#material = material;
+	}
+
+	get type() {
+		return this.#type;
+	}
+
+	get extractable() {
+		return this.#extractable;
+	}
+
+	// [[algorithm_cached]]
+	get algorithm() {
+		if (this.#algorithmObject === undefined) this.#algorithmObject = keyAlgorithmObject(this.#algorithm);
+		return this.#algorithmObject;
+	}
+
+	// [[usages_cached]]
+	get usages() {
+		if (this.#usagesObject === undefined) this.#usagesObject = this.#usages.slice();
+		return this.#usagesObject;
+	}
+
+	static {
+		keyInternals = {
+			is: function(value) {
+				return isObject(value) && #material in value;
+			},
+			slots: function(key) {
+				return {
+					type: key.#type,
+					extractable: key.#extractable,
+					algorithm: key.#algorithm,
+					usages: key.#usages,
+					material: key.#material
+				};
+			},
+			// https://w3c.github.io/webcrypto/#cryptokey-interface-clone:
+			// a new CryptoKey with the same internal slots.
+			clone: function(key) {
+				return new CryptoKey(keyToken, key.#type, key.#extractable, key.#algorithm, key.#usages, key.#material);
 			}
 		};
-	});
+	}
+}
 
-	function Crypto() {}
-	// [[TypedArrayName]] of a typed array, undefined for anything else
-	// (the getter of %TypedArray%.prototype[@@toStringTag]).
-	var _typedArrayName = Object.getOwnPropertyDescriptor(
-		Object.getPrototypeOf(Object.getPrototypeOf(new Uint8Array(0))), Symbol.toStringTag).get;
-	var _integerArrayNames = {
-		Int8Array: 1, Uint8Array: 1, Uint8ClampedArray: 1, Int16Array: 1, Uint16Array: 1,
-		Int32Array: 1, Uint32Array: 1, BigInt64Array: 1, BigUint64Array: 1
-	};
-	// Fills every byte of an integer typed array with random data
-	// (WebCrypto §10.1.1).
-	Crypto.prototype.getRandomValues = function getRandomValues(array) {
-		if (!ArrayBuffer.isView(array)) {
-			throw new TypeError("getRandomValues: parameter 1 is not of type 'ArrayBufferView'");
+function isCryptoKey(value) {
+	return keyInternals.is(value);
+}
+
+function cryptoKey(value, what) {
+	if (!isCryptoKey(value)) throw typeError(what + ' is not a CryptoKey');
+	return value;
+}
+
+function keySlots(key) {
+	return keyInternals.slots(key);
+}
+
+function createKey(type, extractable, algorithm, usages, material) {
+	return new CryptoKey(keyToken, type, extractable, algorithm, usages, material);
+}
+
+web.registerPlatformObjectSerializer(function(value, memory) {
+	if (!isCryptoKey(value)) return undefined;
+	var clone = keyInternals.clone(value);
+	memory.set(value, clone);
+	return clone;
+});
+
+// The checks of an operation's key: its algorithm is the operation's, and
+// its usages include the operation.
+function checkKeyFor(key, normalized, usage) {
+	var slots = keySlots(key);
+	if (slots.algorithm.name !== normalized.name) {
+		throw domException('InvalidAccessError', 'The key is not a ' + normalized.name + ' key');
+	}
+	if (slots.usages.indexOf(usage) < 0) {
+		throw domException('InvalidAccessError', "The key's usages do not include '" + usage + "'");
+	}
+	return slots;
+}
+
+function checkKeyType(slots, type) {
+	if (slots.type !== type) throw domException('InvalidAccessError', 'The key is not a ' + type + ' key');
+}
+
+// --- Operations ---
+
+// The encrypt and decrypt operations of the encryption algorithms, which
+// wrapKey and unwrapKey also use.
+function cipher(normalized, slots, bytes, encrypt) {
+	if (normalized.name === 'RSA-OAEP') {
+		checkKeyType(slots, encrypt ? 'public' : 'private');
+		return (encrypt ? go.rsaEncrypt : go.rsaDecrypt)(slots.type, slots.material, bytes,
+			normalized.label || emptyBytes, slots.algorithm.hash.name);
+	}
+	var ivOrCounter = normalized.name === 'AES-CTR' ? normalized.counter : normalized.iv;
+	var tagLength = normalized.tagLength === undefined ? 128 : normalized.tagLength;
+	return (encrypt ? go.encrypt : go.decrypt)(normalized.name, slots.material, bytes, ivOrCounter || emptyBytes,
+		normalized.additionalData || emptyBytes, normalized.length || 0, tagLength);
+}
+
+// The hash a signature algorithm uses: the parameters' (ECDSA), else the
+// key's (RSA, HMAC).
+function signatureHash(normalized, slots) {
+	if (normalized.hash !== undefined) return normalized.hash.name;
+	return slots.algorithm.hash !== undefined ? slots.algorithm.hash.name : '';
+}
+
+// The derive bits operation of the algorithm; length is null or a number
+// of bits.
+function deriveBits(normalized, slots, length) {
+	var name = normalized.name;
+	var publicMaterial = null;
+	if (name === 'ECDH' || name === 'X25519') {
+		checkKeyType(slots, 'private');
+		var publicKey = keySlots(normalized['public']);
+		checkKeyType(publicKey, 'public');
+		if (publicKey.algorithm.name !== slots.algorithm.name) {
+			throw domException('InvalidAccessError', 'The public key is not a ' + name + ' key');
 		}
-		var name = _typedArrayName.call(array);
-		if (!_integerArrayNames[name]) {
-			throw new DOMException('getRandomValues: ' + (name || 'DataView') + ' is not an integer array type', 'TypeMismatchError');
+		if (name === 'ECDH' && publicKey.algorithm.namedCurve !== slots.algorithm.namedCurve) {
+			throw domException('InvalidAccessError', 'The public key is on a different curve');
 		}
-		var n = array.byteLength;
-		if (n > 65536) {
-			var msg = 'getRandomValues: the byte length ' + n + ' exceeds 65536';
-			throw typeof QuotaExceededError === 'function'
-				? new QuotaExceededError(msg, { quota: 65536, requested: n })
-				: new DOMException(msg, 'QuotaExceededError');
+		publicMaterial = publicKey.material;
+	} else if (length === null || length % 8 !== 0) {
+		throw domException('OperationError', 'The length must be a multiple of 8');
+	}
+	var hash = normalized.hash !== undefined ? normalized.hash.name : '';
+	return go.deriveBits(name, slots.type, slots.material, length === null ? -1 : length, hash,
+		normalized.salt || emptyBytes, normalized.info || emptyBytes, normalized.iterations || 0, publicMaterial);
+}
+
+// The get key length operation of a derived key's algorithm: null for HKDF
+// and PBKDF2, whose keys take what the derivation gives.
+function keyLength(normalized) {
+	switch (normalized.name) {
+	case 'AES-CTR':
+	case 'AES-CBC':
+	case 'AES-GCM':
+	case 'AES-KW':
+		if (normalized.length !== 128 && normalized.length !== 192 && normalized.length !== 256) {
+			throw domException('OperationError', 'The AES key length must be 128, 192 or 256');
 		}
-		if (n > 0) new Uint8Array(array.buffer, array.byteOffset, n).set(__go_crypto_random_fill(n));
+		return normalized.length;
+	case 'HMAC':
+		if (normalized.length === undefined) {
+			var hash = normalized.hash.name;
+			if (hash === 'SHA-1' || hash === 'SHA-256') return 512;
+			if (hash === 'SHA-384' || hash === 'SHA-512') return 1024;
+			throw domException('NotSupportedError', 'The hash ' + hash + ' has no block size');
+		}
+		if (normalized.length === 0) throw typeError('The HMAC key length must not be zero');
+		return normalized.length;
+	}
+	return null;
+}
+
+// The steps of an algorithm's import key operation that come before it reads
+// the key data: the checks of the format and the usages, in its order.
+function checkImport(name, format, data, extractable, usages) {
+	var formats = importFormats[name];
+	if (name === 'HKDF' || name === 'PBKDF2') {
+		if (formats.indexOf(format) < 0) {
+			throw domException('NotSupportedError', name + ' keys cannot be imported from ' + format);
+		}
+		checkUsages(usages, secretUsages[name], name);
+		if (extractable) throw domException('SyntaxError', name + ' keys cannot be extractable');
+		return;
+	}
+	if (secretUsages[name]) {
+		checkUsages(usages, secretUsages[name], name);
+		if (formats.indexOf(format) < 0) {
+			throw domException('NotSupportedError', name + ' keys cannot be imported from ' + format);
+		}
+		return;
+	}
+	if (formats.indexOf(format) < 0) {
+		throw domException('NotSupportedError', name + ' keys cannot be imported from ' + format);
+	}
+	var isPrivate = format === 'pkcs8' || (format === 'jwk' && data.d !== undefined);
+	checkUsages(usages, isPrivate ? privateUsages[name] : publicUsages[name], name);
+}
+
+// The algorithm of an imported key, from the parameters and what Go read
+// from the key.
+function importedAlgorithm(normalized, result) {
+	var algorithm = { name: normalized.name };
+	if (result.modulusLength !== undefined) {
+		algorithm.modulusLength = result.modulusLength;
+		algorithm.publicExponent = new Uint8Array(result.publicExponent);
+	}
+	if (normalized.hash !== undefined) algorithm.hash = { name: normalized.hash.name };
+	if (normalized.namedCurve !== undefined) algorithm.namedCurve = normalized.namedCurve;
+	if (result.length !== undefined) algorithm.length = result.length;
+	return algorithm;
+}
+
+// The import key operation of the algorithm, and the steps of importKey()
+// that follow it.
+function importKey(format, data, normalized, extractable, usages) {
+	var name = normalized.name;
+	checkImport(name, format, data, extractable, usages);
+	var hash = normalized.hash !== undefined ? normalized.hash.name : '';
+	var length = normalized.length === undefined ? -1 : normalized.length;
+	var result = go.importKey(format, data, name, hash, normalized.namedCurve || '', length, extractable,
+		usages.join(','));
+	if ((result.type === 'secret' || result.type === 'private') && usages.length === 0) {
+		throw domException('SyntaxError', 'A ' + result.type + ' key must have at least one usage');
+	}
+	return createKey(result.type, extractable, importedAlgorithm(normalized, result),
+		usageIntersection(usages, keyUsageValues), result.key);
+}
+
+// The export key operation of the key's algorithm.
+function exportKey(format, slots) {
+	var algorithm = slots.algorithm;
+	var formats = exportFormats[algorithm.name];
+	var type = formats[format];
+	if (type === undefined) {
+		throw domException('NotSupportedError', algorithm.name + ' keys cannot be exported to ' + format);
+	}
+	if (type !== null && type !== slots.type) {
+		throw domException('InvalidAccessError', 'A ' + slots.type + ' key cannot be exported to ' + format);
+	}
+	var hash = algorithm.hash !== undefined ? algorithm.hash.name : '';
+	return go.exportKey(format, slots.type, slots.material, algorithm.name, hash, algorithm.namedCurve || '',
+		slots.usages.join(','));
+}
+
+// The checks of exportKey() and wrapKey() before the export key operation.
+function checkExportable(slots) {
+	if (exportFormats[slots.algorithm.name] === undefined) {
+		throw domException('NotSupportedError', slots.algorithm.name + ' keys cannot be exported');
+	}
+	if (!slots.extractable) throw domException('InvalidAccessError', 'The key is not extractable');
+}
+
+// --- SubtleCrypto ---
+
+var subtleToken = {};
+var isSubtleCrypto;
+
+// https://w3c.github.io/webcrypto/#subtlecrypto-interface
+class SubtleCrypto {
+	#brand;
+
+	constructor(token) {
+		if (token !== subtleToken) throw new TypeError('Illegal constructor');
+		this.#brand = true;
+	}
+
+	static {
+		isSubtleCrypto = function(value) {
+			return isObject(value) && #brand in value;
+		};
+	}
+}
+
+// Defines a method of SubtleCrypto: it returns a promise of what steps
+// return, and rejects it with what they throw, the errors of the argument
+// conversions included.
+function subtleMethod(name, length, steps) {
+	var method = {
+		[name]: function() {
+			try {
+				if (!isSubtleCrypto(this)) throw typeError('Illegal invocation');
+				requireArguments(arguments.length, length, name);
+				return Promise.resolve(steps.apply(undefined, arguments));
+			} catch (e) {
+				return Promise.reject(e);
+			}
+		}
+	}[name];
+	setLength(method, length);
+	defineMethod(SubtleCrypto.prototype, name, method);
+}
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-encrypt
+subtleMethod('encrypt', 3, function(algorithm, key, data) {
+	algorithm = algorithmIdentifier(algorithm);
+	cryptoKey(key, 'key');
+	bufferSource(data, 'data');
+	var normalized = normalizeAlgorithm('encrypt', algorithm);
+	var bytes = copyBytes(data);
+	var slots = checkKeyFor(key, normalized, 'encrypt');
+	return arrayBuffer(cipher(normalized, slots, bytes, true));
+});
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-decrypt
+subtleMethod('decrypt', 3, function(algorithm, key, data) {
+	algorithm = algorithmIdentifier(algorithm);
+	cryptoKey(key, 'key');
+	bufferSource(data, 'data');
+	var normalized = normalizeAlgorithm('decrypt', algorithm);
+	var bytes = copyBytes(data);
+	var slots = checkKeyFor(key, normalized, 'decrypt');
+	return arrayBuffer(cipher(normalized, slots, bytes, false));
+});
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-sign
+subtleMethod('sign', 3, function(algorithm, key, data) {
+	algorithm = algorithmIdentifier(algorithm);
+	cryptoKey(key, 'key');
+	bufferSource(data, 'data');
+	var normalized = normalizeAlgorithm('sign', algorithm);
+	var bytes = copyBytes(data);
+	var slots = checkKeyFor(key, normalized, 'sign');
+	if (normalized.name !== 'HMAC') checkKeyType(slots, 'private');
+	return arrayBuffer(go.sign(normalized.name, slots.type, slots.material, bytes, signatureHash(normalized, slots),
+		normalized.saltLength || 0));
+});
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-verify
+subtleMethod('verify', 4, function(algorithm, key, signature, data) {
+	algorithm = algorithmIdentifier(algorithm);
+	cryptoKey(key, 'key');
+	bufferSource(signature, 'signature');
+	bufferSource(data, 'data');
+	var normalized = normalizeAlgorithm('verify', algorithm);
+	var signatureBytes = copyBytes(signature);
+	var bytes = copyBytes(data);
+	var slots = checkKeyFor(key, normalized, 'verify');
+	if (normalized.name !== 'HMAC') checkKeyType(slots, 'public');
+	return !!go.verify(normalized.name, slots.type, slots.material, signatureBytes, bytes,
+		signatureHash(normalized, slots), normalized.saltLength || 0);
+});
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-digest
+subtleMethod('digest', 2, function(algorithm, data) {
+	algorithm = algorithmIdentifier(algorithm);
+	bufferSource(data, 'data');
+	var normalized = normalizeAlgorithm('digest', algorithm);
+	return arrayBuffer(go.digest(normalized.name, copyBytes(data)));
+});
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-generateKey
+subtleMethod('generateKey', 3, function(algorithm, extractable, usages) {
+	algorithm = algorithmIdentifier(algorithm);
+	extractable = !!extractable;
+	usages = keyUsages(usages);
+	var normalized = normalizeAlgorithm('generateKey', algorithm);
+	var name = normalized.name;
+	var allowed = secretUsages[name] || publicUsages[name].concat(privateUsages[name]);
+	checkUsages(usages, allowed, name);
+	var length = normalized.length === undefined ? -1 : normalized.length;
+	var hash = normalized.hash !== undefined ? normalized.hash.name : '';
+	var result = go.generateKey(name, length, normalized.modulusLength || 0, normalized.publicExponent || emptyBytes,
+		hash, normalized.namedCurve || '');
+	var keyAlgorithm = { name: name };
+	if (normalized.modulusLength !== undefined) {
+		keyAlgorithm.modulusLength = normalized.modulusLength;
+		keyAlgorithm.publicExponent = copyBytes(normalized.publicExponent);
+	}
+	if (normalized.hash !== undefined) keyAlgorithm.hash = { name: hash };
+	if (normalized.namedCurve !== undefined) keyAlgorithm.namedCurve = normalized.namedCurve;
+	if (result.length !== undefined) keyAlgorithm.length = result.length;
+	if (result.key !== undefined) {
+		var key = createKey('secret', extractable, keyAlgorithm, usageIntersection(usages, allowed), result.key);
+		if (usages.length === 0) throw domException('SyntaxError', 'A secret key must have at least one usage');
+		return key;
+	}
+	var privateKey = createKey('private', extractable, keyAlgorithm, usageIntersection(usages, privateUsages[name]),
+		result.privateKey);
+	var publicKey = createKey('public', true, keyAlgorithm, usageIntersection(usages, publicUsages[name]),
+		result.publicKey);
+	if (keySlots(privateKey).usages.length === 0) {
+		throw domException('SyntaxError', 'A private key must have at least one usage');
+	}
+	// CryptoKeyPair converted to an ECMAScript object: members in
+	// lexicographic order.
+	return { privateKey: privateKey, publicKey: publicKey };
+});
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-deriveKey
+subtleMethod('deriveKey', 5, function(algorithm, baseKey, derivedKeyType, extractable, usages) {
+	algorithm = algorithmIdentifier(algorithm);
+	cryptoKey(baseKey, 'baseKey');
+	derivedKeyType = algorithmIdentifier(derivedKeyType);
+	extractable = !!extractable;
+	usages = keyUsages(usages);
+	var normalized = normalizeAlgorithm('deriveBits', algorithm);
+	var importAlgorithm = normalizeAlgorithm('importKey', derivedKeyType);
+	var lengthAlgorithm = normalizeAlgorithm('get key length', derivedKeyType);
+	var slots = checkKeyFor(baseKey, normalized, 'deriveKey');
+	var secret = deriveBits(normalized, slots, keyLength(lengthAlgorithm));
+	return importKey('raw', secret, importAlgorithm, extractable, usages);
+});
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-deriveBits
+subtleMethod('deriveBits', 2, function(algorithm, baseKey, length) {
+	algorithm = algorithmIdentifier(algorithm);
+	cryptoKey(baseKey, 'baseKey');
+	length = length === undefined || length === null ? null : unsignedLong(length);
+	var normalized = normalizeAlgorithm('deriveBits', algorithm);
+	var slots = checkKeyFor(baseKey, normalized, 'deriveBits');
+	return arrayBuffer(deriveBits(normalized, slots, length));
+});
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-importKey
+subtleMethod('importKey', 5, function(format, data, algorithm, extractable, usages) {
+	format = keyFormat(format);
+	data = keyData(data);
+	algorithm = algorithmIdentifier(algorithm);
+	extractable = !!extractable;
+	usages = keyUsages(usages);
+	var normalized = normalizeAlgorithm('importKey', algorithm);
+	if (format === 'jwk') {
+		if (!data.isJWK) throw typeError('keyData is not a JsonWebKey');
+		data = data.value;
+	} else {
+		if (data.isJWK) throw typeError('keyData is not a BufferSource');
+		data = copyBytes(data.value);
+	}
+	return importKey(format, data, normalized, extractable, usages);
+});
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-exportKey
+subtleMethod('exportKey', 2, function(format, key) {
+	format = keyFormat(format);
+	cryptoKey(key, 'key');
+	var slots = keySlots(key);
+	checkExportable(slots);
+	var exported = exportKey(format, slots);
+	return format === 'jwk' ? jsonWebKeyObject(exported) : arrayBuffer(exported);
+});
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-wrapKey
+subtleMethod('wrapKey', 4, function(format, key, wrappingKey, wrapAlgorithm) {
+	format = keyFormat(format);
+	cryptoKey(key, 'key');
+	cryptoKey(wrappingKey, 'wrappingKey');
+	wrapAlgorithm = algorithmIdentifier(wrapAlgorithm);
+	var normalized;
+	try {
+		normalized = normalizeAlgorithm('wrapKey', wrapAlgorithm);
+	} catch (notWrapKey) {
+		normalized = normalizeAlgorithm('encrypt', wrapAlgorithm);
+	}
+	var wrapping = checkKeyFor(wrappingKey, normalized, 'wrapKey');
+	var slots = keySlots(key);
+	checkExportable(slots);
+	var exported = exportKey(format, slots);
+	var bytes = format === 'jwk' ? utf8Encoder.encode(jsonWebKeyText(exported)) : exported;
+	return arrayBuffer(cipher(normalized, wrapping, bytes, true));
+});
+
+// https://w3c.github.io/webcrypto/#SubtleCrypto-method-unwrapKey
+subtleMethod('unwrapKey', 7, function(format, wrappedKey, unwrappingKey, unwrapAlgorithm, unwrappedKeyAlgorithm,
+	extractable, usages) {
+	format = keyFormat(format);
+	bufferSource(wrappedKey, 'wrappedKey');
+	cryptoKey(unwrappingKey, 'unwrappingKey');
+	unwrapAlgorithm = algorithmIdentifier(unwrapAlgorithm);
+	unwrappedKeyAlgorithm = algorithmIdentifier(unwrappedKeyAlgorithm);
+	extractable = !!extractable;
+	usages = keyUsages(usages);
+	var normalized;
+	try {
+		normalized = normalizeAlgorithm('unwrapKey', unwrapAlgorithm);
+	} catch (notUnwrapKey) {
+		normalized = normalizeAlgorithm('decrypt', unwrapAlgorithm);
+	}
+	var normalizedKeyAlgorithm = normalizeAlgorithm('importKey', unwrappedKeyAlgorithm);
+	var wrapped = copyBytes(wrappedKey);
+	var unwrapping = checkKeyFor(unwrappingKey, normalized, 'unwrapKey');
+	var bytes = cipher(normalized, unwrapping, wrapped, false);
+	var data = format === 'jwk' ? parseJWK(bytes) : bytes;
+	return importKey(format, data, normalizedKeyAlgorithm, extractable, usages);
+});
+
+// --- Crypto ---
+
+var cryptoToken = {};
+var integerArrays = [
+	'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array',
+	'BigInt64Array', 'BigUint64Array'
+];
+
+// https://w3c.github.io/webcrypto/#crypto-interface
+class Crypto {
+	#subtle;
+
+	constructor(token) {
+		if (token !== cryptoToken) throw new TypeError('Illegal constructor');
+		this.#subtle = new SubtleCrypto(subtleToken);
+	}
+
+	get subtle() {
+		return this.#subtle;
+	}
+
+	// https://w3c.github.io/webcrypto/#Crypto-method-getRandomValues
+	getRandomValues(array) {
+		this.#subtle;
+		requireArguments(arguments.length, 1, 'getRandomValues');
+		if (!ArrayBuffer.isView(array) || !isPlainArrayBuffer(viewedBuffer(array))) {
+			throw typeError('The argument is not an ArrayBufferView');
+		}
+		if (integerArrays.indexOf(call(typedArrayName, array)) < 0) {
+			throw domException('TypeMismatchError', 'The argument is not an integer typed array');
+		}
+		var byteLength = call(typedArrayByteLength, array);
+		if (byteLength > 65536) {
+			throw new QuotaExceededError('The byte length of the array (' + byteLength + ') exceeds 65536');
+		}
+		if (byteLength > 0) {
+			var bytes = new Uint8Array(call(typedArrayBuffer, array), call(typedArrayByteOffset, array), byteLength);
+			bytes.set(go.randomFill(byteLength));
+		}
 		return array;
-	};
-	Crypto.prototype.randomUUID = function() {
-		var hex = __go_crypto_random_bytes(16);
-		return hex.substr(0,8) + '-' + hex.substr(8,4) + '-4' + hex.substr(13,3) + '-' +
-			((parseInt(hex.substr(16,2),16) & 0x3f | 0x80).toString(16)) + hex.substr(18,2) + '-' + hex.substr(20,12);
-	};
-	Crypto.prototype[Symbol.toStringTag] = 'Crypto';
-	CryptoKey.prototype[Symbol.toStringTag] = 'CryptoKey';
-
-	function SubtleCrypto() {}
-	var _sk = Object.keys(subtle);
-	for (var _si = 0; _si < _sk.length; _si++) {
-		SubtleCrypto.prototype[_sk[_si]] = subtle[_sk[_si]];
 	}
-	SubtleCrypto.prototype[Symbol.toStringTag] = 'SubtleCrypto';
 
-	if (!globalThis.crypto || !globalThis.crypto.subtle) {
-		var _c = new Crypto();
-		_c.subtle = new SubtleCrypto();
-		globalThis.crypto = _c;
+	// https://w3c.github.io/webcrypto/#Crypto-method-randomUUID
+	randomUUID() {
+		this.#subtle;
+		var bytes = go.randomFill(16);
+		bytes[6] = (bytes[6] & 0x0f) | 0x40;
+		bytes[8] = (bytes[8] & 0x3f) | 0x80;
+		var hex = [];
+		for (var i = 0; i < 16; i++) hex.push((bytes[i] + 0x100).toString(16).slice(1));
+		return hex.slice(0, 4).join('') + '-' + hex.slice(4, 6).join('') + '-' + hex.slice(6, 8).join('') + '-' +
+			hex.slice(8, 10).join('') + '-' + hex.slice(10, 16).join('');
 	}
-	globalThis.Crypto = Crypto;
-	globalThis.SubtleCrypto = SubtleCrypto;
-	globalThis.CryptoKey = CryptoKey;
+}
+
+// WebIDL makes interface members enumerable and gives operations the number
+// of their required arguments as length.
+function finishInterface(C, name, methods, attributes) {
+	Object.defineProperty(C, 'length', { value: 0, configurable: true });
+	defineToStringTag(C.prototype, name);
+	methods.forEach(function(entry) {
+		var method = C.prototype[entry[0]];
+		setLength(method, entry[1]);
+		defineMethod(C.prototype, entry[0], method);
+	});
+	attributes.forEach(function(attribute) {
+		var descriptor = Object.getOwnPropertyDescriptor(C.prototype, attribute);
+		defineAccessor(C.prototype, attribute, descriptor.get, descriptor.set);
+	});
+}
+
+finishInterface(CryptoKey, 'CryptoKey', [], ['type', 'extractable', 'algorithm', 'usages']);
+finishInterface(SubtleCrypto, 'SubtleCrypto', [], []);
+finishInterface(Crypto, 'Crypto', [['getRandomValues', 1], ['randomUUID', 0]], ['subtle']);
+defineGlobal('CryptoKey', CryptoKey);
+defineGlobal('SubtleCrypto', SubtleCrypto);
+defineGlobal('Crypto', Crypto);
+
+// The crypto attribute of the global scope. Assigning to it replaces it, as
+// in Node.js, where scripts install a crypto of their own.
+var cryptoInstance = new Crypto(cryptoToken);
+defineAccessor(globalThis, 'crypto', function() {
+	if (this !== undefined && this !== null && this !== globalThis) throw typeError('Illegal invocation');
+	return cryptoInstance;
+}, function(value) {
+	Object.defineProperty(globalThis, 'crypto', { value: value, writable: true, enumerable: true, configurable: true });
+});
 })();
 `
 }
