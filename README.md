@@ -1204,7 +1204,7 @@ Ramune's Web API implementations are validated against the [Web Platform Tests](
 make test-wpt   # run WPT conformance tests
 ```
 
-The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 53336 (88.3%): it also fails the tests that need `WebAssembly`, which it lacks, those of the `console` namespace object's shape, and the one that needs an immutable global prototype.
+The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 53340 (88.3%): it also fails the tests that need `WebAssembly`, which it lacks, those of the `console` namespace object's shape, and the one that needs an immutable global prototype.
 
 Most of the remaining failures fall into a few groups:
 
@@ -1222,7 +1222,7 @@ Most of the remaining failures fall into a few groups:
 | dom/abort | 35 | 35 | 100% |
 | dom/events | 41 | 41 | 100% |
 | dom (idlharness) | 219 | 219 | 100% |
-| compression | 324 | 336 | 96.4% |
+| compression | 328 | 336 | 97.6% |
 | streams | 1404 | 1416 | 99.2% |
 | webmessaging | 53 | 58 | 91.4% |
 | FileAPI | 523 | 555 | 94.2% |
@@ -1245,7 +1245,7 @@ Most of the remaining failures fall into a few groups:
 | console | 51 | 51 | 100% |
 | webidl | 298 | 303 | 98.3% |
 | WebCryptoAPI | 29989 | 35967 | 83.4% |
-| **Total** | **53369** | **60425** | **88.3%** |
+| **Total** | **53373** | **60425** | **88.3%** |
 
 WPT checkout is required (`test/wpt/`). See `make test-wpt` output for setup instructions.
 
