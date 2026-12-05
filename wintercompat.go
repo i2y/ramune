@@ -3,7 +3,8 @@ package ramune
 // WithWinterTC installs the WinterTC Minimum Common Web API (ECMA-429): its
 // interfaces and global functions, fetch() and the Web Cryptography API
 // included, without the Node.js compatibility layer, which installs all of
-// them too. WebAssembly is only on the JSC backend.
+// them too. WebAssembly is only on the JSC backend. fetch() reaches only the
+// hosts the Runtime's Permissions allow.
 func WithWinterTC() Option {
 	return func(c *config) { c.winterTC = true }
 }

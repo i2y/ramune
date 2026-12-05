@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -16,6 +18,7 @@ import (
 
 // WithFetch installs fetch(), backed by Go's net/http, with the Fetch and
 // File API classes it uses. NodeCompat() and WithWinterTC() install it too.
+// A script reaches only the hosts the Runtime's Permissions allow.
 func WithFetch() Option {
 	return func(c *config) { c.withFetch = true }
 }
@@ -86,12 +89,15 @@ func (fm *fetchManager) processEvents(r *Runtime) {
 	r.execLocked("if(typeof __fetchDeliverHeaders==='function')__fetchDeliverHeaders(" + string(data) + ")")
 }
 
+// hasActive reports whether fetch has work the event loop waits for:
+// requests in flight, or events it has not delivered yet. A request that
+// fails at once removes itself before the loop delivers its event.
 func (fm *fetchManager) hasActive() bool {
 	if fm == nil {
 		return false
 	}
 	fm.mu.Lock()
-	n := len(fm.requests)
+	n := len(fm.requests) + len(fm.events)
 	fm.mu.Unlock()
 	return n > 0
 }
@@ -140,7 +146,9 @@ func (r *Runtime) installFetch() error {
 	r.fetchMgr.wakeFn = r.Wake
 
 	// Legacy sync fetch for simple cases.
-	if err := r.registerFuncLocked("__go_http_request", goHTTPRequest); err != nil {
+	if err := r.registerFuncLocked("__go_http_request", func(args []any) (any, error) {
+		return goHTTPRequest(r.perms, args)
+	}); err != nil {
 		return err
 	}
 
@@ -211,6 +219,15 @@ func (r *Runtime) installFetch() error {
 		fm.mu.Unlock()
 
 		go func() {
+			fail := func(err error) {
+				fm.mu.Lock()
+				fm.events = append(fm.events, fetchEvent{ID: reqID, Err: err.Error()})
+				delete(fm.requests, reqID)
+				fm.mu.Unlock()
+				if fm.wakeFn != nil {
+					fm.wakeFn()
+				}
+			}
 			// cancel is this goroutine's until the response body takes it.
 			bodyOwnsCancel := false
 			defer func() {
@@ -227,13 +244,7 @@ func (r *Runtime) installFetch() error {
 			if opts.BodyFile != "" {
 				f, err := os.Open(opts.BodyFile)
 				if err != nil {
-					fm.mu.Lock()
-					fm.events = append(fm.events, fetchEvent{ID: reqID, Err: err.Error()})
-					delete(fm.requests, reqID)
-					fm.mu.Unlock()
-					if fm.wakeFn != nil {
-						fm.wakeFn()
-					}
+					fail(err)
 					return
 				}
 				defer f.Close()
@@ -242,13 +253,11 @@ func (r *Runtime) installFetch() error {
 
 			req, err := http.NewRequestWithContext(ctx, opts.Method, url, bodyReader)
 			if err != nil {
-				fm.mu.Lock()
-				fm.events = append(fm.events, fetchEvent{ID: reqID, Err: err.Error()})
-				delete(fm.requests, reqID)
-				fm.mu.Unlock()
-				if fm.wakeFn != nil {
-					fm.wakeFn()
-				}
+				fail(err)
+				return
+			}
+			if err := r.perms.CheckNet(netAddress(req.URL)); err != nil {
+				fail(err)
 				return
 			}
 			for _, h := range opts.Headers {
@@ -274,6 +283,9 @@ func (r *Runtime) installFetch() error {
 					if len(via) >= 10 {
 						return fmt.Errorf("too many redirects")
 					}
+					if err := r.perms.CheckNet(netAddress(req.URL)); err != nil {
+						return err
+					}
 					redirected = true
 					finalURL = req.URL.String()
 					return nil
@@ -282,13 +294,7 @@ func (r *Runtime) installFetch() error {
 
 			resp, err := client.Do(req)
 			if err != nil {
-				fm.mu.Lock()
-				fm.events = append(fm.events, fetchEvent{ID: reqID, Err: err.Error()})
-				delete(fm.requests, reqID)
-				fm.mu.Unlock()
-				if fm.wakeFn != nil {
-					fm.wakeFn()
-				}
+				fail(err)
 				return
 			}
 
@@ -358,8 +364,22 @@ func (r *Runtime) installFetch() error {
 	return r.execLocked(fetchJSSource())
 }
 
-// goHTTPRequest performs a synchronous HTTP request (legacy path).
-func goHTTPRequest(args []any) (any, error) {
+// netAddress is the host and port a request to u connects to: the port of
+// u, or the default port of its scheme.
+func netAddress(u *url.URL) string {
+	port := u.Port()
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" || u.Scheme == "wss" {
+			port = "443"
+		}
+	}
+	return net.JoinHostPort(u.Hostname(), port)
+}
+
+// goHTTPRequest performs a synchronous HTTP request (legacy path) to a host
+// perms allows, following redirects only to hosts it allows.
+func goHTTPRequest(perms *Permissions, args []any) (any, error) {
 	if len(args) < 1 {
 		return nil, fmt.Errorf("fetch: URL required")
 	}
@@ -403,7 +423,15 @@ func goHTTPRequest(args []any) (any, error) {
 		req.Header.Set(k, v)
 	}
 
-	client := &http.Client{Timeout: 30 * time.Second}
+	if err := perms.CheckNet(netAddress(req.URL)); err != nil {
+		return nil, err
+	}
+	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		return perms.CheckNet(netAddress(req.URL))
+	}}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

@@ -2,6 +2,7 @@ package ramune
 
 import (
 	"fmt"
+	"net"
 	"path/filepath"
 	"strings"
 )
@@ -25,7 +26,7 @@ type Permissions struct {
 
 	ReadPaths  []string // allowed read paths (empty = all if granted)
 	WritePaths []string // allowed write paths
-	NetHosts   []string // allowed network hosts
+	NetHosts   []string // allowed network hosts, each with a port or not (empty = all if granted)
 	EnvVars    []string // allowed env var names
 	RunCmds    []string // allowed commands
 }
@@ -88,25 +89,39 @@ func (p *Permissions) CheckWrite(path string) error {
 	return fmt.Errorf("PermissionDenied: write access to '%s'", path)
 }
 
-// CheckNet checks if network access to the given host is allowed.
-func (p *Permissions) CheckNet(host string) error {
-	if p == nil || p.Net == PermGranted {
-		if len(p.NetHosts) == 0 {
+// CheckNet checks if network access to address, a host or a host and port,
+// is allowed. When NetHosts lists hosts, only they are: each with its
+// subdomains, on the port it names or, when it names none, on every port.
+func (p *Permissions) CheckNet(address string) error {
+	if p == nil {
+		return nil
+	}
+	if len(p.NetHosts) == 0 {
+		if p.Net == PermGranted {
 			return nil
 		}
+		return fmt.Errorf("PermissionDenied: network access to '%s'. Use --allow-net to grant", address)
 	}
-	if p.Net == PermDenied && len(p.NetHosts) == 0 {
-		return fmt.Errorf("PermissionDenied: network access to '%s'. Use --allow-net to grant", host)
-	}
+	host, port := splitNetAddress(address)
 	for _, allowed := range p.NetHosts {
-		if host == allowed || strings.HasSuffix(host, "."+allowed) {
+		allowedHost, allowedPort := splitNetAddress(strings.TrimSpace(allowed))
+		if allowedPort != "" && allowedPort != port {
+			continue
+		}
+		if host == allowedHost || strings.HasSuffix(host, "."+allowedHost) {
 			return nil
 		}
 	}
-	if p.Net == PermDenied {
-		return fmt.Errorf("PermissionDenied: network access to '%s'", host)
+	return fmt.Errorf("PermissionDenied: network access to '%s'", address)
+}
+
+// splitNetAddress splits a host, "host:port", "[ipv6]" or "[ipv6]:port" into
+// a lower-case host and a port, which is empty when there is none.
+func splitNetAddress(address string) (host, port string) {
+	if h, p, err := net.SplitHostPort(address); err == nil {
+		return strings.ToLower(h), p
 	}
-	return nil
+	return strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(address, "["), "]")), ""
 }
 
 // CheckEnv checks if accessing the given env var is allowed.
