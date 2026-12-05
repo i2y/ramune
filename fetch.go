@@ -477,6 +477,13 @@ func fetchJSSource() string {
 		if (signal.aborted) return Promise.reject(signal.reason);
 
 		var internal = globalThis.__ramuneWebInternal;
+		// A data: URL never goes to the network: its response is its
+		// contents (https://fetch.spec.whatwg.org/#concept-scheme-fetch).
+		if (request.url.slice(0, 5) === 'data:') {
+			var dataResponse = internal.fetchDataURL(request.url);
+			if (dataResponse === null) return Promise.reject(new TypeError('Failed to fetch: the data: URL is not valid'));
+			return Promise.resolve(dataResponse);
+		}
 		var snapshot = internal.bodySnapshot(request);
 		var body = null, bodyStream = 0, bodyFile = '';
 		if (snapshot.kind === 'text') body = snapshot.text;

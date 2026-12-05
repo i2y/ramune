@@ -1415,6 +1415,105 @@ internal.headerPairs = function(object) {
 	var owner = requestStates.get(object) || responseStates.get(object);
 	return owner ? sortedHeaderEntries(headerStates.get(owner.headers)) : null;
 };
+// --- data: URLs ---
+function isASCIIWhitespace(c) {
+	return c === 0x09 || c === 0x0A || c === 0x0C || c === 0x0D || c === 0x20;
+}
+// https://url.spec.whatwg.org/#string-percent-decode
+function percentDecodeString(input) {
+	var bytes = utf8Encode(input), out = new Uint8Array(bytes.length), n = 0;
+	for (var i = 0; i < bytes.length; i++) {
+		var b = bytes[i];
+		if (b === 0x25 && i + 2 < bytes.length && isHexByte(bytes[i + 1]) && isHexByte(bytes[i + 2])) {
+			out[n++] = hexByteValue(bytes[i + 1]) * 16 + hexByteValue(bytes[i + 2]);
+			i += 2;
+		} else {
+			out[n++] = b;
+		}
+	}
+	return copyByteRange(out, 0, n);
+}
+// The values of the base64 alphabet's code points (RFC 4648, table 1); -1 for
+// any other code point below U+0080.
+var base64Values = new Int8Array(128);
+base64Values.fill(-1);
+(function() {
+	var alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+	for (var i = 0; i < alphabet.length; i++) base64Values[alphabet.charCodeAt(i)] = i;
+})();
+// https://infra.spec.whatwg.org/#forgiving-base64-decode, of the isomorphic
+// decode of bytes: the decoded bytes, or null for failure.
+function forgivingBase64Decode(bytes) {
+	var data = new Uint8Array(bytes.length), length = 0;
+	for (var i = 0; i < bytes.length; i++) {
+		if (!isASCIIWhitespace(bytes[i])) data[length++] = bytes[i];
+	}
+	if (length % 4 === 0 && length > 0 && data[length - 1] === 0x3D) {
+		length--;
+		if (data[length - 1] === 0x3D) length--;
+	}
+	if (length % 4 === 1) return null;
+	var out = new Uint8Array(Math.floor(length * 3 / 4)), n = 0, buffer = 0, bits = 0;
+	for (var j = 0; j < length; j++) {
+		var value = data[j] < 0x80 ? base64Values[data[j]] : -1;
+		if (value < 0) return null;
+		buffer = (buffer << 6) | value;
+		bits += 6;
+		if (bits === 24) {
+			out[n++] = buffer >> 16;
+			out[n++] = (buffer >> 8) & 0xFF;
+			out[n++] = buffer & 0xFF;
+			buffer = 0;
+			bits = 0;
+		}
+	}
+	// 12 or 18 bits are left over: their last 4 or 2 are discarded.
+	if (bits === 12) {
+		out[n++] = buffer >> 4;
+	} else if (bits === 18) {
+		out[n++] = buffer >> 10;
+		out[n++] = (buffer >> 2) & 0xFF;
+	}
+	return n === out.length ? out : copyByteRange(out, 0, n);
+}
+// https://fetch.spec.whatwg.org/#data-url-processor, for url serialized: the
+// data: URL struct { mimeType: serialized, body: bytes }, or null for failure.
+function processDataURL(url) {
+	var hash = url.indexOf('#');
+	var input = (hash >= 0 ? url.slice(0, hash) : url).slice('data:'.length);
+	var comma = input.indexOf(',');
+	if (comma < 0) return null;
+	var mimeType = trimCodePoints(input.slice(0, comma), isASCIIWhitespace, true);
+	var body = percentDecodeString(input.slice(comma + 1));
+	// ";", any U+0020 SPACEs, then "base64", case-insensitively.
+	if (/;[ ]*base64$/i.test(mimeType)) {
+		body = forgivingBase64Decode(body);
+		if (body === null) return null;
+		mimeType = mimeType.slice(0, mimeType.length - 'base64'.length);
+		mimeType = trimCodePoints(mimeType, function(c) { return c === 0x20; }, false);
+		mimeType = mimeType.slice(0, mimeType.length - 1);
+	}
+	if (mimeType.charAt(0) === ';') mimeType = 'text/plain' + mimeType;
+	var record = parseMIMEType(mimeType);
+	return { mimeType: record === null ? 'text/plain;charset=US-ASCII' : serializeMIMEType(record), body: body };
+}
+// https://fetch.spec.whatwg.org/#concept-scheme-fetch for a data: URL: the
+// response for the serialized URL url, or null for a network error.
+internal.fetchDataURL = function(url) {
+	var data = processDataURL(url);
+	if (data === null) return null;
+	var hash = url.indexOf('#');
+	var object = Object.create(Response.prototype);
+	var state = newResponseState(object, 'basic');
+	state.url = hash >= 0 ? url.slice(0, hash) : url;
+	state.status = 200;
+	state.statusText = 'OK';
+	var headersState = headerStates.get(state.headers);
+	headersState.list.push(['content-type', data.mimeType]);
+	headersState.guard = 'immutable';
+	bodyStates.set(object, bytesBody(data.body));
+	return object;
+};
 internal.createFetchResponse = function(stream, status, statusText, headerList, url, redirected) {
 	var object = Object.create(Response.prototype);
 	var state = newResponseState(object, 'basic');

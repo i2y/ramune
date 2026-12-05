@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -740,4 +741,57 @@ func TestWebBodyConsumptionAlgorithms(t *testing.T) {
 		checkEq(Array.from(await new Response(null, { headers: urlencoded }).formData()).length, 0, 'a null urlencoded body');
 		await checkRejects(TypeError, new Response('a=b', { headers: { 'content-type': 'text/plain' } }).formData(), 'other types');
 	`)
+}
+
+// fetch() answers a data: URL itself, by the Fetch Standard's data: URL
+// processor: the MIME type before the comma (base64 and ";" rules, US-ASCII
+// text when it does not parse), the percent-decoded body, no fragment, and
+// a TypeError for a URL without a comma or with bad base64.
+func TestFetchDataURL(t *testing.T) {
+	r, err := ramune.New(ramune.NodeCompat(), ramune.WithFetch())
+	if err != nil {
+		t.Skipf("runtime not available: %v", err)
+	}
+	defer r.Close()
+	v, err := r.EvalAsync(`(async function() {
+		async function f(url, init) {
+			try {
+				var res = await fetch(url, init);
+				var bytes = new Uint8Array(await res.arrayBuffer());
+				return [res.status, res.statusText, res.type, res.url, res.headers.get('content-type'), Array.from(bytes).join(',')].join(' ');
+			} catch (e) { return e.name; }
+		}
+		var out = [];
+		out.push(await f('data:,hello'));
+		out.push(await f('data:text/html;base64,PGI+'));
+		out.push(await f('data:;base64,AA=='));
+		out.push(await f('data:text/plain ; base64 ,AA'));
+		out.push(await f('data:text/plain%20,X'));
+		out.push(await f('data:,a%20b%FF#frag'));
+		out.push(await f('data:text/plain;charset=UTF-8,%E2%82%AC'));
+		out.push(await f('data:,x', { method: 'POST', body: 'ignored' }));
+		out.push(await f('data:text/plain;base64,%'));
+		out.push(await f('data:text/plain'));
+		var res = await fetch('data:,z');
+		try { res.headers.append('x', 'y'); out.push('mutable'); } catch (e) { out.push(e.name); }
+		return out.join('|');
+	})()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	want := strings.Join([]string{
+		"200 OK basic data:,hello text/plain;charset=US-ASCII 104,101,108,108,111",
+		"200 OK basic data:text/html;base64,PGI+ text/html 60,98,62",
+		"200 OK basic data:;base64,AA== text/plain;charset=US-ASCII 0",
+		"200 OK basic data:text/plain ; base64 ,AA text/plain 0",
+		"200 OK basic data:text/plain%20,X text/plain%20 88",
+		"200 OK basic data:,a%20b%FF text/plain;charset=US-ASCII 97,32,98,255",
+		"200 OK basic data:text/plain;charset=UTF-8,%E2%82%AC text/plain;charset=UTF-8 226,130,172",
+		"200 OK basic data:,x text/plain;charset=US-ASCII 120",
+		"TypeError", "TypeError", "TypeError",
+	}, "|")
+	if got := v.String(); got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
 }

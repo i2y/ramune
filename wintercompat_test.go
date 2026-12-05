@@ -745,3 +745,43 @@ func repeat(ch byte, n int) string {
 	}
 	return string(b)
 }
+
+// atob is the forgiving-base64 decode of the Infra Standard: ASCII
+// whitespace goes, then one or two "=" end a length that divides by 4, and
+// any other "=", a length of 4n+1 or a code point outside the alphabet is an
+// InvalidCharacterError.
+func TestAtobForgivingBase64(t *testing.T) {
+	r := newWinterTCOrSkip(t)
+	defer r.Close()
+
+	v, err := r.Eval(`
+		function decode(s) {
+			try {
+				var out = atob(s), codes = [];
+				for (var i = 0; i < out.length; i++) codes.push(out.charCodeAt(i));
+				return codes.join(',');
+			} catch (e) { return e.name; }
+		}
+		[
+			'', 'YQ==', 'YQ', 'YWI=', 'YWI', 'YWJj', ' Y W J j\t\n\f\r', '//8=', 'ab',
+			'YQ===', 'YQ=', 'Y=Q=', '=', '====', 'a', 'abcde', 'YQ-_', 'YWJjZA=', 'ab' + String.fromCharCode(0x100)
+		].map(decode).join('|') + '|' + (function() {
+			try { atob(); return 'no error'; } catch (e) { return e.name; }
+		})() + '|' + (function() {
+			try { atob(Symbol()); return 'no error'; } catch (e) { return e.name; }
+		})() + '|' + decode(undefined) + '|' + decode(null);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	s, _ := v.GoString()
+	want := "|97|97|97,98|97,98|97,98,99|97,98,99|255,255|105" +
+		"|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError" +
+		"|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError|InvalidCharacterError" +
+		"|InvalidCharacterError|InvalidCharacterError|TypeError|TypeError|InvalidCharacterError|158,233,101"
+	if s != want {
+		t.Fatalf("got  %s\nwant %s", s, want)
+	}
+}
