@@ -49,7 +49,10 @@ func (r *Runtime) installWinterTC() error {
 	if err := r.registerFuncLocked("__go_wtc_ds_close", goWTCDSClose); err != nil {
 		return err
 	}
-	return r.execLocked(winterTCJSSource())
+	if err := r.execLocked(winterTCJSSource()); err != nil {
+		return err
+	}
+	return r.installGlobalScope()
 }
 
 // --- Streaming compression session management ---

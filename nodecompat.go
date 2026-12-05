@@ -810,7 +810,7 @@ func nodeCompatJSSource() string {
 	// --- navigator ---
 	if (typeof globalThis.navigator === 'undefined') {
 		globalThis.navigator = {
-			userAgent: 'Ramune/' + (globalThis.Ramune && globalThis.Ramune.version || '0.1.0'),
+			userAgent: '__USER_AGENT__',
 			platform: p.platform || 'unknown',
 			hardwareConcurrency: typeof __go_os_num_cpus === 'function' ? __go_os_num_cpus() : 1,
 			language: 'en',
@@ -3083,6 +3083,7 @@ func nodeCompatJSSource() string {
 `
 	src = strings.Replace(src, "__PLATFORM__", guessPlatform(), 1)
 	src = strings.Replace(src, "__ARCH__", guessArch(), 1)
+	src = strings.Replace(src, "__USER_AGENT__", userAgent, 1)
 	src = strings.Replace(src, "__SIGNALS__", signalConstants(), 1)
 	return src
 }
