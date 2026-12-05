@@ -130,50 +130,66 @@ func (v *Value) Bytes() ([]byte, error) {
 	var result []byte
 	var err error
 	v.rt.dispatch(func() {
-		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, nil)
-		runtime.KeepAlive(v)
-		if obj == 0 {
+		switch v.rt.jsValueGetType(v.rt.ctx, v.ptr) {
+		case jsTypeUndefined, jsTypeNull:
 			err = &JSError{Context: "Bytes", Message: "value is not an object"}
 			return
+		case jsTypeObject:
+		default:
+			err = &JSError{Context: "Bytes", Message: "value is not a TypedArray or ArrayBuffer"}
+			return
 		}
-
-		// Try TypedArray first.
-		if v.rt.jsObjectGetTypedArrayBytesPtr != nil {
-			var exc uintptr
-			bytesPtr := v.rt.jsObjectGetTypedArrayBytesPtr(v.rt.ctx, obj, &exc)
-			if bytesPtr != 0 && exc == 0 {
-				byteLen := v.rt.jsObjectGetTypedArrayByteLength(v.rt.ctx, obj, nil)
-				if byteLen == 0 {
-					result = []byte{}
-					return
-				}
-				src := unsafe.Slice((*byte)(unsafe.Pointer(bytesPtr)), byteLen)
-				result = make([]byte, byteLen)
-				copy(result, src)
-				return
-			}
+		obj := v.rt.jsValueToObject(v.rt.ctx, v.ptr, nil)
+		b, ok := v.rt.bufferSourceBytes(obj)
+		runtime.KeepAlive(v)
+		if !ok {
+			err = &JSError{Context: "Bytes", Message: "value is not a TypedArray or ArrayBuffer"}
+			return
 		}
-
-		// Try ArrayBuffer.
-		if v.rt.jsObjectGetArrayBufferBytesPtr != nil {
-			var exc uintptr
-			bytesPtr := v.rt.jsObjectGetArrayBufferBytesPtr(v.rt.ctx, obj, &exc)
-			if bytesPtr != 0 && exc == 0 {
-				byteLen := v.rt.jsObjectGetArrayBufferByteLength(v.rt.ctx, obj, nil)
-				if byteLen == 0 {
-					result = []byte{}
-					return
-				}
-				src := unsafe.Slice((*byte)(unsafe.Pointer(bytesPtr)), byteLen)
-				result = make([]byte, byteLen)
-				copy(result, src)
-				return
-			}
-		}
-
-		err = &JSError{Context: "Bytes", Message: "value is not a TypedArray or ArrayBuffer"}
+		result = b
 	})
 	return result, err
+}
+
+// bufferSourceBytes returns a copy of the bytes obj holds when it is an
+// ArrayBuffer or an ArrayBuffer view (a typed array or a DataView); a view's
+// bytes start at its byteOffset. ok is false for any other object. Must be
+// called on the engine goroutine.
+//
+// JavaScriptCore pins and locks a buffer whose bytes the C API hands out, so
+// transferring that buffer later copies it instead of detaching it.
+func (r *Runtime) bufferSourceBytes(obj uintptr) (b []byte, ok bool) {
+	if obj == 0 || r.jsValueGetTypedArrayType == nil || r.jsObjectGetTypedArrayByteOffset == nil {
+		return nil, false
+	}
+	var data uintptr
+	var offset, length uint64
+	switch r.jsValueGetTypedArrayType(r.ctx, obj, nil) {
+	case jsTypedArrayTypeArrayBuffer:
+		data = r.jsObjectGetArrayBufferBytesPtr(r.ctx, obj, nil)
+		length = r.jsObjectGetArrayBufferByteLength(r.ctx, obj, nil)
+	case jsTypedArrayTypeNone:
+		// DataView, and typed arrays the C API has no type constant for
+		// (Float16Array), are views as well. JSObjectGetTypedArrayBytesPtr
+		// accepts any view and returns NULL for every other object.
+		data = r.jsObjectGetTypedArrayBytesPtr(r.ctx, obj, nil)
+		if data == 0 {
+			return nil, false
+		}
+		offset = r.jsObjectGetTypedArrayByteOffset(r.ctx, obj, nil)
+		length = r.jsObjectGetTypedArrayByteLength(r.ctx, obj, nil)
+	default:
+		data = r.jsObjectGetTypedArrayBytesPtr(r.ctx, obj, nil)
+		offset = r.jsObjectGetTypedArrayByteOffset(r.ctx, obj, nil)
+		length = r.jsObjectGetTypedArrayByteLength(r.ctx, obj, nil)
+	}
+	if data == 0 || length == 0 {
+		// A detached buffer has no data.
+		return []byte{}, true
+	}
+	out := make([]byte, length)
+	copy(out, unsafe.Slice((*byte)(unsafe.Pointer(data+uintptr(offset))), length))
+	return out, true
 }
 
 // GoString returns the JavaScript string value as a Go string.

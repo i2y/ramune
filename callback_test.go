@@ -1,6 +1,7 @@
 package ramune_test
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -1866,5 +1867,103 @@ func TestExceptionAfterStackMoveInCallback(t *testing.T) {
 		if n != 1 {
 			t.Errorf("run %d: the script ran %v times, want 1", i, n)
 		}
+	}
+}
+
+// ArrayBuffers and every kind of ArrayBuffer view reach Go callbacks as a
+// copy of the bytes they hold, starting at the view's byteOffset.
+func TestRegisterFuncBinaryArgs(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+
+	err := r.RegisterFunc("describe", func(args []any) (any, error) {
+		switch a := args[0].(type) {
+		case []byte:
+			return fmt.Sprintf("bytes %v", a), nil
+		default:
+			return fmt.Sprintf("%T", a), nil
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ js, want string }{
+		{`new Uint8Array([1, 2, 3])`, "bytes [1 2 3]"},
+		{`new Uint8Array([1, 2, 3, 4, 5]).subarray(2)`, "bytes [3 4 5]"},
+		{`new Uint8Array([9, 8, 7, 6]).buffer`, "bytes [9 8 7 6]"},
+		{`new DataView(new Uint8Array([1, 2, 3, 4]).buffer, 1, 2)`, "bytes [2 3]"},
+		{`new Uint16Array([0x0201, 0x0403])`, "bytes [1 2 3 4]"},
+		{`new Int32Array(new Uint8Array([1, 0, 0, 0, 2, 0, 0, 0]).buffer, 4, 1)`, "bytes [2 0 0 0]"},
+		{`new Uint8ClampedArray([255])`, "bytes [255]"},
+		{`new Float64Array(0)`, "bytes []"},
+		{`({length: 2, 0: 1, 1: 2})`, "map[string]interface {}"},
+		{`[1, 2]`, "[]interface {}"},
+	}
+	for _, c := range cases {
+		v, err := r.Eval(`describe(` + c.js + `)`)
+		if err != nil {
+			t.Fatalf("%s: %v", c.js, err)
+		}
+		got, _ := v.GoString()
+		v.Close()
+		if got != c.want {
+			t.Errorf("%s: got %q, want %q", c.js, got, c.want)
+		}
+	}
+}
+
+func TestRegisterByteSliceParam(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+
+	if err := ramune.Register(r, "sum", func(b []byte) int {
+		total := 0
+		for _, x := range b {
+			total += int(x)
+		}
+		return total
+	}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := r.Eval(`sum(new Uint8Array([10, 20, 30]).subarray(1)) + sum([1, 2])`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if f, _ := v.Float64(); f != 53 {
+		t.Fatalf("got %v, want 53", f)
+	}
+}
+
+func TestValueBytesOfView(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+
+	cases := []struct {
+		js   string
+		want []byte
+	}{
+		{`new Uint8Array([1, 2, 3, 4, 5]).subarray(2)`, []byte{3, 4, 5}},
+		{`new DataView(new Uint8Array([1, 2, 3, 4]).buffer, 2)`, []byte{3, 4}},
+		{`new Uint8Array([7, 8]).buffer`, []byte{7, 8}},
+	}
+	for _, c := range cases {
+		v, err := r.Eval(c.js)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := v.Bytes()
+		v.Close()
+		if err != nil || !bytes.Equal(b, c.want) {
+			t.Errorf("%s: got %v, %v; want %v", c.js, b, err, c.want)
+		}
+	}
+	v, err := r.Eval(`"text"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if _, err := v.Bytes(); err == nil {
+		t.Error("Bytes of a string: want an error")
 	}
 }

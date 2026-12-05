@@ -165,8 +165,9 @@ func (r *Runtime) jsToGo(v ekuma.Value) (any, error) {
 }
 
 // jsToGoCallback converts a JavaScript value to the Go value a GoFunc gets:
-// a function becomes a *JSFunc, and another object a map[string]any or an
-// []any through JSON.stringify.
+// a function becomes a *JSFunc, an ArrayBuffer, typed array or DataView a
+// []byte copy of its bytes, and another object a map[string]any or an []any
+// through JSON.stringify.
 func (r *Runtime) jsToGoCallback(v ekuma.Value) any {
 	switch v.Type() {
 	case ekuma.TypeUndefined, ekuma.TypeNull:
@@ -180,6 +181,10 @@ func (r *Runtime) jsToGoCallback(v ekuma.Value) any {
 	case ekuma.TypeFunction:
 		return r.newJSFunc(v)
 	default:
+		// ArrayBuffers, typed arrays and DataViews: a copy of their bytes.
+		if b, err := r.bytesOf(v); err == nil {
+			return b
+		}
 		return r.jsObjectToGo(v)
 	}
 }

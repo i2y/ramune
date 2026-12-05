@@ -576,6 +576,8 @@ rt.RegisterFunc("greet", func(args []any) (any, error) {
 val, _ := rt.Eval(`greet("World")`) // "Hello, World!"
 ```
 
+Arguments arrive as Go values: numbers as `float64`, strings, booleans, `nil` for `null` and `undefined`, functions as `*JSFunc`, ArrayBuffers, typed arrays and DataViews as a `[]byte` copy of their bytes, and other objects as `map[string]any` or `[]any`.
+
 Go functions registered via `RegisterFunc` can safely access `Value` methods (Attr, Call, SetAttr, etc.) — no deadlock. For typed callbacks, use `Register` with generics:
 
 ```go

@@ -176,8 +176,10 @@ type Runtime struct {
 	jsObjectMakeTypedArray           func(uintptr, int32, uint64, *uintptr) uintptr
 	jsObjectGetTypedArrayBytesPtr    func(uintptr, uintptr, *uintptr) uintptr
 	jsObjectGetTypedArrayByteLength  func(uintptr, uintptr, *uintptr) uint64
+	jsObjectGetTypedArrayByteOffset  func(uintptr, uintptr, *uintptr) uint64
 	jsObjectGetArrayBufferBytesPtr   func(uintptr, uintptr, *uintptr) uintptr
 	jsObjectGetArrayBufferByteLength func(uintptr, uintptr, *uintptr) uint64
+	jsValueGetTypedArrayType         func(uintptr, uintptr, *uintptr) int32
 
 	callbacks          []uintptr           // prevent GC of purego callbacks
 	jsonStringifyFn    uintptr             // cached JSON.stringify JSObjectRef
@@ -966,7 +968,9 @@ func (r *Runtime) NewUint8Array(data []byte) (*Value, error) {
 
 // JSTypedArrayType constants matching JavaScriptCore's JSTypedArrayType enum.
 const (
-	jsTypedArrayTypeUint8Array int32 = 3
+	jsTypedArrayTypeUint8Array  int32 = 3
+	jsTypedArrayTypeArrayBuffer int32 = 9
+	jsTypedArrayTypeNone        int32 = 10
 )
 
 func (r *Runtime) bindFunctions() (err error) {
@@ -1052,16 +1056,20 @@ func (r *Runtime) bindTypedArrayFunctions() {
 			r.jsObjectMakeTypedArray = nil
 			r.jsObjectGetTypedArrayBytesPtr = nil
 			r.jsObjectGetTypedArrayByteLength = nil
+			r.jsObjectGetTypedArrayByteOffset = nil
 			r.jsObjectGetArrayBufferBytesPtr = nil
 			r.jsObjectGetArrayBufferByteLength = nil
+			r.jsValueGetTypedArrayType = nil
 		}
 	}()
 
 	purego.RegisterLibFunc(&r.jsObjectMakeTypedArray, r.handle, "JSObjectMakeTypedArray")
 	purego.RegisterLibFunc(&r.jsObjectGetTypedArrayBytesPtr, r.handle, "JSObjectGetTypedArrayBytesPtr")
 	purego.RegisterLibFunc(&r.jsObjectGetTypedArrayByteLength, r.handle, "JSObjectGetTypedArrayByteLength")
+	purego.RegisterLibFunc(&r.jsObjectGetTypedArrayByteOffset, r.handle, "JSObjectGetTypedArrayByteOffset")
 	purego.RegisterLibFunc(&r.jsObjectGetArrayBufferBytesPtr, r.handle, "JSObjectGetArrayBufferBytesPtr")
 	purego.RegisterLibFunc(&r.jsObjectGetArrayBufferByteLength, r.handle, "JSObjectGetArrayBufferByteLength")
+	purego.RegisterLibFunc(&r.jsValueGetTypedArrayType, r.handle, "JSValueGetTypedArrayType")
 }
 
 // drainUnprotectQueue is kept for legacy compatibility but should

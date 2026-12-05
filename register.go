@@ -167,6 +167,10 @@ func convertArg(arg any, target reflect.Type) (reflect.Value, error) {
 		return reflect.Value{}, fmt.Errorf("unsupported map type %s", target)
 
 	case reflect.Slice:
+		// Binary data (ArrayBuffers, typed arrays, DataViews) arrives as []byte.
+		if b, ok := arg.([]byte); ok && target.Elem().Kind() == reflect.Uint8 {
+			return reflect.ValueOf(b).Convert(target), nil
+		}
 		// Pass through []any.
 		if target == reflect.TypeOf([]any(nil)) {
 			s, ok := arg.([]any)

@@ -152,7 +152,9 @@ func (r *Runtime) jsArrayToGoSlice(arrPtr uintptr) []any {
 // itoa converts int to string without importing strconv.
 // jsToGoCallback converts a JSValueRef to a Go value without returning *Value.
 // This avoids mutex deadlock since callbacks run with the mutex already held.
-// Object arguments are converted via JSON.stringify to map[string]any or []any.
+// Functions become *JSFunc; ArrayBuffers, typed arrays and DataViews become a
+// []byte copy of their bytes; other objects are converted via JSON.stringify
+// to map[string]any or []any.
 func (r *Runtime) jsToGoCallback(ptr uintptr) any {
 	if ptr == 0 {
 		return nil
@@ -172,6 +174,9 @@ func (r *Runtime) jsToGoCallback(ptr uintptr) any {
 		obj := r.jsValueToObject(r.ctx, ptr, nil)
 		if obj != 0 && r.jsObjectIsFunction(r.ctx, obj) {
 			return r.newJSFunc(obj)
+		}
+		if b, ok := r.bufferSourceBytes(obj); ok {
+			return b
 		}
 		// Object: convert via JSON.stringify → json.Unmarshal.
 		return r.jsObjectToGo(ptr)
