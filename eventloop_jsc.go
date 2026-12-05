@@ -12,7 +12,7 @@ func (r *Runtime) drainMicrotasks() {}
 // nextDelayLocked returns the duration until the next timer fires.
 // Returns 0 if there are immediates ready. Returns -1 if no pending timers.
 func (r *Runtime) nextDelayLocked() time.Duration {
-	jsStr := r.jsStringCreateWithUTF8CString("__eventLoop.nextDelay()")
+	jsStr := r.jsStringCreate("__eventLoop.nextDelay()")
 	defer r.jsStringRelease(jsStr)
 	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, nil)
 	if result == 0 {
@@ -27,7 +27,7 @@ func (r *Runtime) nextDelayLocked() time.Duration {
 
 // evalBoolLocked evaluates a JS expression and returns its boolean value.
 func (r *Runtime) evalBoolLocked(code string) bool {
-	jsStr := r.jsStringCreateWithUTF8CString(code)
+	jsStr := r.jsStringCreate(code)
 	defer r.jsStringRelease(jsStr)
 	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, nil)
 	if result == 0 {
@@ -38,7 +38,7 @@ func (r *Runtime) evalBoolLocked(code string) bool {
 
 // evalIsUndefinedLocked evaluates a JS expression and checks if the result is undefined.
 func (r *Runtime) evalIsUndefinedLocked(code string) bool {
-	jsStr := r.jsStringCreateWithUTF8CString(code)
+	jsStr := r.jsStringCreate(code)
 	defer r.jsStringRelease(jsStr)
 	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, nil)
 	if result == 0 {
@@ -49,7 +49,7 @@ func (r *Runtime) evalIsUndefinedLocked(code string) bool {
 
 // evalStringLocked evaluates a JS expression and returns its string value.
 func (r *Runtime) evalStringLocked(code string) string {
-	jsStr := r.jsStringCreateWithUTF8CString(code)
+	jsStr := r.jsStringCreate(code)
 	defer r.jsStringRelease(jsStr)
 	var exc uintptr
 	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, &exc)

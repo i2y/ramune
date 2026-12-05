@@ -304,7 +304,7 @@ func (v *Value) Len() (int, error) {
 			return
 		}
 
-		jsName := v.rt.jsStringCreateWithUTF8CString("length")
+		jsName := v.rt.jsStringCreate("length")
 		defer v.rt.jsStringRelease(jsName)
 		prop := v.rt.jsObjectGetProperty(v.rt.ctx, obj, jsName, nil)
 		if prop == 0 || v.rt.jsValueIsUndefined(v.rt.ctx, prop) {
@@ -327,7 +327,7 @@ func (v *Value) Has(name string) bool {
 		if obj == 0 {
 			return
 		}
-		jsName := v.rt.jsStringCreateWithUTF8CString(name)
+		jsName := v.rt.jsStringCreate(name)
 		defer v.rt.jsStringRelease(jsName)
 		prop := v.rt.jsObjectGetProperty(v.rt.ctx, obj, jsName, nil)
 		result = prop != 0 && !v.rt.jsValueIsUndefined(v.rt.ctx, prop)
@@ -348,7 +348,7 @@ func (v *Value) Delete(name string) error {
 			err = &JSError{Context: "Delete", Message: "value is not an object"}
 			return
 		}
-		jsName := v.rt.jsStringCreateWithUTF8CString(name)
+		jsName := v.rt.jsStringCreate(name)
 		defer v.rt.jsStringRelease(jsName)
 		v.rt.jsObjectDeleteProperty(v.rt.ctx, obj, jsName, nil)
 	})
@@ -428,7 +428,7 @@ func (v *Value) Attr(name string) *Value {
 		if obj == 0 {
 			return
 		}
-		jsName := v.rt.jsStringCreateWithUTF8CString(name)
+		jsName := v.rt.jsStringCreate(name)
 		defer v.rt.jsStringRelease(jsName)
 		prop := v.rt.jsObjectGetProperty(v.rt.ctx, obj, jsName, nil)
 		if prop == 0 || v.rt.jsValueIsUndefined(v.rt.ctx, prop) {
@@ -457,7 +457,7 @@ func (v *Value) SetAttr(name string, val any) error {
 			err = fmt.Errorf("ramune: SetAttr(%q): %w", name, e)
 			return
 		}
-		jsName := v.rt.jsStringCreateWithUTF8CString(name)
+		jsName := v.rt.jsStringCreate(name)
 		defer v.rt.jsStringRelease(jsName)
 		v.rt.jsObjectSetProperty(v.rt.ctx, obj, jsName, jsVal, 0, nil)
 	})

@@ -125,7 +125,8 @@ type Runtime struct {
 	jsGarbageCollect func(uintptr)
 
 	// --- String ---
-	jsStringCreateWithUTF8CString     func(string) uintptr
+	jsStringCreateWithUTF8CString     func(string) uintptr // use jsStringCreate
+	jsStringCreateWithCharacters      func(*uint16, uint64) uintptr
 	jsStringRelease                   func(uintptr)
 	jsStringGetMaximumUTF8CStringSize func(uintptr) uint64
 	jsStringGetUTF8CString            func(uintptr, []byte, uint64) uint64
@@ -752,7 +753,7 @@ func (r *Runtime) EvalWithContext(ctx context.Context, code string) (*Value, err
 // Must be called on the dedicated JSC goroutine.
 func (r *Runtime) evalScriptLocked(code, context string) (uintptr, error) {
 	r.drainUnprotectQueue()
-	jsStr := r.jsStringCreateWithUTF8CString(code)
+	jsStr := r.jsStringCreate(code)
 	defer r.jsStringRelease(jsStr)
 
 	var exc uintptr
@@ -828,7 +829,7 @@ func (r *Runtime) NewObject(props map[string]any) (*Value, error) {
 				err = fmt.Errorf("ramune: NewObject property %q: %w", key, e)
 				return
 			}
-			jsKey := r.jsStringCreateWithUTF8CString(key)
+			jsKey := r.jsStringCreate(key)
 			r.jsObjectSetProperty(r.ctx, obj, jsKey, jsVal, 0, nil)
 			r.jsStringRelease(jsKey)
 		}
@@ -921,7 +922,7 @@ func (r *Runtime) getExceptionInfo(exc uintptr) (msg, stack string) {
 	if obj == 0 {
 		return msg, ""
 	}
-	stackName := r.jsStringCreateWithUTF8CString("stack")
+	stackName := r.jsStringCreate("stack")
 	defer r.jsStringRelease(stackName)
 	stackVal := r.jsObjectGetProperty(r.ctx, obj, stackName, nil)
 	if stackVal == 0 || r.jsValueIsUndefined(r.ctx, stackVal) {
@@ -999,6 +1000,7 @@ func (r *Runtime) bindFunctions() (err error) {
 
 	// String
 	purego.RegisterLibFunc(&r.jsStringCreateWithUTF8CString, r.handle, "JSStringCreateWithUTF8CString")
+	purego.RegisterLibFunc(&r.jsStringCreateWithCharacters, r.handle, "JSStringCreateWithCharacters")
 	purego.RegisterLibFunc(&r.jsStringRelease, r.handle, "JSStringRelease")
 	purego.RegisterLibFunc(&r.jsStringGetMaximumUTF8CStringSize, r.handle, "JSStringGetMaximumUTF8CStringSize")
 	purego.RegisterLibFunc(&r.jsStringGetUTF8CString, r.handle, "JSStringGetUTF8CString")

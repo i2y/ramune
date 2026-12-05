@@ -1967,3 +1967,28 @@ func TestValueBytesOfView(t *testing.T) {
 		t.Error("Bytes of a string: want an error")
 	}
 }
+
+// Strings from Go reach JavaScript whole: a NUL byte does not end them, and
+// each byte that is not part of valid UTF-8 becomes U+FFFD.
+func TestGoStringsReachJSWhole(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+
+	if err := r.RegisterFunc("nul", func(args []any) (any, error) { return "a\x00b", nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RegisterFunc("invalid", func(args []any) (any, error) { return "\xffA\xfe", nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RegisterFunc("echo", func(args []any) (any, error) { return args[0], nil }); err != nil {
+		t.Fatal(err)
+	}
+	v, err := r.Eval("[nul().length, nul().charCodeAt(1), invalid() === '\\uFFFDA\\uFFFD', echo('x\\u0000y') === 'x\\u0000y', 'p\x00q'.length].join()")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if got, _ := v.GoString(); got != "3,0,true,true,3" {
+		t.Fatalf("got %q, want %q", got, "3,0,true,true,3")
+	}
+}

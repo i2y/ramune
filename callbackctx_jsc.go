@@ -47,7 +47,7 @@ func (cc *CallbackContext) Exec(code string) error {
 // GetProperty reads a property from the global object.
 func (cc *CallbackContext) GetProperty(name string) (any, error) {
 	global := cc.rt.jsContextGetGlobalObject(cc.rt.ctx)
-	propName := cc.rt.jsStringCreateWithUTF8CString(name)
+	propName := cc.rt.jsStringCreate(name)
 	defer cc.rt.jsStringRelease(propName)
 	var exc uintptr
 	val := cc.rt.jsObjectGetProperty(cc.rt.ctx, global, propName, &exc)
@@ -60,7 +60,7 @@ func (cc *CallbackContext) GetProperty(name string) (any, error) {
 // SetProperty sets a property on the global object.
 func (cc *CallbackContext) SetProperty(name string, value any) error {
 	global := cc.rt.jsContextGetGlobalObject(cc.rt.ctx)
-	propName := cc.rt.jsStringCreateWithUTF8CString(name)
+	propName := cc.rt.jsStringCreate(name)
 	defer cc.rt.jsStringRelease(propName)
 	jsVal, err := cc.rt.goToJS(value)
 	if err != nil {

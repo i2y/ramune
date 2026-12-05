@@ -70,14 +70,14 @@ func (s *bunServerState) ensureHandlerCached(r *Runtime) {
 	}
 	global := r.jsContextGetGlobalObject(r.ctx)
 
-	fastName := r.jsStringCreateWithUTF8CString("__bunHandleFast")
+	fastName := r.jsStringCreate("__bunHandleFast")
 	s.handlers.fast = r.jsObjectGetProperty(r.ctx, global, fastName, nil)
 	if s.handlers.fast != 0 {
 		r.jsValueProtect(r.ctx, s.handlers.fast)
 	}
 	r.jsStringRelease(fastName)
 
-	handleName := r.jsStringCreateWithUTF8CString("__bunHandle")
+	handleName := r.jsStringCreate("__bunHandle")
 	s.handlers.handle = r.jsObjectGetProperty(r.ctx, global, handleName, nil)
 	if s.handlers.handle != 0 {
 		r.jsValueProtect(r.ctx, s.handlers.handle)
@@ -100,7 +100,7 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 	bodyB64JS := r.jsValueMakeBoolean(r.ctx, bodyB64)
 
 	// Parse pre-marshaled headers JSON to a JS object.
-	hdCode := r.jsStringCreateWithUTF8CString("(" + req.HeadersJSON + ")")
+	hdCode := r.jsStringCreate("(" + req.HeadersJSON + ")")
 	headersJS := roots.keep(r.jsEvaluateScript(r.ctx, hdCode, 0, 0, 0, nil))
 	r.jsStringRelease(hdCode)
 	if headersJS == 0 {
@@ -124,7 +124,7 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 			b64Flag = "true"
 		}
 		code := `__bunHandleFast("` + escJS(req.Method) + `","` + escJS(req.URL) + `","` + escJS(bodyEnc) + `",` + req.HeadersJSON + `,` + b64Flag + `)`
-		jsStr := r.jsStringCreateWithUTF8CString(code)
+		jsStr := r.jsStringCreate(code)
 		result = r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, nil)
 		r.jsStringRelease(jsStr)
 	}
@@ -154,12 +154,12 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 			`function(v){globalThis['` + asyncKey + `']=__bunExtract(v);},` +
 			`function(e){globalThis['` + asyncKey + `']='500\n{}\n'+String(e);});` +
 			`delete globalThis.__bunPendingPromise;`
-		setupJS := r.jsStringCreateWithUTF8CString(setupCode)
+		setupJS := r.jsStringCreate(setupCode)
 		setupResult := r.jsEvaluateScript(r.ctx, setupJS, 0, 0, 0, nil)
 		r.jsStringRelease(setupJS)
 
 		if setupResult == 0 {
-			cleanJS := r.jsStringCreateWithUTF8CString("delete globalThis.__bunPendingPromise")
+			cleanJS := r.jsStringCreate("delete globalThis.__bunPendingPromise")
 			r.jsEvaluateScript(r.ctx, cleanJS, 0, 0, 0, nil)
 			r.jsStringRelease(cleanJS)
 			s.respond(req.ID, httpResponse{Status: 500, Body: "async setup failed"})
@@ -170,9 +170,9 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 		// Unlike the old tight loop (1000 iterations), this respects
 		// setTimeout delays by sleeping between ticks when timers are pending.
 		checkCode := `globalThis['` + asyncKey + `']`
-		tickJS := r.jsStringCreateWithUTF8CString("__eventLoop.tick()")
-		checkJS := r.jsStringCreateWithUTF8CString(checkCode)
-		nextDelayJS := r.jsStringCreateWithUTF8CString("__eventLoop.nextDelay()")
+		tickJS := r.jsStringCreate("__eventLoop.tick()")
+		checkJS := r.jsStringCreate(checkCode)
+		nextDelayJS := r.jsStringCreate("__eventLoop.nextDelay()")
 
 		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
@@ -189,7 +189,7 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 
 			if checkResult != 0 && !r.jsValueIsNull(r.ctx, checkResult) && !r.jsValueIsUndefined(r.ctx, checkResult) {
 				raw = r.jsValueToGoString(checkResult)
-				cleanJS := r.jsStringCreateWithUTF8CString("delete globalThis['" + asyncKey + "']")
+				cleanJS := r.jsStringCreate("delete globalThis['" + asyncKey + "']")
 				r.jsEvaluateScript(r.ctx, cleanJS, 0, 0, 0, nil)
 				r.jsStringRelease(cleanJS)
 				break
@@ -214,7 +214,7 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 		r.jsStringRelease(nextDelayJS)
 
 		if raw == "__async__" {
-			cleanJS := r.jsStringCreateWithUTF8CString("delete globalThis['" + asyncKey + "']")
+			cleanJS := r.jsStringCreate("delete globalThis['" + asyncKey + "']")
 			r.jsEvaluateScript(r.ctx, cleanJS, 0, 0, 0, nil)
 			r.jsStringRelease(cleanJS)
 			raw = "500\n{}\nasync handler timeout"

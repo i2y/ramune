@@ -34,11 +34,11 @@ func (r *Runtime) registerFuncLocked(name string, fn GoFunc) error {
 	r.goFuncs = append(r.goFuncs, fn)
 
 	// Create JS wrapper: globalThis.name = function() { return __dispatch(id, arguments); }
-	jsName := r.jsStringCreateWithUTF8CString(name)
+	jsName := r.jsStringCreate(name)
 	defer r.jsStringRelease(jsName)
 
 	// Use Eval to create a function that calls __dispatch with the ID.
-	code := r.jsStringCreateWithUTF8CString(
+	code := r.jsStringCreate(
 		`(function(id) { return function() { return __dispatch(id, Array.prototype.slice.call(arguments)); }; })(` +
 			itoa(id) + `)`)
 	defer r.jsStringRelease(code)
@@ -89,7 +89,7 @@ func (r *Runtime) ensureDispatcher() error {
 		result, err := r.goFuncs[id](goArgs)
 		if err != nil {
 			if exc != 0 {
-				errStr := r.jsStringCreateWithUTF8CString(err.Error())
+				errStr := r.jsStringCreate(err.Error())
 				errVal := r.jsValueMakeString(r.ctx, errStr)
 				r.jsStringRelease(errStr)
 				*(*uintptr)(unsafe.Pointer(exc)) = errVal
@@ -109,7 +109,7 @@ func (r *Runtime) ensureDispatcher() error {
 	r.callbacks = append(r.callbacks, cb)
 
 	// Register __dispatch as a global JSC function.
-	dispatchName := r.jsStringCreateWithUTF8CString("__dispatch")
+	dispatchName := r.jsStringCreate("__dispatch")
 	defer r.jsStringRelease(dispatchName)
 
 	fnObj := r.jsObjectMakeFunctionWithCallback(r.ctx, dispatchName, cb)
@@ -127,7 +127,7 @@ func (r *Runtime) jsArrayToGoSlice(arrPtr uintptr) []any {
 	}
 
 	// Get array length.
-	lengthName := r.jsStringCreateWithUTF8CString("length")
+	lengthName := r.jsStringCreate("length")
 	defer r.jsStringRelease(lengthName)
 
 	obj := r.jsValueToObject(r.ctx, arrPtr, nil)
@@ -190,11 +190,11 @@ func (r *Runtime) ensureJSONStringify() {
 		return
 	}
 	global := r.jsContextGetGlobalObject(r.ctx)
-	jsonName := r.jsStringCreateWithUTF8CString("JSON")
+	jsonName := r.jsStringCreate("JSON")
 	defer r.jsStringRelease(jsonName)
 	jsonObj := r.jsObjectGetProperty(r.ctx, global, jsonName, nil)
 
-	strName := r.jsStringCreateWithUTF8CString("stringify")
+	strName := r.jsStringCreate("stringify")
 	defer r.jsStringRelease(strName)
 	fn := r.jsObjectGetProperty(r.ctx, jsonObj, strName, nil)
 

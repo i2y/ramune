@@ -67,7 +67,7 @@ func (r *Runtime) installVM() error {
 		}
 
 		// Evaluate in the isolated context.
-		jsStr := r.jsStringCreateWithUTF8CString(code)
+		jsStr := r.jsStringCreate(code)
 		defer r.jsStringRelease(jsStr)
 
 		var exc uintptr
@@ -148,14 +148,14 @@ func (r *Runtime) jsonStringifyInContext(ctx, val uintptr) string {
 	// Get JSON.stringify: evaluate "JSON.stringify" to get the function, then call it.
 	// Simpler approach: convert the value to string via JSValueToStringCopy which calls toString().
 	// For objects this gives "[object Object]". Instead, we evaluate a small script.
-	script := r.jsStringCreateWithUTF8CString("JSON")
+	script := r.jsStringCreate("JSON")
 	defer r.jsStringRelease(script)
 	var exc uintptr
 	jsonObj := r.jsEvaluateScript(ctx, script, 0, 0, 0, &exc)
 	if jsonObj == 0 {
 		return ""
 	}
-	strName := r.jsStringCreateWithUTF8CString("stringify")
+	strName := r.jsStringCreate("stringify")
 	defer r.jsStringRelease(strName)
 	stringifyFn := r.jsObjectGetProperty(ctx, jsonObj, strName, nil)
 	if stringifyFn == 0 {

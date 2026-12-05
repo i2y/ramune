@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -66,6 +69,21 @@ func (t *jsTempRoots) release() {
 	t.vals = t.vals[:0]
 }
 
+// jsStringCreate returns a new JSStringRef holding s; release it with
+// jsStringRelease. JSStringCreateWithUTF8CString ends a string at its first NUL
+// byte and turns one that is not valid UTF-8 into the empty string, so such
+// strings go through UTF-16 instead, with U+FFFD for each byte that is not
+// part of valid UTF-8.
+func (r *Runtime) jsStringCreate(s string) uintptr {
+	if strings.IndexByte(s, 0) < 0 && utf8.ValidString(s) {
+		return r.jsStringCreateWithUTF8CString(s)
+	}
+	units := utf16.Encode([]rune(s))
+	ret := r.jsStringCreateWithCharacters(&units[0], uint64(len(units)))
+	runtime.KeepAlive(units)
+	return ret
+}
+
 // goToJS converts a Go value to a JSValueRef. The result is not protected:
 // keep it with jsTempRoots if another JSC call can run before JSC holds it.
 // Must be called with rt.mu held.
@@ -107,7 +125,7 @@ func (r *Runtime) goToJS(v any) (uintptr, error) {
 	case float64:
 		return r.jsValueMakeNumber(r.ctx, val), nil
 	case string:
-		jsStr := r.jsStringCreateWithUTF8CString(val)
+		jsStr := r.jsStringCreate(val)
 		defer r.jsStringRelease(jsStr)
 		return r.jsValueMakeString(r.ctx, jsStr), nil
 	case nil:
@@ -208,7 +226,7 @@ func (r *Runtime) promiseToJS(rv reflect.Value) (uintptr, error) {
 				}
 				// Store value in temp, resolve, cleanup
 				tmpName := fmt.Sprintf("__pval_%d", seq)
-				jsKey := r.jsStringCreateWithUTF8CString(tmpName)
+				jsKey := r.jsStringCreate(tmpName)
 				globalObj := r.jsContextGetGlobalObject(r.ctx)
 				r.jsObjectSetProperty(r.ctx, globalObj, jsKey, jsVal, 0, nil)
 				r.jsStringRelease(jsKey)
@@ -229,11 +247,11 @@ func (r *Runtime) ensureJSONParse() {
 		return
 	}
 	global := r.jsContextGetGlobalObject(r.ctx)
-	jsonName := r.jsStringCreateWithUTF8CString("JSON")
+	jsonName := r.jsStringCreate("JSON")
 	defer r.jsStringRelease(jsonName)
 	jsonObj := r.jsObjectGetProperty(r.ctx, global, jsonName, nil)
 
-	parseName := r.jsStringCreateWithUTF8CString("parse")
+	parseName := r.jsStringCreate("parse")
 	defer r.jsStringRelease(parseName)
 	fn := r.jsObjectGetProperty(r.ctx, jsonObj, parseName, nil)
 
@@ -255,7 +273,7 @@ func (r *Runtime) jsonParseToJS(v any) (uintptr, error) {
 	if fnObj == 0 {
 		return 0, fmt.Errorf("ramune: JSON.parse not available")
 	}
-	jsStr := r.jsStringCreateWithUTF8CString(string(data))
+	jsStr := r.jsStringCreate(string(data))
 	jsVal := r.jsValueMakeString(r.ctx, jsStr)
 	r.jsStringRelease(jsStr)
 	args := []uintptr{jsVal}

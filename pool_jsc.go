@@ -70,7 +70,7 @@ func (p *RuntimePool) handleRequest(r *Runtime, req poolHTTPReq) httpResponse {
 	urlJS, _ := roots.conv(req.url)
 	bodyJS, _ := roots.conv(req.body)
 
-	hdCode := r.jsStringCreateWithUTF8CString("(" + req.headersJSON + ")")
+	hdCode := r.jsStringCreate("(" + req.headersJSON + ")")
 	headersJS := roots.keep(r.jsEvaluateScript(r.ctx, hdCode, 0, 0, 0, nil))
 	r.jsStringRelease(hdCode)
 	if headersJS == 0 {
@@ -110,7 +110,7 @@ func (p *RuntimePool) handleRequest(r *Runtime, req poolHTTPReq) httpResponse {
 
 func (p *RuntimePool) cacheHandlerRef(r *Runtime) {
 	global := r.jsContextGetGlobalObject(r.ctx)
-	name := r.jsStringCreateWithUTF8CString("__poolHandleFast")
+	name := r.jsStringCreate("__poolHandleFast")
 	fn := r.jsObjectGetProperty(r.ctx, global, name, nil)
 	r.jsStringRelease(name)
 	if fn != 0 && !r.jsValueIsUndefined(r.ctx, fn) {
