@@ -156,16 +156,15 @@ function transferArrayBuffer(buffer) {
 	throw dataCloneError('ArrayBuffer could not be transferred');
 }
 
-function transferMessagePort(port) {
+// commitPortTransfer detaches port and gives its endpoint to clone, the port
+// that serialization made for it.
+function commitPortTransfer(port, clone) {
 	var state = portStates.get(port);
 	if (!state || state.transferred || state.endpoint.closed) {
 		throw dataCloneError('MessagePort is detached');
 	}
 	state.transferred = true;
-	if (state.endpoint.owner === port) state.endpoint.owner = null;
-	var clone = createPort(state.endpoint);
 	state.endpoint.owner = clone;
-	return clone;
 }
 
 // --- Structured serialization ---
@@ -281,22 +280,90 @@ function isError(value) {
 	return value instanceof Error || objectToString.call(value) === '[object Error]';
 }
 
-function serializeView(value, memory) {
-	var isDataView = objectToString.call(value) === '[object DataView]';
-	var buffer = serializeValue(value.buffer, memory);
-	var output;
+// A view's internal slots, read through the intrinsic accessors: own
+// properties or a changed prototype do not change what is serialized.
+function intrinsicGetter(object, name) {
+	var descriptor = Object.getOwnPropertyDescriptor(object, name);
+	return descriptor && descriptor.get;
+}
+var typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+var typedArrayBuffer = intrinsicGetter(typedArrayPrototype, 'buffer');
+var typedArrayByteOffset = intrinsicGetter(typedArrayPrototype, 'byteOffset');
+var typedArrayByteLength = intrinsicGetter(typedArrayPrototype, 'byteLength');
+var typedArrayLength = intrinsicGetter(typedArrayPrototype, 'length');
+// Throws a TypeError for a typed array out of bounds, detached ones included.
+var typedArrayValues = typedArrayPrototype.values;
+var dataViewBuffer = intrinsicGetter(DataView.prototype, 'buffer');
+var dataViewByteOffset = intrinsicGetter(DataView.prototype, 'byteOffset');
+var dataViewByteLength = intrinsicGetter(DataView.prototype, 'byteLength');
+// Throws a TypeError for a DataView out of bounds, detached ones included,
+// and a RangeError for one in bounds that has no byte at the index. (Ekuma's
+// byteLength accessor gives 0 for a DataView out of bounds, where it should
+// throw.)
+var dataViewGetUint8 = DataView.prototype.getUint8;
+var arrayBufferByteLength = intrinsicGetter(ArrayBuffer.prototype, 'byteLength');
+var arrayBufferResizable = intrinsicGetter(ArrayBuffer.prototype, 'resizable');
+var arrayBufferMaxByteLength = intrinsicGetter(ArrayBuffer.prototype, 'maxByteLength');
+var arrayBufferResize = ArrayBuffer.prototype.resize;
+
+function viewInBounds(view, isDataView) {
 	try {
-		if (isDataView) {
-			if (value.byteOffset === 0 && value.byteLength === buffer.byteLength) output = new DataView(buffer);
-			else output = new DataView(buffer, value.byteOffset, value.byteLength);
-		} else {
-			var Ctor = typedArrayConstructors[typedArrayName.call(value)];
-			if (value.byteOffset === 0 && value.byteLength === buffer.byteLength) output = new Ctor(buffer);
-			else output = new Ctor(buffer, value.byteOffset, value.length);
-		}
-	} catch (_) {
-		throw dataCloneError('ArrayBufferView is out of bounds');
+		if (isDataView) dataViewGetUint8.call(view, 0);
+		else typedArrayValues.call(view);
+		return true;
+	} catch (e) {
+		return isDataView && e instanceof RangeError;
 	}
+}
+
+// tracksLength reports whether a view of a resizable ArrayBuffer follows the
+// buffer's length: whether its [[ArrayLength]] or [[ByteLength]] is auto.
+// No accessor reflects that, and only a view that reaches the end of its
+// buffer can, so this resizes the buffer by one element and back, with no
+// script running in between, and puts back the bytes the shrinking dropped.
+// A view that tracks the length grows or shrinks with the buffer; one of a
+// fixed length stays the same or goes out of bounds.
+function tracksLength(view, isDataView, buffer, byteOffset, byteLength, elementSize) {
+	if (typeof arrayBufferResize !== 'function' || !arrayBufferResizable || !arrayBufferResizable.call(buffer)) return false;
+	var bufferLength = arrayBufferByteLength.call(buffer);
+	if (bufferLength - byteOffset - byteLength >= elementSize) return false;
+	var currentByteLength = function() {
+		return isDataView ? dataViewByteLength.call(view) : typedArrayByteLength.call(view);
+	};
+	if (bufferLength + elementSize <= arrayBufferMaxByteLength.call(buffer)) {
+		arrayBufferResize.call(buffer, bufferLength + elementSize);
+		var grown = currentByteLength();
+		arrayBufferResize.call(buffer, bufferLength);
+		return grown !== byteLength;
+	}
+	// The buffer cannot grow by an element. A view of no bytes at its very
+	// end then behaves the same whether it tracks the length or not.
+	if (bufferLength - elementSize < byteOffset) return false;
+	var Bytes = typedArrayConstructors.Uint8Array;
+	var dropped = new Bytes(elementSize);
+	dropped.set(new Bytes(buffer, bufferLength - elementSize, elementSize));
+	arrayBufferResize.call(buffer, bufferLength - elementSize);
+	var tracking = viewInBounds(view, isDataView);
+	arrayBufferResize.call(buffer, bufferLength);
+	new Bytes(buffer, bufferLength - elementSize, elementSize).set(dropped);
+	return tracking;
+}
+
+function serializeView(value, memory) {
+	var name = typedArrayName.call(value);
+	var isDataView = name === undefined;
+	if (!viewInBounds(value, isDataView)) throw dataCloneError('ArrayBufferView is out of bounds');
+	var source = isDataView ? dataViewBuffer.call(value) : typedArrayBuffer.call(value);
+	var byteOffset = isDataView ? dataViewByteOffset.call(value) : typedArrayByteOffset.call(value);
+	var byteLength = isDataView ? dataViewByteLength.call(value) : typedArrayByteLength.call(value);
+	var Ctor = isDataView ? DataView : typedArrayConstructors[name];
+	var elementSize = isDataView ? 1 : Ctor.BYTES_PER_ELEMENT;
+	var tracking = !isSharedArrayBuffer(source) && tracksLength(value, isDataView, source, byteOffset, byteLength, elementSize);
+	var buffer = serializeValue(source, memory);
+	var output;
+	if (tracking) output = new Ctor(buffer, byteOffset);
+	else if (isDataView) output = new DataView(buffer, byteOffset, byteLength);
+	else output = new Ctor(buffer, byteOffset, typedArrayLength.call(value));
 	memory.set(value, output);
 	return output;
 }
@@ -442,20 +509,31 @@ function serializeWithTransfer(value, transferInput, sourcePort) {
 		}
 	}
 
+	// As StructuredSerializeWithTransfer does, serialize first and transfer
+	// afterwards, so that serialization, the getters it calls included, sees
+	// the transferred objects as they were: a view over a transferred buffer
+	// is read while the buffer is still attached, and nothing is transferred
+	// when serialization throws. A transferred buffer is serialized as its
+	// contents, which the transfer then takes from it; a port's clone takes
+	// over its endpoint then.
 	var memory = new Map();
-	var transferred = [];
+	var portClones = [];
+	for (i = 0; i < transfer.length; i++) {
+		if (portStates.has(transfer[i])) {
+			var portClone = createPort(portStates.get(transfer[i]).endpoint);
+			memory.set(transfer[i], portClone);
+			portClones.push(portClone);
+		}
+	}
+	var serialized = serializeValue(value, memory);
 	for (i = 0; i < transfer.length; i++) {
 		var transferable = transfer[i];
-		var moved;
-		if (transferable instanceof ArrayBuffer && !isSharedArrayBuffer(transferable)) moved = transferArrayBuffer(transferable);
-		else moved = transferMessagePort(transferable);
-		memory.set(transferable, moved);
-		transferred.push(moved);
+		if (transferable instanceof ArrayBuffer && !isSharedArrayBuffer(transferable)) transferArrayBuffer(transferable);
+		else commitPortTransfer(transferable, memory.get(transferable));
 	}
 	return {
-		value: serializeValue(value, memory),
-		transferred: transferred,
-		transferredPorts: transferred.filter(function(item) { return portStates.has(item); })
+		value: serialized,
+		transferredPorts: portClones
 	};
 }
 

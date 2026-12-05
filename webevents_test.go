@@ -547,6 +547,63 @@ func TestStructuredCloneKeysAndViews(t *testing.T) {
 	`)
 }
 
+// Serialization comes before the transfer, as StructuredSerializeWithTransfer
+// orders them: a view over a transferred buffer keeps its geometry, a view
+// out of bounds is a DataCloneError, a view that tracks its buffer's length
+// still does in the clone, and a failed serialization transfers nothing.
+func TestStructuredCloneTransferAndViewGeometry(t *testing.T) {
+	r := newWebEventsRuntime(t)
+	defer r.Close()
+	runWebEventsScript(t, r, `
+		function errorName(fn) { try { fn(); return 'no error'; } catch (e) { return e.name; } }
+		var source = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+		var view = new Uint16Array(source.buffer, 2, 2);
+		var moved = structuredClone(view, { transfer: [view.buffer] });
+		checkEq(source.buffer.byteLength, 0, 'the buffer is detached');
+		checkEq(moved.byteOffset + ':' + moved.length + ':' + moved.buffer.byteLength, '2:2:8', 'the view keeps its geometry');
+		checkEq(Array.from(new Uint8Array(moved.buffer)).join(), '1,2,3,4,5,6,7,8', 'the contents move');
+
+		var seen = new ArrayBuffer(4), sawAttached = false;
+		structuredClone({ get a() { sawAttached = seen.byteLength === 4; return 1; }, b: seen }, { transfer: [seen] });
+		check(sawAttached, 'getters run before the transfer');
+		var kept = new ArrayBuffer(4);
+		checkEq(errorName(function() { structuredClone({ f: function() {}, b: kept }, { transfer: [kept] }); }), 'DataCloneError',
+			'a function is not serializable');
+		checkEq(kept.byteLength, 4, 'nothing is transferred when serialization throws');
+		var channel = new MessageChannel();
+		checkEq(errorName(function() { structuredClone(Symbol(), { transfer: [channel.port1] }); }), 'DataCloneError',
+			'a symbol is not serializable');
+		check(structuredClone(null, { transfer: [channel.port1] }) === null, 'the port is still transferable');
+
+		var resizable = new ArrayBuffer(16, { maxByteLength: 64 });
+		var outOfBounds = new Uint8Array(resizable, 8);
+		resizable.resize(4);
+		checkEq(errorName(function() { structuredClone(outOfBounds); }), 'DataCloneError', 'a typed array out of bounds');
+		var fixedView = new DataView(resizable, 0, 4);
+		resizable.resize(2);
+		checkEq(errorName(function() { structuredClone(fixedView); }), 'DataCloneError', 'a DataView out of bounds');
+
+		resizable.resize(16);
+		new Uint8Array(resizable).set([9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6]);
+		var tracking = structuredClone(new Uint16Array(resizable, 4));
+		var fixedToEnd = structuredClone(new Uint16Array(resizable, 4, 6));
+		tracking.buffer.resize(32);
+		fixedToEnd.buffer.resize(32);
+		checkEq(tracking.length + ':' + fixedToEnd.length, '14:6', 'only a view that tracks the length does in the clone');
+		checkEq(Array.from(new Uint8Array(resizable)).join(), '9,8,7,6,5,4,3,2,1,0,1,2,3,4,5,6', 'the source is unchanged');
+
+		var full = new ArrayBuffer(8, { maxByteLength: 8 });
+		new Uint8Array(full).set([1, 2, 3, 4, 5, 6, 7, 8]);
+		var fullTracking = structuredClone(new DataView(full, 2));
+		var fullFixed = structuredClone(new DataView(full, 2, 6));
+		fullTracking.buffer.resize(4);
+		fullFixed.buffer.resize(4);
+		checkEq(fullTracking.byteLength, 2, 'a tracking view of a buffer at its maximum length');
+		checkEq(errorName(function() { return fullFixed.getUint8(0); }), 'TypeError', 'a fixed view of a buffer at its maximum length');
+		checkEq(Array.from(new Uint8Array(full)).join() + ':' + full.byteLength, '1,2,3,4,5,6,7,8:8', 'the full buffer is unchanged');
+	`)
+}
+
 // The web platform layer comes with NodeCompat, WinterTC or fetch; a bare
 // runtime stays a plain JavaScript engine.
 func TestWebEventsNotInstalledInBareRuntime(t *testing.T) {
