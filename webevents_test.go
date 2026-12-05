@@ -5,6 +5,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/i2y/ramune"
 )
@@ -181,24 +182,29 @@ func TestAbortSignalConformance(t *testing.T) {
 func TestAbortSignalTimeoutDoesNotKeepLoopAlive(t *testing.T) {
 	r := newWebEventsRuntime(t)
 	defer r.Close()
+	// The timer is far off, so the loop has nothing else to wait for: it
+	// must return at once instead of running the timer.
 	if err := r.Exec(`
 		globalThis.aborted = false;
-		var signal = AbortSignal.timeout(1);
+		var signal = AbortSignal.timeout(10000);
 		signal.onabort = function() { globalThis.aborted = true; };
 	`); err != nil {
 		t.Fatal(err)
 	}
+	start := time.Now()
 	if err := r.RunEventLoop(); err != nil {
 		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("AbortSignal.timeout's timer kept the event loop alive by itself for %v", elapsed)
 	}
 	v, err := r.Eval(`globalThis.aborted`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close()
-	aborted, _ := v.Bool()
-	if aborted {
-		t.Fatal("AbortSignal.timeout's timer kept the event loop alive by itself")
+	if aborted, _ := v.Bool(); aborted {
+		t.Fatal("the signal aborted before its timeout")
 	}
 }
 
