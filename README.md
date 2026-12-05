@@ -1154,21 +1154,24 @@ Ramune implements the [WinterTC Minimum Common Web API](https://min-common-api.p
 | `ReadableStream` / `WritableStream` / `TransformStream` | Supported (pipeTo, pipeThrough, tee, BYOB, async iterator) |
 | `ReadableStreamBYOBReader` / `ReadableByteStreamController` | Supported |
 | `CompressionStream` / `DecompressionStream` | Supported (gzip, deflate, deflate-raw, brotli) |
-| `TextEncoder` / `TextDecoder` | Supported (UTF-8) |
+| `TextEncoder` / `TextDecoder` | Supported (UTF-8 encoding; decoding in every Encoding Standard encoding) |
 | `TextEncoderStream` / `TextDecoderStream` | Supported |
 | `crypto.subtle` | Supported (digest, sign/verify, encrypt/decrypt, importKey/exportKey, deriveBits/deriveKey) |
 | `crypto.getRandomValues` / `randomUUID` | Supported |
 | `Blob` / `File` / `FormData` | Supported (stream, bytes, slice, MIME normalization) |
+| `URL.createObjectURL` / `revokeObjectURL` | Supported (`blob:` URLs, fetched with `Range` support) |
+| `FileReader` / `ProgressEvent` | Supported |
 | `AbortController` / `AbortSignal` | Supported (timeout, abort, any) |
 | `EventTarget` / `Event` / `CustomEvent` | Supported (addEventListener, once, signal, handleEvent) |
 | `ErrorEvent` / `PromiseRejectionEvent` / `MessageEvent` | Supported |
 | `MessageChannel` / `MessagePort` | Supported |
+| `BroadcastChannel` | Supported (between the channels of one runtime) |
 | `DOMException` | Supported (all legacy error codes) |
 | `URL` / `URLSearchParams` / `URLPattern` | Supported |
 | `WebSocket` | Supported (server-side via Ramune.serve) |
-| `Performance` / `performance.now` | Supported (mark, measure, timeOrigin) |
+| `Performance` / `performance.now` | Supported (mark, measure, getEntries, PerformanceObserver, timeOrigin) |
 | `SharedArrayBuffer` / `Atomics` | Supported (Go []byte backed, wait/notify/waitAsync) |
-| `structuredClone` | Supported (circular refs, Map, Set, Date, RegExp, TypedArray) |
+| `structuredClone` | Supported (HTML structured serialization; transfers ArrayBuffers and MessagePorts) |
 | `atob` / `btoa` | Supported |
 | `setTimeout` / `setInterval` / `queueMicrotask` | Supported |
 | `navigator.userAgent` | Supported |
@@ -1185,22 +1188,48 @@ Ramune's Web API implementations are validated against the [Web Platform Tests](
 make test-wpt   # run WPT conformance tests
 ```
 
-Pass rates measure coverage against the full WPT subtest corpus, which includes browser-only edge cases irrelevant to a non-browser runtime (layout, DOM mutation, cross-window postMessage, etc.). Mainstream Workers patterns like `fetch`, `Response.json`, basic streaming readers/writers, and compression round-trips work reliably in practice; the unmet percentages are dominated by those browser-specific subtests and a handful of obscure stream-controller races. Run `make test-wpt` for the exact failing subtests per category.
+The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 53301 (88.2%): it also fails the tests that need `WebAssembly`, which it lacks, those of the `console` namespace object's shape, and the one that needs an immutable global prototype.
 
-The Web APIs are Go-side polyfills, so both backends pass at the same rates. The one subtest that differs needs `WebAssembly`, which Ekuma lacks.
+Most of the remaining failures fall into a few groups:
 
-| Category | Pass Rate |
-|----------|-----------|
-| timers | 100% |
-| atob/btoa | 99% |
-| hr-time | 86% |
-| FileAPI/blob | 82% |
-| microtask-queuing | 80% |
-| compression | 63% |
-| dom/abort | 61% |
-| streams | 53% |
-| dom/events | 46% |
-| webmessaging | 33% |
+- `.tentative` tests of drafts: all 5978 WebCryptoAPI failures (the Modern Algorithms draft, Ed448 and X448).
+- Blob and File types parsed as MIME types (mimesniff), which the File API has not adopted ([w3c/FileAPI#43](https://github.com/w3c/FileAPI/issues/43)).
+- Forbidden request headers, which a server runtime does not restrict, and tests that need the WPT server's Python handlers or an HTTP cache (most of fetch/api/headers and fetch/api/request).
+- `XMLHttpRequest`, workers, and `SharedArrayBuffer` made from shared `WebAssembly.Memory`, which embedded JavaScriptCore does not support.
+- URLPattern features newer than the bundled urlpattern-polyfill.
+
+| Category | Passed | Subtests | Pass rate |
+|----------|-------:|---------:|----------:|
+| encoding | 11691 | 11790 | 99.2% |
+| url | 4818 | 4818 | 100% |
+| urlpattern | 757 | 809 | 93.6% |
+| dom/abort | 35 | 35 | 100% |
+| dom/events | 41 | 41 | 100% |
+| dom (idlharness) | 219 | 219 | 100% |
+| compression | 324 | 336 | 96.4% |
+| streams | 1404 | 1416 | 99.2% |
+| webmessaging | 53 | 58 | 91.4% |
+| FileAPI | 523 | 555 | 94.2% |
+| hr-time | 34 | 36 | 94.4% |
+| performance-timeline | 91 | 100 | 91.0% |
+| user-timing | 117 | 117 | 100% |
+| html/webappapis/atob | 380 | 380 | 100% |
+| html/webappapis/timers | 10 | 10 | 100% |
+| html/webappapis/microtask-queuing | 6 | 6 | 100% |
+| html/webappapis/structured-clone | 133 | 134 | 99.3% |
+| fetch/api/headers | 147 | 286 | 51.4% |
+| fetch/api/request | 296 | 427 | 69.3% |
+| fetch/api/response | 225 | 231 | 97.4% |
+| fetch/api/body | 23 | 23 | 100% |
+| fetch/api (idlharness) | 149 | 150 | 99.3% |
+| fetch/data-urls | 154 | 154 | 100% |
+| fetch/range | 33 | 36 | 91.7% |
+| xhr/formdata | 39 | 39 | 100% |
+| mimesniff/mime-types | 1294 | 1898 | 68.2% |
+| console | 51 | 51 | 100% |
+| webidl | 298 | 303 | 98.3% |
+| WebCryptoAPI | 29989 | 35967 | 83.4% |
+| **Total** | **53334** | **60425** | **88.3%** |
 
 WPT checkout is required (`test/wpt/`). See `make test-wpt` output for setup instructions.
 

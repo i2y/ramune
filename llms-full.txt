@@ -518,22 +518,35 @@ Also: TextEncoder/TextDecoder, AbortController/AbortSignal, Symbol.dispose/async
 
 | API | Status |
 |-----|--------|
-| `fetch` | Supported (Go net/http backend) |
-| `ReadableStream` / `WritableStream` / `TransformStream` | Supported (pipeTo, pipeThrough, tee, async iterator) |
+| `fetch` / `Headers` / `Request` / `Response` | Supported (Go net/http backend, ReadableStream body) |
+| `ReadableStream` / `WritableStream` / `TransformStream` | Supported (pipeTo, pipeThrough, tee, BYOB, async iterator) |
+| `ReadableStreamBYOBReader` / `ReadableByteStreamController` | Supported |
+| `CompressionStream` / `DecompressionStream` | Supported (gzip, deflate, deflate-raw, brotli) |
+| `TextEncoder` / `TextDecoder` | Supported (UTF-8 encoding; decoding in every Encoding Standard encoding) |
+| `TextEncoderStream` / `TextDecoderStream` | Supported |
 | `crypto.subtle` | Supported (digest, sign/verify, encrypt/decrypt, importKey/exportKey, deriveBits/deriveKey) |
 | `crypto.getRandomValues` / `randomUUID` | Supported |
-| `Blob` / `File` | Supported |
-| `FormData` | Supported |
-| `Headers` / `Request` / `Response` | Supported (ReadableStream body) |
-| `TextEncoder` / `TextDecoder` | Supported (UTF-8) |
-| `AbortController` / `AbortSignal` | Supported |
-| `URL` / `URLSearchParams` | Supported |
+| `Blob` / `File` / `FormData` | Supported (stream, bytes, slice, MIME normalization) |
+| `URL.createObjectURL` / `revokeObjectURL` | Supported (`blob:` URLs, fetched with `Range` support) |
+| `FileReader` / `ProgressEvent` | Supported |
+| `AbortController` / `AbortSignal` | Supported (timeout, abort, any) |
+| `EventTarget` / `Event` / `CustomEvent` | Supported (addEventListener, once, signal, handleEvent) |
+| `ErrorEvent` / `PromiseRejectionEvent` / `MessageEvent` | Supported |
+| `MessageChannel` / `MessagePort` | Supported |
+| `BroadcastChannel` | Supported (between the channels of one runtime) |
+| `DOMException` | Supported (all legacy error codes) |
+| `URL` / `URLSearchParams` / `URLPattern` | Supported |
 | `WebSocket` | Supported (server-side via Ramune.serve) |
-| `performance.now` / `mark` / `measure` | Supported |
-| `structuredClone` | Supported (circular refs, Map, Set, Date, RegExp, TypedArray) |
-| `setTimeout` / `setInterval` | Supported |
-| `navigator` | Supported (userAgent, platform, hardwareConcurrency) |
-| `console.time` / `table` / `trace` | Supported |
+| `Performance` / `performance.now` | Supported (mark, measure, getEntries, PerformanceObserver, timeOrigin) |
+| `SharedArrayBuffer` / `Atomics` | Supported (Go []byte backed, wait/notify/waitAsync) |
+| `structuredClone` | Supported (HTML structured serialization; transfers ArrayBuffers and MessagePorts) |
+| `atob` / `btoa` | Supported |
+| `setTimeout` / `setInterval` / `queueMicrotask` | Supported |
+| `navigator.userAgent` | Supported |
+| `reportError` / `onerror` / `onunhandledrejection` | Supported |
+| `CountQueuingStrategy` / `ByteLengthQueuingStrategy` | Supported |
+| `WebAssembly` | Supported (JSC backend; compile, instantiate, validate, streaming) |
+| `console` | Supported (log, error, warn, info, debug, time, table, trace) |
 
 ## TypeScript
 
