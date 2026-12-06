@@ -757,6 +757,11 @@ function makeNodeProcess() {
 			var env = real === undefined ? undefined : real.env;
 			return env !== null && typeof env === 'object' ? env : objectCreate(null);
 		},
+		// Readable's pipe() leaves process.stdout and process.stderr open
+		// when the source ends.
+		get stdout() {
+			return real === undefined ? undefined : real.stdout;
+		},
 		get stderr() {
 			return real === undefined ? undefined : real.stderr;
 		},

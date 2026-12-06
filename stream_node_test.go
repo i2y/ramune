@@ -158,6 +158,38 @@ func TestNodeStdio(t *testing.T) {
 	}
 }
 
+// TestNodeStdoutOpenAfterPipe checks that a stream piped into process.stdout
+// leaves it open when the stream ends, as Readable's pipe() does in Node.js.
+// It looks from the stream's end listener: once an ended process.stdout
+// finishes, its destroy() reopens it (dummyDestroy in Node's
+// is_main_thread.js).
+func TestNodeStdoutOpenAfterPipe(t *testing.T) {
+	r, stdout := bufferTestRuntime(t, true)
+	defer r.Close()
+	err := r.Exec(`
+		const { Readable } = require('stream');
+		globalThis.result = 'pending';
+		const source = Readable.from(['piped\n']);
+		source.pipe(process.stdout);
+		source.on('end', () => {
+			result = String(process.stdout.writableEnded);
+			process.stdout.write('after\n');
+		});
+	`)
+	if err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	if err := r.RunEventLoop(); err != nil {
+		t.Fatalf("RunEventLoop: %v", err)
+	}
+	if got := evalNodeEventsJSON(t, r, `result`); got != "false" {
+		t.Fatalf("process.stdout.writableEnded after the piped stream ended: %s", got)
+	}
+	if got := stdout.String(); got != "piped\nafter\n" {
+		t.Fatalf("stdout got %q", got)
+	}
+}
+
 // TestStreamNodeCorpus1 compares events and stream with Node v26.14.0's.
 func TestStreamNodeCorpus1(t *testing.T) {
 	if testBackendEkuma {
