@@ -2010,6 +2010,78 @@ func TestBinaryConversionCopies(t *testing.T) {
 	}
 }
 
+// Bytes of every size cross intact both ways, around the size of the scratch
+// buffer they go through on JSC, and a callback that moves other bytes while
+// Go holds some does not disturb them.
+func TestBinaryConversionSizesAndNesting(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+
+	if err := r.RegisterFunc("echoBytes", func(args []any) (any, error) {
+		b, ok := args[0].([]byte)
+		if !ok {
+			return nil, fmt.Errorf("echoBytes got %T", args[0])
+		}
+		return b, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RegisterFunc("keepAcrossCallback", func(args []any) (any, error) {
+		b, ok := args[0].([]byte)
+		fn, isFunc := args[1].(*ramune.JSFunc)
+		if !ok || !isFunc {
+			return nil, fmt.Errorf("keepAcrossCallback got %T, %T", args[0], args[1])
+		}
+		defer fn.Close()
+		if _, err := fn.Call(); err != nil {
+			return nil, err
+		}
+		return b, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	v, err := r.Eval(`(function() {
+		function pattern(n, seed) {
+			var b = new Uint8Array(n);
+			for (var i = 0; i < n; i++) b[i] = (i * 31 + seed) & 0xff;
+			return b;
+		}
+		function same(a, b) {
+			if (!(a instanceof Uint8Array) || a.length !== b.length || a.buffer.byteLength !== b.length) return false;
+			for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+			return true;
+		}
+		var bad = [];
+		var scratch = 64 * 1024;
+		[0, 1, 7, 4096, scratch - 1, scratch, scratch + 1, 3 * scratch + 5].forEach(function(n) {
+			var input = pattern(n, n);
+			if (!same(echoBytes(input), input)) bad.push('echo ' + n);
+			// A view into a larger buffer crosses as the bytes it covers.
+			var outer = pattern(n + 10, 3);
+			var view = new Uint8Array(outer.buffer, 5, n);
+			if (!same(echoBytes(view), outer.subarray(5, 5 + n))) bad.push('view ' + n);
+			// The input stays detachable.
+			if (n > 0 && (input.buffer.transfer(), input.length !== 0)) bad.push('detach ' + n);
+			// Bytes Go holds survive a callback that moves other bytes, of
+			// both sizes, through the same functions.
+			var held = pattern(n, 1);
+			var got = keepAcrossCallback(held, function() {
+				echoBytes(pattern(scratch, 2));
+				echoBytes(pattern(scratch + 3, 4));
+			});
+			if (!same(got, held)) bad.push('nested ' + n);
+		});
+		return bad.join(', ');
+	})()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if got := v.String(); got != "" {
+		t.Fatalf("bytes changed crossing: %s", got)
+	}
+}
+
 func TestRegisterByteSliceParam(t *testing.T) {
 	r := newOrSkip(t)
 	defer r.Close()

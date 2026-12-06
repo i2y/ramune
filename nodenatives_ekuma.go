@@ -267,16 +267,16 @@ func goBytes(v ekuma.Value, n int) []byte {
 }
 
 // latin1String returns the string whose code units are the bytes of b, each
-// masked with mask.
+// masked with mask. ASCII bytes are their own UTF-8, whatever the mask.
 func latin1String(b []byte, mask byte) string {
 	ascii := true
 	for _, c := range b {
-		if c&mask >= 0x80 {
+		if c >= 0x80 {
 			ascii = false
 			break
 		}
 	}
-	if ascii && mask == 0xff {
+	if ascii {
 		return string(b)
 	}
 	out := make([]byte, 0, len(b)*2)

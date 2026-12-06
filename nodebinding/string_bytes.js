@@ -226,12 +226,14 @@ function latin1String(bytes, start, end) {
   return unitsToString(bytes, start, end, false);
 }
 
+// The natives decode whole inputs; the JavaScript paths first skip the ASCII
+// prefix, a loop that costs more than the native call on Ekuma.
 function asciiString(bytes, start, end) {
+  const n = end - start;
+  if (natives !== undefined && n >= kNativeMin) return natives.asciiSlice(bytesWindow(bytes, start, n), n);
   let i = start;
   while (i < end && bytes[i] < 0x80) i++;
   if (i === end) return latin1String(bytes, start, end);
-  const n = end - start;
-  if (natives !== undefined && n >= kNativeMin) return natives.asciiSlice(bytesWindow(bytes, start, n), n);
   const masked = new Uint8Array(n);
   for (let j = 0; j < n; j++) masked[j] = bytes[start + j] & 0x7f;
   return unitsToString(masked, 0, n, false);
@@ -240,11 +242,11 @@ function asciiString(bytes, start, end) {
 // The WHATWG UTF-8 decoder: each maximal subpart of an ill-formed sequence
 // becomes one U+FFFD, which is what V8 and simdutf produce for Node.
 function utf8String(bytes, start, end) {
+  const n = end - start;
+  if (natives !== undefined && n >= kNativeMin) return natives.utf8Slice(bytesWindow(bytes, start, n), n);
   let i = start;
   while (i < end && bytes[i] < 0x80) i++;
   if (i === end) return latin1String(bytes, start, end);
-  const n = end - start;
-  if (natives !== undefined && n >= kNativeMin) return natives.utf8Slice(bytesWindow(bytes, start, n), n);
   const units = new Uint16Array(n);
   let k = 0;
   for (let j = start; j < i; j++) units[k++] = bytes[j];

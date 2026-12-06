@@ -3,7 +3,6 @@
 package ramune
 
 import (
-	"strconv"
 	"time"
 )
 
@@ -91,17 +90,21 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 	s.ensureHandlerCached(r)
 
 	// Build arguments as JSC values and call the handler function directly.
-	// This avoids JS source parsing and compilation per request.
-	// The body goes through the payload store, as bytes.
-	bodyPayloadID := 0
-	if req.Body != "" {
-		bodyPayloadID = r.bytePayloads.add([]byte(req.Body))
-	}
+	// This avoids JS source parsing and compilation per request. The body
+	// is a Uint8Array, or undefined when there is none.
 	roots := jsTempRoots{r: r}
 	defer roots.release()
 	methodJS, _ := roots.conv(req.Method)
 	urlJS, _ := roots.conv(req.URL)
-	bodyPayloadIDJS := r.jsValueMakeNumber(r.ctx, float64(bodyPayloadID))
+	bodyJS := r.jsValueMakeUndefined(r.ctx)
+	if req.Body != "" {
+		b, err := roots.conv([]byte(req.Body))
+		if err != nil {
+			s.respond(req.ID, httpResponse{Status: 500, Body: "handler error"})
+			return
+		}
+		bodyJS = b
+	}
 
 	// Parse pre-marshaled headers JSON to a JS object.
 	hdCode := r.jsStringCreate("(" + req.HeadersJSON + ")")
@@ -111,22 +114,25 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 		headersJS = r.jsValueMakeNull(r.ctx)
 	}
 
-	var result uintptr
+	var fn uintptr
+	var args []uintptr
 	if s.wsEnabled && s.handlers.handle != 0 {
 		reqIDJS := r.jsValueMakeNumber(r.ctx, float64(req.ID))
-		fnObj := r.jsValueToObject(r.ctx, s.handlers.handle, nil)
-		args := []uintptr{reqIDJS, methodJS, urlJS, headersJS, bodyPayloadIDJS}
-		result = r.jsObjectCallAsFunction(r.ctx, fnObj, 0, uint64(len(args)), args, nil)
-	} else if s.handlers.fast != 0 {
-		fnObj := r.jsValueToObject(r.ctx, s.handlers.fast, nil)
-		args := []uintptr{methodJS, urlJS, headersJS, bodyPayloadIDJS}
-		result = r.jsObjectCallAsFunction(r.ctx, fnObj, 0, uint64(len(args)), args, nil)
+		fn, args = s.handlers.handle, []uintptr{reqIDJS, methodJS, urlJS, headersJS, bodyJS}
 	} else {
-		// Fallback to eval (first request before cache is ready).
-		code := `__bunHandleFast("` + escJS(req.Method) + `","` + escJS(req.URL) + `",` + req.HeadersJSON + `,` + strconv.Itoa(bodyPayloadID) + `)`
-		jsStr := r.jsStringCreate(code)
-		result = r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, nil)
-		r.jsStringRelease(jsStr)
+		fn, args = s.handlers.fast, []uintptr{methodJS, urlJS, headersJS, bodyJS}
+		if fn == 0 {
+			// Not cached (its lookup threw): look it up again.
+			name := r.jsStringCreate("__bunHandleFast")
+			fn = roots.keep(r.jsEvaluateScript(r.ctx, name, 0, 0, 0, nil))
+			r.jsStringRelease(name)
+		}
+	}
+	var result uintptr
+	if fn != 0 {
+		if fnObj := r.jsValueToObject(r.ctx, fn, nil); fnObj != 0 && r.jsObjectIsFunction(r.ctx, fnObj) {
+			result = r.jsObjectCallAsFunction(r.ctx, fnObj, 0, uint64(len(args)), args, nil)
+		}
 	}
 
 	if result == 0 {

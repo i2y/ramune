@@ -192,7 +192,7 @@ type Runtime struct {
 	callbacks          []uintptr           // prevent GC of purego callbacks
 	jsonStringifyFn    uintptr             // cached JSON.stringify JSObjectRef
 	jsonParseFn        uintptr             // cached JSON.parse JSObjectRef
-	copyBytesFn        uintptr             // copies a buffer's bytes into a new Uint8Array (bytes_jsc.go)
+	bytesJS            byteCrossing        // moves bytes between Go and JavaScript (bytes_jsc.go)
 	runTaskFn          uintptr             // cached __eventLoop.runTask (eventloop_jsc.go)
 	goFuncs            map[uintptr]GoFunc  // registered Go functions, by their JS function object
 	goFuncCallback     uintptr             // the purego callback of every registered Go function
@@ -799,10 +799,7 @@ func (r *Runtime) Close() error {
 				r.jsValueUnprotect(r.ctx, r.jsonParseFn)
 				r.jsonParseFn = 0
 			}
-			if r.copyBytesFn != 0 {
-				r.jsValueUnprotect(r.ctx, r.copyBytesFn)
-				r.copyBytesFn = 0
-			}
+			r.bytesJS.release(r)
 			if r.runTaskFn != 0 {
 				r.jsValueUnprotect(r.ctx, r.runTaskFn)
 				r.runTaskFn = 0

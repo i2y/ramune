@@ -61,10 +61,15 @@ func (s *bunServerState) ensureHandlerCached(r *Runtime) {
 func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 	s.ensureHandlerCached(r)
 
-	// The body goes through the payload store, as bytes.
-	bodyPayloadID := 0
+	// The body is a Uint8Array, or undefined when there is none.
+	body := ekuma.Undefined
 	if req.Body != "" {
-		bodyPayloadID = r.bytePayloads.add([]byte(req.Body))
+		b, err := r.newUint8Array([]byte(req.Body))
+		if err != nil {
+			s.respond(req.ID, httpResponse{Status: 500, Body: "handler error"})
+			return
+		}
+		body = b
 	}
 	headers, err := r.builtins.jsonParse.Invoke(context.Background(), req.HeadersJSON)
 	if err != nil {
@@ -73,9 +78,9 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 	var result ekuma.Value
 	switch {
 	case s.wsEnabled && s.handlers.handle.Type() == ekuma.TypeFunction:
-		result, err = r.call(s.handlers.handle, req.ID, req.Method, req.URL, headers, bodyPayloadID)
+		result, err = r.call(s.handlers.handle, req.ID, req.Method, req.URL, headers, body)
 	case s.handlers.fast.Type() == ekuma.TypeFunction:
-		result, err = r.call(s.handlers.fast, req.Method, req.URL, headers, bodyPayloadID)
+		result, err = r.call(s.handlers.fast, req.Method, req.URL, headers, body)
 	default:
 		err = errors.New("__bunHandleFast is not defined")
 	}

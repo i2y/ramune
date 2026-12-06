@@ -842,9 +842,8 @@ func bunCompatJSSource() string {
 	}
 
 	// Fast path for HTTP-only requests (no WebSocket overhead).
-	// The body, if any, is the byte payload bodyPayloadId.
-	globalThis.__bunHandleFast = function(method, url, headers, bodyPayloadId) {
-		var body = bodyPayloadId ? bytePayloadTake(bodyPayloadId) : undefined;
+	// body is the request's bytes, a Uint8Array, or undefined.
+	globalThis.__bunHandleFast = function(method, url, headers, body) {
 		var h = globalThis.__bunFetchHandler;
 		if (!h) return '503\n\n';
 		var r = h(__incomingRequest(url, { method: method, body: body, headers: headers }));
@@ -856,8 +855,7 @@ func bunCompatJSSource() string {
 	};
 
 	// WebSocket-aware path — passes server and reqId for upgrades.
-	globalThis.__bunHandle = function(reqId, method, url, headers, bodyPayloadId) {
-		var body = bodyPayloadId ? bytePayloadTake(bodyPayloadId) : undefined;
+	globalThis.__bunHandle = function(reqId, method, url, headers, body) {
 		var h = globalThis.__bunFetchHandler;
 		if (!h) return '503\n\n';
 		var req = __incomingRequest(url, { method: method, body: body, headers: headers });
