@@ -144,7 +144,7 @@ module.exports = [
 () => attempt(() => zlib.inflateSync(zlib.deflateSync(small, { dictionary: Buffer.from('hello world') }))),
 () => attempt(() => zlib.inflateSync(zlib.deflateSync(small, { dictionary: Buffer.from('hello world') }), { dictionary: Buffer.from('other') })),
 () => attempt(() => zlib.inflateRawSync(zlib.deflateRawSync(small, { dictionary: Buffer.from('hello') }), { dictionary: Buffer.from('xxxxx') }).toString()),
-() => attempt(() => zlib.gzipSync(small, { dictionary: Buffer.from('hello') })),
+() => attempt(() => gz(zlib.gzipSync(small, { dictionary: Buffer.from('hello') }))),
 () => attempt(() => zlib.deflateSync(small, { dictionary: 'string' })),
 () => zlib.deflateSync(small, { dictionary: new Uint8Array(0) }),
 
