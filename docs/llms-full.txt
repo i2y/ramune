@@ -511,7 +511,7 @@ Enabled via `ramune.NodeCompat()`:
 | tty | 70% | isatty, ReadStream, WriteStream with columns/rows |
 | dgram | 70% | UDP sockets |
 | async_hooks | basic | AsyncLocalStorage |
-| module | — | createRequire, require.main and Node's module objects (id, filename, loaded, parent, children, paths), file-based require with ESM-to-CJS transform |
+| module | — | createRequire, require.main and Node's module objects (id, filename, loaded, parent, children, paths), file-based require with ESM-to-CJS transform; import() names a CommonJS module's exports as Node's lexer (merve, translated to Go) finds them |
 | dns | basic | lookup, resolve |
 
 Also: TextEncoder/TextDecoder, AbortController/AbortSignal, Symbol.dispose/asyncDispose.

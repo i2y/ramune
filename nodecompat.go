@@ -389,6 +389,9 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.registerFuncLocked("__go_load_module", r.goLoadModuleFunc()); err != nil {
 		return err
 	}
+	if err := r.registerFuncLocked("__go_cjs_parse", r.goCJSParseFunc()); err != nil {
+		return err
+	}
 	if err := r.registerFuncLocked("__go_compile_function", r.goCompileFunctionFunc()); err != nil {
 		return err
 	}
@@ -2572,15 +2575,18 @@ func nodeCompatJSSource() string {
 
 	// --- Modules of files, for require and import() ---
 	//
-	// __go_resolve_module resolves a specifier to the file of a module, and
+	// __go_resolve_module resolves a specifier to the file of a module,
 	// __go_load_module compiles the module of a file for the module wrapper
 	// (nodecompat_esm.go), which __go_compile_function compiles as a script
-	// named after the file, the location stack traces show.
+	// named after the file, the location stack traces show, and
+	// __go_cjs_parse finds the exports of a CommonJS module in its source.
 	var resolveModuleNative = __go_resolve_module;
 	var loadModuleNative = __go_load_module;
 	var statNative = __go_stat;
 	var compileFunctionNative = __go_compile_function;
 	delete globalThis.__go_compile_function;
+	var cjsParseNative = __go_cjs_parse;
+	delete globalThis.__go_cjs_parse;
 	var jsonParse = JSON.parse;
 	var regExpExec = uncurryThis(RegExp.prototype.exec);
 	var functionConstructor = Function;
@@ -2588,6 +2594,9 @@ func nodeCompatJSSource() string {
 	var weakMapGet = uncurryThis(WeakMap.prototype.get);
 	var weakMapSet = uncurryThis(WeakMap.prototype.set);
 	var weakMapDelete = uncurryThis(WeakMap.prototype.delete);
+	var setConstructor = Set;
+	var setAdd = uncurryThis(Set.prototype.add);
+	var setForEach = uncurryThis(Set.prototype.forEach);
 	// The format of each module object of a file: 'json', 'commonjs',
 	// 'module' (an ES module, which Ramune compiles to CommonJS) or
 	// 'module-async' (one with top-level await).
@@ -2595,6 +2604,16 @@ func nodeCompatJSSource() string {
 	// The Promise of the evaluation of each module-async module, until it
 	// settles.
 	var moduleEvaluations = new WeakMap();
+	// The Set of the export names import() found for a CommonJS module, for
+	// each module object (Node's kModuleExportNames).
+	var moduleExportNames = new WeakMap();
+	// The module objects the cache got from import(), to keep the export
+	// names of modules a CommonJS module re-exports, rather than from a load
+	// (Node's kIsCachedByESMLoader): true until a load of the module starts,
+	// false from then (kModuleCircularVisited).
+	var importCacheEntries = new WeakMap();
+	// The module objects whose code or exports a plugin gave.
+	var pluginModules = new WeakMap();
 
 	// builtinModuleExports returns the exports of the builtin module name
 	// (one of Node's own, or one of Ramune's), or undefined if there is
@@ -2683,41 +2702,123 @@ func nodeCompatJSSource() string {
 		if (_cache[absPath] === moduleObj) delete _cache[absPath];
 		removeChild(parentModule, moduleObj);
 	}
+	// cjsPreparseModuleExports returns the Set of the export names of the
+	// CommonJS module of the file filename, for import(), as Node's
+	// cjsPreparseModuleExports (lib/internal/modules/esm/translators.js)
+	// finds them: the names its lexer finds in the module's source, and
+	// those of each module the module re-exports (module.exports =
+	// require(...), __exportStar(require(...)) and the like) that require
+	// would load from a .js file. The names are kept with the module's
+	// cache entry, which a module that has none gets, as in Node's
+	// cjsEmplaceModuleCacheEntry, before the re-exports are followed, so a
+	// cycle of re-exports ends. imported is true for the module import()
+	// loads, false for the modules it re-exports, whose sources Node reads
+	// otherwise (see __go_cjs_parse).
+	function cjsPreparseModuleExports(filename, imported) {
+		var moduleObj = _cache[filename];
+		if (!moduleObj) {
+			moduleObj = newFileModule(filename, undefined);
+			weakMapSet(importCacheEntries, moduleObj, true);
+		}
+		var exportNames = weakMapGet(moduleExportNames, moduleObj);
+		if (exportNames !== undefined) return exportNames;
+		var parsed = cjsParseNative(filename, imported);
+		exportNames = new setConstructor();
+		for (var i = 0; i < parsed[0].length; i++) setAdd(exportNames, parsed[0][i]);
+		weakMapSet(moduleExportNames, moduleObj, exportNames);
+		var reexports = parsed[1];
+		for (var j = 0; j < reexports.length; j++) {
+			var resolved = resolveReexport(reexports[j], filename);
+			if (resolved === undefined || findLongestRegisteredExtension(resolved) !== '.js') continue;
+			setForEach(cjsPreparseModuleExports(resolved, false), function(name) { setAdd(exportNames, name); });
+		}
+		return exportNames;
+	}
+	// resolveReexport returns the file require would load for specifier in
+	// the module of the file filename, or undefined: Node skips builtin
+	// modules and specifiers that do not resolve, and a Dependencies()
+	// package has no file.
+	function resolveReexport(specifier, filename) {
+		if (isBuiltinModule(specifier) || stringIndexOf(specifier, 'node:') === 0) return undefined;
+		if (dependencyGlobal(specifier) !== undefined) return undefined;
+		try {
+			var resolved = resolveModuleNative(specifier, path.dirname(filename));
+			return resolved === null ? undefined : resolved;
+		} catch (_) {
+			return undefined;
+		}
+	}
+	// findLongestRegisteredExtension is Node's: the longest extension of the
+	// file name filename that require has a loader for (Module._extensions:
+	// .js, .json and .node), or .js.
+	function findLongestRegisteredExtension(filename) {
+		var name = path.basename(filename);
+		var startIndex = 0;
+		var index;
+		while ((index = stringIndexOf(name, '.', startIndex)) !== -1) {
+			startIndex = index + 1;
+			if (index === 0) continue; // a dotfile, like .gitignore
+			var extension = stringSlice(name, index);
+			if (extension === '.js' || extension === '.json' || extension === '.node') return extension;
+		}
+		return '.js';
+	}
 	// loadFileModule returns the module object of the file absPath, for
 	// require from parentModule or, when forImport is true, for import(). A
 	// module that is not in the cache loads: one with top-level await
 	// evaluates asynchronously, which import() waits for
 	// (moduleEvaluations), and require does not take, even once it is
-	// evaluated.
+	// evaluated. A module that import() put in the cache loads in place the
+	// first time something asks for it, as in Node's Module._load; another
+	// one in the cache is loaded or loading, and returned as it is.
 	function loadFileModule(absPath, parentModule, forImport) {
 		var cached = _cache[absPath];
-		if (cached) {
-			if (!forImport) {
-				if (weakMapGet(moduleFormats, cached) === 'module-async') throw requireAsyncModule(absPath, parentModule);
-				updateChildren(parentModule, cached, true);
-			}
-			return cached;
+		if (!cached) return loadModuleFile(undefined, absPath, parentModule, forImport);
+		if (!forImport) {
+			if (weakMapGet(moduleFormats, cached) === 'module-async') throw requireAsyncModule(absPath, parentModule);
+			updateChildren(parentModule, cached, true);
 		}
+		if (cached.loaded || weakMapGet(importCacheEntries, cached) !== true) return cached;
+		weakMapSet(importCacheEntries, cached, false);
+		// A load that fails takes the module out of the cache, as in Node.
+		var threw = true;
+		try {
+			loadModuleFile(cached, absPath, parentModule, forImport);
+			threw = false;
+		} finally {
+			if (threw) forgetModule(absPath, cached, parentModule);
+		}
+		return cached;
+	}
+	// newFileModule returns a new module object for the file absPath, which
+	// it puts in the cache.
+	function newFileModule(absPath, parentModule) {
+		var moduleObj = new Module(absPath, parentModule);
+		moduleObj.filename = absPath;
+		moduleObj.paths = nodeModulePaths(path.dirname(absPath));
+		_cache[absPath] = moduleObj;
+		return moduleObj;
+	}
+	// loadModuleFile loads the module of the file absPath into moduleObj, or
+	// into a new module object if moduleObj is undefined, and returns the
+	// module object (see loadFileModule).
+	function loadModuleFile(moduleObj, absPath, parentModule, forImport) {
 		var loaded = loadModuleNative(absPath);
 		var code = loaded[0];
 		var format = loaded[1];
 		if (format === 'json') {
 			var jsonExports = parseJSONModule(code, absPath);
-			var jsonModule = new Module(absPath, parentModule);
-			jsonModule.filename = absPath;
-			jsonModule.paths = nodeModulePaths(path.dirname(absPath));
+			var jsonModule = moduleObj || newFileModule(absPath, parentModule);
 			jsonModule.exports = jsonExports;
 			jsonModule.loaded = true;
-			_cache[absPath] = jsonModule;
 			weakMapSet(moduleFormats, jsonModule, format);
 			return jsonModule;
 		}
 		if (format === 'module-async' && !forImport) throw requireAsyncModule(absPath, parentModule);
 
-		var moduleObj = new Module(absPath, parentModule);
-		moduleObj.filename = absPath;
-		moduleObj.paths = nodeModulePaths(path.dirname(absPath));
-		_cache[absPath] = moduleObj; // before eval for circular requires
+		// The module is in the cache before it is evaluated, for circular
+		// requires.
+		if (moduleObj === undefined) moduleObj = newFileModule(absPath, parentModule);
 		weakMapSet(moduleFormats, moduleObj, format);
 		if (typeof globalThis.__bunPluginResolve === 'function') {
 			var plugin = globalThis.__bunPluginResolve(absPath);
@@ -2726,12 +2827,14 @@ func nodeCompatJSSource() string {
 				if (pResult && pResult.exports) {
 					moduleObj.exports = pResult.exports;
 					weakMapSet(moduleFormats, moduleObj, 'commonjs');
+					weakMapSet(pluginModules, moduleObj, true);
 					return moduleObj;
 				}
 				if (pResult && pResult.contents) {
 					code = pResult.contents;
 					format = 'commonjs';
 					weakMapSet(moduleFormats, moduleObj, format);
+					weakMapSet(pluginModules, moduleObj, true);
 				}
 			}
 		}
@@ -2745,6 +2848,9 @@ func nodeCompatJSSource() string {
 		// children, as in Node.
 		var threw = true;
 		try {
+			// import() finds the export names of a CommonJS module before
+			// it evaluates the module, as Node's createCJSModuleWrap does.
+			if (forImport && format === 'commonjs' && weakMapGet(pluginModules, moduleObj) !== true) cjsPreparseModuleExports(absPath, true);
 			var fn = compileModuleFunction(code, absPath, async);
 			evaluation = reflectApply(fn, moduleObj.exports, [moduleObj.exports, childRequire, moduleObj, absPath, modDir]);
 			threw = false;
@@ -3041,7 +3147,11 @@ func nodeCompatJSSource() string {
 			}
 			return esModuleNamespace(moduleObj);
 		}
-		return commonJSNamespace(moduleObj.exports);
+		if (weakMapGet(pluginModules, moduleObj) === true) return commonJSNamespace(moduleObj.exports);
+		// A module that require loaded before has no export names yet.
+		var exportNames = weakMapGet(moduleExportNames, moduleObj);
+		if (exportNames === undefined) exportNames = cjsPreparseModuleExports(request.path, true);
+		return commonJSNamespace(moduleObj.exports, exportNames);
 	}
 
 	// moduleNamespace returns a module namespace object, as ECMAScript's
@@ -3104,14 +3214,31 @@ func nodeCompatJSSource() string {
 	// commonJSNamespace is the namespace of a CommonJS module whose
 	// module.exports is exports, as Node's createCJSModuleWrap makes it:
 	// default and 'module.exports' are exports, and its other exports are
-	// those of exports when it was evaluated. Node finds their names in
-	// the module's source (cjs-module-lexer); here they are the own
-	// enumerable properties of exports, and __esModule, which the CommonJS
-	// of TypeScript and Babel defines (not enumerable) and the lexer finds.
-	function commonJSNamespace(exports) {
+	// exportNames, the names Node's lexer finds in the module's source
+	// (cjsPreparseModuleExports), with the values exports had for them when
+	// it was evaluated (undefined for a name it does not have as an own
+	// property, or whose getter throws). A module that has no source to lex
+	// (a plugin's, a Dependencies() package) has no exportNames: its other
+	// exports are the own enumerable properties of exports, and __esModule,
+	// which the CommonJS of TypeScript and Babel defines (not enumerable)
+	// and the lexer finds.
+	function commonJSNamespace(exports, exportNames) {
 		var values = { __proto__: null };
 		var names = ['default', 'module.exports'];
-		if (isObjectLike(exports)) {
+		if (exportNames !== undefined) {
+			setForEach(exportNames, function(name) {
+				arrayPush(names, name);
+				// hasOwnProperty throws for null and undefined, as in Node.
+				if (name === 'default' || name === 'module.exports' || !reflectApply(objectHasOwnProperty, exports, [name])) return;
+				var value;
+				try {
+					value = exports[name];
+				} catch (_) {
+					value = undefined;
+				}
+				values[name] = value;
+			});
+		} else if (isObjectLike(exports)) {
 			var keys = objectKeys(exports);
 			if (objectHasOwn(exports, '__esModule') && !reflectGetOwnPropertyDescriptor(exports, '__esModule').enumerable) arrayPush(keys, '__esModule');
 			for (var i = 0; i < keys.length; i++) {

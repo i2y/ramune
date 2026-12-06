@@ -1,13 +1,16 @@
 package ramune
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/i2y/ramune/internal/cjslexer"
 	"github.com/i2y/ramune/internal/importcall"
 	"github.com/i2y/ramune/internal/tsgo/core"
 	"github.com/i2y/ramune/tsgotranspile"
@@ -315,4 +318,70 @@ func (r *Runtime) goLoadModuleFunc() GoFunc {
 		// hashbang is not valid syntax.
 		return []any{hashbangToComment(source), format}, nil
 	}
+}
+
+// goCJSParseFunc returns __go_cjs_parse(path, imported), which reads the file
+// of a CommonJS module and returns [exports, reexports]: the names of the
+// exports and the specifiers of the re-exported modules that Node's lexer
+// (internal/cjslexer) finds in its source, for the namespace import() makes
+// of the module (cjsPreparseModuleExports in Node's translators.js). A source
+// the lexer cannot parse has neither.
+//
+// The source is what Node lexes. The module import() loads (imported is true)
+// is decoded as Node's ESM loader decodes it, with TextDecoder, which drops a
+// byte order mark, and a TypeScript module loses its types. A module it
+// re-exports is read as require reads files, the byte order mark kept, and
+// as it is.
+func (r *Runtime) goCJSParseFunc() GoFunc {
+	return func(args []any) (any, error) {
+		if len(args) < 2 {
+			return nil, fmt.Errorf("cjs parse: path and imported required")
+		}
+		absPath, _ := args[0].(string)
+		imported, _ := args[1].(bool)
+
+		if err := r.perms.CheckRead(absPath); err != nil {
+			return nil, err
+		}
+		data, err := os.ReadFile(absPath)
+		if err != nil {
+			return nil, err
+		}
+		if imported {
+			data = bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+		}
+		source := wellFormedUTF8(data)
+		if ext := filepath.Ext(absPath); imported && (ext == ".ts" || ext == ".tsx") {
+			source, err = transformSource(absPath, source, true)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		exports, reexports, ok := cjslexer.Parse(source)
+		if !ok {
+			return []any{[]any{}, []any{}}, nil
+		}
+		return []any{lexedNames(exports), lexedNames(reexports)}, nil
+	}
+}
+
+// wellFormedUTF8 returns data as UTF-8 with each ill-formed sequence replaced
+// by U+FFFD, as V8 and TextDecoder decode it.
+func wellFormedUTF8(data []byte) string {
+	if utf8.Valid(data) {
+		return string(data)
+	}
+	text, _, _ := decodeUTF8WHATWG(data, true)
+	return text
+}
+
+// lexedNames returns the strings V8 makes of names, which the lexer gives as
+// bytes: an escape in a string literal can make one that is not UTF-8.
+func lexedNames(names []string) []any {
+	out := make([]any, len(names))
+	for i, name := range names {
+		out[i] = wellFormedUTF8([]byte(name))
+	}
+	return out
 }

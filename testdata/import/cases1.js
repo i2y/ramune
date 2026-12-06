@@ -134,4 +134,27 @@ module.exports = [
   () => import('./fixtures/primitive.js').then((ns) => [keys(ns), ns.default]),
   () => import('./fixtures/getter.js').then((ns) => [keys(ns), ns.ok, ns.bad]),
   () => import(__filename).then((ns) => [keys(ns), Array.isArray(ns.default)]),
+  // The lexer reads the source of the imported module without its byte order mark, and
+  // that of a module it re-exports as require reads files.
+  () => import('./fixtures/lexer_bom.js').then((ns) => [keys(ns), ns.bom]),
+  () => import('./fixtures/lexer_bom_reexport.js').then((ns) => [keys(ns), 'target' in ns]),
+  // A module a CommonJS module re-exports is in require.cache, not loaded, until something
+  // requires it, and has no parent.
+  () => import('./fixtures/lexer_hint.js').then((ns) => {
+    const entry = require.cache[require.resolve('./fixtures/lexer_hint_target.js')];
+    return [keys(ns), ns.ht, entry !== undefined, entry && entry.loaded, entry && entry.parent === undefined];
+  }),
+  () => [require('./fixtures/lexer_hint_target.js').ht, require.cache[require.resolve('./fixtures/lexer_hint_target.js')].loaded],
+  () => import('./fixtures/lexer_parent.js').then((ns) => [keys(ns), ns.hasParent, require.cache[require.resolve('./fixtures/lexer_parent.js')].children.map((m) => path.basename(m.id))]),
+  // A module in a cycle of re-exports keeps the names found when the cycle came back to it.
+  () => import('./fixtures/lexer_cycle_a.js').then((ns) => keys(ns)),
+  () => import('./fixtures/lexer_cycle_b.js').then((ns) => keys(ns)),
+  // Exports that are null fail when the module has export names.
+  () => import('./fixtures/lexer_null.js').then(() => 'fulfilled', (e) => e.name),
+  // Builtin modules, JSON and specifiers that do not resolve add no names.
+  () => import('./fixtures/lexer_builtin.js').then((ns) => [keys(ns), ns.default === require('fs')]),
+  () => import('./fixtures/lexer_json.js').then((ns) => keys(ns)),
+  () => import('./fixtures/lexer_unresolved.js').then((ns) => keys(ns)),
+  // A CommonJS TypeScript module is lexed without its types.
+  () => import('./fixtures/lexer_typed.ts').then((ns) => [keys(ns), ns.t]),
 ];
