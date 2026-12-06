@@ -445,15 +445,18 @@ function streamIsLockedOrDisturbed(stream) {
 // SharedArrayBuffer. https://webidl.spec.whatwg.org/#BufferSource
 var bufferSourceView = ` + bufferSourceViewJS + `;
 var arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
+var typedArrayName = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
 var typedArrayBuffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'buffer').get;
 var dataViewBuffer = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer').get;
+var isView = ArrayBuffer.isView;
 function isArrayBuffer(value) {
 	try { callFunction(arrayBufferByteLength, value); return true; } catch (e) { return false; }
 }
-function viewedBuffer(value) {
-	try { return callFunction(typedArrayBuffer, value); } catch (e) {}
-	try { return callFunction(dataViewBuffer, value); } catch (e) {}
-	return undefined;
+// The buffer a typed array or a DataView views. The toStringTag accessor
+// returns undefined for anything but a typed array, so telling them apart
+// throws no exception.
+function viewedBuffer(view) {
+	return callFunction(typedArrayName, view) !== undefined ? callFunction(typedArrayBuffer, view) : callFunction(dataViewBuffer, view);
 }
 function BufferSourceBytes(bytes) {
 	this.bytes = bytes;
@@ -469,12 +472,11 @@ function convertBodyInit(body) {
 	if ((typeof body === 'object' && body !== null) || typeof body === 'function') {
 		if (isBunFile(body) || streams.isReadableStream(body) || internal.isBlob(body) || internal.isFormData(body)) return body;
 		if (typeof URLSearchParams !== 'undefined' && body instanceof URLSearchParams) return body;
-		if (isArrayBuffer(body)) return new BufferSourceBytes(copyBytes(bufferSourceView(body)));
-		var buffer = viewedBuffer(body);
-		if (buffer !== undefined) {
-			if (!isArrayBuffer(buffer)) throw new TypeError('A view on a SharedArrayBuffer is not a BufferSource');
+		if (isView(body)) {
+			if (!isArrayBuffer(viewedBuffer(body))) throw new TypeError('A view on a SharedArrayBuffer is not a BufferSource');
 			return new BufferSourceBytes(copyBytes(bufferSourceView(body)));
 		}
+		if (isArrayBuffer(body)) return new BufferSourceBytes(copyBytes(bufferSourceView(body)));
 	}
 	return usvString(body);
 }

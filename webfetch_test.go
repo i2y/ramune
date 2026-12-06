@@ -232,6 +232,58 @@ func TestWebBodyConformance(t *testing.T) {
 	`)
 }
 
+// TestWebBodyBufferSources covers each kind of BufferSource as a body: the
+// body is a copy of the bytes the source covers, a view on a
+// SharedArrayBuffer is not a BufferSource, and a SharedArrayBuffer itself
+// is not one either, so it becomes a string.
+func TestWebBodyBufferSources(t *testing.T) {
+	r := newWebFetchRuntime(t)
+	defer r.Close()
+	runWebFetchScript(t, r, `
+		function list(u8) { return JSON.stringify(Array.from(u8)); }
+		var backing = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+		var sources = [
+			['Uint8Array subarray', backing.subarray(2, 5), [3, 4, 5]],
+			['Int16Array', new Int16Array(backing.buffer, 2, 2), [3, 4, 5, 6]],
+			['DataView', new DataView(backing.buffer, 1, 3), [2, 3, 4]],
+			['ArrayBuffer', backing.buffer.slice(4), [5, 6, 7, 8]],
+			['empty view', new Uint8Array(0), []]
+		];
+		for (var i = 0; i < sources.length; i++) {
+			var name = sources[i][0], source = sources[i][1], expected = JSON.stringify(sources[i][2]);
+			var response = new Response(source);
+			var request = new Request('http://example.com/', { method: 'POST', body: source });
+			checkEq(response.headers.get('content-type'), null, name + ': no content type');
+			checkEq(list(await response.bytes()), expected, name + ': Response body');
+			checkEq(list(await request.bytes()), expected, name + ': Request body');
+		}
+
+		var source = new Uint8Array([10, 20, 30]);
+		var copied = new Response(source);
+		source[0] = 99;
+		checkEq(list(await copied.bytes()), '[10,20,30]', 'the body is a copy');
+
+		if (typeof ArrayBuffer.prototype.transfer === 'function') {
+			var detachedBuffer = new ArrayBuffer(4);
+			var view = new Uint8Array(detachedBuffer);
+			detachedBuffer.transfer();
+			checkEq(list(await new Response(detachedBuffer).bytes()), '[]', 'detached ArrayBuffer');
+			checkEq(list(await new Response(view).bytes()), '[]', 'view on a detached ArrayBuffer');
+		}
+
+		checkEq(await new Response({}).text(), '[object Object]', 'an object that is no BodyInit becomes a string');
+
+		var nativeShared = typeof SharedArrayBuffer === 'function' &&
+			(Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength') || {}).get;
+		if (nativeShared) {
+			var shared = new SharedArrayBuffer(4);
+			checkThrows(TypeError, function() { new Response(new Uint8Array(shared)); }, 'view on a SharedArrayBuffer');
+			checkThrows(TypeError, function() { new Response(new DataView(shared)); }, 'DataView on a SharedArrayBuffer');
+			checkEq(await new Response(shared).text(), '[object SharedArrayBuffer]', 'a SharedArrayBuffer becomes a string');
+		}
+	`)
+}
+
 func TestWebBlobFileFormDataConformance(t *testing.T) {
 	r := newWebFetchRuntime(t)
 	defer r.Close()
