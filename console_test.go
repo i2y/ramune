@@ -503,7 +503,7 @@ func TestUtilInspectNodeExpectations(t *testing.T) {
 				script = fmt.Sprintf("(function(){var value=(0,eval)(\"(\"+%s+\")\");return require('util').inspect(value,%s)})()", strconv.Quote(tc.expr), opts)
 			}
 			v, err := r.Eval(script)
-			if caseIndex == 160 && consoleTestEkuma {
+			if caseIndex == 160 && testBackendEkuma {
 				// Ekuma's Error.prototype.stack setter rejects undefined before
 				// inspection begins.
 				if err == nil || !strings.Contains(err.Error(), "stack setter") {
@@ -584,7 +584,7 @@ func TestUtilInspectEngineLimitationsAreDocumented(t *testing.T) {
 		t.Fatalf("Eval: %v", err)
 	}
 	defer v.Close()
-	if consoleTestEkuma {
+	if testBackendEkuma {
 		if v.String() != "Promise { 1 }|{ a: 1 }" {
 			t.Fatalf("Ekuma documented output mismatch: %q", v.String())
 		}

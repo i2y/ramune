@@ -100,9 +100,12 @@ type Runtime struct {
 	// through callCh to a goroutine permanently pinned to one OS thread.
 	callCh chan func()   // dispatch JSC operations to dedicated goroutine
 	stopCh chan struct{} // signal the dedicated goroutine to exit
-	doneCh chan struct{} // closed when dedicated goroutine has exited
-	wakeCh chan struct{} // wakes event loop when async events arrive (buffered 1)
-	jscGID atomic.Int64  // goroutine ID of the dedicated JSC goroutine (0 = not set)
+	// runLoop runs the engine thread's native run loop between operations,
+	// for JSC's deferred work (runloop_jsc_*.go).
+	runLoop jscRunLoop
+	doneCh  chan struct{} // closed when dedicated goroutine has exited
+	wakeCh  chan struct{} // wakes event loop when async events arrive (buffered 1)
+	jscGID  atomic.Int64  // goroutine ID of the dedicated JSC goroutine (0 = not set)
 
 	// --- Context ---
 	jsContextGroupCreate         func() uintptr
@@ -675,11 +678,14 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 	// Signal successful initialization.
 	initErr <- nil
 
-	// Main dispatch loop — process JSC operations from callCh.
+	// Main dispatch loop: process JSC operations from callCh. The run loop's
+	// waker sends its task through callCh too.
+	r.runLoop.start(r.callCh, r.stopCh)
 	for {
 		select {
 		case fn := <-r.callCh:
 			fn()
+			r.runLoop.afterWork()
 		case <-r.stopCh:
 			return
 		}
@@ -729,6 +735,7 @@ func (r *Runtime) Close() error {
 		// Send cleanup work to the dedicated JSC goroutine.
 		done := make(chan struct{})
 		r.callCh <- func() {
+			r.runLoop.stop()
 			// Disable Go GC during JSC cleanup to prevent concurrent GC
 			// from corrupting JSC internals during bulk value unprotection.
 			prevGC := debug.SetGCPercent(-1)

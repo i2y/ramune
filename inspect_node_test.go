@@ -70,7 +70,7 @@ func runInspectCorpus(t *testing.T, corpus, nodeJSON, pinnedJSON string) {
 }
 
 func TestInspectNodeCorpus1(t *testing.T) {
-	if consoleTestEkuma {
+	if testBackendEkuma {
 		runInspectCorpus(t, "cases1.js", "node1.json", "pinned_ekuma1.json")
 	} else {
 		runInspectCorpus(t, "cases1.js", "node1.json", "pinned_jsc1.json")
@@ -78,7 +78,7 @@ func TestInspectNodeCorpus1(t *testing.T) {
 }
 
 func TestInspectNodeCorpus2(t *testing.T) {
-	if consoleTestEkuma {
+	if testBackendEkuma {
 		runInspectCorpus(t, "cases2.js", "node2.json", "pinned_ekuma2.json")
 	} else {
 		runInspectCorpus(t, "cases2.js", "node2.json", "pinned_jsc2.json")

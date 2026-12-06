@@ -2,4 +2,4 @@
 
 package ramune
 
-const consoleTestEkuma = true
+const testBackendEkuma = true
