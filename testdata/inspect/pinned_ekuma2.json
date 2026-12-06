@@ -1,0 +1,14 @@
+{
+ "32": "<ref *1> [Function: foo] {\n  [length]: 0,\n  [name]: 'foo',\n  [arguments]: [Getter],\n  [caller]: [Getter],\n  [prototype]: { [constructor]: [Circular *1] }\n}",
+ "167": "Error: shown hidden\n    at h (h:1:1) {\n  [message]: 'shown hidden',\n  stack: 'Error: shown hidden\\n    at h (h:1:1)'\n}",
+ "180": "SharedArrayBuffer {\n  [Uint8Contents]: <>,\n  [byteLength]: 2,\n  _sabId: 0,\n  byteLength: 2\n}",
+ "188": "[Map Iterator] { <items unknown> }",
+ "189": "[Set Iterator] { <items unknown> }",
+ "199": "WeakMap { <items unknown> }",
+ "212": "{ a: 1 }",
+ "213": "[ 1, 2 ]",
+ "214": "[Function: f]",
+ "233": "{ a: 1 }",
+ "271": "<ref *1> [Function: foo] {\n  [length]: 0,\n  [name]: 'foo',\n  [arguments]: [Getter],\n  [caller]: [Getter],\n  [prototype]: { [constructor]: [Circular *1] }\n}",
+ "332": ""
+}

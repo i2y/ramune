@@ -6,9 +6,9 @@ import (
 	"strings"
 )
 
-// installConsole registers console.log/error/warn/info/debug backed by
-// the Runtime's stdout/stderr writers. Called unconditionally during
-// Runtime initialization (before NodeCompat).
+// installConsole registers the Console Standard namespace backed by the
+// Runtime's stdout/stderr writers. Called unconditionally during Runtime
+// initialization (before NodeCompat).
 func (r *Runtime) installConsole() error {
 	if err := r.registerFuncLocked("__go_stdout", r.printFunc(r.stdout)); err != nil {
 		return err
@@ -22,14 +22,27 @@ func (r *Runtime) installConsole() error {
 	if err := r.registerFuncLocked("__go_stderr_raw", r.rawWriteFunc(r.stderr)); err != nil {
 		return err
 	}
-	return r.execLocked(`
-		if (typeof globalThis.console === 'undefined') globalThis.console = {};
-		console.log = function() { __go_stdout.apply(null, Array.prototype.slice.call(arguments)); };
-		console.info = console.log;
-		console.debug = console.log;
-		console.error = function() { __go_stderr.apply(null, Array.prototype.slice.call(arguments)); };
-		console.warn = console.error;
-	`)
+	if err := r.registerFuncLocked("__go_tty_isatty", goTTYIsatty); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_console_now", func(args []any) (any, error) {
+		return monotonicMilliseconds(), nil
+	}); err != nil {
+		return err
+	}
+	if err := r.installConsoleHooksLocked(); err != nil {
+		return err
+	}
+	if err := r.execLocked(inspectShimsJS); err != nil {
+		return fmt.Errorf("install inspect shims: %w", err)
+	}
+	if err := r.execLocked(inspectNodeJS + inspectNodeInvokeJS); err != nil {
+		return fmt.Errorf("install Node inspect: %w", err)
+	}
+	if err := r.execLocked(consoleRuntimeJS); err != nil {
+		return fmt.Errorf("install console: %w", err)
+	}
+	return nil
 }
 
 func (r *Runtime) printFunc(w io.Writer) GoFunc {
@@ -46,7 +59,11 @@ func (r *Runtime) printFunc(w io.Writer) GoFunc {
 func (r *Runtime) rawWriteFunc(w io.Writer) GoFunc {
 	return func(args []any) (any, error) {
 		if len(args) > 0 {
-			fmt.Fprint(w, args[0])
+			if text, ok := args[0].(string); ok {
+				_, _ = io.WriteString(w, text)
+			} else {
+				fmt.Fprint(w, args[0])
+			}
 		}
 		return true, nil
 	}

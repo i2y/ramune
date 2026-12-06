@@ -1,0 +1,21 @@
+{
+ "20": "[Function: Symbol] {\n  dispose: Symbol(Symbol.dispose),\n  asyncDispose: Symbol(Symbol.asyncDispose)\n}",
+ "167": "Error: shown hidden\n    at h (h:1:1) {\n  [message]: 'shown hidden',\n  [line]: 1,\n  [column]: 30,\n  [stack]: 'Error: shown hidden\\n    at h (h:1:1)'\n}",
+ "180": "SharedArrayBuffer {\n  [Uint8Contents]: <>,\n  [byteLength]: 2,\n  _sabId: 0,\n  byteLength: 2\n}",
+ "188": "[Map Iterator] { <items unknown> }",
+ "189": "[Set Iterator] { <items unknown> }",
+ "199": "WeakMap { <items unknown> }",
+ "212": "{ a: 1 }",
+ "213": "[ 1, 2 ]",
+ "214": "[Function: f]",
+ "215": "Promise { <unknown> }",
+ "216": "Promise { <unknown> }",
+ "217": "Promise { <unknown> }",
+ "218": "Promise { <unknown>, x: 1 }",
+ "219": "P [Promise] { <unknown> }",
+ "233": "{ a: 1 }",
+ "234": "Promise { <unknown> }",
+ "250": "Promise { <unknown> }",
+ "331": "isPromise",
+ "332": ""
+}

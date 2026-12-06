@@ -882,7 +882,7 @@ Properties: `url`, `title`, `loading`.
 
 ### Console Output
 
-`console.log`/`error`/`warn` work out of the box in both CLI and library mode. Output goes to `os.Stdout`/`os.Stderr` by default. Use `WithStdout`/`WithStderr` to redirect:
+`console` implements the Console Standard on both backends: all 19 operations (`log`, `info`, `debug`, `error`, `warn`, `assert`, `clear`, `count`, `countReset`, `dir`, `dirxml`, `group`, `groupCollapsed`, `groupEnd`, `table`, `time`, `timeLog`, `timeEnd` and `trace`) are available whether or not Node.js compatibility is enabled. Objects are inspected with the same Node.js-compatible inspector as `util.inspect`, but a format string follows the Console Standard rather than `util.format`, so `console.log('%d', 42.5)` prints `42` and `console.log('%s', { a: 1 })` prints `[object Object]` where `util.format` gives `42.5` and `{ a: 1 }`. `log` and the other stdout operations go to `os.Stdout` by default; `error`, `warn`, `trace` and `assert` go to `os.Stderr`. Use `WithStdout`/`WithStderr` to redirect:
 
 ```go
 var buf bytes.Buffer
@@ -890,6 +890,15 @@ rt, _ := ramune.New(ramune.WithStdout(&buf))
 rt.Exec(`console.log("captured")`)
 fmt.Println(buf.String()) // "captured\n"
 ```
+
+The remaining engine-dependent inspection differences are:
+
+- JavaScriptCore does not expose a Promise's state through its public API, so a Promise inspects as `Promise { <unknown> }` there. Ekuma exposes the state and prints the fulfilled or rejected value.
+- Neither backend exposes Proxy internals, so proxies inspect as their observable target and `util.types.isProxy` is always false.
+- Map/Set iterator entries cannot be previewed. Iterators print `<items unknown>`, and inspection does not advance them.
+- WeakMap/WeakSet entries cannot be previewed, including with `showHidden`; they print `<items unknown>`.
+- Replacing an instance's prototype with null loses the original class constructor name, so Node's `[A: null prototype]` becomes `[Object: null prototype]`.
+- Error stack frame text comes from the host engine and is not byte-identical to V8, although JavaScriptCore's native frame shape is converted to V8's shape before inspection.
 
 ### GC Configuration
 
@@ -1098,7 +1107,7 @@ Linux does not need JIT setup.
 | worker_threads | 80% (+ SharedArrayBuffer, Atomics.waitAsync) | | querystring | 80% |
 | vm | 70% | | perf_hooks | basic |
 | timers | 95% (Timeout and Immediate objects: ref/unref, hasRef, refresh, close, Symbol.dispose) | | timers/promises | 95% (setTimeout, setImmediate, setInterval async iterator, scheduler, AbortSignal) |
-| util | 80% (types, promisify with util.promisify.custom, format, debuglog) | | process | 85% (stdin, signals, exit, env, tty, monotonic hrtime and hrtime.bigint) |
+| util | 90% (Node inspect port, types, promisify with util.promisify.custom, format, debuglog) | | process | 85% (stdin, signals, exit, env, tty, monotonic hrtime and hrtime.bigint) |
 | dgram | 70% (UDP) | | async_hooks | basic (AsyncLocalStorage) |
 | tty | 70% (isatty, WriteStream) | | module | createRequire, file-based require with ESM-to-CJS |
 
@@ -1181,7 +1190,7 @@ Ramune implements the [WinterTC Minimum Common Web API](https://min-common-api.p
 | `reportError` / `onerror` / `onunhandledrejection` | Supported |
 | `CountQueuingStrategy` / `ByteLengthQueuingStrategy` | Supported |
 | `WebAssembly` | Supported (compile, instantiate, validate, streaming; no shared memories on Ekuma) |
-| `console` | Supported (log, error, warn, info, debug, time, table, trace) |
+| `console` | Supported (all 19 Console Standard operations, with Node.js-compatible inspection and formatting) |
 
 ### Location and origin
 
@@ -1205,7 +1214,7 @@ Ramune's Web API implementations are validated against the [Web Platform Tests](
 make test-wpt   # run WPT conformance tests
 ```
 
-The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 54728 (88.3%): it also fails the compression and WebAssembly tests that need shared memories, more WebAssembly tests (JS string builtins, JS promise integration, exception handling's `Tag` and `Exception`, resizable buffers, and imports with an empty module name, which wazero rejects), those of the `console` namespace object's shape, and the one that needs an immutable global prototype.
+The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 54749 (88.4%): it also fails the compression and WebAssembly tests that need shared memories, more WebAssembly tests (JS string builtins, JS promise integration, exception handling's `Tag` and `Exception`, resizable buffers, and imports with an empty module name, which wazero rejects), and the one that needs an immutable global prototype.
 
 Most of the remaining failures fall into a few groups:
 

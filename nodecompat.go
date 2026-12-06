@@ -1594,25 +1594,10 @@ func nodeCompatJSSource() string {
 				Promise.resolve(fn.apply(null, args)).then(function(r) { cb(null, r); }, function(e) { cb(e); });
 			};
 		},
-		inspect: function(obj, opts) {
-			try { return JSON.stringify(obj, null, 2); } catch(e) { return String(obj); }
-		},
-		format: function() {
-			var args = Array.prototype.slice.call(arguments);
-			if (typeof args[0] === 'string' && args[0].indexOf('%') !== -1) {
-				var fmt = args[0]; var i = 1;
-				return fmt.replace(/%[sdj%]/g, function(m) {
-					if (m === '%%') return '%';
-					if (i >= args.length) return m;
-					var a = args[i++];
-					if (m === '%s') return String(a);
-					if (m === '%d') return Number(a);
-					if (m === '%j') return JSON.stringify(a);
-					return a;
-				});
-			}
-			return args.map(String).join(' ');
-		},
+		inspect: globalThis.__ramuneUtil.inspect,
+		format: globalThis.__ramuneUtil.format,
+		formatWithOptions: globalThis.__ramuneUtil.formatWithOptions,
+		stripVTControlCharacters: globalThis.__ramuneUtil.stripVTControlCharacters,
 		deprecate: function(fn) { return fn; },
 		debuglog: function(section) {
 			var enabled = (typeof process !== 'undefined' && process.env && process.env.NODE_DEBUG || '').split(',').indexOf(section) >= 0;
@@ -1621,29 +1606,7 @@ func nodeCompatJSSource() string {
 		debug: function(section) {
 			return util.debuglog(section);
 		},
-		types: {
-			isDate: function(v) { return v instanceof Date; },
-			isRegExp: function(v) { return v instanceof RegExp; },
-			isPromise: function(v) { return v && typeof v.then === 'function'; },
-			isArrayBuffer: function(v) { return v instanceof ArrayBuffer; },
-			isSharedArrayBuffer: function(v) { return typeof SharedArrayBuffer !== 'undefined' && v instanceof SharedArrayBuffer; },
-			isUint8Array: function(v) { return v instanceof Uint8Array; },
-			isTypedArray: function(v) { return ArrayBuffer.isView(v) && !(v instanceof DataView); },
-			isDataView: function(v) { return v instanceof DataView; },
-			isMap: function(v) { return v instanceof Map; },
-			isSet: function(v) { return v instanceof Set; },
-			isWeakMap: function(v) { return v instanceof WeakMap; },
-			isWeakSet: function(v) { return v instanceof WeakSet; },
-			isProxy: function() { return false; },
-			isExternal: function() { return false; },
-			isNativeError: function(v) { return v instanceof Error; },
-			isNumberObject: function(v) { return v instanceof Number; },
-			isStringObject: function(v) { return v instanceof String; },
-			isBooleanObject: function(v) { return v instanceof Boolean; },
-			isSymbolObject: function(v) { return typeof v === 'object' && v !== null && v.constructor === Symbol; },
-			isGeneratorFunction: function(v) { return typeof v === 'function' && v.constructor && v.constructor.name === 'GeneratorFunction'; },
-			isAsyncFunction: function(v) { return typeof v === 'function' && v.constructor && v.constructor.name === 'AsyncFunction'; }
-		},
+		types: globalThis.__ramuneUtil.types,
 		TextDecoder: typeof TextDecoder !== 'undefined' ? TextDecoder : function() {},
 		TextEncoder: typeof TextEncoder !== 'undefined' ? TextEncoder : function() {}
 	};
@@ -1913,65 +1876,7 @@ func nodeCompatJSSource() string {
 	}
 
 	// --- console extensions ---
-	var _consoleTimers = {};
-	if (!globalThis.console.time) {
-		globalThis.console.time = function(label) { _consoleTimers[label || 'default'] = performance.now(); };
-	}
-	if (!globalThis.console.timeEnd) {
-		globalThis.console.timeEnd = function(label) {
-			label = label || 'default';
-			var start = _consoleTimers[label];
-			if (start !== undefined) { console.log(label + ': ' + (performance.now() - start).toFixed(3) + 'ms'); delete _consoleTimers[label]; }
-		};
-	}
-	if (!globalThis.console.timeLog) {
-		globalThis.console.timeLog = function(label) {
-			label = label || 'default';
-			var start = _consoleTimers[label];
-			if (start !== undefined) console.log(label + ': ' + (performance.now() - start).toFixed(3) + 'ms');
-		};
-	}
-	if (!globalThis.console.trace) {
-		globalThis.console.trace = function() {
-			var args = Array.prototype.slice.call(arguments);
-			console.log.apply(console, ['Trace:'].concat(args));
-			try { throw new Error(); } catch(e) { if (e.stack) console.log(e.stack.split('\n').slice(2).join('\n')); }
-		};
-	}
-	if (!globalThis.console.table) {
-		globalThis.console.table = function(data) {
-			if (Array.isArray(data)) {
-				if (data.length === 0) { console.log('[]'); return; }
-				if (typeof data[0] === 'object' && data[0] !== null) {
-					var keys = Object.keys(data[0]);
-					var header = '(index) | ' + keys.join(' | ');
-					console.log(header);
-					console.log(header.replace(/[^|]/g, '-'));
-					for (var i = 0; i < data.length; i++) {
-						var row = i + '       | ' + keys.map(function(k) { return String(data[i][k]); }).join(' | ');
-						console.log(row);
-					}
-				} else {
-					for (var i = 0; i < data.length; i++) console.log(i + ': ' + String(data[i]));
-				}
-			} else if (typeof data === 'object' && data !== null) {
-				var keys = Object.keys(data);
-				for (var i = 0; i < keys.length; i++) console.log(keys[i] + ': ' + String(data[keys[i]]));
-			} else {
-				console.log(data);
-			}
-		};
-	}
-	if (!globalThis.console.assert) {
-		globalThis.console.assert = function(cond) {
-			if (!cond) { var args = Array.prototype.slice.call(arguments, 1); console.error.apply(console, ['Assertion failed:'].concat(args.length ? args : ['console.assert'])); }
-		};
-	}
-	if (!globalThis.console.count) {
-		var _consoleCounts = {};
-		globalThis.console.count = function(label) { label = label || 'default'; _consoleCounts[label] = (_consoleCounts[label] || 0) + 1; console.log(label + ': ' + _consoleCounts[label]); };
-		globalThis.console.countReset = function(label) { delete _consoleCounts[label || 'default']; };
-	}
+	// The Console Standard implementation is installed by the runtime.
 
 	// --- setTimeout/setInterval ---
 	if (typeof globalThis.setTimeout === 'undefined') {

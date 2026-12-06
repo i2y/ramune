@@ -1,0 +1,5 @@
+{
+ "84": "[Object: null prototype] {}",
+ "94": "{\n  a: [Getter: <Inspection threw (Error: boom\n      at Object.get a (<eval>:1:21)\n      at formatProperty (<eval>:2722:21)\n      at formatRaw (<eval>:1512:9)\n      at formatValue (<eval>:1255:19)\n      at <eval>:17:32)>]\n}",
+ "160": "EVAL-THREW: TypeError"
+}

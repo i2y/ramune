@@ -1,0 +1,4 @@
+{
+ "84": "[Object: null prototype] {}",
+ "94": "{\n  a: [Getter: <Inspection threw (Error: boom\n      at a (<anonymous>)\n      at formatProperty (<anonymous>)\n      at formatRaw (<anonymous>)\n      at formatValue (<anonymous>)\n      at <anonymous>)>]\n}"
+}
