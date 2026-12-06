@@ -548,7 +548,7 @@ Also: TextEncoder/TextDecoder, AbortController/AbortSignal, Symbol.dispose/async
 | `navigator.userAgent` | Supported |
 | `reportError` / `onerror` / `onunhandledrejection` | Supported |
 | `CountQueuingStrategy` / `ByteLengthQueuingStrategy` | Supported |
-| `WebAssembly` | Supported (JSC backend; compile, instantiate, validate, streaming) |
+| `WebAssembly` | Supported (compile, instantiate, validate, streaming; no shared memories on Ekuma) |
 | `console` | Supported (log, error, warn, info, debug, time, table, trace) |
 
 ## TypeScript
@@ -591,7 +591,7 @@ test("mock", () => {
 - Multi-core via RuntimePool (N independent JSC contexts on separate OS threads)
 - Map/slice conversion uses JSON.parse to avoid JSC structure table corruption from rapid C API calls
 - Async handlers support setTimeout via real-time tick loop
-- Ekuma backend: [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in pure Go (nearly all of ES2026, no `Intl`, no `WebAssembly`). Runs on the same dispatch goroutine model as JSC because an Ekuma VM is not goroutine-safe. `WithResourceLimits` honors `MaxExecutionTime` (counted from `New`), and `EvalWithContext` stops a running script when its context ends; memory, stack and GC limits are ignored. JSC ignores `ResourceLimits`.
+- Ekuma backend: [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in pure Go (nearly all of ES2026, no `Intl`; `WebAssembly` runs on wazero's interpreter). Runs on the same dispatch goroutine model as JSC because an Ekuma VM is not goroutine-safe. `WithResourceLimits` honors `MaxExecutionTime` (counted from `New`), and `EvalWithContext` stops a running script when its context ends; memory, stack and GC limits are ignored. JSC ignores `ResourceLimits`.
 - Backend selected at build time via `-tags ekuma` (default = JSC).
 
 ## Performance
@@ -671,7 +671,7 @@ Run `make bench` to reproduce.
 - **Windows**: JSC backend not available. Use `-tags ekuma` for Windows support.
 - **Linux multi-runtime (JSC)**: On arm64, `CGO_ENABLED=1` and gcc required (cgo signal forwarding for JSC GC). On x86_64, works without cgo.
 - **Multi-worker scaling (JSC)**: Scaling flattens around 4+ workers on macOS due to JSC shared-cache threading constraints.
-- **Ekuma backend**: No JIT, so CPU-bound JS is slower than JSC. No `Intl`: Ramune does not link Ekuma's optional `intl` package, which adds about 9MB. No `WebAssembly`. `ResourceLimits` enforces `MaxExecutionTime` only; memory, stack and GC limits are ignored.
+- **Ekuma backend**: No JIT, so CPU-bound JS is slower than JSC. No `Intl`: Ramune does not link Ekuma's optional `intl` package, which adds about 9MB. `WebAssembly` runs on wazero's interpreter, tens of times slower than on JSC, without shared memories or `Memory.prototype.toResizableBuffer()`. `ResourceLimits` enforces `MaxExecutionTime` only; memory, stack and GC limits are ignored.
 - **Native module instance lifecycle**: Struct instances returned to JS are not automatically freed when JS GC collects the object. Cleaned up on Runtime.Close().
 - **Generic native exports**: Generic functions cannot be exposed as native module exports; wrap in a non-generic function.
 

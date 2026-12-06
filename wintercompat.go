@@ -93,18 +93,53 @@ func winterTCJSSource() string {
 		};
 	}
 
-	// --- WebAssembly.compileStreaming / instantiateStreaming polyfill ---
+	// --- WebAssembly.compileStreaming / instantiateStreaming ---
+	// https://webassembly.github.io/spec/web-api/#streaming-modules
+	// JavaScriptCore's native methods brand-check its own Response objects and
+	// Ramune's Response is a JavaScript implementation, so the spec algorithms
+	// are used on both backends. They compile and instantiate asynchronously,
+	// with the WebAssembly functions of the time they were installed.
 	if (typeof WebAssembly !== 'undefined') {
-		if (!WebAssembly.compileStreaming) {
-			WebAssembly.compileStreaming = function(source) {
-				return Promise.resolve(source).then(function(r) { return r.arrayBuffer(); }).then(WebAssembly.compile);
-			};
-		}
-		if (!WebAssembly.instantiateStreaming) {
-			WebAssembly.instantiateStreaming = function(source, imports) {
-				return Promise.resolve(source).then(function(r) { return r.arrayBuffer(); }).then(function(b) { return WebAssembly.instantiate(b, imports); });
-			};
-		}
+		const compile = WebAssembly.compile;
+		const instantiate = WebAssembly.instantiate;
+		// https://webassembly.github.io/spec/web-api/#compile-a-potential-webassembly-response
+		const compilePotentialWebAssemblyResponse = function(source) {
+			return Promise.resolve(source).then(function(response) {
+				if (!(response instanceof Response)) throw new TypeError('source must resolve to a Response');
+				let mimeType = response.headers.get('content-type');
+				if (mimeType === null) throw new TypeError('the response has no MIME type');
+				// Only HTTP tab and space are trimmed, and no parameter is
+				// allowed, not even an empty one.
+				mimeType = mimeType.replace(/^[\t ]+|[\t ]+$/g, '');
+				if (mimeType.toLowerCase() !== 'application/wasm') throw new TypeError('the response MIME type is not application/wasm');
+				if (response.type === 'opaque' || response.type === 'opaqueredirect' || response.type === 'error') {
+					throw new TypeError('the response is not CORS-same-origin');
+				}
+				if (!response.ok) throw new TypeError('the response status is not ok');
+				if (response.bodyUsed || (response.body !== null && response.body.locked)) throw new TypeError('the response body is used or locked');
+				return response.arrayBuffer();
+			}).then(function(bytes) {
+				return compile.call(WebAssembly, bytes);
+			});
+		};
+		const compileStreaming = function compileStreaming(source) {
+			return compilePotentialWebAssemblyResponse(source);
+		};
+		Object.defineProperty(WebAssembly, 'compileStreaming', {
+			value: compileStreaming, writable: true, enumerable: true, configurable: true
+		});
+		// https://webassembly.github.io/spec/web-api/#dom-webassembly-instantiatestreaming
+		const instantiateStreaming = function instantiateStreaming(source, importObject) {
+			return compilePotentialWebAssemblyResponse(source).then(function(module) {
+				return instantiate.call(WebAssembly, module, importObject).then(function(instance) {
+					return { module: module, instance: instance };
+				});
+			});
+		};
+		Object.defineProperty(instantiateStreaming, 'length', { value: 1, configurable: true });
+		Object.defineProperty(WebAssembly, 'instantiateStreaming', {
+			value: instantiateStreaming, writable: true, enumerable: true, configurable: true
+		});
 	}
 
 })();

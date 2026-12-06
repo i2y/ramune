@@ -152,7 +152,7 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 				});
 				return parts.join('/');
 			}
-			var types = { json: 'application/json', js: 'text/javascript', idl: 'text/plain', txt: 'text/plain', html: 'text/html' };
+			var types = { json: 'application/json', js: 'text/javascript', idl: 'text/plain', txt: 'text/plain', html: 'text/html', wasm: 'application/wasm' };
 			// The runtime's fetch answers data: URLs, which need no network.
 			var runtimeFetch = globalThis.fetch;
 			var webInternal = globalThis.__ramuneWebInternal;
@@ -272,6 +272,14 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 						return webInternal.createFetchResponse(body, 200, 'OK',
 							query.has('notype') ? [] : [['content-type', 'text/plain']], url, false);
 					});
+				},
+				// wasm/webapi/status.py: a minimal valid module with the status
+				// requested in the query, served as application/wasm.
+				'wasm/webapi/status.py': function(request, url) {
+					var status = 200;
+					try { status = parseInt(new URL(url).searchParams.get('status') || '200', 10); } catch (e) {}
+					if (!(status >= 0)) status = 200;
+					return Promise.resolve(webInternal.createFetchResponse(webInternal.streams.createBytesStream(new Uint8Array([0,97,115,109,1,0,0,0])), status, '', [['content-type', 'application/wasm']], url, false));
 				}
 			};
 			globalThis.fetch = function fetch(input, init) {
@@ -292,10 +300,19 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 				// Any other .py resource is a handler of the WPT server, which
 				// the shell cannot run.
 				if (/\.py$/.test(path)) return Promise.reject(new TypeError('WPT shell: no server handler for ' + s));
-				return new Promise(function(resolve) {
+				return new Promise(function(resolve, reject) {
 					// A network response never arrives synchronously; serve the
 					// file on the next turn, then record the end of its body.
-					setTimeout(function() {
+					// Aborting the fetch() call before then rejects it with the
+					// signal's abort reason, as fetch() does.
+					var signal = request.signal, timer;
+					function onAbort() {
+						clearTimeout(timer);
+						reject(signal.reason);
+					}
+					signal.addEventListener('abort', onAbort);
+					timer = setTimeout(function() {
+						signal.removeEventListener('abort', onAbort);
 						var bytes;
 						try { bytes = __wpt_read(path); } catch (e) {
 							bytes = new Uint8Array(0);
@@ -304,6 +321,19 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 							return;
 						}
 						var type = types[path.slice(path.lastIndexOf('.') + 1)] || 'application/octet-stream';
+						// wptserve applies a resource's companion .headers file.
+						var headersFile = null;
+						try { headersFile = __wpt_read(path + '.headers'); } catch (e) {}
+						if (headersFile !== null) {
+							new TextDecoder().decode(headersFile).split(/\r?\n/).forEach(function(line) {
+								var m = /^([^:]+):\s*(.*)$/.exec(line);
+								if (m && m[1].toLowerCase() === 'content-type') type = m[2];
+							});
+						}
+						// wptserve's pipe=header(name,value), which the streaming
+						// MIME type tests use. It sets the field even to an empty value.
+						var hm = /^header\(([^,]+),(.*)\)$/.exec(new URL(url).searchParams.get('pipe') || '');
+						if (hm && hm[1].toLowerCase() === 'content-type') type = hm[2];
 						reportFileTiming(startTime, url, 200, type, bytes);
 						resolve(fileResponse(200, 'OK', type, bytes, url));
 					}, 0);
@@ -513,6 +543,8 @@ func TestWPT(t *testing.T) {
 		{"mimesniff/mime-types", discoverWPTTests("mimesniff/mime-types")},
 		{"console", discoverWPTTests("console")},
 		{"webidl", discoverWPTTests("webidl")},
+		{"wasm/jsapi", discoverWPTTests("wasm/jsapi")},
+		{"wasm/webapi", discoverWPTTests("wasm/webapi")},
 		{"WebCryptoAPI", discoverWPTTests("WebCryptoAPI")},
 		// WebIDL checks of interfaces whose other tests are not run here.
 		{"idlharness", []string{

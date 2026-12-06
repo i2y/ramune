@@ -85,7 +85,8 @@ Two backends, same API:
 | **JIT** | Yes | No |
 | **Platforms** | macOS, Linux | macOS, Linux, **Windows** (every Go target) |
 | **System deps** | macOS: none. Linux: libjavascriptcoregtk | None |
-| **Spec coverage** | ES2023 | Nearly all of ES2026; no `Intl`, no `WebAssembly` |
+| **Spec coverage** | ES2023 | Nearly all of ES2026; no `Intl` |
+| **WebAssembly** | JavaScriptCore's, with JIT | [wazero](https://github.com/tetratelabs/wazero)'s interpreter, without shared memories |
 | **Best for** | Performance, HTTP servers | Embedding, portability, time-limited untrusted code |
 
 Both are pure Go at build time: `go build` needs no C toolchain. Runtime deps differ: JSC resolves the system JavaScriptCore (zero install on macOS, `libjavascriptcoregtk-4.1` on Linux); Ekuma has none.
@@ -135,7 +136,7 @@ go install -tags ekuma github.com/i2y/ramune/cmd/ramune@latest
 go install -tags ekuma github.com/i2y/ramune/cmd/ramune-toolchain@latest  # optional: check / fmt / lint / compile
 ```
 
-The Ekuma backend uses [Ekuma](https://github.com/hajimehoshi/ekuma), a JavaScript engine written in pure Go: a bytecode interpreter that implements nearly all of ES2026. No shared libraries and no cgo, so it builds for every Go target — **Windows**, macOS, Linux. On Linux the CLI still links libc dynamically for its WebView; build with `-tags "ekuma nowebview"` for a static binary that runs in `FROM scratch` containers (`ramune compile` output is static by default). Trade-offs: no JIT, so CPU-bound code is slower than JSC (see [Performance](#performance)); no `Intl` and no `WebAssembly`; `ResourceLimits` caps execution time but not memory. Ekuma embeds Unicode data, so a binary you distribute must include the Unicode license notice, and a Windows binary also the CLDR time zone notice (see the License section of [Ekuma's README](https://github.com/hajimehoshi/ekuma#license)).
+The Ekuma backend uses [Ekuma](https://github.com/hajimehoshi/ekuma), a JavaScript engine written in pure Go: a bytecode interpreter that implements nearly all of ES2026. No shared libraries and no cgo, so it builds for every Go target — **Windows**, macOS, Linux. On Linux the CLI still links libc dynamically for its WebView; build with `-tags "ekuma nowebview"` for a static binary that runs in `FROM scratch` containers (`ramune compile` output is static by default). Trade-offs: no JIT, so CPU-bound code is slower than JSC (see [Performance](#performance)), and `WebAssembly` runs on wazero's interpreter, tens of times slower than on JSC; no `Intl`; `ResourceLimits` caps execution time but not memory. Ekuma embeds Unicode data, so a binary you distribute must include the Unicode license notice, and a Windows binary also the CLDR time zone notice (see the License section of [Ekuma's README](https://github.com/hajimehoshi/ekuma#license)).
 
 #### Smaller binary
 
@@ -933,9 +934,9 @@ rt, err := ramune.New(
 
 This stacks three layers:
 
-1. **No ambient I/O.** Ekuma is a JavaScript engine written in Go with no file, network or process APIs of its own, and no `WebAssembly`. Scripts reach the host only through the Go functions Ramune registers.
+1. **No ambient I/O.** Ekuma is a JavaScript engine written in Go with no file, network or process APIs of its own. Scripts, and the WebAssembly modules they instantiate on wazero's interpreter (which generates no machine code), reach the host only through the Go functions Ramune registers.
 2. **Permission-gated Go bridges.** Each of those functions (`fs.readFile`, `fetch`, `child_process.spawn`, etc.) checks `perms.CheckRead` / `CheckWrite` / `CheckNet` / `CheckRun` / `CheckEnv` on the Go side before doing anything. This gate is shared by both backends.
-3. **Execution-time caps.** `ResourceLimits.MaxExecutionTime` stops the running script at its next loop iteration or call once the runtime's time is up (counted from `New`), and the call returns an error wrapping `context.DeadlineExceeded`. For per-call deadlines, `EvalWithContext` stops the script when its context ends and leaves the runtime usable. Deep recursion throws a catchable `RangeError` instead of crashing the process.
+3. **Execution-time caps.** `ResourceLimits.MaxExecutionTime` stops the running script, WebAssembly included, at its next loop iteration or call once the runtime's time is up (counted from `New`), and the call returns an error wrapping `context.DeadlineExceeded`. For per-call deadlines, `EvalWithContext` stops the script when its context ends and leaves the runtime usable. Deep recursion throws a catchable `RangeError` instead of crashing the process.
 
 For comparison:
 - **JSC** honors permissions (layer 2) and suits trusted-by-default scenarios, but it ignores `ResourceLimits`, and `EvalWithContext` cannot stop a script that is already running. JSC has a JIT with RWX pages that's generally well-audited but a larger attack surface.
@@ -1147,7 +1148,7 @@ Supports `http2.connect()`, `createServer()`, `createSecureServer()`, stream mul
 
 ## Web Platform APIs
 
-Ramune implements the [WinterTC Minimum Common Web API](https://min-common-api.proposal.wintertc.org/) (ECMA-429), the standard API surface shared across non-browser JS runtimes (Deno, Cloudflare Workers, Bun, Node.js). The implementation is Go-side, so the Web API surface is consistent across both backends (JSC and Ekuma); only `WebAssembly` is JSC-only, and all other APIs below behave identically regardless of the backend.
+Ramune implements the [WinterTC Minimum Common Web API](https://min-common-api.proposal.wintertc.org/) (ECMA-429), the standard API surface shared across non-browser JS runtimes (Deno, Cloudflare Workers, Bun, Node.js). The implementation is Go-side, so the Web API surface is consistent across both backends (JSC and Ekuma), and the APIs below behave identically on both. `WebAssembly` is JavaScriptCore's own on JSC and runs on wazero's interpreter on Ekuma.
 
 | API | Status |
 |-----|--------|
@@ -1179,7 +1180,7 @@ Ramune implements the [WinterTC Minimum Common Web API](https://min-common-api.p
 | `navigator.userAgent` | Supported |
 | `reportError` / `onerror` / `onunhandledrejection` | Supported |
 | `CountQueuingStrategy` / `ByteLengthQueuingStrategy` | Supported |
-| `WebAssembly` | Supported (JSC backend; compile, instantiate, validate, streaming) |
+| `WebAssembly` | Supported (compile, instantiate, validate, streaming; no shared memories on Ekuma) |
 | `console` | Supported (log, error, warn, info, debug, time, table, trace) |
 
 ### Location and origin
@@ -1204,11 +1205,11 @@ Ramune's Web API implementations are validated against the [Web Platform Tests](
 make test-wpt   # run WPT conformance tests
 ```
 
-The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 53428 (88.3%): it also fails the tests that need `WebAssembly`, which it lacks, those of the `console` namespace object's shape, and the one that needs an immutable global prototype.
+The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 54728 (88.3%): it also fails the compression and WebAssembly tests that need shared memories, more WebAssembly tests (JS string builtins, JS promise integration, exception handling's `Tag` and `Exception`, resizable buffers, and imports with an empty module name, which wazero rejects), those of the `console` namespace object's shape, and the one that needs an immutable global prototype.
 
 Most of the remaining failures fall into a few groups:
 
-- `.tentative` tests of drafts: all 5978 WebCryptoAPI failures (the Modern Algorithms draft, Ed448 and X448).
+- `.tentative` tests of drafts: all 5978 WebCryptoAPI failures (the Modern Algorithms draft, Ed448 and X448), and most WebAssembly failures (ESM integration, type reflection, shared memory).
 - Blob and File types parsed as MIME types (mimesniff), which the File API has not adopted ([w3c/FileAPI#43](https://github.com/w3c/FileAPI/issues/43)).
 - Forbidden request headers, which a server runtime does not restrict (most of fetch/api/headers), and the HTTP cache, which `fetch()` does not keep (most of fetch/api/request).
 - `XMLHttpRequest`, workers, and `SharedArrayBuffer` made from shared `WebAssembly.Memory`, which embedded JavaScriptCore does not support.
@@ -1246,8 +1247,10 @@ Most of the remaining failures fall into a few groups:
 | mimesniff/mime-types | 1294 | 1898 | 68.2% |
 | console | 51 | 51 | 100% |
 | webidl | 297 | 303 | 98.0% |
+| wasm/jsapi | 1136 | 1198 | 94.8% |
+| wasm/webapi | 281 | 284 | 98.9% |
 | WebCryptoAPI | 29989 | 35967 | 83.4% |
-| **Total** | **53461** | **60511** | **88.3%** |
+| **Total** | **54878** | **61993** | **88.5%** |
 
 WPT checkout is required (`test/wpt/`). See `make test-wpt` output for setup instructions.
 
@@ -1280,7 +1283,7 @@ Ramune ships a built-in TypeScript-to-Go transpiler that converts TS source to i
 - **Windows**: JSC backend not available. Use `-tags ekuma` for Windows support.
 - **Linux multi-runtime (JSC)**: Architecture-dependent signal handling. On arm64, `CGO_ENABLED=1` and gcc are required for multi-runtime (cgo's signal forwarding is needed for JSC's GC). On x86_64, multi-runtime works without cgo (`CGO_ENABLED=0`).
 - **Multi-worker scaling (JSC)**: Scaling flattens around 3-4 workers on macOS due to JSC JIT contention and purego FFI overhead. Linux (libjavascriptcoregtk) may differ.
-- **Ekuma backend**: No JIT, so CPU-bound JS is slower than JSC (see [Performance](#ekuma-backend-no-jit-pure-go)). No `Intl`: Ramune does not link Ekuma's optional `intl` package, which adds about 9MB. No `WebAssembly`. `ResourceLimits` enforces `MaxExecutionTime` only; memory, stack and GC limits are ignored.
+- **Ekuma backend**: No JIT, so CPU-bound JS is slower than JSC (see [Performance](#ekuma-backend-no-jit-pure-go)). No `Intl`: Ramune does not link Ekuma's optional `intl` package, which adds about 9MB. `WebAssembly` runs on wazero's interpreter, tens of times slower than on JSC, and has neither shared memories nor `Memory.prototype.toResizableBuffer()`, which need buffers that share the module's memory and Ekuma cannot make. `ResourceLimits` enforces `MaxExecutionTime` only; memory, stack and GC limits are ignored.
 - **Native module instance lifecycle**: Struct instances returned to JS are not automatically freed when the JS object is garbage collected. Instances are cleaned up when `Runtime.Close()` is called. For long-running servers creating many short-lived struct instances, this may cause increased memory usage.
 
 ## Requirements

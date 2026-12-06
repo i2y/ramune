@@ -6,7 +6,7 @@
 
 Two backends, same API:
 - **JSC** (default): Apple JavaScriptCore via purego. JIT, macOS/Linux.
-- **Ekuma** (`-tags ekuma`): [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in pure Go that implements nearly all of ES2026 (no `Intl`, no `WebAssembly`). No cgo and no shared library, so it builds for every Go target, Windows included. About 5× faster than goja on CPU and JSON benchmarks; scales 3.11× to 6 workers. Honors `ResourceLimits.MaxExecutionTime` (no memory limits).
+- **Ekuma** (`-tags ekuma`): [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in pure Go that implements nearly all of ES2026 (no `Intl`; `WebAssembly` runs on wazero's interpreter). No cgo and no shared library, so it builds for every Go target, Windows included. About 5× faster than goja on CPU and JSON benchmarks; scales 3.11× to 6 workers. Honors `ResourceLimits.MaxExecutionTime` (no memory limits).
 
 ## Getting Started
 

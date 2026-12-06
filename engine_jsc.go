@@ -411,6 +411,13 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 		return
 	}
 
+	// WebAssembly's promise operations settle in tasks of the event loop.
+	if err := r.installWebAssemblyTasks(); err != nil {
+		releaseCtx()
+		initErr <- fmt.Errorf("ramune: failed to install WebAssembly tasks: %w", err)
+		return
+	}
+
 	// Install console (always — console.log should work in all modes).
 	if err := r.installConsole(); err != nil {
 		releaseCtx()

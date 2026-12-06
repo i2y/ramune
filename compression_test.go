@@ -106,15 +106,11 @@ func TestDecompressionTruncatedInput(t *testing.T) {
 }
 
 // Chunks are BufferSources: anything else, and buffers that are shared,
-// error the stream with a TypeError. (Where JavaScriptCore runs without
-// SharedArrayBuffer, a shared WebAssembly memory has an ordinary ArrayBuffer.)
+// error the stream with a TypeError.
 func TestCompressionChunkTypes(t *testing.T) {
 	got := evalStreamScenario(t, `
-		var chunks = [undefined, null, 3.14, {}, [65], 'abc'];
-		if (typeof WebAssembly === 'object') {
-			var shared = new WebAssembly.Memory({ shared: true, initial: 1, maximum: 1 }).buffer;
-			if (Object.prototype.toString.call(shared) === '[object SharedArrayBuffer]') chunks.push(shared, new Uint8Array(shared));
-		}
+		var shared = new SharedArrayBuffer(2);
+		var chunks = [undefined, null, 3.14, {}, [65], 'abc', shared, new Uint8Array(shared)];
 		var results = [];
 		for (var name of ['CompressionStream', 'DecompressionStream']) {
 			for (var chunk of chunks) {

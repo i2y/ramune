@@ -37,6 +37,11 @@ type Runtime struct {
 	// VM: a context stops every call that runs under it, nested ones
 	// included, and each call given a cancelable context pays for it.
 	depth int
+	// currentCtx is the context of the innermost EvalWithContext call that
+	// is running, or nil. The VM stops every JavaScript call once the context
+	// of any active call is done, but wazero checks only the context a wasm
+	// call is given, so wasm calls run under this one (wasmInvokeContext).
+	currentCtx context.Context
 
 	// Dedicated engine goroutine dispatch.
 	callCh    chan func()
@@ -69,7 +74,9 @@ type Runtime struct {
 	bunSrv             *bunServerState
 	poolHandleFn       ekuma.Value // __poolHandleFast, once a RuntimePool looks it up
 	customTickMgrs     []TickManager
-	timeOrigin         time.Time          // shared High Resolution Time origin
+	timeOrigin         time.Time // shared High Resolution Time origin
+	wasm               *wasmState
+	wasmMgr            *wasmManager
 	webcryptoKeys      *webcryptoKeyCache // parsed CryptoKey material, by material
 	gcConfig           GCConfig
 	perms              *Permissions
@@ -259,6 +266,11 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 	// Install console (always — console.log should work in all modes).
 	if err := r.installConsole(); err != nil {
 		initErr <- fmt.Errorf("ramune: failed to install console: %w", err)
+		return
+	}
+
+	if err := r.installWebAssembly(); err != nil {
+		initErr <- fmt.Errorf("ramune: failed to install WebAssembly: %w", err)
 		return
 	}
 
@@ -534,6 +546,9 @@ func (r *Runtime) Close() error {
 		r.jsCancel()
 		close(r.stopCh)
 		<-r.doneCh
+		if r.wasm != nil {
+			r.wasm.close()
+		}
 	})
 	return nil
 }
@@ -570,11 +585,20 @@ func (r *Runtime) EvalWithContext(ctx context.Context, code string) (*Value, err
 		}
 		// Within a call, the evaluation may still use its own context: the
 		// VM stops all the calls when the context of any of them is done.
-		evalCtx, cancel := context.WithCancel(r.jsCtx)
+		// Deriving it from an enclosing evaluation's context stops the wasm
+		// calls made under it too when that one is done.
+		parent := r.jsCtx
+		if r.currentCtx != nil {
+			parent = r.currentCtx
+		}
+		evalCtx, cancel := context.WithCancel(parent)
 		defer cancel()
 		defer context.AfterFunc(ctx, cancel)()
 		r.depth++
 		defer r.leave()
+		previousCtx := r.currentCtx
+		r.currentCtx = evalCtx
+		defer func() { r.currentCtx = previousCtx }()
 		result, e := r.evaluateIn(evalCtx, code)
 		if e != nil {
 			if ctx.Err() != nil && errors.Is(e, context.Canceled) {
@@ -685,7 +709,12 @@ func (r *Runtime) call(fn ekuma.Value, args ...any) (ekuma.Value, error) {
 // cause of r.jsCtx when that stopped the call.
 func (r *Runtime) jsError(where string, err error) error {
 	var se *ekuma.ScriptError
-	if errors.As(err, &se) {
+	// A WebAssembly call that the runtime's context stopped throws wazero's
+	// report of it, which the exception unwraps to: that is an interrupt. A
+	// Go function's error that wraps a context error, while the runtime's
+	// context is not done, is the script's exception.
+	interrupted := r.jsCtx.Err() != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled))
+	if errors.As(err, &se) && !interrupted {
 		msg, stack := r.exceptionInfo(se.Value)
 		return &JSError{Context: where, Message: msg, Stack: stack}
 	}
