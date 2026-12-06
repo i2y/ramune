@@ -49,6 +49,9 @@ var symbolIterator = Symbol.iterator;
 var symbolToStringTag = Symbol.toStringTag;
 var symbolHasInstance = Symbol.hasInstance;
 var symbolFor = Symbol.for;
+var promiseConstructor = Promise;
+var promiseResolve = Promise.resolve;
+var promiseThen = Promise.prototype.then;
 
 // These two helper factories are the only bound functions built eagerly.
 // They are themselves made with the captured bind/apply intrinsics, not by
@@ -570,6 +573,7 @@ function ensureNodeLoader() {
 			domException: startupDOMException,
 			atob: startupAtob,
 			btoa: startupBtoa,
+			console: startupConsole,
 			loader: undefined,
 		};
 		objectDefineProperty(globalObject, '__ramuneInspectState', {
@@ -629,6 +633,7 @@ var startupBtoa;
 var startupProcess;
 var startupProcessVersions;
 var startupProcessPlatform;
+var startupConsole;
 function captureStartupGlobals() {
 	delete utilBridge.captureStartupGlobals;
 	objectFreeze(utilBridge);
@@ -638,6 +643,7 @@ function captureStartupGlobals() {
 	if (typeof globalObject.DOMException === 'function') startupDOMException = globalObject.DOMException;
 	if (typeof globalObject.atob === 'function') startupAtob = globalObject.atob;
 	if (typeof globalObject.btoa === 'function') startupBtoa = globalObject.btoa;
+	if (globalObject.console !== null && typeof globalObject.console === 'object') startupConsole = globalObject.console;
 	var webInternal = globalObject.__ramuneWebInternal;
 	if (webInternal && typeof webInternal.resolveBlobURL === 'function' && typeof webInternal.parseURL === 'function') {
 		var parseURL = webInternal.parseURL;
@@ -691,6 +697,22 @@ function makeNodeProcess() {
 		get noDeprecation() {
 			return real === undefined ? false : real.noDeprecation;
 		},
+		get throwDeprecation() {
+			return real === undefined ? false : real.throwDeprecation;
+		},
+		get traceDeprecation() {
+			return real === undefined ? false : real.traceDeprecation;
+		},
+		get traceProcessWarnings() {
+			return real === undefined ? false : real.traceProcessWarnings;
+		},
+		get pid() {
+			return real === undefined ? 0 : real.pid;
+		},
+		get release() {
+			var release = real === undefined ? undefined : real.release;
+			return release !== null && typeof release === 'object' ? release : { __proto__: null, name: 'node' };
+		},
 		get features() {
 			var features = real === undefined ? undefined : real.features;
 			return features !== null && typeof features === 'object' ? features : objectCreate(null);
@@ -699,12 +721,28 @@ function makeNodeProcess() {
 			if (real !== undefined && typeof real.cwd === 'function') return real.cwd();
 			return '/';
 		},
-		// Ramune: the runtime's process has no emitWarning yet; the warnings
-		// Node's modules emit are dropped until it does.
-		emitWarning: function emitWarning(warning, type, code, ctor) {
-			if (real !== undefined && typeof real.emitWarning === 'function') {
-				return reflectApply(real.emitWarning, real, [warning, type, code, ctor]);
-			}
+		// The runtime's own function, as in Node, where the modules'
+		// process.emitWarning is the one user code sees: createWarningObject
+		// in internal/process/warning cuts the stack at it.
+		get emitWarning() {
+			var emitWarning = real === undefined ? undefined : real.emitWarning;
+			return typeof emitWarning === 'function' ? emitWarning : function emitWarning() {};
+		},
+		nextTick: function nextTick(callback, ...args) {
+			if (real !== undefined && typeof real.nextTick === 'function') return reflectApply(real.nextTick, real, [callback, ...args]);
+			reflectApply(promiseThen, reflectApply(promiseResolve, promiseConstructor, []), [function() { reflectApply(callback, undefined, args); }]);
+		},
+		emit: function emit(...args) {
+			if (real !== undefined && typeof real.emit === 'function') return reflectApply(real.emit, real, args);
+			return false;
+		},
+		on: function on(...args) {
+			if (real !== undefined && typeof real.on === 'function') reflectApply(real.on, real, args);
+			return this;
+		},
+		removeListener: function removeListener(...args) {
+			if (real !== undefined && typeof real.removeListener === 'function') reflectApply(real.removeListener, real, args);
+			return this;
 		},
 	};
 }

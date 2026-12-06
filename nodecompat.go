@@ -918,7 +918,27 @@ func nodeCompatJSSource() string {
 		write: function(s) { __go_stderr_raw(s); return true; },
 		isTTY: __go_tty_isatty(2)
 	};
-	p.nextTick = function(fn) { queueMicrotask(fn); };
+	// process.nextTick(callback[, ...args]) calls callback with args and
+	// an undefined this, as Node's does.
+	var queueMicrotaskFunction = queueMicrotask;
+	p.nextTick = function nextTick(callback) {
+		if (typeof callback !== 'function') ramuneUtilBridge.requireNode('internal/validators').validateFunction(callback, 'callback');
+		var count = arguments.length;
+		if (count === 1) {
+			queueMicrotaskFunction(callback);
+			return;
+		}
+		var args = new Array(count - 1);
+		for (var i = 1; i < count; i++) args[i - 1] = arguments[i];
+		queueMicrotaskFunction(function() { reflectApply(callback, undefined, args); });
+	};
+	// Node's lib/internal/process/warning.js, loaded on the first warning.
+	function processWarningModule() {
+		return ramuneUtilBridge.requireNode('internal/process/warning');
+	}
+	p.emitWarning = function emitWarning(warning, type, code, ctor) {
+		return processWarningModule().emitWarning(warning, type, code, ctor);
+	};
 	// hrtime reads the same monotonic clock as the event loop. The optional
 	// time argument is the tuple of a previous call and the result is the
 	// difference. https://nodejs.org/api/process.html#processhrtimetime
@@ -1131,6 +1151,13 @@ func nodeCompatJSSource() string {
 	p.listenerCount = EventEmitter.prototype.listenerCount;
 	p.setMaxListeners = function() { return p; };
 	p.getMaxListeners = function() { return 10; };
+	// Node prints warnings to stderr unless NODE_NO_WARNINGS is 1 (or
+	// --no-warnings is given, a flag the runtime does not have).
+	if (p.env.NODE_NO_WARNINGS !== '1') {
+		p.on('warning', function onWarning(warning) {
+			return processWarningModule().onWarning(warning);
+		});
+	}
 	p.stdin = new EventEmitter();
 	p.stdin.isTTY = __go_tty_isatty(0);
 	p.stdin.readable = true;

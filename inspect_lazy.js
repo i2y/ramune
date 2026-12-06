@@ -650,6 +650,7 @@ function buildModuleSupport() {
 		__proto__: null,
 		getOptionValue: function getOptionValue(name) {
 			if (name === '--pending-deprecation' || name === '--no-deprecation' || name === '--zero-fill-buffers') return false;
+			if (name === '--disable-warning') return [];
 			return '';
 		},
 	};
@@ -679,6 +680,7 @@ function buildModuleSupport() {
 		'internal/util/inspect': true,
 		'internal/util/colors': true,
 		'internal/assert': true,
+		'internal/process/warning': true,
 		'util/types': true,
 		'binding:string_bytes': true,
 		'binding:buffer': true,
@@ -694,6 +696,9 @@ function buildModuleSupport() {
 		'internal/tty': ttyModule,
 		'internal/blob': blobModule,
 		'internal/file': fileModule,
+		// The global console as it was before user code ran, the object
+		// Node's internal/console/global exports.
+		'internal/console/global': state.console,
 	};
 	function normalizeId(id) { return typeof id === 'string' && id.indexOf('node:') === 0 ? id.slice(5) : id; }
 	function requireInternal(id) {
