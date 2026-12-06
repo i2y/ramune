@@ -43,6 +43,7 @@ test:
 	go test -run "^TestHTTPCreateServer" -count=1 -timeout 60s .
 	go test -run "^TestWorker" -count=1 -timeout 60s .
 	go test -run "^Test[^DWHP]|^TestPool|^TestPerm|^TestProcess" -count=1 -timeout 120s .
+	go test -run "^Test[DWHP]" -skip "^TestDependencies|^TestWebSocket|^TestHTTPCreateServer|^TestWorker|^TestPool|^TestPerm|^TestProcess|^TestWPT$$" -count=1 -timeout 120s .
 	go test -count=1 -timeout 120s ./cmd/ramune
 	go test -count=1 -timeout 300s ./cmd/ramune-toolchain
 
