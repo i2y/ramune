@@ -615,6 +615,9 @@ function buildModuleSupport() {
 		// completions of its asynchronous writes run.
 		zlib: state.zlibNatives,
 		queueTask: state.queueTask,
+		// The marks of markAsUntransferable(), which the runtime's structured
+		// serialization keeps and checks: mark(object) and isMarked(object).
+		transferMarks: state.transferMarks,
 		// The engine's longest string, in code units: JavaScriptCore's
 		// String::MaxLength, or what the backend's natives report.
 		stringMaxLength: function() {

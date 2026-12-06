@@ -207,6 +207,7 @@ type Runtime struct {
 	udpMgr             *udpManager         // UDP/dgram manager
 	webviewMgr         *webviewManager     // WebView manager
 	workerMgr          *workerManager      // worker threads manager
+	workerSelf         *workerSelf         // the worker this Runtime runs, or nil
 	bytePayloads       *bytePayloadStore   // binary event payloads, taken once by JS
 	http2Mgr           *http2Manager       // HTTP/2 session manager
 	waitAsyncCount     atomic.Int32        // pending Atomics.waitAsync operations
@@ -329,6 +330,7 @@ func newRuntime(opts []Option) (*Runtime, error) {
 		rt.perms = AllPermissions()
 	}
 	rt.customTickMgrs = cfg.tickManagers
+	rt.workerSelf = cfg.worker
 	rt.stdout = cfg.stdout
 	if rt.stdout == nil {
 		rt.stdout = os.Stdout
@@ -723,6 +725,11 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 		}
 	}
 }
+
+// interruptJS would stop the JavaScript running in r, for a worker that is
+// terminated. JavaScriptCore's public API has no way to, so a worker stops
+// once its running task returns.
+func (r *Runtime) interruptJS() {}
 
 // Close releases the JS global context and stops the dedicated JSC goroutine.
 func (r *Runtime) Close() error {

@@ -583,6 +583,7 @@ function ensureNodeLoader() {
 			isBlob: startupIsBlob,
 			zlibNatives: startupZlibNatives,
 			queueTask: startupQueueTask,
+			transferMarks: startupTransferMarks,
 			webGlobals: startupWebGlobals,
 			eventTargetStates: startupEventTargetStates,
 			loadHooks: nodeModuleLoadHooks,
@@ -653,6 +654,9 @@ var startupIsBlob;
 // completions of asynchronous compression writes run.
 var startupZlibNatives;
 var startupQueueTask;
+// The marks of markAsUntransferable(), which the structured serialization of
+// the web platform layer (webmessaging.go) keeps and checks.
+var startupTransferMarks;
 var zlibNativeNames = [
 	'new', 'initZlib', 'initBrotli', 'initZstd', 'setParam', 'writeSync', 'write',
 	'params', 'reset', 'close', 'onWrite', 'crc32', 'crc32c', 'versionNum',
@@ -717,6 +721,11 @@ function captureStartupGlobals() {
 	if (globalObject.console !== null && typeof globalObject.console === 'object') startupConsole = globalObject.console;
 	var webInternal = globalObject.__ramuneWebInternal;
 	if (webInternal && typeof webInternal.isBlob === 'function') startupIsBlob = webInternal.isBlob;
+	if (webInternal && typeof webInternal.markAsUntransferable === 'function') {
+		startupTransferMarks = objectCreate(null);
+		startupTransferMarks.mark = webInternal.markAsUntransferable;
+		startupTransferMarks.isMarked = webInternal.isMarkedAsUntransferable;
+	}
 	if (typeof globalObject.__go_zlib_new === 'function') {
 		startupZlibNatives = objectCreate(null);
 		for (var zi = 0; zi < zlibNativeNames.length; zi++) {

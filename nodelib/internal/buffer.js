@@ -32,7 +32,6 @@ const {
   MathFloor,
   MathMax,
   Number,
-  SafeWeakSet, // Ramune: for the marks of markAsUntransferable.
   Symbol,
   Uint8Array,
 } = primordials;
@@ -66,9 +65,10 @@ const {
 } = internalBinding('buffer');
 
 // Ramune: V8's private symbols, which mark an object invisibly to
-// JavaScript, have no equivalent in JavaScript. The marks are kept in a
-// WeakSet instead (markAsUntransferable below).
-const untransferableObjects = new SafeWeakSet();
+// JavaScript, have no equivalent in JavaScript. The runtime's structured
+// serialization keeps the marks, and checks them (markAsUntransferable
+// below).
+const { transferMarks } = internalBinding('ramune');
 
 // Temporary buffers to convert numbers.
 const float32Array = new Float32Array(1);
@@ -1114,8 +1114,8 @@ const kDetachKey = Symbol('detach_key_for_untransferable_arraybuffer');
 function markAsUntransferable(obj) {
   if ((typeof obj !== 'object' && typeof obj !== 'function') || obj === null)
     return;  // This object is a primitive and therefore already untransferable.
-  // Ramune: the mark is kept in a WeakSet (see untransferableObjects).
-  untransferableObjects.add(obj);
+  // Ramune: the runtime keeps the mark (see transferMarks).
+  transferMarks.mark(obj);
 
   if (isArrayBuffer(obj)) {
     setDetachKey(obj, kDetachKey);
@@ -1128,8 +1128,8 @@ function isMarkedAsUntransferable(obj) {
   if (obj == null)
     return false;
   // Private symbols are not inherited.
-  // Ramune: the mark is kept in a WeakSet (see untransferableObjects).
-  return untransferableObjects.has(obj);
+  // Ramune: the runtime keeps the mark (see transferMarks).
+  return transferMarks.isMarked(obj);
 }
 
 function createUnsafeBuffer(size) {

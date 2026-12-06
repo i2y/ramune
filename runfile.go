@@ -59,47 +59,54 @@ func RunFile(rt *Runtime, path string, opts RunFileOptions) error {
 		}
 		abs = filepath.Join(cwd, path)
 	}
-	code, err := os.ReadFile(abs)
+	source, err := os.ReadFile(abs)
 	if err != nil {
 		return fmt.Errorf("ramune: RunFile: %w", err)
 	}
-	originalCode := code
 
 	if err := setRunGlobals(rt, abs, opts.Argv); err != nil {
 		return err
 	}
 
-	if isTypeScriptFile(abs) {
-		code, err = transformTypeScriptForRun(abs, code)
-		if err != nil {
-			return err
-		}
+	code, asyncEntry, err := compileRunFile(abs, source)
+	if err != nil {
+		return err
 	}
-	asyncEntry := false
-	if isESMSource(abs, string(code)) {
-		var esmAsync bool
-		code, esmAsync, err = bundleESMForRun(abs, code)
-		if err != nil {
-			return err
-		}
-		asyncEntry = esmAsync
-	} else if tsgotranspile.HasTopLevelAwait(string(originalCode), abs) {
-		code = []byte("(async function(){\n" + string(code) + "\n})()")
-		asyncEntry = true
-	} else {
-		// Already CJS-shaped (post-tsgo or hand-written) — wrap in an IIFE
-		// so top-level vars don't leak to the global scope.
-		code = []byte("(function(){\n" + string(code) + "\n})();\n")
-	}
-
 	if asyncEntry {
-		if _, err := rt.EvalAsync(string(code)); err != nil {
+		if _, err := rt.EvalAsync(code); err != nil {
 			return err
 		}
-	} else if err := rt.Exec(string(code)); err != nil {
+	} else if err := rt.Exec(code); err != nil {
 		return err
 	}
 	return rt.RunEventLoop()
+}
+
+// compileRunFile turns the source of the file at abs into the script that
+// runs it as `ramune run` does: TypeScript is transpiled, ESM bundled, and
+// the result wrapped in a function. asyncEntry reports whether the script's
+// value is the Promise of an async entry (top-level await).
+func compileRunFile(abs string, source []byte) (code string, asyncEntry bool, err error) {
+	compiled := source
+	if isTypeScriptFile(abs) {
+		compiled, err = transformTypeScriptForRun(abs, compiled)
+		if err != nil {
+			return "", false, err
+		}
+	}
+	if isESMSource(abs, string(compiled)) {
+		compiled, asyncEntry, err = bundleESMForRun(abs, compiled)
+		if err != nil {
+			return "", false, err
+		}
+		return string(compiled), asyncEntry, nil
+	}
+	if tsgotranspile.HasTopLevelAwait(string(source), abs) {
+		return "(async function(){\n" + string(compiled) + "\n})()", true, nil
+	}
+	// Already CJS-shaped (post-tsgo or hand-written) — wrap in an IIFE
+	// so top-level vars don't leak to the global scope.
+	return "(function(){\n" + string(compiled) + "\n})();\n", false, nil
 }
 
 // setRunGlobals installs __filename / __dirname / process.argv on rt

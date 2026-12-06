@@ -1,0 +1,36 @@
+{
+  "0": {
+    "result": [
+      "isInternalThread",
+      "isMainThread",
+      "MessagePort",
+      "MessageChannel",
+      "markAsUncloneable",
+      "markAsUntransferable",
+      "isMarkedAsUntransferable",
+      "receiveMessageOnPort",
+      "resourceLimits",
+      "threadId",
+      "threadName",
+      "SHARE_ENV",
+      "Worker",
+      "parentPort",
+      "workerData",
+      "BroadcastChannel",
+      "setEnvironmentData",
+      "getEnvironmentData"
+    ],
+    "reason": "moveMessagePortToContext, postMessageToThread and locks are not implemented"
+  },
+  "7": {
+    "result": [
+      1,
+      [
+        "message"
+      ],
+      0,
+      []
+    ],
+    "reason": "Node.js adds newListener and removeListener listeners to every port (setupPortReferencing in lib/internal/worker/io.js), which eventNames() lists; Ramune refs a port without them"
+  }
+}

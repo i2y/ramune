@@ -596,12 +596,17 @@ internal.createBlob = function(bytes, type) {
 	return out;
 };
 // A File over bytes, as a multipart/form-data part makes it: name and type
-// are taken as they are, and the File takes the bytes.
-internal.createFile = function(bytes, name, type) {
+// are taken as they are, and the File takes the bytes. Its last
+// modification date is lastModified, or now when that is undefined.
+internal.createFile = function(bytes, name, type, lastModified) {
 	var out = Object.create(File.prototype);
 	blobStates.set(out, { bytes: bytes, type: type });
-	fileStates.set(out, { name: name, lastModified: dateNow() });
+	fileStates.set(out, { name: name, lastModified: lastModified === undefined ? dateNow() : lastModified });
 	return out;
+};
+internal.fileLastModified = function(value) {
+	var state = fileStates.get(value);
+	return state ? state.lastModified : null;
 };
 // A FormData whose entry list is entries, a list of { name, value }.
 internal.createFormData = function(entries) {

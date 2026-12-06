@@ -123,6 +123,7 @@ type config struct {
 	stderr         io.Writer     // console.error output (default: os.Stderr)
 	location       *string       // the environment's URL (WithLocation)
 	locationHref   string        // its serialization, once resolveLocation checked it
+	worker         *workerSelf   // the worker this Runtime runs (worker.go), or nil
 }
 
 // webPlatform reports whether the runtime gets the web platform layer (DOM

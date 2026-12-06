@@ -1,386 +1,1098 @@
 package ramune
 
 import (
+	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
+	"math"
 	"os"
-	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
-// workerManager manages worker threads for a Runtime.
+// worker_threads. Each Worker runs in a Runtime of its own, on a goroutine of
+// its own. A Worker and its parentPort are the two ends of a channel of the
+// message hub (messagehub.go): the parent's end belongs to the Worker
+// object, and the worker's end is its parentPort. The first message on the
+// channel carries workerData and the environment data. The worker posts its
+// control messages on the parent's end, in order with its messages: online
+// and exit from its goroutine, error from its script for an uncaught
+// exception, and fail for a script that could not be loaded.
+
+// workerThreadIDs numbers the threads of the process, as Node.js does; the
+// main thread is 0.
+var workerThreadIDs atomic.Int64
+
+// workerManager keeps a Runtime's workers, from their creation until the
+// Runtime has handled their exit.
 type workerManager struct {
-	mu      sync.Mutex
-	workers map[int]*worker
-	nextID  int
 	parent  *Runtime
-	wakeFn  func()
+	ports   *messagePortManager
+	mu      sync.Mutex
+	workers map[int64]*workerSelf
 }
 
-type worker struct {
-	id          int
-	rt          *Runtime
-	msgToWorker chan string // parent → worker
-	msgToParent chan string // worker → parent
-	done        chan struct{}
+// workerSelf is a worker: what its parent and its own Runtime know of it.
+type workerSelf struct {
+	threadID int64
+	// endpoint is the worker's end of its channel (its parentPort), and
+	// parentEnd the parent's.
+	endpoint  uint64
+	parentEnd uint64
+	name      string
+	// refed reports whether the worker keeps its parent's event loop alive
+	// (Worker's ref() and unref()).
+	refed atomic.Bool
+	// halted is set once the worker stops: process.exit(), an uncaught
+	// exception or terminate(). Its event loop runs no task after.
+	halted atomic.Bool
+	// stop cancels the worker's event loop.
+	stop     context.CancelFunc
+	mu       sync.Mutex
+	rt       *Runtime
+	exitCode int
+	exitSet  bool
 }
 
-func newWorkerManager(parent *Runtime) *workerManager {
-	return &workerManager{
-		workers: make(map[int]*worker),
-		nextID:  1,
-		parent:  parent,
-		wakeFn:  parent.Wake,
+// decideExitCode makes code the worker's exit code, unless an earlier stop
+// decided it.
+func (s *workerSelf) decideExitCode(code int) {
+	s.mu.Lock()
+	if !s.exitSet {
+		s.exitSet = true
+		s.exitCode = code
 	}
+	s.mu.Unlock()
 }
 
-// installWorkerThreads sets up the worker_threads module.
-func (r *Runtime) installWorkerThreads() error {
-	r.workerMgr = newWorkerManager(r)
-
-	if err := r.registerFuncLocked("__go_worker_create", goWorkerCreate(r.workerMgr)); err != nil {
-		return err
+// exit stops the worker with the exit code code, unless an earlier stop
+// decided the code. A worker stopped before its Runtime existed exits with
+// 0, as a Node.js worker stopped before its environment existed does
+// (Worker::Exit in node_worker.cc).
+func (s *workerSelf) exit(code int) {
+	s.mu.Lock()
+	rt := s.rt
+	s.mu.Unlock()
+	if rt == nil {
+		code = 0
 	}
-	if err := r.registerFuncLocked("__go_worker_post", goWorkerPost(r.workerMgr)); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_worker_drain", goWorkerDrain(r.workerMgr)); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_worker_terminate", goWorkerTerminate(r.workerMgr)); err != nil {
-		return err
-	}
-
-	return r.execLocked(workerThreadsJSSource())
-}
-
-func goWorkerCreate(wm *workerManager) GoFunc {
-	return func(args []any) (any, error) {
-		if len(args) < 1 {
-			return nil, fmt.Errorf("Worker: filename required")
-		}
-		filename, _ := args[0].(string)
-		var workerData string
-		if len(args) > 1 {
-			if s, ok := args[1].(string); ok {
-				workerData = s
-			}
-		}
-
-		// Read the worker script, as the parent may.
-		if err := wm.parent.perms.CheckRead(filename); err != nil {
-			return nil, fmt.Errorf("Worker: %w", err)
-		}
-		code, err := os.ReadFile(filename)
-		if err != nil {
-			return nil, fmt.Errorf("Worker: %w", err)
-		}
-
-		wm.mu.Lock()
-		id := wm.nextID
-		wm.nextID++
-		w := &worker{
-			id:          id,
-			msgToWorker: make(chan string, 100),
-			msgToParent: make(chan string, 100),
-			done:        make(chan struct{}),
-		}
-		wm.workers[id] = w
-		wm.mu.Unlock()
-
-		// Create and run the worker Runtime in a goroutine to avoid
-		// holding the parent's JSC lock during New() (which acquires
-		// the global JSC mutex).
-		go func() {
-			defer close(w.done)
-
-			// The worker may do only what its parent may.
-			rt, err := newInternal(NodeCompat(), WithFetch(), WithPermissions(wm.parent.perms))
-			if err != nil {
-				w.msgToParent <- fmt.Sprintf(`{"__error":%q}`, err.Error())
-				return
-			}
-			defer rt.Close()
-			w.rt = rt
-
-			rt.RegisterFunc("__go_parent_post", func(args []any) (any, error) {
-				if len(args) < 1 {
-					return nil, nil
-				}
-				msg, _ := args[0].(string)
-				select {
-				case w.msgToParent <- msg:
-				default:
-				}
-				// Wake the parent's event loop to deliver the message.
-				if wm.wakeFn != nil {
-					wm.wakeFn()
-				}
-				return nil, nil
-			})
-
-			rt.RegisterFunc("__go_parent_drain", func(args []any) (any, error) {
-				// An empty array, not null, when no message is waiting.
-				msgs := []string{}
-				for {
-					select {
-					case msg := <-w.msgToWorker:
-						msgs = append(msgs, msg)
-					default:
-						out, _ := json.Marshal(msgs)
-						return string(out), nil
-					}
-				}
-			})
-
-			rt.Exec(fmt.Sprintf(`
-				globalThis.workerData = %s;
-				globalThis.isMainThread = false;
-				globalThis.parentPort = {
-					postMessage: function(msg) {
-						__go_parent_post(JSON.stringify(msg, globalThis.__sabReplacer));
-					},
-					on: function(event, cb) {
-						if (event === 'message') {
-							setInterval(function() {
-								var msgs = JSON.parse(__go_parent_drain());
-								for (var i = 0; i < msgs.length; i++) {
-									cb(JSON.parse(msgs[i], globalThis.__sabReviver));
-								}
-							}, 10);
-						}
-						return this;
-					}
-				};
-				var wt = require('worker_threads');
-				wt.parentPort = globalThis.parentPort;
-				wt.workerData = globalThis.workerData;
-				wt.isMainThread = false;
-			`, workerData))
-
-			if err := rt.Exec(string(code)); err != nil {
-				w.msgToParent <- fmt.Sprintf(`{"__error":%q}`, err.Error())
-				return
-			}
-			rt.RunEventLoop()
-		}()
-
-		return float64(id), nil
+	s.decideExitCode(code)
+	s.halted.Store(true)
+	s.stop()
+	if rt != nil {
+		rt.interruptJS()
 	}
 }
 
-func goWorkerPost(wm *workerManager) GoFunc {
-	return func(args []any) (any, error) {
-		if len(args) < 2 {
-			return nil, nil
-		}
-		id, _ := args[0].(float64)
-		msg, _ := args[1].(string)
-
-		wm.mu.Lock()
-		w, ok := wm.workers[int(id)]
-		wm.mu.Unlock()
-		if !ok {
-			return nil, nil
-		}
-
-		select {
-		case w.msgToWorker <- msg:
-		default:
-		}
-		return nil, nil
+// setRuntime records the worker's Runtime, which exit interrupts.
+func (s *workerSelf) setRuntime(rt *Runtime) {
+	s.mu.Lock()
+	s.rt = rt
+	s.mu.Unlock()
+	if s.halted.Load() {
+		rt.interruptJS()
 	}
 }
 
-func goWorkerDrain(wm *workerManager) GoFunc {
-	return func(args []any) (any, error) {
-		if len(args) < 1 {
-			return "[]", nil
-		}
-		id, _ := args[0].(float64)
-
-		wm.mu.Lock()
-		w, ok := wm.workers[int(id)]
-		wm.mu.Unlock()
-		if !ok {
-			return "[]", nil
-		}
-
-		msgs := []string{}
-		for {
-			select {
-			case msg := <-w.msgToParent:
-				msgs = append(msgs, msg)
-			default:
-				out, _ := json.Marshal(msgs)
-				return string(out), nil
-			}
-		}
-	}
+// asWorker makes a Runtime the Runtime of a worker.
+func asWorker(self *workerSelf) Option {
+	return func(c *config) { c.worker = self }
 }
 
-func goWorkerTerminate(wm *workerManager) GoFunc {
-	return func(args []any) (any, error) {
-		if len(args) < 1 {
-			return nil, nil
-		}
-		id, _ := args[0].(float64)
+func (wm *workerManager) ProcessEvents(*Runtime) {}
 
-		wm.mu.Lock()
-		w, ok := wm.workers[int(id)]
-		if ok {
-			delete(wm.workers, int(id))
-		}
-		wm.mu.Unlock()
-
-		if ok {
-			w.rt.Close()
-		}
-		return nil, nil
-	}
-}
-
-// hasActive returns true if any workers are running.
-func (wm *workerManager) hasActive() bool {
-	if wm == nil {
-		return false
-	}
+// HasActive reports whether a worker keeps the event loop alive: it runs, or
+// its exit is still to be handled, and it is ref'ed.
+func (wm *workerManager) HasActive() bool {
 	wm.mu.Lock()
 	defer wm.mu.Unlock()
-	return len(wm.workers) > 0
+	for _, w := range wm.workers {
+		if w.refed.Load() {
+			return true
+		}
+	}
+	return false
 }
 
-// processEvents drains messages from all workers and delivers them to JS.
-func (wm *workerManager) processEvents(r *Runtime) {
-	if wm == nil {
-		return
-	}
+// Close stops every worker of the Runtime.
+func (wm *workerManager) Close() {
 	wm.mu.Lock()
-	if len(wm.workers) == 0 {
-		wm.mu.Unlock()
-		return
-	}
-	type workerMsgs struct {
-		id   int
-		msgs []string
-	}
-	var all []workerMsgs
-	for id, w := range wm.workers {
-		var msgs []string
-		for {
-			select {
-			case msg := <-w.msgToParent:
-				msgs = append(msgs, msg)
-			default:
-				goto done
-			}
-		}
-	done:
-		if len(msgs) > 0 {
-			all = append(all, workerMsgs{id, msgs})
-		}
-	}
+	workers := wm.workers
+	wm.workers = map[int64]*workerSelf{}
 	wm.mu.Unlock()
-
-	if len(all) == 0 {
-		return
+	for _, w := range workers {
+		w.exit(1)
 	}
-
-	evMap := make(map[string][]string, len(all))
-	for _, wm := range all {
-		evMap[itoa(wm.id)] = wm.msgs
-	}
-	data, _ := json.Marshal(evMap)
-	r.execLocked("if(typeof __workerDeliverEvents==='function')__workerDeliverEvents(" + string(data) + ")")
 }
 
-func workerThreadsJSSource() string {
-	return strings.TrimSpace(`
-(function() {
-	var ramuneUtil = globalThis.__ramuneUtil;
+func (wm *workerManager) lookup(id int64) *workerSelf {
+	wm.mu.Lock()
+	defer wm.mu.Unlock()
+	return wm.workers[id]
+}
 
-	// worker_threads is built on its first require, when Node's events
-	// module loads.
-	ramuneUtil.defineBuiltinModule('worker_threads', function() {
-		var EventEmitter = ramuneUtil.requireNode('events');
+// workerOptions is what the worker_threads module passes to create.
+type workerOptions struct {
+	// Filename is the absolute path of the worker's script; with Eval, Code
+	// is the script itself.
+	Filename string `json:"filename"`
+	Code     string `json:"code"`
+	Eval     bool   `json:"eval"`
+	Name     string `json:"name"`
+}
 
-		class Worker extends EventEmitter {
-			constructor(filename, opts) {
-				super();
-				var self = this;
-				opts = opts || {};
-				var workerDataJSON = opts.workerData !== undefined ? JSON.stringify(opts.workerData) : 'null';
+// installWorkerThreads installs the message hub's natives and the
+// worker_threads module, and in a worker's Runtime, the worker's own.
+func (r *Runtime) installWorkerThreads() error {
+	ports := newMessagePortManager(r)
+	r.customTickMgrs = append(r.customTickMgrs, ports)
+	wm := &workerManager{parent: r, ports: ports, workers: map[int64]*workerSelf{}}
+	r.workerMgr = wm
+	r.customTickMgrs = append(r.customTickMgrs, wm)
+	hub := ports.hub
 
-				try {
-					self.threadId = __go_worker_create(filename, workerDataJSON);
-				} catch(e) {
-					setImmediate(function() { self.emit('error', e); });
-					return;
+	natives := map[string]GoFunc{
+		// hub_pair() makes two entangled endpoints: [id1, id2].
+		"hub_pair": func(args []any) (any, error) {
+			a, b := hub.pair(ports)
+			return []any{float64(a), float64(b)}, nil
+		},
+		// hub_post(id, kind, data, ports, ...buffers) posts a message on the
+		// endpoint id; hub_postTo puts it in the queue of id itself.
+		"hub_post": func(args []any) (any, error) {
+			hub.post(hubIDArg(args, 0), hubMessageArgs(args))
+			return nil, nil
+		},
+		"hub_postTo": func(args []any) (any, error) {
+			hub.postTo(hubIDArg(args, 0), hubMessageArgs(args))
+			return nil, nil
+		},
+		"hub_release": func(args []any) (any, error) {
+			hub.release(hubIDArg(args, 0), ports)
+			return nil, nil
+		},
+		"hub_adopt": func(args []any) (any, error) {
+			return hub.adopt(hubIDArg(args, 0), ports), nil
+		},
+		"hub_close": func(args []any) (any, error) {
+			hub.close(hubIDArg(args, 0))
+			return nil, nil
+		},
+		"hub_ref": func(args []any) (any, error) {
+			hub.setRef(hubIDArg(args, 0), ports, goFuncBoolArg(args, 1))
+			return nil, nil
+		},
+		// hub_receive(id) delivers the endpoint's next message now, and
+		// reports whether there was one.
+		"hub_receive": func(args []any) (any, error) {
+			id := hubIDArg(args, 0)
+			m := hub.take(id, ports)
+			if m == nil {
+				return false, nil
+			}
+			return true, ports.deliverMessage(id, m)
+		},
+		// hub_onDeliver(fn) registers the function that receives every
+		// message (messagePortManager.deliver).
+		"hub_onDeliver": func(args []any) (any, error) {
+			fn, _ := goFuncArg(args, 0).(*JSFunc)
+			if old := ports.deliver; old != nil {
+				_ = old.Close()
+			}
+			ports.deliver = fn
+			return nil, nil
+		},
+		// worker_create(options, kind, data, ports, ...buffers) starts a
+		// worker whose first message is the rest of the arguments, and
+		// returns [threadId, the parent's endpoint].
+		"worker_create": func(args []any) (any, error) {
+			var opts workerOptions
+			s, _ := goFuncArg(args, 0).(string)
+			if err := json.Unmarshal([]byte(s), &opts); err != nil {
+				return nil, err
+			}
+			return wm.create(opts, hubMessageArgs(args)), nil
+		},
+		// worker_terminate(threadId) stops a worker; its exit message
+		// follows.
+		"worker_terminate": func(args []any) (any, error) {
+			if w := wm.lookup(int64(goFuncIntArg(args, 0))); w != nil {
+				w.exit(1)
+			}
+			return nil, nil
+		},
+		// worker_ref(threadId, refed) is Worker's ref() and unref().
+		"worker_ref": func(args []any) (any, error) {
+			if w := wm.lookup(int64(goFuncIntArg(args, 0))); w != nil {
+				w.refed.Store(goFuncBoolArg(args, 1))
+			}
+			return nil, nil
+		},
+		// worker_done(threadId) forgets a worker whose exit was handled.
+		"worker_done": func(args []any) (any, error) {
+			id := int64(goFuncIntArg(args, 0))
+			wm.mu.Lock()
+			delete(wm.workers, id)
+			wm.mu.Unlock()
+			return nil, nil
+		},
+	}
+	if self := r.workerSelf; self != nil {
+		// worker_self() is [threadId, endpoint, name, parentEnd] in a worker.
+		natives["worker_self"] = func(args []any) (any, error) {
+			return []any{float64(self.threadID), float64(self.endpoint), self.name, float64(self.parentEnd)}, nil
+		}
+		// worker_exit(code) stops the worker; worker_halted() reports
+		// whether it is stopping.
+		natives["worker_exit"] = func(args []any) (any, error) {
+			self.exit(goFuncIntArg(args, 0))
+			return nil, nil
+		}
+		natives["worker_halted"] = func(args []any) (any, error) {
+			return self.halted.Load(), nil
+		}
+		// process.exit() in a worker stops the worker, not the process. The
+		// error it returns ends the script that called it.
+		natives["process_exit"] = func(args []any) (any, error) {
+			self.exit(goFuncIntArg(args, 0))
+			return nil, errWorkerExit
+		}
+	}
+	for name, fn := range natives {
+		if err := r.registerFuncLocked("__go_"+name, fn); err != nil {
+			return err
+		}
+	}
+	return r.execLocked(workerThreadsJSSource)
+}
+
+// errWorkerExit ends the script of a worker that called process.exit().
+var errWorkerExit = errors.New("process.exit() was called in a worker")
+
+func hubIDArg(args []any, i int) uint64 {
+	if f, ok := goFuncArg(args, i).(float64); ok && f > 0 {
+		return uint64(f)
+	}
+	return 0
+}
+
+// hubMessageArgs reads (id, kind, data, ports, ...buffers) into a message,
+// where ports is a JSON array of endpoint ids.
+func hubMessageArgs(args []any) *hubMessage {
+	m := &hubMessage{}
+	m.kind, _ = goFuncArg(args, 1).(string)
+	m.data, _ = goFuncArg(args, 2).(string)
+	if s, _ := goFuncArg(args, 3).(string); s != "" {
+		_ = json.Unmarshal([]byte(s), &m.ports)
+	}
+	for i := 4; i < len(args); i++ {
+		b, _ := args[i].([]byte)
+		m.buffers = append(m.buffers, b)
+	}
+	return m
+}
+
+// create starts a worker whose first message is init.
+func (wm *workerManager) create(opts workerOptions, init *hubMessage) any {
+	hub := wm.ports.hub
+	parentEnd, endpoint := hub.pair(wm.ports)
+	hub.post(parentEnd, init)
+	hub.release(endpoint, wm.ports)
+
+	// The event loop of the worker runs until the worker stops.
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(math.MaxInt64/2))
+	self := &workerSelf{
+		threadID:  workerThreadIDs.Add(1),
+		endpoint:  endpoint,
+		parentEnd: parentEnd,
+		name:      opts.Name,
+		stop:      cancel,
+	}
+	self.refed.Store(true)
+	wm.mu.Lock()
+	wm.workers[self.threadID] = self
+	wm.mu.Unlock()
+	go wm.run(ctx, self, opts)
+	return []any{float64(self.threadID), float64(parentEnd)}
+}
+
+// run is a worker's goroutine.
+func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerOptions) {
+	hub := wm.ports.hub
+	code := 1
+	defer func() {
+		self.stop()
+		// The worker's end may not have been adopted, when the worker
+		// stopped before its script started.
+		hub.close(self.endpoint)
+		hub.postTo(self.parentEnd, &hubMessage{kind: "exit", code: code})
+	}()
+	// fail reports a worker that could not start its script, as an Error
+	// with message and code.
+	fail := func(message, errorCode string) {
+		b, _ := json.Marshal(map[string]string{"message": message, "code": errorCode})
+		hub.postTo(self.parentEnd, &hubMessage{kind: "fail", data: string(b)})
+		// A worker that could not start exits with 1, even before its
+		// Runtime exists.
+		self.decideExitCode(1)
+		self.exit(1)
+	}
+
+	// The worker may do only what its parent may. What it writes to its
+	// stdout and stderr goes to its parent's Worker, whose stdout and stderr
+	// streams give it to the parent's process.stdout and process.stderr.
+	parent := wm.parent
+	rt, err := newInternal(NodeCompat(), WithFetch(), WithPermissions(parent.perms), asWorker(self),
+		WithStdout(&workerStdio{hub: hub, end: self.parentEnd, kind: "stdout"}),
+		WithStderr(&workerStdio{hub: hub, end: self.parentEnd, kind: "stderr"}))
+	if err != nil {
+		fail(err.Error(), "")
+		return
+	}
+	self.setRuntime(rt)
+	defer func() {
+		_ = rt.Close()
+	}()
+
+	if !self.halted.Load() {
+		hub.postTo(self.parentEnd, &hubMessage{kind: "online"})
+	}
+	script, asyncEntry := opts.Code, false
+	if !opts.Eval {
+		if err := parent.perms.CheckRead(opts.Filename); err != nil {
+			fail(err.Error(), "")
+		} else if source, err := os.ReadFile(opts.Filename); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				fail("Cannot find module '"+opts.Filename+"'", "MODULE_NOT_FOUND")
+			} else {
+				fail(err.Error(), "")
+			}
+		} else if script, asyncEntry, err = compileRunFile(opts.Filename, source); err != nil {
+			fail(err.Error(), "")
+		}
+	}
+	if !self.halted.Load() {
+		// The worker's script reports its own exceptions.
+		if start, err := rt.Eval("globalThis.__ramuneWorker.start"); err == nil {
+			_, _ = start.Call(script, asyncEntry)
+			start.Close()
+		}
+	}
+	if !self.halted.Load() {
+		_ = rt.RunEventLoopWithContext(ctx)
+	}
+	if !self.halted.Load() {
+		// A worker whose event loop ended emits exit, and exits with
+		// process.exitCode.
+		if finish, err := rt.Eval("globalThis.__ramuneWorker.finish"); err == nil {
+			if v, err := finish.Call(); err == nil {
+				if f, err := v.Float64(); err == nil {
+					self.decideExitCode(int(f))
 				}
+				v.Close()
+			}
+			finish.Close()
+		}
+	}
+	self.mu.Lock()
+	if self.exitSet {
+		code = self.exitCode
+	}
+	self.mu.Unlock()
+}
 
-				// Register in worker registry for event delivery by Go.
-				__activeWorkers[String(self.threadId)] = self;
-			}
-			postMessage(msg) {
-				__go_worker_post(this.threadId, JSON.stringify(msg, __sabReplacer));
-			}
-			terminate() {
-				delete __activeWorkers[String(this.threadId)];
-				__go_worker_terminate(this.threadId);
-				this.emit('exit', 0);
+// workerStdio is a worker's stdout or stderr: what the worker writes goes to
+// its parent, in order with its messages.
+type workerStdio struct {
+	hub  *messageHub
+	end  uint64
+	kind string
+}
+
+func (w *workerStdio) Write(p []byte) (int, error) {
+	if len(p) != 0 {
+		w.hub.postTo(w.end, &hubMessage{kind: w.kind, buffers: [][]byte{append([]byte(nil), p...)}})
+	}
+	return len(p), nil
+}
+
+// workerThreadsJSSource installs worker_threads and, in a worker, the
+// worker's side of it.
+const workerThreadsJSSource = `(function() {
+'use strict';
+
+// worker_threads, on the message hub (messagehub.go) and the structured
+// serialization of webmessaging.go. Node.js's lib/internal/worker.js,
+// lib/internal/worker/io.js and lib/internal/main/worker_thread.js are the
+// model: the validation, the errors and the order of the events are theirs.
+
+var ramuneUtil = globalThis.__ramuneUtil;
+var web = globalThis.__webEvents;
+var queueTask = globalThis.__eventLoop.queueTask;
+var indirectEval = globalThis.eval;
+var reflectApply = Reflect.apply;
+var objectDefineProperty = Object.defineProperty;
+var objectToString = Object.prototype.toString;
+var MessagePortConstructor = globalThis.MessagePort;
+var MessageChannelConstructor = globalThis.MessageChannel;
+var BroadcastChannelConstructor = globalThis.BroadcastChannel;
+var MessageEventConstructor = globalThis.MessageEvent;
+var CustomEventConstructor = globalThis.CustomEvent;
+var eventTargetRemove = EventTarget.prototype.removeEventListener;
+var eventTargetDispatch = EventTarget.prototype.dispatchEvent;
+var portStart = MessagePortConstructor.prototype.start;
+
+var hubNatives = {
+	pair: __go_hub_pair,
+	post: __go_hub_post,
+	postTo: __go_hub_postTo,
+	release: __go_hub_release,
+	adopt: __go_hub_adopt,
+	close: __go_hub_close,
+	ref: __go_hub_ref,
+	receive: __go_hub_receive,
+	onDeliver: __go_hub_onDeliver
+};
+var workerNatives = {
+	create: __go_worker_create,
+	terminate: __go_worker_terminate,
+	ref: __go_worker_ref,
+	done: __go_worker_done
+};
+// In a worker: [threadId, the parentPort's endpoint, name, the parent's
+// endpoint], and the natives that stop it.
+var selfInfo = null;
+var selfNatives = null;
+if (typeof __go_worker_self === 'function') {
+	selfInfo = __go_worker_self();
+	selfNatives = { exit: __go_worker_exit, halted: __go_worker_halted };
+}
+['hub_pair', 'hub_post', 'hub_postTo', 'hub_release', 'hub_adopt', 'hub_close', 'hub_ref',
+	'hub_receive', 'hub_onDeliver', 'worker_create', 'worker_terminate', 'worker_ref',
+	'worker_done', 'worker_self', 'worker_exit', 'worker_halted'].forEach(function(name) {
+	delete globalThis['__go_' + name];
+});
+
+var messaging = globalThis.__ramuneWebInternal.takeMessaging();
+messaging.attachHub(hubNatives);
+
+function nodeModule(id) { return ramuneUtil.requireNode(id); }
+function builtinModule(id) { return ramuneUtil.loadBuiltinModule(id); }
+function errorCodes() { return nodeModule('internal/errors').codes; }
+function validators() { return nodeModule('internal/validators'); }
+
+function postTo(id, kind, message) {
+	reflectApply(hubNatives.postTo, undefined, [id, kind, message.data, message.ports].concat(message.buffers));
+}
+
+// --- MessagePort: Node.js's NodeEventTarget, ref() and unref() ---
+//
+// A listener that on() or once() adds gets a message's data in place of the
+// event, and a port starts when such a listener of message is added.
+
+function checkNodeEventTarget(value) {
+	if (!messaging.isMessagePort(value)) throw new (errorCodes().ERR_INVALID_THIS)('NodeEventTarget');
+}
+
+function checkPort(value) {
+	if (!messaging.isMessagePort(value)) throw new TypeError('Illegal invocation');
+}
+
+function addNodeStyleListener(port, type, listener, once) {
+	web.addNodeStyleListener(port, type, listener, once);
+	if (listener !== null && listener !== undefined && String(type) === 'message') reflectApply(portStart, port, []);
+}
+
+function removeListener(type, listener, options) {
+	checkNodeEventTarget(this);
+	reflectApply(eventTargetRemove, this, [type, listener, options]);
+	return this;
+}
+
+function addListener(type, listener) {
+	checkNodeEventTarget(this);
+	addNodeStyleListener(this, type, listener, false);
+	return this;
+}
+
+[
+	['setMaxListeners', function setMaxListeners(n) {
+		checkNodeEventTarget(this);
+		nodeModule('events').setMaxListeners(n, this);
+	}],
+	['getMaxListeners', function getMaxListeners() {
+		checkNodeEventTarget(this);
+		return this[nodeModule('events').kMaxEventTargetListeners];
+	}],
+	['eventNames', function eventNames() {
+		checkNodeEventTarget(this);
+		return web.listenerTypes(this);
+	}],
+	['listenerCount', function listenerCount(type) {
+		checkNodeEventTarget(this);
+		return web.listenerCount(this, type);
+	}],
+	['off', removeListener],
+	['removeListener', removeListener],
+	['on', addListener],
+	['addListener', addListener],
+	['emit', function emit(type, arg) {
+		checkNodeEventTarget(this);
+		validators().validateString(type, 'type');
+		var hadListeners = web.listenerCount(this, type) > 0;
+		var event = type === 'message' || type === 'messageerror' ?
+			new MessageEventConstructor(type, { data: arg }) :
+			new CustomEventConstructor(type, { detail: arg });
+		web.setNodeEventValue(event, arg);
+		reflectApply(eventTargetDispatch, this, [event]);
+		return hadListeners;
+	}],
+	['once', function once(type, listener) {
+		checkNodeEventTarget(this);
+		addNodeStyleListener(this, type, listener, true);
+		return this;
+	}],
+	['removeAllListeners', function removeAllListeners(type) {
+		checkNodeEventTarget(this);
+		web.removeAllListeners(this, type);
+		return this;
+	}],
+	['ref', function ref() {
+		checkPort(this);
+		messaging.setRefed(this, true);
+	}],
+	['unref', function unref() {
+		checkPort(this);
+		messaging.setRefed(this, false);
+	}],
+	['hasRef', function hasRef() {
+		checkPort(this);
+		return messaging.hasRef(this);
+	}]
+].forEach(function(pair) {
+	objectDefineProperty(MessagePortConstructor.prototype, pair[0], {
+		value: pair[1], writable: true, enumerable: false, configurable: true
+	});
+});
+
+function receiveMessageOnPort(port) {
+	if (!messaging.isMessagePort(port)) {
+		var error = new TypeError('The "port" argument must be a MessagePort instance');
+		error.code = 'ERR_INVALID_ARG_TYPE';
+		throw error;
+	}
+	var item = messaging.receiveNow(port);
+	if (item === undefined) return undefined;
+	if (item.messageError) throw item.data;
+	return { message: item.data };
+}
+
+// --- Environment data ---
+
+var environmentData = new Map();
+
+function setEnvironmentData(key, value) {
+	if (value === undefined) environmentData.delete(key);
+	else environmentData.set(key, value);
+}
+
+function getEnvironmentData(key) {
+	return environmentData.get(key);
+}
+
+// --- Errors a worker reports to its parent ---
+//
+// Node.js's lib/internal/error_serdes.js: an Error of one of the standard
+// constructors goes as its properties, the ones its prototypes give
+// included, and comes back as an object with the same prototype and
+// properties; another value goes as itself if it can be cloned, and as its
+// inspection otherwise.
+
+var standardErrors = {
+	__proto__: null,
+	Error: Error,
+	TypeError: TypeError,
+	RangeError: RangeError,
+	URIError: URIError,
+	SyntaxError: SyntaxError,
+	ReferenceError: ReferenceError,
+	EvalError: EvalError
+};
+var customInspectSymbol = Symbol.for('nodejs.util.inspect.custom');
+
+function inspect(value) {
+	return nodeModule('internal/util/inspect').inspect(value);
+}
+
+function errorConstructorName(error) {
+	for (var current = error; current !== null; current = Object.getPrototypeOf(current)) {
+		var constructorDescriptor = Object.getOwnPropertyDescriptor(current, 'constructor');
+		if (!constructorDescriptor || !constructorDescriptor.value) continue;
+		var nameDescriptor = Object.getOwnPropertyDescriptor(constructorDescriptor.value, 'name');
+		var name = nameDescriptor && nameDescriptor.value;
+		if (typeof name === 'string' && standardErrors[name] !== undefined) return name;
+	}
+	return undefined;
+}
+
+function errorProperties(object, target, rememberSet) {
+	var all = {};
+	if (object === null) return all;
+	Object.assign(all, errorProperties(Object.getPrototypeOf(object), target, rememberSet));
+	var keys = Object.getOwnPropertyNames(object);
+	for (var i = 0; i < keys.length; i++) {
+		var key = keys[i];
+		var descriptor;
+		try {
+			descriptor = Object.getOwnPropertyDescriptor(object, key);
+		} catch (_) {
+			continue;
+		}
+		if (descriptor.get && key !== '__proto__') {
+			try {
+				descriptor.value = reflectApply(descriptor.get, target, []);
+				delete descriptor.get;
+				delete descriptor.set;
+			} catch (_) {}
+		}
+		if (key === 'cause') {
+			descriptor.value = serializeError(descriptor.value, rememberSet);
+			delete descriptor.get;
+			delete descriptor.set;
+			all[key] = descriptor;
+		} else if ('value' in descriptor && typeof descriptor.value !== 'function' && typeof descriptor.value !== 'symbol') {
+			delete descriptor.get;
+			delete descriptor.set;
+			all[key] = descriptor;
+		}
+	}
+	return all;
+}
+
+function serializeError(error, rememberSet) {
+	if (rememberSet === undefined) rememberSet = new Set();
+	if (typeof error === 'symbol') return { kind: 'symbol', text: inspect(error) };
+	try {
+		if (typeof error === 'object' && reflectApply(objectToString, error, []) === '[object Error]') {
+			if (rememberSet.has(error)) return { kind: 'circular' };
+			rememberSet.add(error);
+			var name = errorConstructorName(error);
+			if (name !== undefined) {
+				var record = { kind: 'error', constructor: name, properties: errorProperties(error, error, rememberSet) };
+				// Node.js's serialize() of the record throws here when a
+				// property cannot be cloned.
+				messaging.serialize(record, []);
+				return record;
 			}
 		}
+	} catch (_) {}
+	try {
+		if (error !== null && error !== undefined && customInspectSymbol in error) {
+			return { kind: 'custom', text: inspect(error) };
+		}
+	} catch (_) {}
+	try {
+		messaging.serialize(error, []);
+		return { kind: 'value', value: error };
+	} catch (_) {}
+	return { kind: 'inspected', text: inspect(error) };
+}
 
-		return {
-			Worker: Worker,
-			isMainThread: globalThis.isMainThread !== false,
-			parentPort: globalThis.parentPort || null,
-			workerData: globalThis.workerData || null
-		};
+function deserializeError(record) {
+	switch (record.kind) {
+	case 'error': {
+		var Constructor = standardErrors[record.constructor] || Error;
+		var properties = record.properties;
+		objectDefineProperty(properties, Symbol.toStringTag, {
+			value: { value: 'Error', configurable: true },
+			enumerable: true
+		});
+		if (properties.cause && 'value' in properties.cause) {
+			properties.cause.value = deserializeError(properties.cause.value);
+		}
+		return Object.create(Constructor.prototype, properties);
+	}
+	case 'value':
+		return record.value;
+	case 'symbol':
+		return Symbol.for(record.text.substring('Symbol('.length, record.text.length - 1));
+	case 'custom':
+	case 'circular': {
+		var text = record.kind === 'custom' ? record.text : '[Circular object]';
+		var object = { __proto__: null };
+		object[customInspectSymbol] = function() { return text; };
+		return object;
+	}
+	}
+	return record.text;
+}
+
+// --- The worker's side ---
+
+var isMainThread = selfInfo === null;
+var threadId = isMainThread ? 0 : selfInfo[0];
+var threadName = isMainThread ? '' : selfInfo[2];
+var parentPort = null;
+var workerData = null;
+var parentEnd = 0;
+var startData = null;
+
+if (!isMainThread) {
+	parentEnd = selfInfo[3];
+
+	// An exception or a rejection that nothing handles ends the worker with
+	// exit code 1; its parent's Worker gets it as an error event.
+	var reportUncaught = function(error) {
+		if (selfNatives.halted()) return;
+		var process = globalThis.process;
+		try {
+			process.exitCode = 1;
+			process.emit('exit', 1);
+		} catch (_) {}
+		if (selfNatives.halted()) return;
+		try {
+			postTo(parentEnd, 'error', messaging.serialize(serializeError(error), []));
+		} catch (_) {
+			postTo(parentEnd, 'fail', {
+				data: JSON.stringify({ message: 'Serializing an uncaught exception failed', code: 'ERR_WORKER_UNSERIALIZABLE_ERROR' }),
+				ports: '[]',
+				buffers: []
+			});
+		}
+		selfNatives.exit(1);
+	};
+	web.setUncaughtHook(function(error) {
+		reportUncaught(error);
+		return true;
 	});
 
-	// Structured clone helpers for SharedArrayBuffer transfer via JSON.
-	function __sabReplacer(key, value) {
-		if (value && typeof value === 'object' && value._sabId !== undefined && value.byteLength !== undefined) {
-			return { __sab: true, _sabId: value._sabId, byteLength: value.byteLength };
-		}
-		return value;
-	}
-	function __sabReviver(key, value) {
-		if (value && typeof value === 'object' && value.__sab === true) {
-			var sab = Object.create(globalThis.SharedArrayBuffer.prototype);
-			sab._sabId = value._sabId;
-			sab.byteLength = value.byteLength;
-			return sab;
-		}
-		return value;
-	}
-	globalThis.__sabReplacer = __sabReplacer;
-	globalThis.__sabReviver = __sabReviver;
-
-	// Registry of active workers for event delivery by Go.
-	var __activeWorkers = {};
-
-	// Called by Go during event loop tick to deliver worker messages.
-	globalThis.__workerDeliverEvents = function(msgsMap) {
-		var ids = Object.keys(msgsMap);
-		for (var w = 0; w < ids.length; w++) {
-			var id = ids[w];
-			var worker = __activeWorkers[id];
-			if (!worker) continue;
-			var msgs = msgsMap[id];
-			for (var i = 0; i < msgs.length; i++) {
-				var parsed = JSON.parse(msgs[i], __sabReviver);
-				if (parsed && parsed.__error) {
-					worker.emit('error', new Error(parsed.__error));
-					worker.emit('exit', 1);
-					delete __activeWorkers[id];
+	objectDefineProperty(globalThis, '__ramuneWorker', {
+		value: {
+			// start(script, asyncEntry) runs the worker's script, which
+			// worker.go compiled from its file or got as the eval option.
+			start: function(script, asyncEntry) {
+				// The worker's first message, which start takes once the
+				// Runtime is installed, gives argv, workerData and the
+				// environment data.
+				parentPort = messaging.adoptPort(selfInfo[1]);
+				var startItem = messaging.receiveNow(parentPort);
+				if (startItem !== undefined && !startItem.messageError) {
+					startData = startItem.data;
+					workerData = startData.workerData;
+					startData.environmentData.forEach(function(value, key) {
+						environmentData.set(key, value);
+					});
+				}
+				var process = globalThis.process;
+				var argv = startData === null ? [] : startData.argv;
+				var path = builtinModule('path');
+				if (startData !== null && startData.eval) {
+					process.argv = [startData.argv0, '[worker eval]'].concat(argv);
+					globalThis.__filename = '[worker eval]';
+					globalThis.__dirname = '.';
+				} else if (startData !== null) {
+					process.argv = [startData.argv0, startData.filename].concat(argv);
+					globalThis.__filename = startData.filename;
+					globalThis.__dirname = path.dirname(startData.filename);
+					script += '\n//# sourceURL=' + startData.filename.replace(/[\r\n]/g, ' ');
+				}
+				if (startItem !== undefined && startItem.messageError) {
+					reportUncaught(startItem.data);
 					return;
 				}
-				worker.emit('message', parsed);
+				try {
+					var result = indirectEval(script);
+					if (asyncEntry && result !== null && typeof result === 'object' && typeof result.then === 'function') {
+						result.then(undefined, reportUncaught);
+					}
+				} catch (error) {
+					reportUncaught(error);
+				}
+			},
+			// finish() emits exit once the worker's event loop ended, and
+			// returns the exit code.
+			finish: function() {
+				var process = globalThis.process;
+				var code = typeof process.exitCode === 'number' ? process.exitCode : 0;
+				try {
+					process.emit('exit', code);
+				} catch (error) {
+					reportUncaught(error);
+					return 1;
+				}
+				return typeof process.exitCode === 'number' ? process.exitCode : code;
 			}
-		}
-	};
-})();
-`)
+		},
+		writable: false, enumerable: false, configurable: false
+	});
 }
+
+// --- Worker ---
+
+var SHARE_ENV = Symbol.for('nodejs.worker_threads.SHARE_ENV');
+var workerStates = new WeakMap();
+
+function isURL(value) {
+	return value !== null && value !== undefined && typeof value.href === 'string' &&
+		typeof value.protocol === 'string' && value.auth === undefined && value.path === undefined;
+}
+
+function workerStateOf(worker) {
+	var state = workerStates.get(worker);
+	if (state === undefined) throw new TypeError('Illegal invocation');
+	return state;
+}
+
+function pipeWithoutWarning(source, destination) {
+	var sourceMaxListeners = source._maxListeners;
+	var destinationMaxListeners = destination._maxListeners;
+	source.setMaxListeners(Infinity);
+	destination.setMaxListeners(Infinity);
+	source.pipe(destination);
+	source._maxListeners = sourceMaxListeners;
+	destination._maxListeners = destinationMaxListeners;
+}
+
+function workerReceiver(worker, state) {
+	return function receive(kind, data, portsJSON, code, buffers) {
+		switch (kind) {
+		case '': {
+			var type = 'message';
+			var value;
+			try {
+				value = messaging.deserialize(data, portsJSON, buffers).value;
+			} catch (error) {
+				type = 'messageerror';
+				value = error;
+			}
+			queueTask(function() {
+				if (!state.exited) worker.emit(type, value);
+			});
+			return;
+		}
+		case 'stdout':
+		case 'stderr': {
+			var chunk = buffers[0];
+			queueTask(function() {
+				var stream = state.stdio[kind];
+				if (!stream.readableEnded) stream.push(chunk);
+			});
+			return;
+		}
+		case 'online':
+			queueTask(function() {
+				state.online = true;
+				worker.emit('online');
+			});
+			return;
+		case 'error': {
+			var error = deserializeError(messaging.deserialize(data, portsJSON, buffers).value);
+			queueTask(function() { worker.emit('error', error); });
+			return;
+		}
+		case 'fail': {
+			var description = JSON.parse(data);
+			var failure = new Error(description.message);
+			if (description.code) {
+				failure.code = description.code;
+				if (description.code === 'MODULE_NOT_FOUND') failure.requireStack = [];
+			}
+			queueTask(function() { worker.emit('error', failure); });
+			return;
+		}
+		case 'exit':
+			queueTask(function() { workerExited(worker, state, code); });
+			return;
+		}
+		// close: the worker's parentPort was closed; its control messages
+		// still come.
+	};
+}
+
+function workerExited(worker, state, code) {
+	if (state.exited) return;
+	state.exited = true;
+	messaging.deleteReceiver(state.parentEnd);
+	hubNatives.close(state.parentEnd);
+	workerNatives.done(state.threadId);
+	worker.removeAllListeners('message');
+	worker.removeAllListeners('messageerror');
+	var stdout = state.stdio.stdout;
+	var stderr = state.stdio.stderr;
+	if (!stdout.readableEnded) stdout.push(null);
+	if (!stderr.readableEnded) stderr.push(null);
+	worker.emit('exit', code);
+	worker.removeAllListeners();
+}
+
+// makeWorkerClass makes Worker once Node.js's events module is loaded.
+function makeWorkerClass(EventEmitter) {
+	class Worker extends EventEmitter {
+		constructor(filename, options = {}) {
+			super();
+			var codes = errorCodes();
+			var validate = validators();
+			var path = builtinModule('path');
+			if (options.execArgv) validate.validateArray(options.execArgv, 'options.execArgv');
+			var argv = [];
+			if (options.argv) {
+				validate.validateArray(options.argv, 'options.argv');
+				argv = options.argv.map(String);
+			}
+
+			var isEval = false;
+			if (options.eval) {
+				if (typeof filename !== 'string') {
+					throw new codes.ERR_INVALID_ARG_VALUE('options.eval', options.eval, "must be false when 'filename' is not a string");
+				}
+				isEval = true;
+			} else if (isURL(filename) && filename.protocol === 'data:') {
+				throw new Error('Workers from data: URLs are not supported');
+			} else if (isURL(filename)) {
+				filename = builtinModule('url').fileURLToPath(filename);
+			} else if (typeof filename !== 'string') {
+				throw new codes.ERR_INVALID_ARG_TYPE('filename', ['string', 'URL'], filename);
+			} else if (path.isAbsolute(filename) || /^\.\.?[\\/]/.test(filename)) {
+				filename = path.resolve(filename);
+			} else {
+				throw new codes.ERR_WORKER_PATH(filename);
+			}
+
+			if (options.env !== undefined && options.env !== null && options.env !== SHARE_ENV &&
+				typeof options.env !== 'object') {
+				throw new codes.ERR_INVALID_ARG_TYPE('options.env', ['object', 'undefined', 'null', 'worker_threads.SHARE_ENV'], options.env);
+			}
+			var name = 'WorkerThread';
+			if (options.name) {
+				validate.validateString(options.name, 'options.name');
+				name = options.name.trim();
+			}
+
+			var process = globalThis.process;
+			var argv0 = process && process.argv && typeof process.argv[0] === 'string' ? process.argv[0] : 'ramune';
+			var start = messaging.serialize({
+				argv: argv,
+				argv0: argv0,
+				eval: isEval,
+				filename: isEval ? null : filename,
+				workerData: options.workerData,
+				environmentData: environmentData
+			}, options.transferList ? options.transferList : []);
+
+			var created = reflectApply(workerNatives.create, undefined, [JSON.stringify({
+				filename: isEval ? '' : filename,
+				code: isEval ? filename : '',
+				eval: isEval,
+				name: name
+			}), '', start.data, start.ports].concat(start.buffers));
+
+			var Readable = nodeModule('stream').Readable;
+			var stdout = new Readable({ read: function() {} });
+			var stderr = new Readable({ read: function() {} });
+			if (!options.stdout) pipeWithoutWarning(stdout, process.stdout);
+			if (!options.stderr) pipeWithoutWarning(stderr, process.stderr);
+
+			var state = {
+				threadId: created[0],
+				parentEnd: created[1],
+				name: name,
+				online: false,
+				exited: false,
+				stdio: { stdin: null, stdout: stdout, stderr: stderr }
+			};
+			workerStates.set(this, state);
+			messaging.setReceiver(state.parentEnd, workerReceiver(this, state));
+			this.performance = {
+				eventLoopUtilization: function eventLoopUtilization() {
+					return { idle: 0, active: 0, utilization: 0 };
+				}
+			};
+			var worker = this;
+			process.nextTick(function() { process.emit('worker', worker); });
+		}
+
+		postMessage(value, transferList) {
+			var state = workerStateOf(this);
+			if (state.exited) return;
+			if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage': 1 argument required");
+			var transfer = transferList;
+			if (transfer !== null && typeof transfer === 'object' && !Array.isArray(transfer) &&
+				typeof transfer[Symbol.iterator] !== 'function') {
+				transfer = transfer.transfer;
+			}
+			var message = messaging.serialize(value, transfer === undefined || transfer === null ? [] : transfer);
+			reflectApply(hubNatives.post, undefined, [state.parentEnd, '', message.data, message.ports].concat(message.buffers));
+		}
+
+		terminate() {
+			var state = workerStateOf(this);
+			this.ref();
+			if (state.exited) return Promise.resolve();
+			workerNatives.terminate(state.threadId);
+			var worker = this;
+			return new Promise(function(resolve) { worker.once('exit', resolve); });
+		}
+
+		async [Symbol.asyncDispose]() {
+			await this.terminate();
+		}
+
+		ref() {
+			var state = workerStateOf(this);
+			if (!state.exited) workerNatives.ref(state.threadId, true);
+		}
+
+		unref() {
+			var state = workerStateOf(this);
+			if (!state.exited) workerNatives.ref(state.threadId, false);
+		}
+
+		get threadId() {
+			var state = workerStateOf(this);
+			return state.exited ? -1 : state.threadId;
+		}
+
+		get threadName() {
+			var state = workerStateOf(this);
+			return state.exited ? null : state.name;
+		}
+
+		get stdin() { return workerStateOf(this).stdio.stdin; }
+		get stdout() { return workerStateOf(this).stdio.stdout; }
+		get stderr() { return workerStateOf(this).stdio.stderr; }
+
+		get resourceLimits() {
+			workerStateOf(this);
+			return {};
+		}
+	}
+	return Worker;
+}
+
+ramuneUtil.defineBuiltinModule('worker_threads', function() {
+	var Worker = makeWorkerClass(nodeModule('events'));
+	var internalBuffer = nodeModule('internal/buffer');
+	return {
+		isInternalThread: false,
+		isMainThread: isMainThread,
+		MessagePort: MessagePortConstructor,
+		MessageChannel: MessageChannelConstructor,
+		markAsUncloneable: globalThis.__ramuneWebInternal.markAsUncloneable,
+		markAsUntransferable: internalBuffer.markAsUntransferable,
+		isMarkedAsUntransferable: internalBuffer.isMarkedAsUntransferable,
+		receiveMessageOnPort: receiveMessageOnPort,
+		resourceLimits: {},
+		threadId: threadId,
+		threadName: threadName,
+		SHARE_ENV: SHARE_ENV,
+		Worker: Worker,
+		parentPort: parentPort,
+		workerData: workerData,
+		BroadcastChannel: BroadcastChannelConstructor,
+		setEnvironmentData: setEnvironmentData,
+		getEnvironmentData: getEnvironmentData
+	};
+});
+})();
+`

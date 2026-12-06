@@ -80,6 +80,10 @@ func (r *Runtime) runTasksLocked() error {
 		return nil
 	}
 	for {
+		// A worker that is stopping runs no more tasks.
+		if r.workerSelf != nil && r.workerSelf.halted.Load() {
+			return nil
+		}
 		ran, err := r.runTaskLocked()
 		if err != nil || !ran {
 			return err
@@ -119,9 +123,6 @@ func (r *Runtime) tickManagers() {
 	}
 	if r.webviewMgr != nil {
 		r.webviewMgr.processEvents(r)
-	}
-	if r.workerMgr != nil {
-		r.workerMgr.processEvents(r)
 	}
 	if r.http2Mgr != nil {
 		r.http2Mgr.processEvents(r)
@@ -545,10 +546,6 @@ func (r *Runtime) hasPendingLocked() bool {
 	}
 	// Check for active Bun server.
 	if r.bunSrv != nil && r.bunSrv.hasActive() {
-		return true
-	}
-	// Check for active workers.
-	if r.workerMgr != nil && r.workerMgr.hasActive() {
 		return true
 	}
 	// Check for active HTTP/2 sessions.

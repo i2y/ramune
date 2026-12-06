@@ -64,6 +64,7 @@ type Runtime struct {
 	udpMgr             *udpManager
 	webviewMgr         *webviewManager
 	workerMgr          *workerManager
+	workerSelf         *workerSelf // the worker this Runtime runs, or nil
 	bytePayloads       *bytePayloadStore
 	http2Mgr           *http2Manager
 	waitAsyncCount     atomic.Int32
@@ -228,6 +229,7 @@ func newRuntime(opts []Option) (*Runtime, error) {
 		r.perms = cfg.permissions
 	}
 	r.customTickMgrs = cfg.tickManagers
+	r.workerSelf = cfg.worker
 	r.stdout = cfg.stdout
 	if r.stdout == nil {
 		r.stdout = os.Stdout
@@ -506,6 +508,11 @@ func (r *Runtime) dispatch(fn func()) {
 		// The engine goroutine exited, before or after running fn.
 	}
 }
+
+// interruptJS stops the JavaScript running in r, for a worker that is
+// terminated: it cancels the context the VM runs under, which leaves r able
+// to do nothing but Close.
+func (r *Runtime) interruptJS() { r.jsCancel() }
 
 // Close stops the dedicated engine goroutine, after stopping any JavaScript
 // it is running. Every later operation fails with ErrAlreadyClosed.

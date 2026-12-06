@@ -521,7 +521,9 @@ function convertEventListenerCallback(callback) {
 	return callback;
 }
 
-function removeListenerEntry(list, entry) {
+// removeListenerEntry removes entry from list. The runtime's listener hook
+// learns it unless quiet is set.
+function removeListenerEntry(list, entry, quiet) {
 	var index = list.indexOf(entry);
 	if (index >= 0) list.splice(index, 1);
 	entry.removed = true;
@@ -534,9 +536,37 @@ function removeListenerEntry(list, entry) {
 		updateAbortSignalRetention(entry.owner);
 		entry.owner = null;
 	}
+	if (entry.hookTarget) {
+		var hookTarget = entry.hookTarget;
+		entry.hookTarget = null;
+		if (!quiet) notifyListenerHook(hookTarget, entry.hookType, list, false);
+	}
 }
 
-function addEventListenerImpl(target, type, callback, options) {
+// The functions the runtime registers to learn when an object's listeners
+// of a type are added or removed, by object: Node.js's MessagePort keeps the
+// event loop alive while it has message listeners.
+var listenerHooks = new WeakMap();
+
+// notifyListenerHook calls target's hook with the type of the listener that
+// was added (added is true) or removed, and the number of listeners of that
+// type now.
+function notifyListenerHook(target, type, list, added) {
+	var hook = listenerHooks.get(target);
+	if (hook) hook(type, list.length, added);
+}
+
+// trackListener is called with each listener added to target.
+function trackListener(target, type, entry, list) {
+	trackAbortListener(target, type, entry);
+	if (listenerHooks.has(target)) {
+		entry.hookTarget = target;
+		entry.hookType = type;
+		notifyListenerHook(target, type, list, true);
+	}
+}
+
+function addEventListenerImpl(target, type, callback, options, nodeStyle) {
 	var state = eventTargetStateOf(target);
 	type = webIDLString(type);
 	var converted = convertEventListenerOptions(options, false);
@@ -555,6 +585,9 @@ function addEventListenerImpl(target, type, callback, options) {
 		once: converted.once,
 		removed: false,
 		eventHandler: false,
+		// A listener that Node.js's on() or once() added gets the event's
+		// Node.js value in place of the event (nodeEventValues).
+		nodeStyle: !!nodeStyle,
 		signalState: null,
 		signalAlgorithm: null,
 		owner: null
@@ -568,7 +601,7 @@ function addEventListenerImpl(target, type, callback, options) {
 		};
 		signalState.algorithms.add(entry.signalAlgorithm);
 	}
-	trackAbortListener(target, type, entry);
+	trackListener(target, type, entry, list);
 	checkListenerLimit(target, state, type, list);
 }
 
@@ -607,19 +640,26 @@ function cancelEvent(eventState) {
 	if (eventState.cancelable && !eventState.inPassiveListener) eventState.canceled = true;
 }
 
+// The value Node.js passes to the listeners that its on() and once() added,
+// for an event that has one: a MessagePort's message event, which Node.js
+// dispatches with the message's data. They get any other event itself.
+var nodeEventValues = new WeakMap();
+
 function invokeEventListener(target, entry, event, eventState) {
 	var callback = entry.callback;
+	var argument = event;
+	if (entry.nodeStyle && nodeEventValues.has(event)) argument = nodeEventValues.get(event);
 	try {
 		if (entry.eventHandler) {
 			invokeEventHandler(target, callback, event, eventState);
 		} else if (typeof callback === 'function') {
-			callback.call(target, event);
+			callback.call(target, argument);
 		} else {
 			var handleEvent = callback.handleEvent;
 			if (typeof handleEvent !== 'function') {
 				throw new TypeError('Event listener object has no callable handleEvent method');
 			}
-			handleEvent.call(callback, event);
+			handleEvent.call(callback, argument);
 		}
 	} catch (exception) {
 		reportException(exception);
@@ -793,7 +833,7 @@ function defineEventHandlerAttribute(prototype, type, propertyName) {
 		};
 		list.push(entry);
 		state.eventHandlers.set(type, entry);
-		trackAbortListener(this, type, entry);
+		trackListener(this, type, entry, list);
 		checkListenerLimit(this, state, type, list);
 	});
 }
@@ -1189,6 +1229,12 @@ defineEventHandlerAttribute(globalThis, 'unhandledrejection', 'onunhandledreject
 defineEventHandlerAttribute(globalThis, 'rejectionhandled', 'onrejectionhandled');
 
 var reportDepth = 0;
+// The Node.js compatibility layer's handling of an exception or a rejection
+// that no listener canceled: uncaughtHook(error, fromPromise) reports
+// whether it handled it, in place of the report on the console. A worker's
+// ends the worker (worker.go).
+var uncaughtHook = null;
+
 function reportException(exception) {
 	if (reportDepth > 2) {
 		if (typeof console !== 'undefined' && console.error) console.error('Uncaught', exception);
@@ -1211,7 +1257,8 @@ function reportException(exception) {
 		}
 		var event = new ErrorEvent('error', init);
 		var notCanceled = dispatchEventImpl(globalThis, event, true);
-		if (notCanceled && typeof console !== 'undefined' && console.error) {
+		if (notCanceled && (uncaughtHook === null || !uncaughtHook(exception, false)) &&
+			typeof console !== 'undefined' && console.error) {
 			console.error('Uncaught', exception);
 		}
 	} finally {
@@ -1231,7 +1278,8 @@ function notifyUnhandledRejection(promise, reason) {
 			reason: reason,
 			cancelable: true
 		});
-		if ((yield* dispatchSteps(globalThis, event, true)) && typeof console !== 'undefined' && console.error) {
+		if ((yield* dispatchSteps(globalThis, event, true)) && (uncaughtHook === null || !uncaughtHook(reason, true)) &&
+			typeof console !== 'undefined' && console.error) {
 			console.error('Uncaught (in promise)', reason);
 		}
 	});
@@ -1267,6 +1315,46 @@ Object.defineProperty(globalThis, '__webEvents', {
 		eventTargetStates: eventTargetStates,
 		newEventTargetState: newEventTargetState,
 		setNodeListenerLimitHooks: function(hooks) { nodeListenerLimitHooks = hooks; },
+		// setListenerHook(target, hook) makes hook(type, count, added) run
+		// after a listener of target is added or removed (see
+		// notifyListenerHook).
+		setListenerHook: function(target, hook) { listenerHooks.set(target, hook); },
+		// What Node.js's NodeEventTarget (MessagePort's on(), once(),
+		// emit() and the rest) needs: addNodeStyleListener adds a listener
+		// that gets setNodeEventValue's value of the events that have one;
+		// listenerTypes and listenerCount count the listeners (event
+		// handlers included), and removeAllListeners removes those that
+		// are not event handlers.
+		addNodeStyleListener: function(target, type, listener, once) {
+			addEventListenerImpl(target, type, listener, { once: !!once }, true);
+		},
+		setNodeEventValue: function(event, value) { nodeEventValues.set(event, value); },
+		setUncaughtHook: function(hook) { uncaughtHook = hook; },
+		listenerTypes: function(target) {
+			var types = [];
+			eventTargetStateOf(target).listeners.forEach(function(list, type) {
+				if (list.length !== 0) types.push(type);
+			});
+			return types;
+		},
+		listenerCount: function(target, type) {
+			var list = listenersFor(eventTargetStateOf(target), webIDLString(type), false);
+			return list ? list.length : 0;
+		},
+		removeAllListeners: function(target, type) {
+			var state = eventTargetStateOf(target);
+			var types = type === undefined ? Array.from(state.listeners.keys()) : [webIDLString(type)];
+			for (var i = 0; i < types.length; i++) {
+				var list = listenersFor(state, types[i], false);
+				if (!list) continue;
+				var entries = list.slice();
+				for (var j = 0; j < entries.length; j++) {
+					// As Node.js's NodeEventTarget, this does not tell the
+					// runtime's hook: a port stays ref'd.
+					if (!entries[j].eventHandler) removeListenerEntry(list, entries[j], true);
+				}
+			}
+		},
 		sequenceOf: sequenceOf,
 		webIDLString: webIDLString,
 		defineGlobal: defineGlobal,
