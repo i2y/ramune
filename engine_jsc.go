@@ -78,6 +78,7 @@ import (
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ebitengine/purego"
 )
@@ -212,6 +213,7 @@ type Runtime struct {
 	fetchMgr           *fetchManager       // streaming fetch request manager
 	bunSrv             *bunServerState     // Bun.serve() state
 	customTickMgrs     []TickManager       // user-registered event loop managers
+	timeOrigin         time.Time           // shared High Resolution Time origin
 	webcryptoKeys      *webcryptoKeyCache  // parsed CryptoKey material, by material
 	gcConfig           GCConfig            // GC configuration
 	perms              *Permissions        // permission policy

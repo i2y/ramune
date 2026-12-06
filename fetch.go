@@ -2,12 +2,16 @@ package ramune
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
+	"net/textproto"
 	"net/url"
 	"os"
 	"strconv"
@@ -54,14 +58,403 @@ func (b *fetchBody) Close() error {
 }
 
 type fetchEvent struct {
-	ID         int         `json:"id"`
-	Status     int         `json:"status,omitempty"`
-	StatusText string      `json:"statusText,omitempty"`
-	Headers    [][2]string `json:"headers,omitempty"`
-	StreamID   int         `json:"streamId,omitempty"`
-	Err        string      `json:"err,omitempty"`
-	Redirected bool        `json:"redirected,omitempty"`
-	URL        string      `json:"url,omitempty"`
+	ID         int                `json:"id"`
+	Status     int                `json:"status,omitempty"`
+	StatusText string             `json:"statusText,omitempty"`
+	Headers    [][2]string        `json:"headers,omitempty"`
+	StreamID   int                `json:"streamId,omitempty"`
+	Err        string             `json:"err,omitempty"`
+	Redirected bool               `json:"redirected,omitempty"`
+	URL        string             `json:"url,omitempty"`
+	Timing     *fetchTimingReport `json:"timing,omitempty"`
+}
+
+// fetchConnectionTiming is the connection timing info of one HTTP request
+// hop. Fetch's redirect handling resets it for the next hop.
+// https://fetch.spec.whatwg.org/#connection-timing-info
+type fetchConnectionTiming struct {
+	domainLookupStart time.Time
+	domainLookupEnd   time.Time
+	connectStart      time.Time
+	connectEnd        time.Time
+	secureStart       time.Time
+	alpn              string
+	reused            bool
+}
+
+// fetchTimingInfo is a fetch timing info as net/http and httptrace can
+// observe it. Times are Go monotonic-clock readings until a report converts
+// them to the Runtime's High Resolution Time clock.
+// https://fetch.spec.whatwg.org/#fetch-timing-info
+type fetchTimingInfo struct {
+	mu                 sync.Mutex
+	start              time.Time
+	redirectStart      time.Time
+	redirectEnd        time.Time
+	postRedirectStart  time.Time
+	requestStart       time.Time
+	firstInterimStart  time.Time
+	firstResponseByte  time.Time
+	finalResponseStart time.Time
+	saw1xx             bool
+	conn               *fetchConnectionTiming
+	encodedBodySize    uint64
+	decodedBodySize    uint64
+}
+
+func newFetchTimingInfo(start time.Time) *fetchTimingInfo {
+	return &fetchTimingInfo{
+		start:             start,
+		postRedirectStart: start,
+		conn:              &fetchConnectionTiming{},
+	}
+}
+
+// noteRedirect records step 16 and step 17 of HTTP-redirect fetch and starts
+// timing the next hop.
+// https://fetch.spec.whatwg.org/#http-redirect-fetch
+func (t *fetchTimingInfo) noteRedirect(at time.Time) {
+	t.mu.Lock()
+	if t.redirectStart.IsZero() {
+		t.redirectStart = t.start
+	}
+	t.redirectEnd = at
+	t.postRedirectStart = at
+	t.conn = &fetchConnectionTiming{}
+	t.requestStart = time.Time{}
+	t.firstInterimStart = time.Time{}
+	t.firstResponseByte = time.Time{}
+	t.finalResponseStart = time.Time{}
+	t.saw1xx = false
+	t.mu.Unlock()
+}
+
+func (t *fetchTimingInfo) trace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		DNSStart: func(httptrace.DNSStartInfo) {
+			now := time.Now()
+			t.mu.Lock()
+			if t.conn.domainLookupStart.IsZero() {
+				t.conn.domainLookupStart = now
+			}
+			t.mu.Unlock()
+		},
+		DNSDone: func(httptrace.DNSDoneInfo) {
+			now := time.Now()
+			t.mu.Lock()
+			t.conn.domainLookupEnd = now
+			t.mu.Unlock()
+		},
+		ConnectStart: func(_, _ string) {
+			now := time.Now()
+			t.mu.Lock()
+			if t.conn.connectStart.IsZero() {
+				t.conn.connectStart = now
+			}
+			t.mu.Unlock()
+		},
+		ConnectDone: func(_, _ string, err error) {
+			if err != nil {
+				return
+			}
+			now := time.Now()
+			t.mu.Lock()
+			t.conn.connectEnd = now
+			t.mu.Unlock()
+		},
+		TLSHandshakeStart: func() {
+			now := time.Now()
+			t.mu.Lock()
+			if t.conn.secureStart.IsZero() {
+				t.conn.secureStart = now
+			}
+			t.mu.Unlock()
+		},
+		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
+			if err != nil || state.NegotiatedProtocol == "" {
+				return
+			}
+			t.mu.Lock()
+			t.conn.alpn = state.NegotiatedProtocol
+			t.mu.Unlock()
+		},
+		GotConn: func(info httptrace.GotConnInfo) {
+			now := time.Now()
+			t.mu.Lock()
+			t.conn.reused = info.Reused
+			// The request starts once the connection that carries it is
+			// available. httptrace has no hook immediately before the first
+			// write; GotConn is the last hook before it.
+			t.requestStart = now
+			t.mu.Unlock()
+		},
+		GotFirstResponseByte: func() {
+			now := time.Now()
+			t.mu.Lock()
+			if t.firstResponseByte.IsZero() {
+				t.firstResponseByte = now
+			}
+			t.mu.Unlock()
+		},
+		Got1xxResponse: func(_ int, _ textproto.MIMEHeader) error {
+			now := time.Now()
+			t.mu.Lock()
+			t.saw1xx = true
+			if t.firstInterimStart.IsZero() {
+				if t.firstResponseByte.IsZero() {
+					t.firstInterimStart = now
+				} else {
+					t.firstInterimStart = t.firstResponseByte
+				}
+			}
+			t.mu.Unlock()
+			return nil
+		},
+	}
+}
+
+func (t *fetchTimingInfo) addEncoded(n int) {
+	if n <= 0 {
+		return
+	}
+	t.mu.Lock()
+	t.encodedBodySize += uint64(n)
+	t.mu.Unlock()
+}
+
+func (t *fetchTimingInfo) addDecoded(n int) {
+	if n <= 0 {
+		return
+	}
+	t.mu.Lock()
+	t.decodedBodySize += uint64(n)
+	t.mu.Unlock()
+}
+
+// noteFinalResponse records the final network-response start time. With no
+// interim response it is GotFirstResponseByte; after one, net/http exposes no
+// first-byte hook for the final response, so the return of RoundTrip, after
+// its headers, is the closest observable point.
+// https://fetch.spec.whatwg.org/#ref-for-final-network-response-start-time
+func (t *fetchTimingInfo) noteFinalResponse(at time.Time, proto, alpn string) {
+	t.mu.Lock()
+	if t.saw1xx || t.firstResponseByte.IsZero() {
+		t.finalResponseStart = at
+	} else {
+		t.finalResponseStart = t.firstResponseByte
+	}
+	if alpn != "" {
+		t.conn.alpn = alpn
+	} else if t.conn.alpn == "" {
+		switch {
+		case strings.HasPrefix(proto, "HTTP/2"):
+			t.conn.alpn = "h2"
+		case strings.HasPrefix(proto, "HTTP/3"):
+			t.conn.alpn = "h3"
+		default:
+			t.conn.alpn = "http/1.1"
+		}
+	}
+	t.mu.Unlock()
+}
+
+type fetchConnectionTimingReport struct {
+	DomainLookupStart     float64 `json:"domainLookupStart"`
+	DomainLookupEnd       float64 `json:"domainLookupEnd"`
+	ConnectStart          float64 `json:"connectStart"`
+	ConnectEnd            float64 `json:"connectEnd"`
+	SecureConnectionStart float64 `json:"secureConnectionStart"`
+	ALPN                  string  `json:"alpn"`
+}
+
+type fetchTimingReport struct {
+	Name                          string                       `json:"name"`
+	StartTime                     float64                      `json:"startTime"`
+	RedirectStartTime             float64                      `json:"redirectStartTime"`
+	RedirectEndTime               float64                      `json:"redirectEndTime"`
+	PostRedirectStartTime         float64                      `json:"postRedirectStartTime"`
+	FinalNetworkRequestStartTime  float64                      `json:"finalNetworkRequestStartTime"`
+	FirstInterimResponseStartTime float64                      `json:"firstInterimResponseStartTime"`
+	FinalNetworkResponseStartTime float64                      `json:"finalNetworkResponseStartTime"`
+	EndTime                       float64                      `json:"endTime"`
+	Connection                    *fetchConnectionTimingReport `json:"connection,omitempty"`
+	ServerTiming                  []string                     `json:"serverTiming,omitempty"`
+	EncodedBodySize               uint64                       `json:"encodedBodySize"`
+	DecodedBodySize               uint64                       `json:"decodedBodySize"`
+	ContentTypeHeader             string                       `json:"contentTypeHeader,omitempty"`
+	ContentEncoding               string                       `json:"contentEncoding"`
+	ResponseStatus                uint16                       `json:"responseStatus"`
+}
+
+// timingReport converts timingInfo to milliseconds on the Runtime's High
+// Resolution Time clock. opaque applies create an opaque timing info, which a
+// network error uses: only its start and end survive.
+// https://fetch.spec.whatwg.org/#create-an-opaque-timing-info
+func (r *Runtime) timingReport(t *fetchTimingInfo, name string, end time.Time, status uint16,
+	contentTypeHeader, contentEncoding string, serverTiming []string, opaque bool) *fetchTimingReport {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if opaque {
+		return &fetchTimingReport{
+			Name:                  name,
+			StartTime:             r.highResolutionTimestamp(t.start),
+			PostRedirectStartTime: r.highResolutionTimestamp(t.start),
+			EndTime:               r.highResolutionTimestamp(end),
+			ContentEncoding:       "",
+		}
+	}
+	report := &fetchTimingReport{
+		Name:                          name,
+		StartTime:                     r.highResolutionTimestamp(t.start),
+		RedirectStartTime:             r.highResolutionTimestamp(t.redirectStart),
+		RedirectEndTime:               r.highResolutionTimestamp(t.redirectEnd),
+		PostRedirectStartTime:         r.highResolutionTimestamp(t.postRedirectStart),
+		FinalNetworkRequestStartTime:  r.highResolutionTimestamp(t.requestStart),
+		FirstInterimResponseStartTime: r.highResolutionTimestamp(t.firstInterimStart),
+		FinalNetworkResponseStartTime: r.highResolutionTimestamp(t.finalResponseStart),
+		EndTime:                       r.highResolutionTimestamp(end),
+		ServerTiming:                  serverTiming,
+		EncodedBodySize:               t.encodedBodySize,
+		DecodedBodySize:               t.decodedBodySize,
+		ContentTypeHeader:             contentTypeHeader,
+		ContentEncoding:               contentEncoding,
+		ResponseStatus:                status,
+	}
+	if t.conn != nil {
+		conn := *t.conn
+		// Clamp a connection that was established before this fetch (or
+		// before the final post-redirect fetch) to the post-redirect start
+		// time, as clamp and coarsen connection timing info requires.
+		// https://fetch.spec.whatwg.org/#clamp-and-coarsen-connection-timing-info
+		if conn.reused || conn.connectStart.Before(t.postRedirectStart) {
+			conn.domainLookupStart = t.postRedirectStart
+			conn.domainLookupEnd = t.postRedirectStart
+			conn.connectStart = t.postRedirectStart
+			conn.connectEnd = t.postRedirectStart
+			conn.secureStart = t.postRedirectStart
+		} else {
+			if conn.domainLookupStart.IsZero() {
+				conn.domainLookupStart = conn.connectStart
+			}
+			if conn.domainLookupEnd.IsZero() {
+				conn.domainLookupEnd = conn.domainLookupStart
+			}
+			if conn.connectEnd.IsZero() {
+				conn.connectEnd = conn.connectStart
+			}
+		}
+		report.Connection = &fetchConnectionTimingReport{
+			DomainLookupStart:     r.highResolutionTimestamp(conn.domainLookupStart),
+			DomainLookupEnd:       r.highResolutionTimestamp(conn.domainLookupEnd),
+			ConnectStart:          r.highResolutionTimestamp(conn.connectStart),
+			ConnectEnd:            r.highResolutionTimestamp(conn.connectEnd),
+			SecureConnectionStart: r.highResolutionTimestamp(conn.secureStart),
+			ALPN:                  conn.alpn,
+		}
+	}
+	return report
+}
+
+type countingFetchBodyReader struct {
+	reader io.Reader
+	add    func(int)
+}
+
+func (r *countingFetchBodyReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	r.add(n)
+	return n, err
+}
+
+// lazyGzipReader reads a gzip body, whose header it reads on the first
+// Read rather than when the response arrives, as Go's transport does.
+type lazyGzipReader struct {
+	source io.Reader
+	reader *gzip.Reader
+	err    error
+}
+
+func (d *lazyGzipReader) Read(p []byte) (int, error) {
+	if d.err != nil {
+		return 0, d.err
+	}
+	if d.reader == nil {
+		d.reader, d.err = gzip.NewReader(d.source)
+		if d.err != nil {
+			return 0, d.err
+		}
+	}
+	return d.reader.Read(p)
+}
+
+// timedFetchBody counts the decoded bytes the response stream delivers and
+// reports the end of the body, normally or because reading failed or was
+// canceled, exactly once.
+type timedFetchBody struct {
+	reader io.Reader
+	closer io.Closer
+	timing *fetchTimingInfo
+	done   func()
+	once   sync.Once
+}
+
+func (b *timedFetchBody) Read(p []byte) (int, error) {
+	n, err := b.reader.Read(p)
+	b.timing.addDecoded(n)
+	if err != nil {
+		b.finish()
+	}
+	return n, err
+}
+
+func (b *timedFetchBody) Close() error {
+	err := b.closer.Close()
+	b.finish()
+	return err
+}
+
+func (b *timedFetchBody) finish() {
+	b.once.Do(b.done)
+}
+
+func contentCodings(values []string) []string {
+	var out []string
+	for _, value := range values {
+		for _, part := range strings.Split(value, ",") {
+			coding := strings.ToLower(strings.TrimSpace(part))
+			if coding != "" {
+				out = append(out, coding)
+			}
+		}
+	}
+	return out
+}
+
+// filteredContentEncoding is the content encoding of response body info: the
+// coding fetch removed from the body. decoded says whether it removed one
+// (it removes gzip it asked for, as Go's transport does); a coding left in
+// the body is "@unknown", as one the user agent does not support is.
+// https://fetch.spec.whatwg.org/#response-body-info
+func filteredContentEncoding(codings []string, decoded bool) string {
+	switch {
+	case len(codings) == 0:
+		return ""
+	case len(codings) > 1:
+		return "multiple"
+	case decoded:
+		return codings[0]
+	}
+	return "@unknown"
+}
+
+// wrapFetchResponseBody counts the encoded bytes of a response body before
+// fetch decodes it, when decodeGzip says to, and the decoded bytes after.
+func wrapFetchResponseBody(raw io.ReadCloser, decodeGzip bool, timing *fetchTimingInfo, done func()) io.ReadCloser {
+	var body io.Reader = &countingFetchBodyReader{reader: raw, add: timing.addEncoded}
+	if decodeGzip {
+		body = &lazyGzipReader{source: body}
+	}
+	return &timedFetchBody{reader: body, closer: raw, timing: timing, done: done}
 }
 
 func newFetchManager() *fetchManager {
@@ -97,7 +490,7 @@ func (fm *fetchManager) hasActive() bool {
 		return false
 	}
 	fm.mu.Lock()
-	n := len(fm.requests) + len(fm.events)
+	n := len(fm.requests) + len(fm.events) + len(fm.bodies)
 	fm.mu.Unlock()
 	return n > 0
 }
@@ -199,6 +592,11 @@ func (r *Runtime) installFetch() error {
 		if opts.Redirect == "" {
 			opts.Redirect = "follow"
 		}
+		// The fetch starts when the script calls it: this callback is the
+		// first synchronous step of Ramune's network fetch.
+		// https://fetch.spec.whatwg.org/#fetching
+		fetchStart := time.Now()
+		timing := newFetchTimingInfo(fetchStart)
 		// A timeout the script gives covers the whole exchange, body
 		// included; without one, only the wait for the response headers is
 		// limited, to 30 seconds, so that long bodies (event streams) work.
@@ -209,6 +607,7 @@ func (r *Runtime) installFetch() error {
 		} else {
 			ctx, cancel = context.WithCancel(context.Background())
 		}
+		ctx = httptrace.WithClientTrace(ctx, timing.trace())
 
 		fm := r.fetchMgr
 		fm.mu.Lock()
@@ -219,9 +618,17 @@ func (r *Runtime) installFetch() error {
 		fm.mu.Unlock()
 
 		go func() {
+			reportable := false
 			fail := func(err error) {
+				event := fetchEvent{ID: reqID, Err: err.Error()}
+				// A network error is reported with opaque timing info: the
+				// entry keeps the fetch's start and end and no network detail.
+				// https://fetch.spec.whatwg.org/#fetch-response-handover
+				if reportable {
+					event.Timing = r.timingReport(timing, url, time.Now(), 0, "", "", nil, true)
+				}
 				fm.mu.Lock()
-				fm.events = append(fm.events, fetchEvent{ID: reqID, Err: err.Error()})
+				fm.events = append(fm.events, event)
 				delete(fm.requests, reqID)
 				fm.mu.Unlock()
 				if fm.wakeFn != nil {
@@ -256,12 +663,21 @@ func (r *Runtime) installFetch() error {
 				fail(err)
 				return
 			}
+			reportable = req.URL.Scheme == "http" || req.URL.Scheme == "https"
 			if err := r.perms.CheckNet(urlAddress(req.URL)); err != nil {
 				fail(err)
 				return
 			}
 			for _, h := range opts.Headers {
 				req.Header.Add(h[0], h[1])
+			}
+			// Go's transport asks for gzip and decodes it when the request
+			// names no Accept-Encoding, but then hides the encoded bytes the
+			// resource entry measures. Fetch asks for gzip under the same
+			// conditions itself, and decodes what Go would have decoded.
+			addedGzip := req.Header.Get("Accept-Encoding") == "" && req.Header.Get("Range") == "" && req.Method != "HEAD"
+			if addedGzip {
+				req.Header.Set("Accept-Encoding", "gzip")
 			}
 
 			client := &http.Client{}
@@ -286,6 +702,7 @@ func (r *Runtime) installFetch() error {
 					if err := r.perms.CheckNet(urlAddress(req.URL)); err != nil {
 						return err
 					}
+					timing.noteRedirect(time.Now())
 					redirected = true
 					finalURL = req.URL.String()
 					return nil
@@ -297,19 +714,49 @@ func (r *Runtime) installFetch() error {
 				fail(err)
 				return
 			}
+			tlsProtocol := ""
+			if resp.TLS != nil {
+				tlsProtocol = resp.TLS.NegotiatedProtocol
+			}
+			timing.noteFinalResponse(time.Now(), resp.Proto, tlsProtocol)
+			codings := contentCodings(resp.Header.Values("Content-Encoding"))
+			decodeGzip := addedGzip && strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip")
+			contentEncoding := filteredContentEncoding(codings, decodeGzip)
+			if decodeGzip {
+				resp.Header.Del("Content-Encoding")
+				resp.Header.Del("Content-Length")
+			}
+			contentTypeHeader := resp.Header.Get("Content-Type")
+			serverTiming := append([]string(nil), resp.Header.Values("Server-Timing")...)
 
-			// createGoToJS spawns a reader goroutine that reads resp.Body
-			// and closes it when done (EOF or cancel).
+			// createGoToJS spawns a reader goroutine that reads the body
+			// and closes it when done (EOF or cancel). Closing reports the
+			// end of the body and queues the resource timing entry.
 			bodyOwnsCancel = true
 			fm.mu.Lock()
 			fm.bodies[reqID] = cancel
 			fm.mu.Unlock()
-			actualStreamID := r.streamMgr.createGoToJS(&fetchBody{ReadCloser: resp.Body, done: func() {
+			responseBody := io.ReadCloser(&fetchBody{ReadCloser: resp.Body, done: func() {
 				cancel()
 				fm.mu.Lock()
 				delete(fm.bodies, reqID)
 				fm.mu.Unlock()
 			}})
+			if reportable {
+				responseBody = wrapFetchResponseBody(resp.Body, decodeGzip, timing, func() {
+					cancel()
+					fm.mu.Lock()
+					delete(fm.bodies, reqID)
+					fm.mu.Unlock()
+				})
+			}
+			var terminalValue func() any
+			if reportable {
+				terminalValue = func() any {
+					return r.timingReport(timing, finalURL, time.Now(), uint16(resp.StatusCode), contentTypeHeader, contentEncoding, serverTiming, false)
+				}
+			}
+			actualStreamID := r.streamMgr.createGoToJSWithTerminal(responseBody, terminalValue)
 
 			fm.mu.Lock()
 			fr.streamID = actualStreamID
@@ -473,19 +920,23 @@ func fetchJSSource() string {
 		return pending;
 	}
 
-	// Deliver headers from Go for streaming fetch.
+	// Deliver response heads and errors from Go. A network error carries the
+	// resource timing report of its fetch; a response's report comes with the
+	// last chunk of its body (__streamDeliverChunks).
 	globalThis.__fetchDeliverHeaders = function(events) {
+		var internal = globalThis.__ramuneWebInternal;
 		for (var i = 0; i < events.length; i++) {
 			var ev = events[i];
 			var pending = __fetchSettle(ev.id);
 			if (!pending) continue;
 			if (ev.err) {
 				pending.reject(new TypeError(ev.err));
+				if (ev.timing && typeof internal.markResourceTiming === 'function') internal.markResourceTiming(ev.timing);
 				continue;
 			}
 			// The body is a ReadableStream backed by the go2js stream.
 			var bodyStream = __streamCreateReadable(ev.streamId);
-			var resp = globalThis.__ramuneWebInternal.createFetchResponse(bodyStream, ev.status, ev.statusText || '', ev.headers || [], ev.url || '', !!ev.redirected);
+			var resp = internal.createFetchResponse(bodyStream, ev.status, ev.statusText || '', ev.headers || [], ev.url || '', !!ev.redirected);
 			if (resp.body !== bodyStream) {
 				try { bodyStream.cancel(); } catch (e) {}
 			}

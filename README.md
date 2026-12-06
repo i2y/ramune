@@ -1171,7 +1171,7 @@ Ramune implements the [WinterTC Minimum Common Web API](https://min-common-api.p
 | `URL` / `URLSearchParams` / `URLPattern` | Supported |
 | `location` / `WorkerLocation` | Supported with `WithLocation(url)` or `--location <url>`, which give the runtime a URL and an origin (see below) |
 | `WebSocket` | Supported (server-side via Ramune.serve) |
-| `Performance` / `performance.now` | Supported (mark, measure, getEntries, PerformanceObserver, timeOrigin) |
+| `Performance` / `performance.now` | Supported (mark, measure, getEntries, PerformanceObserver, timeOrigin, resource timing of `fetch()` with Server-Timing) |
 | `SharedArrayBuffer` / `Atomics` | Supported (Go []byte backed, wait/notify/waitAsync) |
 | `structuredClone` | Supported (HTML structured serialization; transfers ArrayBuffers and MessagePorts) |
 | `atob` / `btoa` | Supported |
@@ -1204,7 +1204,7 @@ Ramune's Web API implementations are validated against the [Web Platform Tests](
 make test-wpt   # run WPT conformance tests
 ```
 
-The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 53340 (88.3%): it also fails the tests that need `WebAssembly`, which it lacks, those of the `console` namespace object's shape, and the one that needs an immutable global prototype.
+The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 53429 (88.3%): it also fails the tests that need `WebAssembly`, which it lacks, those of the `console` namespace object's shape, and the one that needs an immutable global prototype.
 
 Most of the remaining failures fall into a few groups:
 
@@ -1227,7 +1227,8 @@ Most of the remaining failures fall into a few groups:
 | webmessaging | 53 | 58 | 91.4% |
 | FileAPI | 523 | 555 | 94.2% |
 | hr-time | 34 | 36 | 94.4% |
-| performance-timeline | 91 | 100 | 91.0% |
+| performance-timeline | 98 | 100 | 98.0% |
+| resource-timing | 82 | 86 | 95.3% |
 | user-timing | 117 | 117 | 100% |
 | html/webappapis/atob | 380 | 380 | 100% |
 | html/webappapis/timers | 10 | 10 | 100% |
@@ -1245,7 +1246,7 @@ Most of the remaining failures fall into a few groups:
 | console | 51 | 51 | 100% |
 | webidl | 298 | 303 | 98.3% |
 | WebCryptoAPI | 29989 | 35967 | 83.4% |
-| **Total** | **53373** | **60425** | **88.3%** |
+| **Total** | **53462** | **60511** | **88.4%** |
 
 WPT checkout is required (`test/wpt/`). See `make test-wpt` output for setup instructions.
 

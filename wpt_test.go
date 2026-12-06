@@ -161,22 +161,58 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 				return webInternal.createFetchResponse(webInternal.streams.createBytesStream(bytes),
 					status, statusText, type === null ? [] : [['content-type', type]], url, false);
 			}
+			// The files stand in for HTTP resources, so report them through
+			// the same mark-resource-timing implementation network fetch uses.
+			// Their connection is necessarily already established: its times
+			// clamp to fetchStart, as a reused connection's do.
+			function reportFileTiming(startTime, url, status, type, bytes) {
+				if (!webInternal || typeof webInternal.markResourceTiming !== 'function') return;
+				var endTime = performance.now();
+				webInternal.markResourceTiming({
+					name: url,
+					startTime: startTime,
+					postRedirectStartTime: startTime,
+					finalNetworkRequestStartTime: startTime,
+					finalNetworkResponseStartTime: endTime,
+					endTime: endTime,
+					connection: {
+						domainLookupStart: startTime, domainLookupEnd: startTime,
+						connectStart: startTime, connectEnd: startTime,
+						secureConnectionStart: 0, alpn: 'http/1.1'
+					},
+					encodedBodySize: bytes.length,
+					decodedBodySize: bytes.length,
+					contentTypeHeader: type || '',
+					contentEncoding: '',
+					responseStatus: status
+				});
+			}
+			// In the worker flavor of WPT, testharness.js is imported as a
+			// script and so has a resource entry. The runner evaluates it
+			// directly; report that load through the same algorithm.
+			try {
+				var harnessBytes = __wpt_read('resources/testharness.js');
+				var harnessTime = performance.now();
+				reportFileTiming(harnessTime, origin + '/resources/testharness.js', 200, 'text/javascript', harnessBytes);
+			} catch (e) {}
 			// The WPT server handlers the shell stands in for, by the path
 			// they are served at.
 			var handlers = {
 				// fetch/api/resources/echo-content.py: the request body, and
 				// the request's method, Content-Length and Content-Type in
 				// headers.
-				'fetch/api/resources/echo-content.py': function(request, url) {
+				'fetch/api/resources/echo-content.py': function(request, url, startTime) {
 					var contentType = request.headers.get('content-type');
 					return request.arrayBuffer().then(function(buffer) {
 						var bytes = new Uint8Array(buffer);
-						return webInternal.createFetchResponse(webInternal.streams.createBytesStream(bytes), 200, 'OK', [
+						var response = webInternal.createFetchResponse(webInternal.streams.createBytesStream(bytes), 200, 'OK', [
 							['x-request-method', request.method],
 							['x-request-content-length', request.body === null ? 'NO' : String(bytes.length)],
 							['x-request-content-type', contentType === null ? 'NO' : contentType],
 							['content-type', 'text/plain']
 						], url, false);
+						reportFileTiming(startTime, url, 200, 'text/plain', bytes);
+						return response;
 					});
 				},
 				// fetch/api/resources/inspect-headers.py: the request headers
@@ -239,6 +275,7 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 				}
 			};
 			globalThis.fetch = function fetch(input, init) {
+				var startTime = performance.now();
 				// The steps of fetch() up to the network: the Request and
 				// its checks, the signal.
 				var request;
@@ -251,15 +288,25 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 				var path = resolve(s);
 				if (path === null) return Promise.reject(new TypeError('WPT shell: no network access to ' + s));
 				var url = s.split('#')[0];
-				if (Object.prototype.hasOwnProperty.call(handlers, path)) return handlers[path](request, url);
+				if (Object.prototype.hasOwnProperty.call(handlers, path)) return handlers[path](request, url, startTime);
 				// Any other .py resource is a handler of the WPT server, which
 				// the shell cannot run.
 				if (/\.py$/.test(path)) return Promise.reject(new TypeError('WPT shell: no server handler for ' + s));
 				return new Promise(function(resolve) {
-					var bytes;
-					try { bytes = __wpt_read(path); } catch (e) { resolve(fileResponse(404, 'Not Found', null, new Uint8Array(0), url)); return; }
-					var type = types[path.slice(path.lastIndexOf('.') + 1)] || 'application/octet-stream';
-					resolve(fileResponse(200, 'OK', type, bytes, url));
+					// A network response never arrives synchronously; serve the
+					// file on the next turn, then record the end of its body.
+					setTimeout(function() {
+						var bytes;
+						try { bytes = __wpt_read(path); } catch (e) {
+							bytes = new Uint8Array(0);
+							reportFileTiming(startTime, url, 404, null, bytes);
+							resolve(fileResponse(404, 'Not Found', null, bytes, url));
+							return;
+						}
+						var type = types[path.slice(path.lastIndexOf('.') + 1)] || 'application/octet-stream';
+						reportFileTiming(startTime, url, 200, type, bytes);
+						resolve(fileResponse(200, 'OK', type, bytes, url));
+					}, 0);
 				});
 			};
 		})();
@@ -446,6 +493,7 @@ func TestWPT(t *testing.T) {
 		{"FileAPI", discoverWPTTests("FileAPI")},
 		{"hr-time", discoverWPTTests("hr-time")},
 		{"performance-timeline", discoverWPTTests("performance-timeline")},
+		{"resource-timing", discoverWPTTests("resource-timing")},
 		{"user-timing", discoverWPTTests("user-timing")},
 		{"html/webappapis/atob", discoverWPTTests("html/webappapis/atob")},
 		{"html/webappapis/timers", discoverWPTTests("html/webappapis/timers")},

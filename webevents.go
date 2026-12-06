@@ -7,17 +7,18 @@ import "time"
 // The implementation is JavaScript so both engine backends observe the same
 // object model. It must run before any polyfill that uses these classes.
 func (r *Runtime) installWebEvents() error {
-	// The clock of High Resolution Time, which event timestamps and
-	// performance.now() read: milliseconds from the time origin, now, on
-	// Go's monotonic clock.
-	origin := time.Now()
+	// The clock of High Resolution Time, which event timestamps,
+	// performance.now() and resource timing read: milliseconds from the time
+	// origin, now, on Go's monotonic clock. The Runtime keeps the origin so
+	// the network layer of fetch() reports on the same clock.
+	r.timeOrigin = time.Now()
 	if err := r.registerFuncLocked("__go_performance_now", func([]any) (any, error) {
-		return coarsenTime(time.Since(origin)), nil
+		return r.highResolutionTimeNow(), nil
 	}); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_performance_time_origin", func([]any) (any, error) {
-		return float64(origin.UnixNano()) / 1e6, nil
+		return float64(r.timeOrigin.UnixNano()) / 1e6, nil
 	}); err != nil {
 		return err
 	}
@@ -41,6 +42,22 @@ const highResolutionTimeResolution = 10 * time.Microsecond
 // coarsenTime returns d, coarsened, in milliseconds.
 func coarsenTime(d time.Duration) float64 {
 	return float64(d.Truncate(highResolutionTimeResolution)) / float64(time.Millisecond)
+}
+
+// highResolutionTimeNow is the current time of the Runtime's High Resolution
+// Time clock, coarsened as scripts read it.
+func (r *Runtime) highResolutionTimeNow() float64 {
+	return coarsenTime(time.Since(r.timeOrigin))
+}
+
+// highResolutionTimestamp converts t, a time on Go's monotonic clock, to the
+// Runtime's High Resolution Time clock. The zero time converts to zero, as
+// Resource Timing's unset timestamps do.
+func (r *Runtime) highResolutionTimestamp(t time.Time) float64 {
+	if t.IsZero() {
+		return 0
+	}
+	return coarsenTime(t.Sub(r.timeOrigin))
 }
 
 func webEventsJSSource() string {

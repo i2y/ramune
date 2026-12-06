@@ -44,7 +44,7 @@ func TestPerformanceInterface(t *testing.T) {
 		var descriptor = Object.getOwnPropertyDescriptor(globalThis, 'performance');
 		check(descriptor.get && descriptor.set && descriptor.enumerable && descriptor.configurable, 'performance attribute');
 		var types = PerformanceObserver.supportedEntryTypes;
-		checkEq(types.join(), 'mark,measure', 'supportedEntryTypes');
+		checkEq(types.join(), 'mark,measure,resource', 'supportedEntryTypes');
 		check(Object.isFrozen(types) && types === PerformanceObserver.supportedEntryTypes, 'supportedEntryTypes is the same frozen array');
 		globalThis.performance = 7;
 		checkEq(performance, 7, 'performance is replaceable');

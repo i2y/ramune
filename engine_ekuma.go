@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/hajimehoshi/ekuma"
 )
@@ -68,6 +69,7 @@ type Runtime struct {
 	bunSrv             *bunServerState
 	poolHandleFn       ekuma.Value // __poolHandleFast, once a RuntimePool looks it up
 	customTickMgrs     []TickManager
+	timeOrigin         time.Time          // shared High Resolution Time origin
 	webcryptoKeys      *webcryptoKeyCache // parsed CryptoKey material, by material
 	gcConfig           GCConfig
 	perms              *Permissions

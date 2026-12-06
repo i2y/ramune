@@ -39,12 +39,18 @@ type managedStream struct {
 	// Cancellation.
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	// terminalValue, when non-nil, attaches metadata such as a fetch timing
+	// report to the terminal chunk, where delivery can record it before the
+	// close or error settles script promises.
+	terminalValue func() any
 }
 
 type streamChunk struct {
-	Data string `json:"data"`           // base64-encoded binary data
-	Done bool   `json:"done,omitempty"` // true when stream ended
-	Err  string `json:"err,omitempty"`  // error message
+	Data   string `json:"data"`           // base64-encoded binary data
+	Done   bool   `json:"done,omitempty"` // true when stream ended
+	Err    string `json:"err,omitempty"`  // error message
+	Timing any    `json:"timing,omitempty"`
 }
 
 func newStreamManager() *streamManager {
@@ -57,17 +63,24 @@ func newStreamManager() *streamManager {
 // createGoToJS creates a go2js stream that reads from an io.Reader in a
 // background goroutine and pushes chunks to the event queue.
 func (sm *streamManager) createGoToJS(reader io.Reader) int {
+	return sm.createGoToJSWithTerminal(reader, nil)
+}
+
+// createGoToJSWithTerminal is createGoToJS with metadata attached to the
+// terminal chunk. terminalValue runs in the reader goroutine at end of body.
+func (sm *streamManager) createGoToJSWithTerminal(reader io.Reader, terminalValue func() any) int {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	sm.mu.Lock()
 	id := sm.nextID
 	sm.nextID++
 	s := &managedStream{
-		id:        id,
-		direction: "go2js",
-		ctx:       ctx,
-		cancel:    cancel,
-		drain:     make(chan struct{}, 1),
+		id:            id,
+		direction:     "go2js",
+		ctx:           ctx,
+		cancel:        cancel,
+		drain:         make(chan struct{}, 1),
+		terminalValue: terminalValue,
 	}
 	sm.streams[id] = s
 	sm.mu.Unlock()
@@ -87,7 +100,11 @@ func (sm *streamManager) createGoToJS(reader io.Reader) int {
 				s.mu.Lock()
 				if !s.closed {
 					s.closed = true
-					s.chunks = append(s.chunks, streamChunk{Done: true})
+					chunk := streamChunk{Done: true}
+					if s.terminalValue != nil {
+						chunk.Timing = s.terminalValue()
+					}
+					s.chunks = append(s.chunks, chunk)
 				}
 				s.mu.Unlock()
 				if sm.wakeFn != nil {
@@ -125,12 +142,16 @@ func (sm *streamManager) createGoToJS(reader io.Reader) int {
 			if err != nil {
 				s.mu.Lock()
 				s.closed = true
-				if err == io.EOF {
-					s.chunks = append(s.chunks, streamChunk{Done: true})
-				} else {
+				chunk := streamChunk{Done: true}
+				if err != io.EOF {
+					chunk.Done = false
+					chunk.Err = err.Error()
 					s.err = err
-					s.chunks = append(s.chunks, streamChunk{Err: err.Error()})
 				}
+				if s.terminalValue != nil {
+					chunk.Timing = s.terminalValue()
+				}
+				s.chunks = append(s.chunks, chunk)
 				s.mu.Unlock()
 				if sm.wakeFn != nil {
 					sm.wakeFn()
@@ -521,6 +542,14 @@ func streamBridgeJSSource() string {
 	// Called by streamManager.processEvents() during event loop tick.
 	globalThis.__streamDeliverChunks = function(eventsMap) {
 		for (var id in eventsMap) {
+			var terminalChunks = eventsMap[id];
+			for (var t = 0; t < terminalChunks.length; t++) {
+				var terminal = terminalChunks[t];
+				if (terminal.timing && globalThis.__ramuneWebInternal && typeof globalThis.__ramuneWebInternal.markResourceTiming === 'function') {
+					globalThis.__ramuneWebInternal.markResourceTiming(terminal.timing);
+					delete terminal.timing;
+				}
+			}
 			var controller = __streamControllers[id];
 			if (!controller) {
 				// Buffer chunks for later delivery when controller is registered.

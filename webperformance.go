@@ -34,6 +34,7 @@ var structuredClone = globalThis.structuredClone;
 var EventTarget = globalThis.EventTarget;
 var DOMException = globalThis.DOMException;
 var eventLoop = globalThis.__eventLoop;
+var internal = globalThis.__ramuneWebInternal;
 var setTimeoutFunction = globalThis.setTimeout;
 var construct = Reflect.construct;
 var iteratorSymbol = Symbol.iterator;
@@ -277,6 +278,238 @@ function measureState(measureName, options, startMark, endMark) {
 	};
 }
 
+// --- PerformanceServerTiming ---
+// https://w3c.github.io/server-timing/#the-performanceservertiming-interface
+
+var serverTimingToken = {};
+var serverTimingStates = new WeakMap();
+
+function serverTimingStateOf(value) {
+	var state = serverTimingStates.get(value);
+	if (!state) throw illegalInvocation();
+	return state;
+}
+
+class PerformanceServerTiming {
+	constructor(token, name, params) {
+		if (token !== serverTimingToken) throw illegalConstructor();
+		serverTimingStates.set(this, { name: name, params: params });
+	}
+	get name() { return serverTimingStateOf(this).name; }
+	get duration() {
+		var params = serverTimingStateOf(this).params;
+		if (!Object.prototype.hasOwnProperty.call(params, 'dur')) return 0;
+		// HTML's rules for parsing floating-point number values; a value
+		// that does not start with a finite number is an error, exposed as 0.
+		// https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-floating-point-number-values
+		var match = /^[\t\n\f\r ]*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)/.exec(params.dur);
+		return match === null ? 0 : +match[1];
+	}
+	get description() {
+		var params = serverTimingStateOf(this).params;
+		return Object.prototype.hasOwnProperty.call(params, 'desc') ? params.desc : '';
+	}
+	toJSON() {
+		var state = serverTimingStateOf(this);
+		return { name: state.name, duration: this.duration, description: this.description };
+	}
+}
+
+function trimHTTPWhitespace(s) {
+	return s.replace(/^[\t ]+|[\t ]+$/g, '');
+}
+
+// Fetch's get, decode, and split for a header value: commas split the list,
+// except inside a quoted string.
+// https://fetch.spec.whatwg.org/#concept-header-list-get-decode-split
+function splitHeaderValue(value) {
+	var values = [], current = '', quoted = false;
+	for (var i = 0; i < value.length; i++) {
+		var c = value.charAt(i);
+		if (c === '\\' && quoted && i + 1 < value.length) {
+			current += c + value.charAt(i + 1);
+			i++;
+			continue;
+		}
+		if (c === '"') quoted = !quoted;
+		if (c === ',' && !quoted) {
+			values.push(trimHTTPWhitespace(current));
+			current = '';
+		} else {
+			current += c;
+		}
+	}
+	values.push(trimHTTPWhitespace(current));
+	return values;
+}
+
+function splitServerTimingSegments(field) {
+	var segments = [], current = '', quoted = false;
+	for (var i = 0; i < field.length; i++) {
+		var c = field.charAt(i);
+		if (c === '\\' && quoted && i + 1 < field.length) {
+			current += c + field.charAt(i + 1);
+			i++;
+			continue;
+		}
+		if (c === '"') quoted = !quoted;
+		if (c === ';' && !quoted) {
+			segments.push(current);
+			current = '';
+		} else {
+			current += c;
+		}
+	}
+	segments.push(current);
+	return segments;
+}
+
+function parseHTTPQuotedString(value) {
+	if (value.charAt(0) !== '"') return value.replace(/^[\t ]+|[\t ]+$/g, '');
+	var out = '';
+	for (var i = 1; i < value.length; i++) {
+		var c = value.charAt(i);
+		if (c === '\\' && i + 1 < value.length) {
+			out += value.charAt(i + 1);
+			i++;
+		} else if (c === '"') {
+			break;
+		} else {
+			out += c;
+		}
+	}
+	return out;
+}
+
+// Parse one server-timing metric after get, decode, and split has separated
+// it from the other metrics of the header field list.
+// https://w3c.github.io/server-timing/#parse-a-server-timing-header-field
+function parseServerTimingMetric(field) {
+	var segments = splitServerTimingSegments(field);
+	var name = trimHTTPWhitespace(segments[0]);
+	if (name === '') return null;
+	var params = Object.create(null);
+	for (var i = 1; i < segments.length; i++) {
+		var segment = segments[i];
+		var equals = segment.indexOf('=');
+		var paramName = trimHTTPWhitespace(equals < 0 ? segment : segment.slice(0, equals));
+		if (paramName === '' || Object.prototype.hasOwnProperty.call(params, paramName)) continue;
+		var paramValue = equals < 0 ? '' : trimHTTPWhitespace(segment.slice(equals + 1));
+		params[paramName] = parseHTTPQuotedString(paramValue);
+	}
+	return construct(PerformanceServerTiming, [serverTimingToken, name, params], PerformanceServerTiming);
+}
+
+// --- PerformanceResourceTiming ---
+// https://w3c.github.io/resource-timing/#the-performanceresourcetiming-interface
+
+function resourceEntryStateOf(value) {
+	var state = entryStateOf(value);
+	if (state.interfaceName !== 'PerformanceResourceTiming') throw illegalInvocation();
+	return state;
+}
+
+function timestamp(value) {
+	return value || 0;
+}
+
+class PerformanceResourceTiming extends PerformanceEntry {
+	constructor() {
+		throw illegalConstructor();
+	}
+	get initiatorType() { return resourceEntryStateOf(this).initiatorType; }
+	get deliveryType() { return resourceEntryStateOf(this).deliveryType; }
+	get nextHopProtocol() {
+		var connection = resourceEntryStateOf(this).timing.connection;
+		return connection === null ? '' : connection.alpn;
+	}
+	get workerStart() { resourceEntryStateOf(this); return 0; }
+	get redirectStart() { return timestamp(resourceEntryStateOf(this).timing.redirectStartTime); }
+	get redirectEnd() { return timestamp(resourceEntryStateOf(this).timing.redirectEndTime); }
+	get fetchStart() { return timestamp(resourceEntryStateOf(this).timing.postRedirectStartTime); }
+	get domainLookupStart() {
+		var connection = resourceEntryStateOf(this).timing.connection;
+		return connection === null ? 0 : timestamp(connection.domainLookupStart);
+	}
+	get domainLookupEnd() {
+		var connection = resourceEntryStateOf(this).timing.connection;
+		return connection === null ? 0 : timestamp(connection.domainLookupEnd);
+	}
+	get connectStart() {
+		var connection = resourceEntryStateOf(this).timing.connection;
+		return connection === null ? 0 : timestamp(connection.connectStart);
+	}
+	get connectEnd() {
+		var connection = resourceEntryStateOf(this).timing.connection;
+		return connection === null ? 0 : timestamp(connection.connectEnd);
+	}
+	get secureConnectionStart() {
+		var connection = resourceEntryStateOf(this).timing.connection;
+		return connection === null ? 0 : timestamp(connection.secureConnectionStart);
+	}
+	get requestStart() { return timestamp(resourceEntryStateOf(this).timing.finalNetworkRequestStartTime); }
+	get finalResponseHeadersStart() { return timestamp(resourceEntryStateOf(this).timing.finalNetworkResponseStartTime); }
+	get firstInterimResponseStart() { return timestamp(resourceEntryStateOf(this).timing.firstInterimResponseStartTime); }
+	get responseStart() {
+		resourceEntryStateOf(this);
+		var first = this.firstInterimResponseStart;
+		return first !== 0 ? first : this.finalResponseHeadersStart;
+	}
+	get responseEnd() { return timestamp(resourceEntryStateOf(this).timing.endTime); }
+	get workerRouterEvaluationStart() { resourceEntryStateOf(this); return 0; }
+	get workerCacheLookupStart() { resourceEntryStateOf(this); return 0; }
+	get workerMatchedRouterSource() { resourceEntryStateOf(this); return ''; }
+	get workerFinalRouterSource() { resourceEntryStateOf(this); return ''; }
+	get transferSize() {
+		var state = resourceEntryStateOf(this);
+		if (state.cacheMode === 'local') return 0;
+		if (state.cacheMode === 'validated') return 300;
+		return state.resourceInfo.encodedSize + 300;
+	}
+	get encodedBodySize() { return resourceEntryStateOf(this).resourceInfo.encodedSize; }
+	get decodedBodySize() { return resourceEntryStateOf(this).resourceInfo.decodedSize; }
+	get responseStatus() { return resourceEntryStateOf(this).responseStatus; }
+	get renderBlockingStatus() { resourceEntryStateOf(this); return 'non-blocking'; }
+	get contentType() { return resourceEntryStateOf(this).resourceInfo.contentType; }
+	get contentEncoding() { return resourceEntryStateOf(this).resourceInfo.contentEncoding; }
+	get serverTiming() {
+		// https://w3c.github.io/server-timing/#servertiming-attribute
+		var headers = resourceEntryStateOf(this).timing.serverTimingHeaders;
+		var entries = [];
+		for (var i = 0; i < headers.length; i++) {
+			var fields = splitHeaderValue(headers[i]);
+			for (var j = 0; j < fields.length; j++) {
+				var metric = parseServerTimingMetric(fields[j]);
+				if (metric !== null) entries.push(metric);
+			}
+		}
+		return Object.freeze(entries);
+	}
+	toJSON() {
+		resourceEntryStateOf(this);
+		return {
+			name: this.name, entryType: this.entryType, startTime: this.startTime, duration: this.duration,
+			navigationId: this.navigationId, initiatorType: this.initiatorType, deliveryType: this.deliveryType,
+			nextHopProtocol: this.nextHopProtocol, workerStart: this.workerStart,
+			redirectStart: this.redirectStart, redirectEnd: this.redirectEnd, fetchStart: this.fetchStart,
+			domainLookupStart: this.domainLookupStart, domainLookupEnd: this.domainLookupEnd,
+			connectStart: this.connectStart, connectEnd: this.connectEnd,
+			secureConnectionStart: this.secureConnectionStart, requestStart: this.requestStart,
+			finalResponseHeadersStart: this.finalResponseHeadersStart,
+			firstInterimResponseStart: this.firstInterimResponseStart,
+			responseStart: this.responseStart, responseEnd: this.responseEnd,
+			workerRouterEvaluationStart: this.workerRouterEvaluationStart,
+			workerCacheLookupStart: this.workerCacheLookupStart,
+			workerMatchedRouterSource: this.workerMatchedRouterSource,
+			workerFinalRouterSource: this.workerFinalRouterSource,
+			transferSize: this.transferSize, encodedBodySize: this.encodedBodySize,
+			decodedBodySize: this.decodedBodySize, responseStatus: this.responseStatus,
+			renderBlockingStatus: this.renderBlockingStatus, contentType: this.contentType,
+			contentEncoding: this.contentEncoding, serverTiming: this.serverTiming
+		};
+	}
+}
+
 // --- The performance entry buffer map ---
 // https://w3c.github.io/performance-timeline/#performance-timeline
 // Marks and measures are the entry types of this global. Their buffers keep
@@ -286,10 +519,16 @@ function entryTuple() {
 	return { buffer: [], maxBufferSize: Infinity, availableFromTimeline: true, droppedEntriesCount: 0 };
 }
 
-var supportedEntryTypes = Object.freeze(['mark', 'measure']);
+var supportedEntryTypes = Object.freeze(['mark', 'measure', 'resource']);
 var entryTuples = Object.create(null);
 entryTuples.mark = entryTuple();
 entryTuples.measure = entryTuple();
+entryTuples.resource = entryTuple();
+entryTuples.resource.maxBufferSize = 250;
+// Resource Timing's secondary buffer and full-event state. The primary
+// buffer is entryTuples.resource.buffer, whose length is the current size.
+// https://w3c.github.io/resource-timing/#extensions-to-the-performance-interface
+var resourceTimingState = { fullEventPending: false, secondaryBuffer: [] };
 
 function tupleOf(entryType) {
 	return supportedEntryTypes.indexOf(entryType) === -1 ? null : entryTuples[entryType];
@@ -348,6 +587,100 @@ function clearEntries(entryType, name) {
 	});
 }
 
+// --- The resource timing buffer ---
+// https://w3c.github.io/resource-timing/#add-a-performanceresourcetiming-entry
+
+function canAddResourceTimingEntry() {
+	var tuple = entryTuples.resource;
+	return tuple.buffer.length < tuple.maxBufferSize;
+}
+
+function copySecondaryResourceBuffer() {
+	var tuple = entryTuples.resource;
+	var secondary = resourceTimingState.secondaryBuffer;
+	while (secondary.length !== 0 && canAddResourceTimingEntry()) {
+		tuple.buffer.push(secondary.shift());
+	}
+}
+
+function fireResourceTimingBufferFullEvent() {
+	for (;;) {
+		if (resourceTimingState.secondaryBuffer.length === 0) break;
+		var before = resourceTimingState.secondaryBuffer.length;
+		if (!canAddResourceTimingEntry()) {
+			web.dispatchEvent(performance, new Event('resourcetimingbufferfull'), true);
+		}
+		copySecondaryResourceBuffer();
+		var after = resourceTimingState.secondaryBuffer.length;
+		if (before <= after) {
+			resourceTimingState.secondaryBuffer = [];
+			break;
+		}
+	}
+	resourceTimingState.fullEventPending = false;
+}
+
+// Resource Timing replaces the generic timeline buffer insertion with this
+// algorithm, whose secondary buffer gives the buffer-full event handler a
+// chance to make room. queueEntry still notifies current observers first.
+function addResourceTimingEntry(entry) {
+	var tuple = entryTuples.resource;
+	if (canAddResourceTimingEntry() && !resourceTimingState.fullEventPending) {
+		tuple.buffer.push(entry);
+		return;
+	}
+	if (!resourceTimingState.fullEventPending) {
+		resourceTimingState.fullEventPending = true;
+		queueTask(fireResourceTimingBufferFullEvent);
+	}
+	resourceTimingState.secondaryBuffer.push(entry);
+	// An entry that cannot enter the primary buffer when it arrives is a
+	// dropped timeline entry, even when a later buffer-full copy keeps it in
+	// the secondary buffer.
+	tuple.droppedEntriesCount++;
+}
+
+// Mark resource timing for one fetch() response. report is Ramune's
+// serialized fetch timing info, response body info, and response metadata;
+// its times are already on this global's High Resolution Time clock.
+// https://w3c.github.io/resource-timing/#mark-resource-timing
+function markResourceTiming(report) {
+	if (!report) return null;
+	var contentType = '';
+	if (report.contentTypeHeader && internal && typeof internal.mimeTypeEssence === 'function') {
+		contentType = internal.mimeTypeEssence(report.contentTypeHeader);
+	}
+	var timing = {
+		redirectStartTime: report.redirectStartTime || 0,
+		redirectEndTime: report.redirectEndTime || 0,
+		postRedirectStartTime: report.postRedirectStartTime || 0,
+		finalNetworkRequestStartTime: report.finalNetworkRequestStartTime || 0,
+		firstInterimResponseStartTime: report.firstInterimResponseStartTime || 0,
+		finalNetworkResponseStartTime: report.finalNetworkResponseStartTime || 0,
+		endTime: report.endTime || 0,
+		connection: report.connection || null,
+		serverTimingHeaders: report.serverTiming || []
+	};
+	var state = {
+		interfaceName: 'PerformanceResourceTiming', name: report.name, entryType: 'resource',
+		startTime: report.startTime || 0,
+		duration: timing.endTime === 0 ? 0 : timing.endTime - (report.startTime || 0),
+		initiatorType: 'fetch', deliveryType: '', cacheMode: '', timing: timing,
+		resourceInfo: {
+			encodedSize: report.encodedBodySize || 0,
+			decodedSize: report.decodedBodySize || 0,
+			contentType: contentType,
+			contentEncoding: report.contentEncoding || ''
+		},
+		responseStatus: report.responseStatus || 0
+	};
+	var entry = createEntry(PerformanceResourceTiming, state);
+	queueEntry(entry, true);
+	addResourceTimingEntry(entry);
+	return entry;
+}
+if (internal) internal.markResourceTiming = markResourceTiming;
+
 // --- PerformanceObserver ---
 // https://w3c.github.io/performance-timeline/#the-performanceobserver-interface
 
@@ -391,7 +724,7 @@ function observes(options, entryType) {
 // https://w3c.github.io/performance-timeline/#dfn-queue-a-performanceentry
 // Every mark and measure is to be added: their registry entries do not
 // filter entries.
-function queueEntry(entry) {
+function queueEntry(entry, skipPerformanceBuffer) {
 	var entryType = entryStates.get(entry).entryType;
 	var interested = [];
 	for (var i = 0; i < registeredObservers.length; i++) {
@@ -405,7 +738,7 @@ function queueEntry(entry) {
 	}
 	for (var k = 0; k < interested.length; k++) observerStates.get(interested[k]).buffer.push(entry);
 	var tuple = entryTuples[entryType];
-	if (!isBufferFull(tuple)) tuple.buffer.push(entry);
+	if (!skipPerformanceBuffer && !isBufferFull(tuple)) tuple.buffer.push(entry);
 	queuePerformanceObserverTask();
 }
 
@@ -637,6 +970,19 @@ class Performance extends EventTarget {
 		checkPerformance(this);
 		clearEntries('measure', measureName === undefined ? null : webIDLString(measureName));
 	}
+	// https://w3c.github.io/resource-timing/#dom-performance-clearresourcetimings
+	clearResourceTimings() {
+		checkPerformance(this);
+		entryTuples.resource.buffer = [];
+	}
+	// https://w3c.github.io/resource-timing/#dom-performance-setresourcetimingbuffersize
+	setResourceTimingBufferSize(maxSize) {
+		checkPerformance(this);
+		requireArguments(arguments.length, 1, "Failed to execute 'setResourceTimingBufferSize' on 'Performance'");
+		var number = +maxSize;
+		if (number !== number || number === Infinity || number === -Infinity) throw new TypeError('maxSize is not a finite number');
+		entryTuples.resource.maxBufferSize = number >>> 0;
+	}
 }
 
 // --- WebIDL shapes ---
@@ -659,6 +1005,17 @@ finishInterface(PerformanceEntry, 'PerformanceEntry', 0, [['toJSON', 0]],
 	['name', 'entryType', 'startTime', 'duration', 'navigationId']);
 finishInterface(PerformanceMark, 'PerformanceMark', 1, [], ['detail']);
 finishInterface(PerformanceMeasure, 'PerformanceMeasure', 0, [], ['detail']);
+finishInterface(PerformanceServerTiming, 'PerformanceServerTiming', 0, [['toJSON', 0]],
+	['name', 'duration', 'description']);
+finishInterface(PerformanceResourceTiming, 'PerformanceResourceTiming', 0, [['toJSON', 0]], [
+	'initiatorType', 'deliveryType', 'nextHopProtocol', 'workerStart', 'redirectStart', 'redirectEnd',
+	'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd',
+	'secureConnectionStart', 'requestStart', 'finalResponseHeadersStart', 'firstInterimResponseStart',
+	'responseStart', 'responseEnd', 'workerRouterEvaluationStart', 'workerCacheLookupStart',
+	'workerMatchedRouterSource', 'workerFinalRouterSource', 'transferSize', 'encodedBodySize',
+	'decodedBodySize', 'responseStatus', 'renderBlockingStatus', 'contentType', 'contentEncoding',
+	'serverTiming'
+]);
 finishInterface(PerformanceObserver, 'PerformanceObserver', 1,
 	[['observe', 0], ['disconnect', 0], ['takeRecords', 0]], []);
 defineAccessor(PerformanceObserver, 'supportedEntryTypes',
@@ -667,8 +1024,10 @@ finishInterface(PerformanceObserverEntryList, 'PerformanceObserverEntryList', 0,
 	[['getEntries', 0], ['getEntriesByType', 1], ['getEntriesByName', 1]], []);
 finishInterface(Performance, 'Performance', 0, [
 	['now', 0], ['toJSON', 0], ['getEntries', 0], ['getEntriesByType', 1], ['getEntriesByName', 1],
-	['mark', 1], ['clearMarks', 0], ['measure', 1], ['clearMeasures', 0]
+	['mark', 1], ['clearMarks', 0], ['measure', 1], ['clearMeasures', 0],
+	['clearResourceTimings', 0], ['setResourceTimingBufferSize', 1]
 ], ['timeOrigin']);
+web.defineEventHandlerAttribute(Performance.prototype, 'resourcetimingbufferfull', 'onresourcetimingbufferfull');
 
 // The performance attribute of the global scope, [Replaceable]: assigning to
 // it replaces it with a data property.

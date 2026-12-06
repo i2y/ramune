@@ -1617,6 +1617,13 @@ internal.fetchBlobURL = function(request) {
 	bodyStates.set(object, bytesBody(bytes));
 	return object;
 };
+// The essence of one Content-Type header value, as response body info's
+// content type is. An invalid or missing MIME type is the empty string.
+// https://fetch.spec.whatwg.org/#response-body-info
+internal.mimeTypeEssence = function(value) {
+	var mimeType = parseMIMEType(value);
+	return mimeType === null ? '' : mimeEssence(mimeType);
+};
 internal.createFetchResponse = function(stream, status, statusText, headerList, url, redirected) {
 	var object = Object.create(Response.prototype);
 	var state = newResponseState(object, 'basic');
