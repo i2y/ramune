@@ -63,11 +63,13 @@ Notes:
 func inflateFast(strm *Stream, start uint) {
 	/* copy state to local variables */
 	state := strm.state.(*inflateState)
+	input := strm.In
+	output := strm.Out
 	in := strm.inOff
-	last := in + strm.availIn() - 5
+	last := len(input) - 5
 	out := strm.outOff
-	beg := out - (int(start) - strm.availOut())
-	end := out + strm.availOut() - 257
+	beg := out - (int(start) - (len(output) - out))
+	end := len(output) - 257
 	wsize := state.wsize
 	whave := state.whave
 	wnext := state.wnext
@@ -85,10 +87,10 @@ func inflateFast(strm *Stream, start uint) {
 	   input data or output space */
 	for {
 		if bits < 15 {
-			hold += uint32(strm.In[in]) << bits
+			hold += uint32(input[in]) << bits
 			in++
 			bits += 8
-			hold += uint32(strm.In[in]) << bits
+			hold += uint32(input[in]) << bits
 			in++
 			bits += 8
 		}
@@ -99,14 +101,14 @@ func inflateFast(strm *Stream, start uint) {
 		bits -= op
 		op = uint(here.op)
 		if op == 0 { /* literal */
-			strm.Out[out] = byte(here.val)
+			output[out] = byte(here.val)
 			out++
 		} else if (op & 16) != 0 { /* length base */
 			length = uint(here.val)
 			op &= 15 /* number of extra bits */
 			if op != 0 {
 				if bits < op {
-					hold += uint32(strm.In[in]) << bits
+					hold += uint32(input[in]) << bits
 					in++
 					bits += 8
 				}
@@ -115,10 +117,10 @@ func inflateFast(strm *Stream, start uint) {
 				bits -= op
 			}
 			if bits < 15 {
-				hold += uint32(strm.In[in]) << bits
+				hold += uint32(input[in]) << bits
 				in++
 				bits += 8
-				hold += uint32(strm.In[in]) << bits
+				hold += uint32(input[in]) << bits
 				in++
 				bits += 8
 			}
@@ -132,11 +134,11 @@ func inflateFast(strm *Stream, start uint) {
 				dist = uint(here.val)
 				op &= 15 /* number of extra bits */
 				if bits < op {
-					hold += uint32(strm.In[in]) << bits
+					hold += uint32(input[in]) << bits
 					in++
 					bits += 8
 					if bits < op {
-						hold += uint32(strm.In[in]) << bits
+						hold += uint32(input[in]) << bits
 						in++
 						bits += 8
 					}
@@ -157,42 +159,44 @@ func inflateFast(strm *Stream, start uint) {
 
 					/* The bytes in the circular window are logically ordered by
 					 * increasing age modulo wsize. back is the number of bytes from
-					 * the newest window byte to the first byte to copy.
+					 * the newest window byte to the first byte to copy. They are
+					 * contiguous up to the end of the window and continue at its
+					 * start.
 					 */
 					pos := (int(wnext) - int(back) + int(wsize)) % int(wsize)
 					fromWindow := int(back)
 					if fromWindow > int(length) {
 						fromWindow = int(length)
 					}
-					for i := 0; i < fromWindow; i++ {
-						strm.Out[out] = window[pos]
-						out++
-						pos++
+					for fromWindow > 0 {
+						n := copy(output[out:out+fromWindow], window[pos:wsize])
+						out += n
+						pos += n
+						fromWindow -= n
 						if pos == int(wsize) {
 							pos = 0
 						}
 					}
-					length -= uint(fromWindow)
-					if length != 0 {
-						/* After the window part, the remainder is the output written
-						 * earlier in this inflate() call. Copy byte-by-byte because the
-						 * source and destination overlap for short distances.
-						 */
-						from := out - int(dist)
-						for length != 0 {
-							strm.Out[out] = strm.Out[from]
-							out++
-							from++
-							length--
-						}
-					}
-				} else {
-					from := out - int(dist) /* copy direct from output */
-					for length != 0 {       /* minimum length is three */
-						strm.Out[out] = strm.Out[from]
+					/* After the window part, the remainder is the output written
+					 * earlier in this inflate() call. */
+					length -= min(back, length)
+				}
+				/* Copy direct from output. The source and destination overlap
+				 * when dist < length: the copied bytes then repeat with period
+				 * dist, so a copy can take every byte from the source's start
+				 * up to out, which are already final. Short copies go a byte at
+				 * a time. */
+				from := out - int(dist)
+				if length < 8 {
+					for ; length != 0; length-- {
+						output[out] = output[from]
 						out++
 						from++
-						length--
+					}
+				} else {
+					stop := out + int(length)
+					for out < stop {
+						out += copy(output[out:stop], output[from:out])
 					}
 				}
 			} else if (op & 64) == 0 { /* 2nd level distance code */
