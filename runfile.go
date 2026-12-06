@@ -71,11 +71,14 @@ func RunFile(rt *Runtime, path string, opts RunFileOptions) error {
 		return fmt.Errorf("ramune: RunFile: %w", err)
 	}
 
-	if err := setRunGlobals(rt, abs, opts.Argv); err != nil {
+	// process.argv[1] is the entry's absolute path, and the main module is
+	// its real path, as in Node.
+	name := mainModulePath(abs)
+	if err := setRunGlobals(rt, name, abs, opts.Argv); err != nil {
 		return err
 	}
 
-	code, asyncEntry, esm, err := compileRunFile(abs, source)
+	code, asyncEntry, esm, err := compileRunFile(name, source)
 	if err != nil {
 		return err
 	}
@@ -84,7 +87,7 @@ func RunFile(rt *Runtime, path string, opts RunFileOptions) error {
 		kind = "esm"
 	}
 	entry, shape := entrySource(code, asyncEntry)
-	_, uncaught, err := rt.runProgram(context.Background(), startProgramAs(kind, abs), abs, entry, shape)
+	_, uncaught, err := rt.runProgram(context.Background(), startProgramAs(kind, name), name, entry, shape)
 	if err != nil {
 		return err
 	}
@@ -146,10 +149,11 @@ func entrySource(code string, async bool) (entry, shape string) {
 }
 
 // setRunGlobals installs __filename / __dirname / process.argv on rt
-// matching the `ramune run` CLI's preamble.
-func setRunGlobals(rt *Runtime, abs string, argv []string) error {
-	dir := filepath.Dir(abs)
-	if err := rt.Exec(fmt.Sprintf(`globalThis.__filename = %q; globalThis.__dirname = %q;`, abs, dir)); err != nil {
+// matching the `ramune run` CLI's preamble: name is the main module's file,
+// and abs the entry's absolute path, process.argv[1].
+func setRunGlobals(rt *Runtime, name, abs string, argv []string) error {
+	dir := filepath.Dir(name)
+	if err := rt.Exec(fmt.Sprintf(`globalThis.__filename = %q; globalThis.__dirname = %q;`, name, dir)); err != nil {
 		return err
 	}
 	if argv == nil {

@@ -123,6 +123,20 @@ func InstallNpmPackages(specs []string, destDir string) error {
 	return installPackages(destDir, specs)
 }
 
+// registerDependenciesLocked makes each package of a bundle, whose value
+// the bundle put on globalThis (bundlePackages), a module require and
+// import() load by its name, when NodeCompat is enabled.
+func (r *Runtime) registerDependenciesLocked(pkgs []string) error {
+	var js strings.Builder
+	js.WriteString("(function(){var u=globalThis.__ramuneUtil;if(!u||typeof u.registerDependency!=='function')return;")
+	for _, pkg := range pkgs {
+		name, _ := registry.ParsePackageSpec(pkg)
+		fmt.Fprintf(&js, "u.registerDependency(%q,globalThis[%q]);", name, sanitizeVarName(name))
+	}
+	js.WriteString("})();")
+	return r.execLocked(js.String())
+}
+
 // sanitizeVarName converts a package name to a valid JS identifier for globalThis.
 func sanitizeVarName(pkg string) string {
 	name := strings.TrimPrefix(pkg, "@")

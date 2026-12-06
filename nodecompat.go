@@ -262,7 +262,10 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.registerFuncLocked("__go_module_extensionless_format", r.goModuleExtensionlessFormatFunc()); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_load_module", r.goLoadModuleFunc()); err != nil {
+	if err := r.registerFuncLocked("__go_module_read", r.goModuleReadFunc()); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_module_compile", r.goModuleCompileFunc()); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_cjs_parse", r.goCJSParseFunc()); err != nil {
@@ -276,7 +279,7 @@ func (r *Runtime) installNodeCompat() error {
 		return err
 	}
 
-	// Install DNS module (registers into require._modules set up above).
+	// Install the dns module (setBuiltinModule, set up above).
 	if err := r.installDNS(); err != nil {
 		return err
 	}
@@ -324,19 +327,20 @@ func nodeCompatJSSource() string {
 	// --- path ---
 	// The path functions of the runtime's own code (the module loaders
 	// below), over Go's path/filepath. require('path') is Node's lib/path.js.
+	// It uses no builtin a script can replace.
+	var pathEndsWith = uncurryThis(String.prototype.endsWith);
+	var pathLastIndexOf = uncurryThis(String.prototype.lastIndexOf);
 	var path = {
 		join: function() {
-			var args = Array.prototype.slice.call(arguments);
-			return __go_path_join.apply(null, args);
+			return reflectApply(__go_path_join, null, arguments);
 		},
 		resolve: function() {
-			var args = Array.prototype.slice.call(arguments);
-			return __go_path_resolve.apply(null, args);
+			return reflectApply(__go_path_resolve, null, arguments);
 		},
 		dirname: function(p) { return __go_path_dirname(p); },
 		basename: function(p, ext) {
 			var b = __go_path_basename(p);
-			if (ext && b.endsWith(ext)) b = b.slice(0, -ext.length);
+			if (ext && pathEndsWith(b, ext)) b = stringSlice(b, 0, -ext.length);
 			return b;
 		},
 		relative: function(from, to) { return __go_path_relative(from, to); },
@@ -348,16 +352,16 @@ func nodeCompatJSSource() string {
 		win32: null,
 		extname: function(p) {
 			var base = __go_path_basename(p);
-			var i = base.lastIndexOf('.');
+			var i = pathLastIndexOf(base, '.');
 			if (i <= 0) return '';
-			return base.slice(i);
+			return stringSlice(base, i);
 		},
 		parse: function(p) {
 			var dir = __go_path_dirname(p);
 			var base = __go_path_basename(p);
 			var ext = path.extname(p);
-			var name = ext ? base.slice(0, -ext.length) : base;
-			var root = p.charAt(0) === '/' ? '/' : '';
+			var name = ext ? stringSlice(base, 0, -ext.length) : base;
+			var root = stringSlice(p, 0, 1) === '/' ? '/' : '';
 			return { root: root, dir: dir, base: base, ext: ext, name: name };
 		},
 		format: function(obj) {
@@ -1940,6 +1944,7 @@ func nodeCompatJSSource() string {
 	var builtinFactories = { __proto__: null };
 	function defineBuiltinModule(name, build) {
 		builtinFactories[name] = { build: build, extenders: [], building: false };
+		refreshBuiltinModules(name);
 	}
 	function extendBuiltinModule(name, extend) {
 		if (objectHasOwn(_modules, name)) {
@@ -2135,6 +2140,27 @@ func nodeCompatJSSource() string {
 		})()
 	};
 	if (!nodeFsPorted) _modules.fs = fsPolyfill();
+	// setBuiltinModule makes exports the builtin module name (the modules
+	// later install steps and Ramune.plugin()'s build.module register),
+	// in place of any other.
+	function setBuiltinModule(name, exports) {
+		delete builtinFactories[name];
+		_modules[name] = exports;
+		refreshBuiltinModules(name);
+	}
+	objectDefineProperty(ramuneUtilBridge, 'setBuiltinModule', {
+		__proto__: null, value: setBuiltinModule, writable: false, enumerable: false, configurable: false
+	});
+	// require('console') is the global console as it was when the module
+	// loaded first (lib/console.js), sys is util (lib/sys.js, deprecated),
+	// and dns/promises is dns.promises.
+	defineBuiltinModule('console', function() { return globalThis.console; });
+	defineBuiltinModule('sys', function() {
+		var sys = builtinModuleExports('util');
+		p.emitWarning('sys is deprecated. Use \x60node:util\x60 instead.', 'DeprecationWarning', 'DEP0025');
+		return sys;
+	});
+	defineBuiltinModule('dns/promises', function() { return builtinModuleExports('dns').promises; });
 	// --- os ---
 	// Built on first require. Its constants are Node's: os.constants is
 	// internalBinding('constants').os, whose signals lib/os.js freezes.
@@ -2444,61 +2470,53 @@ func nodeCompatJSSource() string {
 		PerformanceObserverEntryList: globalThis.PerformanceObserverEntryList
 	};
 
-	// require - file-based module loading with ESM-to-CJS transform
-	var _cache = {};
-
-	// --- CommonJS module objects (Node's lib/internal/modules/cjs/loader.js)
+	// --- The CommonJS loader: Node's lib/internal/modules/cjs/loader.js,
+	// translated. require('module') is its Module class. require calls the
+	// require method of its module, which calls Module._load, and that calls
+	// Module._resolveFilename, the module's load method, the handler of
+	// Module._extensions for the file's extension and the module's _compile
+	// method, each looked up when it is called, as in Node: code that replaces
+	// one of them (ts-node, @babel/register, pirates, proxyquire,
+	// require-in-the-middle, module-alias) changes how modules load.
 	//
-	// A module object has Node's fields: id (its file name; '.' for the main
-	// module), path, exports, filename, loaded, children and paths. The main
-	// module, which require.main and process.mainModule give, is the entry
-	// of a program (see ramuneUtil.program); there is none otherwise.
-	var mainModule;
-	var moduleParents = new WeakMap();
-	var moduleRequires = new WeakMap();
-	function Module(id, parent) {
+	// A module object has Node's own properties: id (its file name; '.' for
+	// the main module), path, exports, filename, loaded, children, paths, and
+	// the symbols Node's loader keeps on it. Its parents are kept out of
+	// sight, as Node's private symbols keep them. The main module, which
+	// require.main and process.mainModule give, is the entry of a program
+	// (ramuneUtil.program) or the module Module.runMain loads; there is none
+	// otherwise.
+	var moduleFirstParents = new WeakMap();
+	var moduleLastParents = new WeakMap();
+	var kIsMainSymbol = Symbol('kIsMainSymbol');
+	var kIsCachedByESMLoader = Symbol('kIsCachedByESMLoader');
+	var kURL = Symbol('kURL');
+	var kFormat = Symbol('kFormat');
+	var kIsExecuting = Symbol('kIsExecuting');
+	var requireDepth = 0;
+	var isPreloading = false;
+	var statCache = null;
+	function Module(id = '', parent) {
 		this.id = id;
 		this.path = path.dirname(id);
-		this.exports = {};
-		moduleParents.set(this, parent);
+		setOwnProperty(this, 'exports', {});
+		weakMapSet(moduleFirstParents, this, parent);
+		weakMapSet(moduleLastParents, this, parent);
 		updateChildren(parent, this, false);
 		this.filename = null;
 		this.loaded = false;
 		this.children = [];
 	}
+	// setOwnProperty is internal/util's: a data property that no setter on
+	// the prototype chain intercepts.
+	function setOwnProperty(object, key, value) {
+		return objectDefineProperty(object, key, { __proto__: null, configurable: true, enumerable: true, value: value, writable: true });
+	}
+	// updateChildren adds child to the children of parent, unless scan is
+	// true and they have it.
 	function updateChildren(parent, child, scan) {
-		var children = parent ? parent.children : undefined;
-		if (Array.isArray(children) && !(scan && children.indexOf(child) !== -1)) children.push(child);
-	}
-	function removeChild(parent, child) {
-		var children = parent ? parent.children : undefined;
-		var index = Array.isArray(children) ? children.indexOf(child) : -1;
-		if (index !== -1) children.splice(index, 1);
-	}
-	objectDefineProperty(Module.prototype, 'parent', {
-		__proto__: null,
-		get: function() { return moduleParents.get(this); },
-		set: function(value) { moduleParents.set(this, value); },
-		enumerable: false,
-		configurable: true
-	});
-	objectDefineProperty(Module.prototype, 'isPreloading', {
-		__proto__: null,
-		get: function() { return false; },
-		enumerable: false,
-		configurable: true
-	});
-	Module.prototype.require = function require(id) {
-		return requireOf(this)(id);
-	};
-	// requireOf returns the require function of a module object.
-	function requireOf(module) {
-		var req = moduleRequires.get(module);
-		if (req === undefined) {
-			req = makeRequire(module);
-			moduleRequires.set(module, req);
-		}
-		return req;
+		var children = parent === null || parent === undefined ? undefined : parent.children;
+		if (children && !(scan && arrayIncludes(children, child))) arrayPush(children, child);
 	}
 	// nodeModulePaths is Module._nodeModulePaths: the node_modules
 	// directories that require looks in from the directory from.
@@ -2510,42 +2528,46 @@ func nodeCompatJSSource() string {
 		var i, code, matched, last;
 		if (p.platform === 'win32') {
 			// The root of a drive, as 'D:\\'.
-			if (from.charCodeAt(from.length - 1) === 92 && from.charCodeAt(from.length - 2) === 58) return [from + 'node_modules'];
+			if (stringCharCodeAt(from, from.length - 1) === 92 && stringCharCodeAt(from, from.length - 2) === 58) return [from + 'node_modules'];
 			for (i = from.length - 1, matched = 0, last = from.length; i >= 0; --i) {
-				code = from.charCodeAt(i);
+				code = stringCharCodeAt(from, i);
 				if (code === 92 || code === 47 || code === 58) {
-					if (matched !== length) paths.push(from.slice(0, last) + '\\node_modules');
+					if (matched !== length) arrayPush(paths, stringSlice(from, 0, last) + '\\node_modules');
 					last = i;
 					matched = 0;
 				} else if (matched !== -1) {
-					matched = nodeModules.charCodeAt(length - 1 - matched) === code ? matched + 1 : -1;
+					matched = stringCharCodeAt(nodeModules, length - 1 - matched) === code ? matched + 1 : -1;
 				}
 			}
 			return paths;
 		}
 		if (from === '/') return ['/node_modules'];
 		for (i = from.length - 1, matched = 0, last = from.length; i >= 0; --i) {
-			code = from.charCodeAt(i);
+			code = stringCharCodeAt(from, i);
 			if (code === 47) {
-				if (matched !== length) paths.push(from.slice(0, last) + '/node_modules');
+				if (matched !== length) arrayPush(paths, stringSlice(from, 0, last) + '/node_modules');
 				last = i;
 				matched = 0;
 			} else if (matched !== -1) {
-				matched = nodeModules.charCodeAt(length - 1 - matched) === code ? matched + 1 : -1;
+				matched = stringCharCodeAt(nodeModules, length - 1 - matched) === code ? matched + 1 : -1;
 			}
 		}
-		paths.push('/node_modules');
+		arrayPush(paths, '/node_modules');
 		return paths;
 	}
 
 	// --- Modules of files, for require and import() ---
 	//
-	// __go_load_module compiles the module of a file for the module wrapper
+	// __go_module_read reads the source of a module's file and
+	// __go_module_compile compiles a source for the module wrapper
 	// (nodecompat_esm.go), which __go_compile_function compiles as a script
 	// named after the file, the location stack traces show, and
 	// __go_cjs_parse finds the exports of a CommonJS module in its source.
 	// Which file a request names is Node's module resolution (below).
-	var loadModuleNative = __go_load_module;
+	var moduleReadNative = __go_module_read;
+	var moduleCompileNative = __go_module_compile;
+	delete globalThis.__go_module_read;
+	delete globalThis.__go_module_compile;
 	var statNative = __go_stat;
 	var compileFunctionNative = __go_compile_function;
 	delete globalThis.__go_compile_function;
@@ -2558,6 +2580,18 @@ func nodeCompatJSSource() string {
 	var weakMapGet = uncurryThis(WeakMap.prototype.get);
 	var weakMapSet = uncurryThis(WeakMap.prototype.set);
 	var weakMapDelete = uncurryThis(WeakMap.prototype.delete);
+	var proxyConstructor = Proxy;
+	var objectKeys = Object.keys;
+	var objectGetPrototypeOf = Object.getPrototypeOf;
+	var objectPrototype = Object.prototype;
+	var reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
+	var reflectSet = Reflect.set;
+	var arraySlice = uncurryThis(Array.prototype.slice);
+	var arrayPush = uncurryThis(Array.prototype.push);
+	var arrayIndexOf = uncurryThis(Array.prototype.indexOf);
+	var arraySplice = uncurryThis(Array.prototype.splice);
+	var mapGet = uncurryThis(Map.prototype.get);
+	var mapSet = uncurryThis(Map.prototype.set);
 	var setConstructor = Set;
 	var setAdd = uncurryThis(Set.prototype.add);
 	var setForEach = uncurryThis(Set.prototype.forEach);
@@ -2571,11 +2605,11 @@ func nodeCompatJSSource() string {
 	// The Set of the export names import() found for a CommonJS module, for
 	// each module object (Node's kModuleExportNames).
 	var moduleExportNames = new WeakMap();
-	// The module objects the cache got from import(), to keep the export
-	// names of modules a CommonJS module re-exports, rather than from a load
-	// (Node's kIsCachedByESMLoader): true until a load of the module starts,
-	// false from then (kModuleCircularVisited).
-	var importCacheEntries = new WeakMap();
+	// The module objects of the cache from import() (Node's
+	// kIsCachedByESMLoader, which keeps the export names of modules a
+	// CommonJS module re-exports) whose load has started (Node's
+	// kModuleCircularVisited).
+	var moduleCircularVisited = new WeakMap();
 	// The module objects whose code or exports a plugin gave.
 	var pluginModules = new WeakMap();
 
@@ -2905,36 +2939,23 @@ func nodeCompatJSSource() string {
 	// --- require's resolution: Module._resolveFilename and what it calls
 	// (Node's lib/internal/modules/cjs/loader.js), translated. Without
 	// --preserve-symlinks, a module is the file a request names with its
-	// symbolic links resolved. Node's stat cache, which lives as long as
-	// the outermost require, and its cache of the files of requests from a
-	// directory only save work.
+	// symbolic links resolved.
 	//
 	// Node tries a request's extensions in the order of its
-	// Module._extensions: .js, .json, .node. Ramune also loads TypeScript and
-	// the files of ES modules, and tries their extensions after Node's. A
-	// .node file is found, as in Node, but does not load (Ramune cannot load
-	// addons).
-	var moduleExtensions = ['.js', '.json', '.node', '.ts', '.tsx', '.mjs', '.cjs'];
-	// Module._pathCache: the file of each request and the paths it looked in.
-	var modulePathCache = { __proto__: null };
-	// Module._initPaths: the folders bare requests look in last (those of
-	// NODE_PATH, ~/.node_modules, ~/.node_libraries and the lib/node of the
-	// installation of the executable), from the environment as it was when
-	// the runtime started.
-	var modulePaths = (function() {
-		var env = p.env;
-		var homeDir = isWindows ? env.USERPROFILE : env.HOME;
-		var nodePath = env.NODE_PATH;
-		var execPath = typeof p.execPath === 'string' ? p.execPath : '';
-		var prefixDir = isWindows ? path.resolve(execPath, '..') : path.resolve(execPath, '..', '..');
-		var paths = [path.resolve(prefixDir, 'lib', 'node')];
-		if (homeDir) {
-			reflectApply(arrayUnshiftFunction, paths, [path.resolve(homeDir, '.node_libraries')]);
-			reflectApply(arrayUnshiftFunction, paths, [path.resolve(homeDir, '.node_modules')]);
+	// Module._extensions: .js, .json, .node, and those code has registered.
+	// Ramune also loads TypeScript and the files of ES modules, and tries
+	// their extensions after those. A .node file is found, as in Node, but
+	// does not load (Ramune cannot load addons).
+	var ramuneExtensions = ['.ts', '.tsx', '.mjs', '.cjs'];
+	function moduleExtensions() {
+		var exts = objectKeys(Module._extensions);
+		for (var i = 0; i < ramuneExtensions.length; i++) {
+			if (!arrayIncludes(exts, ramuneExtensions[i])) arrayPush(exts, ramuneExtensions[i]);
 		}
-		if (nodePath) reflectApply(arrayUnshiftFunction, paths, arrayFilter(stringSplit(nodePath, path.delimiter), Boolean));
-		return paths;
-	})();
+		return exts;
+	}
+	// The folders bare requests look in last (Module._initPaths).
+	var modulePaths = [];
 	// normalizeRequirableId is BuiltinModule.normalizeRequirableId: the id of
 	// the builtin module that require takes id for, if any.
 	function normalizeRequirableId(id) {
@@ -2946,6 +2967,11 @@ func nodeCompatJSSource() string {
 		}
 		return undefined;
 	}
+	// canBeRequiredWithoutScheme is BuiltinModule's: whether id names a
+	// builtin module without the node: scheme.
+	function canBeRequiredWithoutScheme(id) {
+		return typeof id === 'string' && !stringStartsWith(id, 'node:') && isBuiltinModule(id);
+	}
 	// isRelative is Node's, with its grouping: a request that starts with
 	// ..\ is relative on every platform.
 	function isRelative(request) {
@@ -2953,28 +2979,40 @@ func nodeCompatJSSource() string {
 		return request.length === 1 || request === '..' || stringStartsWith(request, './') || stringStartsWith(request, '../') ||
 			((isWindows && stringStartsWith(request, '.\\')) || stringStartsWith(request, '..\\'));
 	}
-	function tryFile(requestPath) {
-		if (moduleStatNative(requestPath) !== 0) return undefined;
-		return realpathSync(requestPath);
-	}
-	function tryExtensions(basePath, exts) {
-		for (var i = 0; i < exts.length; i++) {
-			var filename = tryFile(basePath + exts[i]);
-			if (filename) return filename;
+	// stat is the loader's stat of a file: 0 for a file, 1 for a directory,
+	// a negative error code otherwise. While the module of the outermost
+	// require compiles, the stats that succeed are kept (statCache). Go's
+	// file functions take a Windows path as it is, which Node passes through
+	// path.toNamespacedPath first.
+	function stat(filename) {
+		if (typeof filename !== 'string') {
+			var internalAssert = nodeModule('internal/assert');
+			internalAssert(typeof filename === 'string');
 		}
-		return false;
+		if (statCache !== null) {
+			var cached = mapGet(statCache, filename);
+			if (cached !== undefined) return cached;
+		}
+		var result = loaderMethods.internalModuleStat(filename);
+		if (statCache !== null && result >= 0) mapSet(statCache, filename, result);
+		return result;
 	}
+	// Module._stat, which code may replace.
+	var _stat = stat;
+	// Module._readPackage, which code may replace: the package.json of the
+	// directory requestPath.
+	var _readPackage = function(requestPath) { return readPackage(path.resolve(requestPath, 'package.json')); };
 	// tryPackage returns the file of the package directory requestPath: the
 	// file of the main field of its package.json, or its index.
-	function tryPackage(requestPath, exts, originalPath) {
-		var packageData = readPackage(path.resolve(requestPath, 'package.json'));
+	function tryPackage(requestPath, exts, isMain, originalPath) {
+		var packageData = _readPackage(requestPath);
 		var main = packageData.main;
 		var pjsonPath = packageData.pjsonPath;
-		if (!main) return tryExtensions(path.resolve(requestPath, 'index'), exts);
+		if (!main) return tryExtensions(path.resolve(requestPath, 'index'), exts, isMain);
 		var filename = path.resolve(requestPath, main);
-		var actual = tryFile(filename) || tryExtensions(filename, exts) || tryExtensions(path.resolve(filename, 'index'), exts);
+		var actual = tryFile(filename, isMain) || tryExtensions(filename, exts, isMain) || tryExtensions(path.resolve(filename, 'index'), exts, isMain);
 		if (actual === false) {
-			actual = tryExtensions(path.resolve(requestPath, 'index'), exts);
+			actual = tryExtensions(path.resolve(requestPath, 'index'), exts, isMain);
 			if (!actual) {
 				var error = new Error("Cannot find module '" + filename + "'. " + 'Please verify that the package.json has a valid "main" entry');
 				error.code = 'MODULE_NOT_FOUND';
@@ -2985,6 +3023,33 @@ func nodeCompatJSSource() string {
 			p.emitWarning("Invalid 'main' field in '" + pjsonPath + "' of '" + main + "'. " + 'Please either fix that or report it to the module author', 'DeprecationWarning', 'DEP0128');
 		}
 		return actual;
+	}
+	function tryFile(requestPath, isMain) {
+		var rc = _stat(requestPath);
+		if (rc !== 0) return undefined;
+		return loaderMethods.realpathSync(requestPath);
+	}
+	function tryExtensions(basePath, exts, isMain) {
+		for (var i = 0; i < exts.length; i++) {
+			var filename = tryFile(basePath + exts[i], isMain);
+			if (filename) return filename;
+		}
+		return false;
+	}
+	// findLongestRegisteredExtension is Node's: the longest extension of the
+	// file name filename that Module._extensions has a handler for, or .js.
+	function findLongestRegisteredExtension(filename) {
+		var name = path.basename(filename);
+		var currentExtension;
+		var index;
+		var startIndex = 0;
+		while ((index = stringIndexOf(name, '.', startIndex)) !== -1) {
+			startIndex = index + 1;
+			if (index === 0) continue; // a dotfile, like .gitignore
+			currentExtension = stringSlice(name, index);
+			if (Module._extensions[currentExtension]) return currentExtension;
+		}
+		return '.js';
 	}
 	function trySelfParentPath(parent) {
 		if (!parent) return false;
@@ -3033,7 +3098,7 @@ func nodeCompatJSSource() string {
 		if (!name) return undefined;
 		var expansion = match[2] === undefined ? '' : match[2];
 		var pkgPath = path.resolve(nmPath, name);
-		var pkg = readPackage(path.resolve(pkgPath, 'package.json'));
+		var pkg = _readPackage(pkgPath);
 		if (pkg.exists && pkg.exports != null) {
 			try {
 				return finalizeEsmResolution(esmResolver().packageExportsResolve(
@@ -3045,9 +3110,11 @@ func nodeCompatJSSource() string {
 		}
 		return undefined;
 	}
-	// findPath is Module._findPath: the file of request in the first of
-	// paths that has it, or false.
-	function findPath(request, paths, isMain, conditions) {
+	// Module._findPath: the file of request in the first of paths that has
+	// it, or false. The conditions of an exports field are Node's
+	// (getCjsConditions) unless the caller gives them, a Set.
+	function findPath(request, paths, isMain) {
+		var conditions = arguments.length > 3 ? arguments[3] : undefined;
 		var absoluteRequest = path.isAbsolute(request);
 		if (absoluteRequest) {
 			paths = [''];
@@ -3055,7 +3122,7 @@ func nodeCompatJSSource() string {
 			return false;
 		}
 		var cacheKey = request + '\x00' + arrayJoin(paths, '\x00');
-		var entry = modulePathCache[cacheKey];
+		var entry = Module._pathCache[cacheKey];
 		if (entry) return entry;
 		var exts;
 		var last = stringCharCodeAt(request, request.length - 1);
@@ -3074,35 +3141,34 @@ func nodeCompatJSSource() string {
 			// Don't search further if the path does not exist.
 			var curPath = paths[i];
 			if (typeof curPath !== 'string') throw new (resolutionErrors().ERR_INVALID_ARG_TYPE)('paths', 'array of strings', paths);
-			if (insidePath && curPath && moduleStatNative(curPath) < 1) continue;
+			if (insidePath && curPath && _stat(curPath) < 1) continue;
 			if (!absoluteRequest) {
 				var exportsResolved = resolveExports(curPath, request, conditions);
 				if (exportsResolved) return exportsResolved;
 			}
 			var basePath = path.resolve(curPath, request);
 			var filename = undefined;
-			var rc = moduleStatNative(basePath);
+			var rc = _stat(basePath);
 			if (!trailingSlash) {
-				if (rc === 0) filename = realpathSync(basePath);
+				if (rc === 0) filename = loaderMethods.realpathSync(basePath);
 				if (!filename) {
-					if (exts === undefined) exts = moduleExtensions;
-					filename = tryExtensions(basePath, exts);
+					if (exts === undefined) exts = moduleExtensions();
+					filename = tryExtensions(basePath, exts, isMain);
 				}
 			}
 			if (!filename && rc === 1) {
-				if (exts === undefined) exts = moduleExtensions;
-				filename = tryPackage(basePath, exts, request);
+				if (exts === undefined) exts = moduleExtensions();
+				filename = tryPackage(basePath, exts, isMain, request);
 			}
 			if (filename) {
-				modulePathCache[cacheKey] = filename;
+				Module._pathCache[cacheKey] = filename;
 				return filename;
 			}
 		}
 		return false;
 	}
-	// resolveLookupPaths is Module._resolveLookupPaths: the paths require
-	// looks in for request from the module parent; null for a builtin
-	// module.
+	// Module._resolveLookupPaths: the paths require looks in for request
+	// from the module parent; null for a builtin module.
 	function resolveLookupPaths(request, parent) {
 		if (normalizeRequirableId(request)) return null;
 		// The node_modules directories, for a request that is not relative.
@@ -3121,10 +3187,10 @@ func nodeCompatJSSource() string {
 		if (!parent || !parent.id || !parent.filename) return ['.'];
 		return [path.dirname(parent.filename)];
 	}
-	// resolveFilename is Module._resolveFilename: the file require loads for
-	// request from the module parent (or the builtin module id request
-	// names). options are those of require.resolve: paths, the directories
-	// to resolve from, in place of the parent's.
+	// Module._resolveFilename: the file require loads for request from the
+	// module parent (or the builtin module id request names). options are
+	// those of require.resolve: paths, the directories to resolve from, in
+	// place of the parent's, and conditions, a Set.
 	function resolveFilename(request, parent, isMain, options) {
 		if (normalizeRequirableId(request)) return request;
 		var conditions = (options !== undefined && options !== null && options.conditions) || undefined;
@@ -3134,23 +3200,23 @@ func nodeCompatJSSource() string {
 				if (isRelative(request)) {
 					paths = options.paths;
 				} else {
-					var fakeParent = new ResolutionModule('', null);
+					var fakeParent = new Module('', null);
 					paths = [];
 					for (var i = 0; i < options.paths.length; i++) {
-						fakeParent.paths = nodeModulePaths(options.paths[i]);
-						var lookupPaths = resolveLookupPaths(request, fakeParent);
+						fakeParent.paths = Module._nodeModulePaths(options.paths[i]);
+						var lookupPaths = Module._resolveLookupPaths(request, fakeParent);
 						for (var j = 0; j < lookupPaths.length; j++) {
 							if (!arrayIncludes(paths, lookupPaths[j])) arrayPush(paths, lookupPaths[j]);
 						}
 					}
 				}
 			} else if (options.paths === undefined) {
-				paths = resolveLookupPaths(request, parent);
+				paths = Module._resolveLookupPaths(request, parent);
 			} else {
 				throw new (resolutionErrors().ERR_INVALID_ARG_VALUE)('options.paths', options.paths);
 			}
 		} else {
-			paths = resolveLookupPaths(request, parent);
+			paths = Module._resolveLookupPaths(request, parent);
 		}
 		var parentPath = trySelfParentPath(parent);
 		if (request[0] === '#' && (parent.filename || parent.id === '<repl>')) {
@@ -3169,12 +3235,27 @@ func nodeCompatJSSource() string {
 		var selfResolved = trySelf(parentPath, request, conditions);
 		if (selfResolved) {
 			var cacheKey = request + '\x00' + (paths.length === 1 ? paths[0] : arrayJoin(paths, '\x00'));
-			modulePathCache[cacheKey] = selfResolved;
+			Module._pathCache[cacheKey] = selfResolved;
 			return selfResolved;
 		}
-		var filename = findPath(request, paths, isMain, conditions);
+		var filename = Module._findPath(request, paths, isMain, conditions);
 		if (filename) return filename;
-		throw moduleNotFound(request, parent);
+		var requireStack = getRequireStack(parent);
+		var message = "Cannot find module '" + request + "'";
+		if (requireStack.length > 0) message += '\nRequire stack:\n- ' + arrayJoin(requireStack, '\n- ');
+		var notFound = new Error(message);
+		setOwnProperty(notFound, 'code', 'MODULE_NOT_FOUND');
+		setOwnProperty(notFound, 'requireStack', requireStack);
+		throw notFound;
+	}
+	// getRequireStack is Node's: the file names of parent, the module that
+	// requires, and of the modules that required it first.
+	function getRequireStack(parent) {
+		var requireStack = [];
+		for (var cursor = parent; cursor; cursor = weakMapGet(moduleFirstParents, cursor)) {
+			arrayPush(requireStack, cursor.filename || cursor.id);
+		}
+		return requireStack;
 	}
 	// finalizeEsmResolution returns the file of the URL resolved, which an
 	// exports or imports field gave.
@@ -3193,31 +3274,19 @@ func nodeCompatJSSource() string {
 		if (errorPath) error.path = errorPath;
 		return error;
 	}
-	// ResolutionModule is the module object of a resolution that is not a
-	// module's: Node's ESM resolver resolves from one for the hints of its
-	// errors (internal/modules/cjs/loader below), and require.resolve from
-	// one with paths for each of its paths option.
-	function ResolutionModule(id, parent) {
-		this.id = id;
-		this.path = path.dirname(id);
-		this.filename = null;
-		this.paths = undefined;
-	}
-	objectDefineProperty(ResolutionModule, '_nodeModulePaths', { __proto__: null, value: nodeModulePaths });
-	objectDefineProperty(ResolutionModule, '_resolveFilename', { __proto__: null, value: resolveFilename });
-	// The modules the global require resolves from, for each file name (see
-	// globalRequireParent).
+	// The modules of the global require, for each file name (see
+	// globalRequireParent), as Node's [eval] module is for a script.
 	var globalRequireParents = { __proto__: null };
-	// globalRequireParent returns the module the global require resolves
-	// from: the program's entry, the file of __filename, or [eval] in the
-	// directory of __dirname or the current one (programReferrer).
+	// globalRequireParent returns the module of the global require: the
+	// program's entry, the file of __filename, or [eval] in the directory of
+	// __dirname or the current one (programReferrer).
 	function globalRequireParent() {
 		var filename = programReferrer();
 		var parent = globalRequireParents[filename];
 		if (parent === undefined) {
-			parent = new ResolutionModule(filename, null);
+			parent = new Module(filename, null);
 			parent.filename = filename;
-			parent.paths = nodeModulePaths(path.dirname(filename));
+			parent.paths = Module._nodeModulePaths(path.dirname(filename));
 			globalRequireParents[filename] = parent;
 		}
 		return parent;
@@ -3263,7 +3332,7 @@ func nodeCompatJSSource() string {
 		};
 	});
 	ramuneUtilBridge.provideNodeModule('internal/modules/cjs/loader', function() {
-		return { __proto__: null, Module: ResolutionModule };
+		return { __proto__: null, Module: Module };
 	});
 	ramuneUtilBridge.provideNodeModule('internal/url', function() {
 		return {
@@ -3275,9 +3344,7 @@ func nodeCompatJSSource() string {
 	ramuneUtilBridge.provideNodeModule('internal/bootstrap/realm', function() {
 		return {
 			__proto__: null,
-			canBeRequiredWithoutScheme: function canBeRequiredWithoutScheme(id) {
-				return typeof id === 'string' && !stringStartsWith(id, 'node:') && isBuiltinModule(id);
-			}
+			canBeRequiredWithoutScheme: canBeRequiredWithoutScheme
 		};
 	});
 	// The public modules Node's modules require, as user code has them:
@@ -3305,49 +3372,39 @@ func nodeCompatJSSource() string {
 		if (builtin && name === 'util') ensureUtilInspect();
 		return builtin;
 	}
-	// dependencyGlobal returns what Dependencies() bundled for the package
-	// mod, a global named after it, or undefined.
-	function dependencyGlobal(mod) {
-		var varName = mod.replace(/^@/, '').replace(/\//g, '_').replace(/-/g, '_');
-		var gv = globalThis[varName];
-		if (gv != null && typeof gv === 'object') {
-			for (var _k in gv) return gv; // O(1) non-empty check
-		}
-		if (typeof gv === 'function') return gv;
-		return undefined;
+	// The packages that Dependencies() bundled (bundle.go), which require
+	// and import() give by name before they resolve a file, as they give a
+	// builtin module: the runtime registers each package with its value
+	// once the bundle has run.
+	var dependencyModules = { __proto__: null };
+	objectDefineProperty(ramuneUtilBridge, 'registerDependency', {
+		__proto__: null,
+		value: function registerDependency(name, value) { dependencyModules[name] = { exports: value }; },
+		writable: false,
+		enumerable: false,
+		configurable: false
+	});
+	// dependencyModule returns {exports} of the package request names, if
+	// Dependencies() bundled it and no builtin module has the name.
+	function dependencyModule(request) {
+		var dependency = dependencyModules[request];
+		if (dependency === undefined || normalizeRequirableId(request) !== undefined) return undefined;
+		return dependency;
 	}
-	// requireStackOf is Node's getRequireStack: the file names of
-	// parentModule, the module that requires, and of the modules that
-	// required it first.
-	function requireStackOf(parentModule) {
-		var requireStack = [];
-		for (var cursor = parentModule; cursor; cursor = weakMapGet(moduleParents, cursor)) {
-			requireStack.push(cursor.filename || cursor.id);
-		}
-		return requireStack;
+	function validateStringArgument(value, name) {
+		if (typeof value !== 'string') throw new (resolutionErrors().ERR_INVALID_ARG_TYPE)(name, 'string', value);
 	}
-	// moduleNotFound is require's error for a module it cannot resolve,
-	// with Node's code and require stack.
-	function moduleNotFound(request, parentModule) {
-		var requireStack = requireStackOf(parentModule);
-		var message = "Cannot find module '" + request + "'";
-		if (requireStack.length > 0) message += '\nRequire stack:\n- ' + requireStack.join('\n- ');
-		var error = new Error(message);
-		error.code = 'MODULE_NOT_FOUND';
-		error.requireStack = requireStack;
-		return error;
-	}
-	// requireAsyncModule is require's error, from parentModule, for the ES
-	// module with top-level await of the file filename, which only import()
-	// loads, as for Node's require(esm). The require stack Node's error
-	// adds for a parent (internal/modules/helpers, which the lazy graph does
-	// not have) is added here, from Ramune's parents.
-	function requireAsyncModule(filename, parentModule) {
+	// requireAsyncModule is require's error, from the module parent, for the
+	// ES module with top-level await of the file filename, which only
+	// import() loads, as for Node's require(esm). The require stack Node's
+	// error adds for a parent (internal/modules/helpers, which the lazy
+	// graph does not have) is added here.
+	function requireAsyncModule(filename, parent) {
 		var ERR_REQUIRE_ASYNC_MODULE = nodeModule('internal/errors').codes.ERR_REQUIRE_ASYNC_MODULE;
 		var error = new ERR_REQUIRE_ASYNC_MODULE(filename, undefined, undefined);
-		if (parentModule) {
-			var requireStack = requireStackOf(parentModule);
-			if (requireStack.length > 0) error.message += '\nRequire stack:\n- ' + requireStack.join('\n- ');
+		if (parent) {
+			var requireStack = getRequireStack(parent);
+			if (requireStack.length > 0) error.message += '\nRequire stack:\n- ' + arrayJoin(requireStack, '\n- ');
 			objectDefineProperty(error, 'requireStack', { __proto__: null, value: requireStack, writable: true, enumerable: false, configurable: true });
 		}
 		return error;
@@ -3367,21 +3424,24 @@ func nodeCompatJSSource() string {
 		}
 		return outer(importFunction(filename));
 	}
-	// parseJSONModule returns the value of the JSON module of the file
-	// absPath, whose source is source, as Node's loaders parse it.
-	function parseJSONModule(source, absPath) {
-		try {
-			return jsonParse(stringCharCodeAt(source, 0) === 0xFEFF ? stringSlice(source, 1) : source);
-		} catch (error) {
-			error.message = absPath + ': ' + error.message;
-			throw error;
-		}
+	// stripBOM is internal/modules/helpers': the source without its byte
+	// order mark.
+	function stripBOM(content) {
+		if (stringCharCodeAt(content, 0) === 0xFEFF) content = stringSlice(content, 1);
+		return content;
 	}
-	// forgetModule takes moduleObj, whose evaluation threw, out of the cache
-	// and out of its parent's children, as Node does.
-	function forgetModule(absPath, moduleObj, parentModule) {
-		if (_cache[absPath] === moduleObj) delete _cache[absPath];
-		removeChild(parentModule, moduleObj);
+	// cjsEmplaceModuleCacheEntry is Node's (esm/translators.js): the module
+	// of the cache for the file filename, which import() makes if the cache
+	// has none (kIsCachedByESMLoader), to load it in place later.
+	function cjsEmplaceModuleCacheEntry(filename, parent) {
+		var cjsMod = Module._cache[filename];
+		if (cjsMod) return cjsMod;
+		cjsMod = new Module(filename, parent);
+		cjsMod.filename = filename;
+		cjsMod.paths = Module._nodeModulePaths(cjsMod.path);
+		cjsMod[kIsCachedByESMLoader] = true;
+		Module._cache[filename] = cjsMod;
+		return cjsMod;
 	}
 	// cjsPreparseModuleExports returns the Set of the export names of the
 	// CommonJS module of the file filename, for import(), as Node's
@@ -3390,40 +3450,39 @@ func nodeCompatJSSource() string {
 	// those of each module the module re-exports (module.exports =
 	// require(...), __exportStar(require(...)) and the like) that require
 	// would load from a .js file. The names are kept with the module's
-	// cache entry, which a module that has none gets, as in Node's
-	// cjsEmplaceModuleCacheEntry, before the re-exports are followed, so a
-	// cycle of re-exports ends. imported is true for the module import()
-	// loads, false for the modules it re-exports, whose sources Node reads
-	// otherwise (see __go_cjs_parse).
+	// cache entry, which a module that has none gets, before the re-exports
+	// are followed, so a cycle of re-exports ends. imported is true for the
+	// module import() loads, false for the modules it re-exports, whose
+	// sources Node reads otherwise (see __go_cjs_parse).
 	function cjsPreparseModuleExports(filename, imported) {
-		var moduleObj = _cache[filename];
-		if (!moduleObj) {
-			moduleObj = newFileModule(filename, undefined);
-			weakMapSet(importCacheEntries, moduleObj, true);
-		}
-		var exportNames = weakMapGet(moduleExportNames, moduleObj);
+		var module = cjsEmplaceModuleCacheEntry(filename);
+		var exportNames = weakMapGet(moduleExportNames, module);
 		if (exportNames !== undefined) return exportNames;
 		var parsed = cjsParseNative(filename, imported);
 		exportNames = new setConstructor();
 		for (var i = 0; i < parsed[0].length; i++) setAdd(exportNames, parsed[0][i]);
-		weakMapSet(moduleExportNames, moduleObj, exportNames);
+		weakMapSet(moduleExportNames, module, exportNames);
 		var reexports = parsed[1];
-		for (var j = 0; j < reexports.length; j++) {
-			var resolved = resolveReexport(reexports[j], moduleObj);
-			if (resolved === undefined || findLongestRegisteredExtension(resolved) !== '.js') continue;
-			setForEach(cjsPreparseModuleExports(resolved, false), function(name) { setAdd(exportNames, name); });
+		if (reexports.length) {
+			if (module.filename === null || module.filename === undefined) module.filename = filename;
+			if (module.paths === null || module.paths === undefined) module.paths = Module._nodeModulePaths(path.dirname(filename));
+			for (var j = 0; j < reexports.length; j++) {
+				var resolved = resolveReexport(reexports[j], module);
+				if (resolved === undefined) continue;
+				if (normalizeRequirableId(resolved) === undefined && findLongestRegisteredExtension(resolved) === '.js') {
+					setForEach(cjsPreparseModuleExports(resolved, false), function(name) { setAdd(exportNames, name); });
+				}
+			}
 		}
 		return exportNames;
 	}
-	// resolveReexport returns the file require would load for specifier in
-	// the module moduleObj, or undefined: Node skips builtin modules and
-	// specifiers that do not resolve, and a Dependencies() package has no
-	// file.
-	function resolveReexport(specifier, moduleObj) {
-		if (isBuiltinModule(specifier) || stringIndexOf(specifier, 'node:') === 0) return undefined;
-		if (dependencyGlobal(specifier) !== undefined) return undefined;
+	// resolveReexport returns the file require would load for specifier
+	// from module, a builtin module's id, or undefined when it does not
+	// resolve: a package that Dependencies() bundled has no file.
+	function resolveReexport(specifier, module) {
+		if (dependencyModule(specifier) !== undefined) return undefined;
 		try {
-			return resolveFilename(specifier, moduleObj, false);
+			return resolveForCJS(specifier, module, false, kEmptyLoadOptions).filename;
 		} catch (_) {
 			return undefined;
 		}
@@ -3435,233 +3494,766 @@ func nodeCompatJSSource() string {
 		error.code = 'ERR_DLOPEN_DISABLED';
 		return error;
 	}
-	// findLongestRegisteredExtension is Node's: the longest extension of the
-	// file name filename that require has a loader for (Module._extensions:
-	// .js, .json and .node), or .js.
-	function findLongestRegisteredExtension(filename) {
-		var name = path.basename(filename);
-		var startIndex = 0;
-		var index;
-		while ((index = stringIndexOf(name, '.', startIndex)) !== -1) {
-			startIndex = index + 1;
-			if (index === 0) continue; // a dotfile, like .gitignore
-			var extension = stringSlice(name, index);
-			if (extension === '.js' || extension === '.json' || extension === '.node') return extension;
+	if (typeof p.dlopen !== 'function') {
+		// Ramune cannot load addons: process.dlopen fails as it does in Node
+		// with --no-addons.
+		p.dlopen = function dlopen() { throw dlopenDisabledError(); };
+	}
+
+	// --- The loader: Module._load and what it calls, translated.
+	var kEmptyLoadOptions = objectFreeze({ __proto__: null });
+	var kShouldSkipModuleHooks = objectFreeze({ __proto__: null, shouldSkipModuleHooks: true });
+	// The file each request of the modules of a directory resolved to.
+	var relativeResolveCache = new resolutionMapConstructor();
+	// What module.exports was when each module finished loading (Node's
+	// kModuleExport), for import().
+	var moduleLoadExports = new WeakMap();
+	// The modules whose load is for import() ('import') or of the main
+	// module ('main'): an ES module with top-level await evaluates only for
+	// these, and require does not take it.
+	var moduleLoadKinds = new WeakMap();
+	// Node's warning for a property module.exports does not have, read
+	// while the module loads in a cycle of requires.
+	function emitCircularRequireWarning(prop) {
+		p.emitWarning("Accessing non-existent property '" + String(prop) + "' of module exports inside circular dependency");
+	}
+	// The prototype a plain module.exports gets while its module loads in a
+	// cycle, which warns of properties it does not have.
+	var CircularRequirePrototypeWarningProxy = new proxyConstructor({}, {
+		__proto__: null,
+		get: function(target, prop) {
+			// __esModule is how transpiled code recognizes an ES module.
+			if (prop in target || prop === '__esModule') return target[prop];
+			emitCircularRequireWarning(prop);
+			return undefined;
+		},
+		getOwnPropertyDescriptor: function(target, prop) {
+			if (reflectApply(objectHasOwnProperty, target, [prop]) || prop === '__esModule') {
+				return reflectGetOwnPropertyDescriptor(target, prop);
+			}
+			emitCircularRequireWarning(prop);
+			return undefined;
 		}
+	});
+	// getExportsForCircularRequire returns the exports of a module that is
+	// loading, for a require in a cycle. Ramune's ES modules are CommonJS
+	// modules that define __esModule (so the check of Node's for an ES
+	// module required in a cycle has nothing to check), and Ramune cannot
+	// tell a Proxy (util.types.isProxy).
+	function getExportsForCircularRequire(module) {
+		var exports = module.exports;
+		if (exports && objectGetPrototypeOf(exports) === objectPrototype && !exports.__esModule) {
+			objectSetPrototypeOf(exports, CircularRequirePrototypeWarningProxy);
+		}
+		return module.exports;
+	}
+	// resolveForCJS is Node's resolveForCJSWithHooks without hooks
+	// (Ramune has no module.registerHooks()): {url, format, filename} of the
+	// module specifier names. A node: specifier names a builtin module, or
+	// is an error; require.resolve passes its options as
+	// requireResolveOptions, and resolves it as any other.
+	function resolveForCJS(specifier, parent, isMain, internalOptions) {
+		var requireResolveOptions = internalOptions.requireResolveOptions;
+		if (!requireResolveOptions && stringStartsWith(specifier, 'node:')) {
+			var normalized = normalizeRequirableId(specifier);
+			if (!normalized) throw new (resolutionErrors().ERR_UNKNOWN_BUILTIN_MODULE)(specifier);
+			return { __proto__: null, url: specifier, format: 'builtin', filename: normalized };
+		}
+		var filename = Module._resolveFilename(specifier, parent, isMain, requireResolveOptions).toString();
+		return { __proto__: null, url: undefined, format: undefined, filename: filename };
+	}
+	// Module._load: the exports of the module request names for the module
+	// parent, from the cache, or loaded into a new module that the cache
+	// keeps (a builtin module's are its own). isMain makes the module the
+	// main module. The internal options are Node's (CJSModuleLoadInternalOptions).
+	function moduleLoad(request, parent, isMain) {
+		var internalOptions = arguments.length > 3 && arguments[3] !== undefined ? arguments[3] : kEmptyLoadOptions;
+		var parentPath;
+		var relResolveCacheByDir;
+		var cachedModule;
+		if (parent) {
+			// The modules of the directory of parent, by request.
+			parentPath = parent.path;
+			relResolveCacheByDir = mapGet(relativeResolveCache, parentPath);
+			var cachedFilename = relResolveCacheByDir === undefined ? undefined : relResolveCacheByDir[request];
+			if (cachedFilename !== undefined) {
+				cachedModule = Module._cache[cachedFilename];
+				if (cachedModule !== undefined) {
+					if (weakMapGet(moduleFormats, cachedModule) === 'module-async') throw requireAsyncModule(cachedFilename, parent);
+					updateChildren(parent, cachedModule, true);
+					if (!cachedModule.loaded) return getExportsForCircularRequire(cachedModule);
+					return cachedModule.exports;
+				}
+				delete relResolveCacheByDir[request];
+			}
+		}
+		// Ramune: a package that Dependencies() bundled.
+		var dependency = dependencyModule(request);
+		if (dependency !== undefined) return dependency.exports;
+		var resolveResult = internalOptions.resolved !== undefined && internalOptions.resolved !== null ?
+			internalOptions.resolved : resolveForCJS(request, parent, isMain, internalOptions);
+		var format = resolveResult.format;
+		var url = resolveResult.url;
+		var filename = resolveResult.filename;
+		// A request with the node: scheme loads its builtin module before
+		// the cache is checked.
+		if (request === url && stringStartsWith(request, 'node:')) {
+			var normalized = normalizeRequirableId(request);
+			if (normalized) return builtinModuleExports(normalized);
+		}
+		cachedModule = Module._cache[filename];
+		if (cachedModule !== undefined) {
+			// Ramune: an ES module with top-level await that import() loaded
+			// is in the cache; require does not take it, loaded or not.
+			if (weakMapGet(moduleFormats, cachedModule) === 'module-async') throw requireAsyncModule(filename, parent);
+			updateChildren(parent, cachedModule, true);
+			if (cachedModule.loaded) return cachedModule.exports;
+			// A module that is in the cache because import() put it there
+			// loads in place the first time; another one is loading, in a
+			// cycle.
+			if (!cachedModule[kIsCachedByESMLoader]) return getExportsForCircularRequire(cachedModule);
+			if (weakMapGet(moduleCircularVisited, cachedModule)) return getExportsForCircularRequire(cachedModule);
+			weakMapSet(moduleCircularVisited, cachedModule, true);
+		}
+		if (canBeRequiredWithoutScheme(filename)) return builtinModuleExports(filename);
+		// The constructor adds the module to the children of parent.
+		var module = cachedModule || new Module(filename, parent);
+		if (!cachedModule) {
+			if (isMain) {
+				setOwnProperty(p, 'mainModule', module);
+				setOwnProperty(module.require, 'main', p.mainModule);
+				module.id = '.';
+				module[kIsMainSymbol] = true;
+				weakMapSet(moduleLoadKinds, module, 'main');
+			} else {
+				module[kIsMainSymbol] = false;
+			}
+			Module._cache[filename] = module;
+			module[kIsCachedByESMLoader] = false;
+			module[kURL] = url;
+			module[kFormat] = format;
+		} else {
+			weakMapSet(moduleLastParents, module, parent);
+		}
+		if (parent) {
+			if (relResolveCacheByDir === undefined) {
+				relResolveCacheByDir = { __proto__: null };
+				mapSet(relativeResolveCache, parentPath, relResolveCacheByDir);
+			}
+			relResolveCacheByDir[request] = filename;
+		}
+		var threw = true;
+		try {
+			module.load(filename);
+			threw = false;
+		} finally {
+			if (threw) {
+				delete Module._cache[filename];
+				if (parent !== undefined) {
+					if (relResolveCacheByDir !== undefined) delete relResolveCacheByDir[request];
+					removeChild(parent, module);
+				}
+			} else if (module.exports && objectGetPrototypeOf(module.exports) === CircularRequirePrototypeWarningProxy) {
+				objectSetPrototypeOf(module.exports, objectPrototype);
+			}
+		}
+		return module.exports;
+	}
+	// removeChild takes child out of the children of parent.
+	function removeChild(parent, child) {
+		var children = parent === null || parent === undefined ? undefined : parent.children;
+		if (arrayIsArray(children)) {
+			var index = arrayIndexOf(children, child);
+			if (index !== -1) arraySplice(children, index, 1);
+		}
+	}
+	// wrapModuleLoad is Node's: Module._load, which Node traces on the
+	// module.require channel of diagnostics_channel.
+	function wrapModuleLoad(request, parent, isMain, options) {
+		return Module._load(request, parent, isMain, options);
+	}
+	// Module.prototype.load: loads the file filename into the module, with
+	// the handler of Module._extensions for its extension. An ES module
+	// with top-level await (Ramune's) is loaded once its evaluation
+	// settles (see _compile).
+	function moduleProtoLoad(filename) {
+		if (this.loaded) nodeModule('internal/assert')(!this.loaded);
+		if (this.filename === null || this.filename === undefined) this.filename = filename;
+		if (this.paths === null || this.paths === undefined) this.paths = Module._nodeModulePaths(path.dirname(filename));
+		var extension = this[kFormat] !== undefined ? extensionForFormat(this[kFormat]) : findLongestRegisteredExtension(filename);
+		Module._extensions[extension](this, filename);
+		if (weakMapGet(moduleEvaluations, this) !== undefined) return;
+		this.loaded = true;
+		weakMapSet(moduleLoadExports, this, this.exports);
+	}
+	function extensionForFormat(format) {
+		if (format === 'addon') return '.node';
+		if (format === 'json') return '.json';
 		return '.js';
 	}
-	// loadFileModule returns the module object of the file absPath, for
-	// require from parentModule or, when forImport is true, for import(). A
-	// module that is not in the cache loads: one with top-level await
-	// evaluates asynchronously, which import() waits for
-	// (moduleEvaluations), and require does not take, even once it is
-	// evaluated. A module that import() put in the cache loads in place the
-	// first time something asks for it, as in Node's Module._load; another
-	// one in the cache is loaded or loading, and returned as it is.
-	function loadFileModule(absPath, parentModule, forImport) {
-		var cached = _cache[absPath];
-		if (!cached) return loadModuleFile(undefined, absPath, parentModule, forImport);
-		if (!forImport) {
-			if (weakMapGet(moduleFormats, cached) === 'module-async') throw requireAsyncModule(absPath, parentModule);
-			updateChildren(parentModule, cached, true);
-		}
-		if (cached.loaded || weakMapGet(importCacheEntries, cached) !== true) return cached;
-		weakMapSet(importCacheEntries, cached, false);
-		// A load that fails takes the module out of the cache, as in Node.
-		var threw = true;
+	// Module.prototype.require: the exports of the module id names, for
+	// this module.
+	function moduleProtoRequire(id) {
+		validateStringArgument(id, 'id');
+		if (id === '') throw new (resolutionErrors().ERR_INVALID_ARG_VALUE)('id', id, 'must be a non-empty string');
+		requireDepth++;
 		try {
-			loadModuleFile(cached, absPath, parentModule, forImport);
-			threw = false;
+			return wrapModuleLoad(id, this, false);
 		} finally {
-			if (threw) forgetModule(absPath, cached, parentModule);
+			requireDepth--;
 		}
-		return cached;
 	}
-	// newFileModule returns a new module object for the file absPath, which
-	// it puts in the cache.
-	function newFileModule(absPath, parentModule) {
-		var moduleObj = new Module(absPath, parentModule);
-		moduleObj.filename = absPath;
-		moduleObj.paths = nodeModulePaths(path.dirname(absPath));
-		_cache[absPath] = moduleObj;
-		return moduleObj;
+	// Module.wrap and Module.wrapper, Node's module wrapper. A module that
+	// replaces either (or changes the wrapper) makes the loader compile
+	// modules with them.
+	var patched = false;
+	var wrap = function(script) {
+		return Module.wrapper[0] + script + Module.wrapper[1];
+	};
+	var wrapper = [
+		'(function (exports, require, module, __filename, __dirname) { ',
+		'\n});'
+	];
+	var wrapperProxy = new proxyConstructor(wrapper, {
+		__proto__: null,
+		set: function(target, property, value, receiver) {
+			patched = true;
+			return reflectSet(target, property, value, receiver);
+		},
+		defineProperty: function(target, property, descriptor) {
+			patched = true;
+			return objectDefineProperty(target, property, descriptor);
+		}
+	});
+	// wrapSafe returns the function of the CommonJS module of the file
+	// filename, whose code is content (compiled: see _compile). With
+	// Node's wrapper, the function is the module wrapper's
+	// (compileModuleFunction); with a wrapper code replaced, the script
+	// Module.wrap makes of the code is run, as Node runs it, and its
+	// completion value is the function. Ramune runs that script with the
+	// import function of the module (internal/importcall) in scope.
+	function wrapSafe(filename, content) {
+		if (patched) {
+			var wrapped = Module.wrap(content);
+			validateStringArgument(wrapped, 'code');
+			var runWrapped = compileFunctionNative('(function (__IMPORT_BINDING__) { return eval(arguments[1]); })', filename);
+			return runWrapped(importFunction(filename), wrapped + '\n//# sourceURL=' + stringReplace(filename, /[\r\n]/g, ' '));
+		}
+		return compileModuleFunction(content, filename, false);
 	}
-	// loadModuleFile loads the module of the file absPath into moduleObj, or
-	// into a new module object if moduleObj is undefined, and returns the
-	// module object (see loadFileModule).
-	function loadModuleFile(moduleObj, absPath, parentModule, forImport) {
-		// A .node file is an addon, which Node loads with process.dlopen
-		// (Module._extensions['.node'], and the addon format of import()).
-		var loaded = findLongestRegisteredExtension(absPath) === '.node' ? [undefined, 'addon'] : loadModuleNative(absPath);
-		var code = loaded[0];
-		var format = loaded[1];
-		if (format === 'json') {
-			var jsonExports = parseJSONModule(code, absPath);
-			var jsonModule = moduleObj || newFileModule(absPath, parentModule);
-			jsonModule.exports = jsonExports;
-			jsonModule.loaded = true;
-			weakMapSet(moduleFormats, jsonModule, format);
-			return jsonModule;
-		}
-		if (format === 'module-async' && !forImport) throw requireAsyncModule(absPath, parentModule);
-
-		// The module is in the cache before it is evaluated, for circular
-		// requires.
-		if (moduleObj === undefined) moduleObj = newFileModule(absPath, parentModule);
-		weakMapSet(moduleFormats, moduleObj, format);
-		if (typeof globalThis.__bunPluginResolve === 'function') {
-			var plugin = globalThis.__bunPluginResolve(absPath);
-			if (plugin && plugin.callback) {
-				var pResult = plugin.callback({ path: absPath, loader: plugin.loader || 'js' });
-				if (pResult && pResult.exports) {
-					moduleObj.exports = pResult.exports;
-					weakMapSet(moduleFormats, moduleObj, 'commonjs');
-					weakMapSet(pluginModules, moduleObj, true);
-					return moduleObj;
-				}
-				if (pResult && pResult.contents) {
-					code = pResult.contents;
-					format = 'commonjs';
-					weakMapSet(moduleFormats, moduleObj, format);
-					weakMapSet(pluginModules, moduleObj, true);
-				}
-			}
-		}
-
-		if (format === 'addon') {
-			// Ramune cannot load addons: one fails as it does in Node with
-			// --no-addons.
-			forgetModule(absPath, moduleObj, parentModule);
-			if (forImport) nodeModule('internal/util').emitExperimentalWarning('Importing addons');
-			throw dlopenDisabledError();
-		}
-
-		var modDir = path.dirname(absPath);
-		var childRequire = format === 'module' || format === 'module-async' ? makeImportRequire(moduleObj) : makeRequire(moduleObj);
-		weakMapSet(moduleRequires, moduleObj, childRequire);
-		var async = format === 'module-async';
-		var evaluation;
-		// A module that throws leaves the cache and its parent's
-		// children, as in Node.
-		var threw = true;
+	// Module.prototype._compile: compiles and runs content, the source of
+	// the file filename, as the module's code. format is that of Node's
+	// loader ('commonjs', 'module', 'commonjs-typescript',
+	// 'module-typescript', 'typescript', or undefined, which the source
+	// tells). __go_module_compile compiles the source: TypeScript to
+	// JavaScript, and an ES module to CommonJS, whose static imports are
+	// calls of a require function that resolves as import() does
+	// (makeImportRequire). An ES module with top-level await evaluates
+	// asynchronously, for import() and as the main module; require does
+	// not take it.
+	function moduleProtoCompile(content, filename, format) {
+		var compiled = moduleCompileNative(content, filename, format);
+		var code = compiled[0];
+		var outFormat = compiled[1];
+		weakMapSet(moduleFormats, this, outFormat);
+		var loadKind = weakMapGet(moduleLoadKinds, this);
+		var async = outFormat === 'module-async';
+		if (async && loadKind === undefined) throw requireAsyncModule(filename, weakMapGet(moduleLastParents, this));
+		var esm = async || outFormat === 'module';
+		var compiledWrapper = esm ? compileModuleFunction(code, filename, async) : wrapSafe(filename, code);
+		// import() finds the export names of a CommonJS module before it
+		// evaluates the module, as Node's createCJSModuleWrap does.
+		if (!esm && loadKind === 'import' && weakMapGet(pluginModules, this) !== true) cjsPreparseModuleExports(filename, true);
+		var dirname = path.dirname(filename);
+		var require = esm ? makeImportRequire(this) : makeRequireFunction(this);
+		var exports = this.exports;
+		var thisValue = exports;
+		var module = this;
+		if (requireDepth === 0) statCache = new resolutionMapConstructor();
+		this[kIsExecuting] = true;
+		var result;
 		try {
-			// import() finds the export names of a CommonJS module before
-			// it evaluates the module, as Node's createCJSModuleWrap does.
-			if (forImport && format === 'commonjs' && weakMapGet(pluginModules, moduleObj) !== true) cjsPreparseModuleExports(absPath, true);
-			var fn = compileModuleFunction(code, absPath, async);
-			evaluation = reflectApply(fn, moduleObj.exports, [moduleObj.exports, childRequire, moduleObj, absPath, modDir]);
-			threw = false;
+			result = reflectApply(compiledWrapper, thisValue, [exports, require, module, filename, dirname]);
 		} finally {
-			if (threw) forgetModule(absPath, moduleObj, parentModule);
+			this[kIsExecuting] = false;
+			if (requireDepth === 0) statCache = null;
 		}
-		if (async) {
-			weakMapSet(moduleEvaluations, moduleObj, evaluation);
-			reflectApply(modulePromiseThen, evaluation, [function() {
-				weakMapDelete(moduleEvaluations, moduleObj);
-				moduleObj.loaded = true;
-			}, function() {
-				weakMapDelete(moduleEvaluations, moduleObj);
-				forgetModule(absPath, moduleObj, parentModule);
-			}]);
-		} else {
-			moduleObj.loaded = true;
-		}
-		return moduleObj;
+		if (!async) return result;
+		followModuleEvaluation(module, filename, result, loadKind === 'main');
+		return undefined;
 	}
-
-	// makeRequire returns the require function of the module object
-	// parentModule (Node's makeRequireFunction and Module.prototype.require)
-	// or, without one, the global require, which resolves from the module
-	// of globalRequireParent and loads modules that have no parent. A
-	// builtin module, and then a package that Dependencies() bundled, come
-	// before the files of Node's resolution.
-	function makeRequire(parentModule) {
-		function resolutionParent() {
-			return parentModule !== undefined ? parentModule : globalRequireParent();
+	// followModuleEvaluation keeps the Promise of the evaluation of module,
+	// an ES module with top-level await, until it settles: the module is
+	// loaded then, or leaves the cache. The main module's rejection is
+	// uncaught, as Node's ESM loader reports an entry's.
+	function followModuleEvaluation(module, filename, evaluation, isMain) {
+		weakMapSet(moduleEvaluations, module, evaluation);
+		reflectApply(modulePromiseThen, evaluation, [function() {
+			weakMapDelete(moduleEvaluations, module);
+			module.loaded = true;
+			weakMapSet(moduleLoadExports, module, module.exports);
+		}, function(reason) {
+			weakMapDelete(moduleEvaluations, module);
+			if (Module._cache[filename] === module) delete Module._cache[filename];
+			removeChild(weakMapGet(moduleLastParents, module), module);
+			if (isMain) webEvents.reportException(reason);
+		}]);
+	}
+	// loadSource is Node's: the source of the module's file, read as
+	// fs.readFileSync(filename, 'utf8') reads it.
+	function loadSource(mod, filename, formatFromNode) {
+		if (mod[kFormat] === undefined) mod[kFormat] = formatFromNode;
+		return { __proto__: null, source: moduleReadNative(filename), format: formatFromNode };
+	}
+	// pluginLoad returns what the first plugin of Ramune.plugin()
+	// (buncompat.go) whose filter matches filename gives for its module:
+	// {exports} or {contents, loader}, or undefined.
+	function pluginLoad(filename) {
+		var resolvePlugin = globalThis.__bunPluginResolve;
+		if (typeof resolvePlugin !== 'function') return undefined;
+		var plugin = resolvePlugin(filename);
+		if (!plugin || !plugin.callback) return undefined;
+		return plugin.callback({ path: filename, loader: plugin.loader || 'js' });
+	}
+	// typeFromPackageJSON is the type field of the package.json nearest
+	// filename.
+	function typeFromPackageJSON(filename) {
+		var pkg = getNearestParentPackageJSON(filename);
+		return pkg === undefined ? undefined : pkg.data.type;
+	}
+	// Module._extensions['.js'], which loads the files of every extension
+	// that has no handler of its own, with the format of Node's loader:
+	// that of the extension, and of a .js, .ts or extensionless file the
+	// type of its package. Ramune also loads .tsx files, as .ts files.
+	// A plugin of Ramune.plugin() whose filter matches the file gives its
+	// exports, or its code.
+	var extensionJS = function(module, filename) {
+		var pluginResult = pluginLoad(filename);
+		if (pluginResult && pluginResult.exports) {
+			weakMapSet(pluginModules, module, true);
+			module.exports = pluginResult.exports;
+			return;
 		}
-		var req = function require(id) {
-			if (typeof id !== 'string') throw new (resolutionErrors().ERR_INVALID_ARG_TYPE)('id', 'string', id);
-			if (id === '') throw new (resolutionErrors().ERR_INVALID_ARG_VALUE)('id', id, 'must be a non-empty string');
-			var builtinName = id;
-			if (!isBuiltinModule(builtinName) && stringIndexOf(id, 'node:') === 0) {
-				builtinName = stringSlice(id, 5);
-				if (!isBuiltinModule(builtinName)) throw new (resolutionErrors().ERR_UNKNOWN_BUILTIN_MODULE)(id);
+		if (pluginResult && pluginResult.contents) {
+			weakMapSet(pluginModules, module, true);
+			var loader = pluginResult.loader;
+			module._compile(pluginResult.contents, filename, loader === 'ts' || loader === 'tsx' ? 'typescript' : undefined);
+			return;
+		}
+		var format;
+		var typeFromPjson;
+		if (stringEndsWith(filename, '.cjs')) {
+			format = 'commonjs';
+		} else if (stringEndsWith(filename, '.mjs')) {
+			format = 'module';
+		} else if (stringEndsWith(filename, '.js')) {
+			typeFromPjson = typeFromPackageJSON(filename);
+			if (typeFromPjson === 'module' || typeFromPjson === 'commonjs' || !typeFromPjson) format = typeFromPjson;
+		} else if (stringEndsWith(filename, '.mts')) {
+			format = 'module-typescript';
+		} else if (stringEndsWith(filename, '.cts')) {
+			format = 'commonjs-typescript';
+		} else if (stringEndsWith(filename, '.ts') || stringEndsWith(filename, '.tsx')) {
+			typeFromPjson = typeFromPackageJSON(filename);
+			if (typeFromPjson === 'module') {
+				format = 'module-typescript';
+			} else if (typeFromPjson === 'commonjs') {
+				format = 'commonjs-typescript';
+			} else {
+				format = 'typescript';
 			}
-			var builtin = builtinModuleExports(builtinName);
-			if (builtin) return builtin;
-			var dependency = dependencyGlobal(id);
-			if (dependency !== undefined) return dependency;
-			return loadFileModule(resolveFilename(id, resolutionParent(), false), parentModule, false).exports;
-		};
-		// require.resolve(request, options) is the file require loads for
-		// request, or the id of the builtin module.
-		req.resolve = function resolve(request, options) {
-			if (typeof request !== 'string') throw new (resolutionErrors().ERR_INVALID_ARG_TYPE)('request', 'string', request);
-			return resolveFilename(request, resolutionParent(), false, options === undefined || options === null ? {} : options);
-		};
-		req.resolve.paths = function paths(request) {
-			if (typeof request !== 'string') throw new (resolutionErrors().ERR_INVALID_ARG_TYPE)('request', 'string', request);
-			return resolveLookupPaths(request, resolutionParent());
-		};
-		req._modules = _modules;
-		req.cache = _cache;
-		req.main = mainModule;
-		return req;
+		} else if (path.extname(filename) === '') {
+			typeFromPjson = typeFromPackageJSON(filename);
+			if (typeFromPjson === 'commonjs' || typeFromPjson === 'module') format = typeFromPjson;
+		}
+		var loaded = loadSource(module, filename, format);
+		module._compile(loaded.source, filename, loaded.format);
+	};
+	// Module._extensions['.json']: the module's exports are the file's JSON.
+	var extensionJSON = function(module, filename) {
+		var content = loadSource(module, filename, 'json').source;
+		try {
+			setOwnProperty(module, 'exports', jsonParse(stripBOM(content)));
+		} catch (err) {
+			err.message = filename + ': ' + err.message;
+			throw err;
+		}
+	};
+	// Module._extensions['.node']: an addon, which process.dlopen loads.
+	var extensionNode = function(module, filename) {
+		return p.dlopen(module, filename);
+	};
+	// requireResolve is require.resolve(request, options) of the module mod.
+	function requireResolve(mod, request, options) {
+		validateStringArgument(request, 'request');
+		var resolved = resolveForCJS(request, mod, false, {
+			__proto__: null,
+			shouldSkipModuleHooks: false,
+			requireResolveOptions: options === undefined || options === null ? {} : options
+		});
+		if (resolved.url === request && stringStartsWith(request, 'node:')) return resolved.url;
+		return resolved.filename;
 	}
-	// makeImportRequire returns the require function of the module object of
-	// an ES module, which Ramune compiles to CommonJS, so that the module's
+	// makeRequireFunction is Node's (internal/modules/helpers): the require
+	// function of the module mod, which calls its require method.
+	function makeRequireFunction(mod) {
+		if (!(mod instanceof Module)) throw new (resolutionErrors().ERR_INVALID_ARG_TYPE)('mod', 'Module', mod);
+		function require(path) {
+			return mod.require(path);
+		}
+		function resolve(request, options) {
+			return requireResolve(mod, request, options);
+		}
+		require.resolve = resolve;
+		function paths(request) {
+			validateStringArgument(request, 'request');
+			return Module._resolveLookupPaths(request, mod);
+		}
+		resolve.paths = paths;
+		setOwnProperty(require, 'main', p.mainModule);
+		require.extensions = Module._extensions;
+		require.cache = Module._cache;
+		return require;
+	}
+	// makeImportRequire returns the require function of the module of an
+	// ES module, which Ramune compiles to CommonJS, so that the module's
 	// static imports are calls of it: it resolves as import() does
-	// (resolveImport), with the import conditions. Its resolve and
-	// resolve.paths are those of require.
-	function makeImportRequire(moduleObj) {
-		var commonJSRequire = makeRequire(moduleObj);
-		var req = function require(specifier) {
-			if (typeof specifier !== 'string') throw new (resolutionErrors().ERR_INVALID_ARG_TYPE)('id', 'string', specifier);
+	// (resolveImport), with the import conditions, and loads files through
+	// Module._load, as Node's ESM loader loads the CommonJS modules an ES
+	// module imports (Ramune's ES modules too). Its other properties are
+	// those of require.
+	function makeImportRequire(module) {
+		var commonJSRequire = makeRequireFunction(module);
+		function require(specifier) {
+			validateStringArgument(specifier, 'id');
 			if (specifier === '') throw new (resolutionErrors().ERR_INVALID_ARG_VALUE)('id', specifier, 'must be a non-empty string');
-			var request = resolveImport(moduleObj.filename, specifier);
+			var request = resolveImport(module.filename, specifier);
 			if (request.kind === 'builtin') return builtinModuleExports(request.id);
 			if (request.kind === 'dependency') return request.exports;
-			return loadFileModule(request.path, moduleObj, false).exports;
-		};
-		req.resolve = commonJSRequire.resolve;
-		req._modules = _modules;
-		req.cache = _cache;
-		req.main = mainModule;
-		return req;
+			return wrapModuleLoad(request.path, module, false, kShouldSkipModuleHooks);
+		}
+		require.resolve = commonJSRequire.resolve;
+		setOwnProperty(require, 'main', p.mainModule);
+		require.extensions = Module._extensions;
+		require.cache = Module._cache;
+		return require;
 	}
-	globalThis.require = makeRequire(undefined);
+	// module.createRequire(filename) is Node's: the require function of a
+	// module of the file filename, a file URL or an absolute path (of a
+	// directory, when it ends in a separator).
+	function createRequireFromPath(filename, fileURL) {
+		var trailingSlash = stringEndsWith(filename, '/') || (isWindows && stringEndsWith(filename, '\\'));
+		var proxyPath = trailingSlash ? path.join(filename, 'noop.js') : filename;
+		var m = new Module(proxyPath);
+		m.filename = proxyPath;
+		if (fileURL !== undefined) m[kURL] = fileURL.href;
+		m.paths = Module._nodeModulePaths(m.path);
+		return makeRequireFunction(m);
+	}
+	var createRequireError = 'must be a file URL object, file URL string, or absolute path string';
+	function createRequire(filenameOrURL) {
+		var filepath;
+		var fileURL;
+		if (isURL(filenameOrURL) || (typeof filenameOrURL === 'string' && !path.isAbsolute(filenameOrURL))) {
+			try {
+				fileURL = new fileURLConstructor(filenameOrURL);
+				filepath = fileURLToFilePath(fileURL);
+			} catch (_) {
+				throw new (resolutionErrors().ERR_INVALID_ARG_VALUE)('filename', filenameOrURL, createRequireError);
+			}
+		} else if (typeof filenameOrURL !== 'string') {
+			throw new (resolutionErrors().ERR_INVALID_ARG_VALUE)('filename', filenameOrURL, createRequireError);
+		} else {
+			filepath = filenameOrURL;
+		}
+		return createRequireFromPath(filepath, fileURL);
+	}
+	// The ids of Node v26.14.0's builtin modules (BuiltinModule's
+	// getAllBuiltinModuleIds); module.builtinModules has those require
+	// loads in Ramune, and module.isBuiltin takes those.
+	var nodeBuiltinModuleIds = [
+		'_http_agent', '_http_client', '_http_common', '_http_incoming', '_http_outgoing', '_http_server',
+		'_tls_common', '_tls_wrap', 'assert', 'assert/strict', 'async_hooks', 'buffer', 'child_process',
+		'cluster', 'console', 'constants', 'crypto', 'dgram', 'diagnostics_channel', 'dns', 'dns/promises',
+		'domain', 'events', 'fs', 'fs/promises', 'http', 'http2', 'https', 'inspector', 'inspector/promises',
+		'module', 'net', 'os', 'path', 'path/posix', 'path/win32', 'perf_hooks', 'process', 'punycode',
+		'querystring', 'readline', 'readline/promises', 'repl', 'stream', 'stream/consumers',
+		'stream/promises', 'stream/web', 'string_decoder', 'sys', 'timers', 'timers/promises', 'tls',
+		'trace_events', 'tty', 'url', 'util', 'util/types', 'v8', 'vm', 'wasi', 'worker_threads', 'zlib',
+		'node:ffi', 'node:sea', 'node:sqlite', 'node:test', 'node:test/reporters'
+	];
+	var nodeBuiltinModuleIdSet = { __proto__: null };
+	for (var nodeBuiltinIndex = 0; nodeBuiltinIndex < nodeBuiltinModuleIds.length; nodeBuiltinIndex++) {
+		nodeBuiltinModuleIdSet[nodeBuiltinModuleIds[nodeBuiltinIndex]] = true;
+	}
+	function allBuiltinModuleIds() {
+		var ids = [];
+		for (var i = 0; i < nodeBuiltinModuleIds.length; i++) {
+			if (normalizeRequirableId(nodeBuiltinModuleIds[i]) !== undefined) arrayPush(ids, nodeBuiltinModuleIds[i]);
+		}
+		return ids;
+	}
+	// The builtinModules array the runtime made last. A builtin module that
+	// an install step registers after the loader is set up (dns, vm,
+	// dgram, ...) makes a new one, while code has not replaced it.
+	var currentBuiltinModules;
+	function refreshBuiltinModules(name) {
+		if (currentBuiltinModules === undefined || Module.builtinModules !== currentBuiltinModules) return;
+		if (nodeBuiltinModuleIdSet[name] !== true || arrayIncludes(currentBuiltinModules, name)) return;
+		currentBuiltinModules = objectFreeze(allBuiltinModuleIds());
+		Module.builtinModules = currentBuiltinModules;
+	}
+	// module.isBuiltin(moduleName): whether moduleName names one of Node's
+	// builtin modules that require loads.
+	function isBuiltin(moduleName) {
+		if (typeof moduleName !== 'string') return false;
+		if (nodeBuiltinModuleIdSet[moduleName] === true) return normalizeRequirableId(moduleName) !== undefined;
+		if (!stringStartsWith(moduleName, 'node:')) return false;
+		var id = stringSlice(moduleName, 5);
+		if (nodeBuiltinModuleIdSet[id] !== true && nodeBuiltinModuleIdSet[moduleName] !== true) return false;
+		return isBuiltinModule(id);
+	}
+	// Module._initPaths: the directories bare requests look in last, from
+	// NODE_PATH, the home directory and the runtime's prefix.
+	function initPaths() {
+		var env = p.env;
+		var homeDir = isWindows ? env.USERPROFILE : env.HOME;
+		var nodePath = env.NODE_PATH;
+		var execPath = typeof p.execPath === 'string' ? p.execPath : '';
+		var prefixDir = isWindows ? path.resolve(execPath, '..') : path.resolve(execPath, '..', '..');
+		var paths = [path.resolve(prefixDir, 'lib', 'node')];
+		if (homeDir) {
+			reflectApply(arrayUnshiftFunction, paths, [path.resolve(homeDir, '.node_libraries')]);
+			reflectApply(arrayUnshiftFunction, paths, [path.resolve(homeDir, '.node_modules')]);
+		}
+		if (nodePath) reflectApply(arrayUnshiftFunction, paths, arrayFilter(stringSplit(nodePath, path.delimiter), Boolean));
+		modulePaths = paths;
+		Module.globalPaths = arraySlice(modulePaths);
+	}
+	// Module._preloadModules: requires each of requests (Node's --require)
+	// from a module in the current directory.
+	function preloadModules(requests) {
+		if (!arrayIsArray(requests)) return;
+		isPreloading = true;
+		var parent = new Module('internal/preload', null);
+		try {
+			parent.paths = Module._nodeModulePaths(p.cwd());
+		} catch (e) {
+			if (e.code !== 'ENOENT') {
+				isPreloading = false;
+				throw e;
+			}
+		}
+		for (var n = 0; n < requests.length; n++) parent.require(requests[n]);
+		isPreloading = false;
+	}
+	// Module.runMain is run_main.js's executeUserEntryPoint: it loads the
+	// file main as the main module. Ramune's ES modules load through the
+	// CommonJS loader (see _compile).
+	function executeUserEntryPoint() {
+		var main = arguments.length > 0 && arguments[0] !== undefined ? arguments[0] : p.argv[1];
+		wrapModuleLoad(main, null, true);
+	}
+	// module.syncBuiltinESMExports: what code changed on the exports of a
+	// builtin module becomes the namespace's that import() gave for it.
+	function syncBuiltinESMExports() {
+		for (var i = 0; i < builtinFacades.length; i++) {
+			var facade = builtinFacades[i];
+			for (var j = 0; j < facade.names.length; j++) {
+				var name = facade.names[j];
+				facade.values[name] = reflectApply(objectHasOwnProperty, facade.exports, [name]) ? facade.exports[name] : undefined;
+			}
+		}
+	}
+	// The compile cache of module.enableCompileCache is V8's, which Ramune
+	// does not have: it stays disabled, as NODE_DISABLE_COMPILE_CACHE
+	// leaves it in Node.
+	var compileCacheStatus = objectFreeze({ __proto__: null, FAILED: 0, ENABLED: 1, ALREADY_ENABLED: 2, DISABLED: 3 });
+	function enableCompileCache(options) {
+		return { status: compileCacheStatus.DISABLED, message: 'Disabled because Ramune has no compile cache' };
+	}
+	function flushCompileCache() {}
+	function getCompileCacheDir() {
+		return undefined;
+	}
+	// module.findPackageJSON(specifier, base) is Node's
+	// (package_json_reader.js): the package.json of the package specifier
+	// names, or of the module it resolves to, from base.
+	var urlCanParse = fileURLConstructor.canParse;
+	function findPackageJSON(specifier) {
+		var base = arguments.length > 1 && arguments[1] !== undefined ? arguments[1] : 'data:';
+		if (arguments.length === 0) throw new (resolutionErrors().ERR_MISSING_ARGS)('specifier');
+		if (typeof specifier === 'symbol') validateStringArgument(specifier, 'specifier');
+		try {
+			specifier = String(specifier);
+		} catch (_) {
+			validateStringArgument(specifier, 'specifier');
+		}
+		var parentURL = base;
+		if (!isURL(base)) {
+			validateStringArgument(base, 'base');
+			parentURL = path.isAbsolute(base) ? filePathToURL(base) : new fileURLConstructor(base);
+		}
+		if (specifier && specifier[0] !== '.' && specifier[0] !== '/' && !reflectApply(urlCanParse, fileURLConstructor, [specifier])) {
+			return getPackageJSONURL(specifier, parentURL).packageJSONPath;
+		}
+		var resolvedTarget;
+		try {
+			resolvedTarget = esmResolver().defaultResolve(specifier, { parentURL: String(parentURL) }).url;
+		} catch (err) {
+			if (err.code === 'ERR_UNSUPPORTED_DIR_IMPORT') {
+				resolvedTarget = err.url;
+			} else {
+				throw err;
+			}
+		}
+		var pkg = getNearestParentPackageJSON(fileURLToFilePath(resolvedTarget));
+		return pkg === undefined ? undefined : pkg.path;
+	}
+	// A function that Node defines by assignment to a property has no name.
+	function anonymous(fn) {
+		objectDefineProperty(fn, 'name', { __proto__: null, value: '' });
+		return fn;
+	}
+
+	// Module's properties, in Node's order.
+	objectDefineProperty(Module, '_stat', {
+		__proto__: null,
+		get: function get() { return _stat; },
+		set: function set(stat) {
+			nodeModule('internal/util').emitExperimentalWarning('Module._stat');
+			_stat = stat;
+			return true;
+		},
+		configurable: true
+	});
+	Module._cache = { __proto__: null };
+	Module._pathCache = { __proto__: null };
+	Module._extensions = { __proto__: null };
+	Module.globalPaths = [];
+	objectDefineProperty(Module, 'wrap', {
+		__proto__: null,
+		get: function get() { return wrap; },
+		set: function set(value) {
+			patched = true;
+			wrap = value;
+		}
+	});
+	objectDefineProperty(Module, 'wrapper', {
+		__proto__: null,
+		get: function get() { return wrapperProxy; },
+		set: function set(value) {
+			patched = true;
+			wrapperProxy = value;
+		}
+	});
+	objectDefineProperty(Module.prototype, 'isPreloading', {
+		__proto__: null,
+		get: function get() { return isPreloading; }
+	});
+	// module.parent is the module that required the module first
+	// (deprecated: DEP0144, which Node reports with --pending-deprecation).
+	objectDefineProperty(Module.prototype, 'parent', {
+		__proto__: null,
+		get: objectDefineProperty(function() { return weakMapGet(moduleFirstParents, this); }, 'name', { __proto__: null, value: 'deprecated' }),
+		set: objectDefineProperty(function(value) { weakMapSet(moduleFirstParents, this, value); }, 'name', { __proto__: null, value: 'deprecated' })
+	});
+	Module.isBuiltin = isBuiltin;
+	objectDefineProperty(Module, '_readPackage', {
+		__proto__: null,
+		get: function get() { return _readPackage; },
+		set: function set(readPackage) {
+			nodeModule('internal/util').emitExperimentalWarning('Module._readPackage');
+			_readPackage = readPackage;
+			return true;
+		},
+		configurable: true
+	});
+	Module._findPath = anonymous(findPath);
+	Module._nodeModulePaths = anonymous(nodeModulePaths);
+	Module._resolveLookupPaths = anonymous(resolveLookupPaths);
+	Module._load = anonymous(moduleLoad);
+	Module._resolveFilename = anonymous(resolveFilename);
+	Module.prototype.load = anonymous(moduleProtoLoad);
+	Module.prototype.require = anonymous(moduleProtoRequire);
+	Module.prototype._compile = anonymous(moduleProtoCompile);
+	Module._extensions['.js'] = extensionJS;
+	Module._extensions['.json'] = extensionJSON;
+	Module._extensions['.node'] = extensionNode;
+	Module.createRequire = createRequire;
+	Module._initPaths = anonymous(initPaths);
+	Module._preloadModules = anonymous(preloadModules);
+	Module.syncBuiltinESMExports = syncBuiltinESMExports;
+	objectDefineProperty(Module.prototype, 'constructor', {
+		__proto__: null,
+		get: function get() { return Module; },
+		configurable: false,
+		enumerable: false
+	});
+	Module.Module = Module;
+	// What Node's initializeCJS adds.
+	currentBuiltinModules = objectFreeze(allBuiltinModuleIds());
+	Module.builtinModules = currentBuiltinModules;
+	Module._initPaths();
+	Module.runMain = executeUserEntryPoint;
+	// What lib/module.js adds. Ramune has no module.register(),
+	// module.registerHooks(), stripTypeScriptTypes or source map support.
+	Module.constants = objectFreeze({ __proto__: null, compileCacheStatus: compileCacheStatus });
+	Module.enableCompileCache = enableCompileCache;
+	Module.findPackageJSON = findPackageJSON;
+	Module.flushCompileCache = flushCompileCache;
+	Module.getCompileCacheDir = getCompileCacheDir;
+	_modules['module'] = Module;
+
+	// The global require, of code that is in no module (Runtime.Exec and
+	// Eval, a program's scripts): the require of the module
+	// globalRequireParent gives, which resolves from the program's entry,
+	// the file of __filename or [eval] (programReferrer).
+	function makeGlobalRequire() {
+		function require(id) {
+			return globalRequireParent().require(id);
+		}
+		function resolve(request, options) {
+			return requireResolve(globalRequireParent(), request, options);
+		}
+		require.resolve = resolve;
+		function paths(request) {
+			validateStringArgument(request, 'request');
+			return Module._resolveLookupPaths(request, globalRequireParent());
+		}
+		resolve.paths = paths;
+		setOwnProperty(require, 'main', p.mainModule);
+		require.extensions = Module._extensions;
+		require.cache = Module._cache;
+		return require;
+	}
+	globalThis.require = makeGlobalRequire();
 
 	// --- import(): ECMAScript's ImportCall, as Node's ESM loader runs it for
 	// CommonJS modules and scripts (lib/internal/modules/esm). Neither
 	// engine loads a module for import() in a script, so each import() call
 	// is a call of an import function (internal/importcall): a module's
 	// wrapper binds its own, whose referrer is the module, and the global
-	// one is the program's, for its scripts. A file's module loads as for
-	// require (loadFileModule), with require's resolution (which also tries
-	// extensions and directory indexes, as Ramune's static imports do) and
-	// cache, and the import() of an ES module with top-level await waits
-	// for its evaluation. The result is a module namespace object
+	// one is the program's, for its scripts. A file's module loads through
+	// the CommonJS loader, as Node's ESM loader loads a CommonJS module
+	// (Module._load, into the module it puts in the cache first); Ramune's
+	// ES modules, which it compiles to CommonJS, load the same way, and the
+	// import() of one with top-level await waits for its evaluation. A JSON
+	// module shares require's cache, as in Node. The result is a module namespace object
 	// (moduleNamespace), cached for each URL and type, as Node's module
 	// jobs are: one whose evaluation threw rejects again.
 	var importPromiseResolve = Promise.resolve;
 	var importPromiseReject = Promise.reject;
 	var importPromiseConstructor = Promise;
-	var proxyConstructor = Proxy;
 	var typeErrorConstructor = TypeError;
-	var objectKeys = Object.keys;
 	var objectIs = Object.is;
 	var objectPreventExtensions = Object.preventExtensions;
 	var reflectOwnKeys = Reflect.ownKeys;
-	var reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
 	var reflectDefineProperty = Reflect.defineProperty;
 	var reflectDeleteProperty = Reflect.deleteProperty;
 	var reflectHas = Reflect.has;
 	var symbolToStringTag = Symbol.toStringTag;
 	var arraySort = uncurryThis(Array.prototype.sort);
-	var arraySlice = uncurryThis(Array.prototype.slice);
-	var arrayPush = uncurryThis(Array.prototype.push);
-	var mapGet = uncurryThis(Map.prototype.get);
-	var mapSet = uncurryThis(Map.prototype.set);
 	var markModuleNamespace = ramuneUtilBridge.markModuleNamespace;
 	delete ramuneUtilBridge.markModuleNamespace;
 	var importCache = new Map();
@@ -3788,8 +4380,8 @@ func nodeCompatJSSource() string {
 			return { kind: 'builtin', id: builtinId, url: specifier, format: 'builtin' };
 		}
 		if (isBareSpecifier(specifier)) {
-			var dependency = dependencyGlobal(specifier);
-			if (dependency !== undefined) return { kind: 'dependency', exports: dependency, url: 'ramune-dependency:' + specifier, format: 'commonjs' };
+			var dependency = dependencyModule(specifier);
+			if (dependency !== undefined) return { kind: 'dependency', exports: dependency.exports, url: 'ramune-dependency:' + specifier, format: 'commonjs' };
 		}
 		var parentURL = filePathToURL(referrer).href;
 		var resolved;
@@ -3838,7 +4430,7 @@ func nodeCompatJSSource() string {
 			var url = new fileURLConstructor(errorURL);
 			if (url.protocol !== 'file:') return undefined;
 			var filePath = fileURLToFilePath(url);
-			var found = tryExtensions(filePath, moduleExtensions);
+			var found = tryExtensions(filePath, moduleExtensions(), false);
 			if (!found && moduleStatNative(filePath) === 1) found = lenientPackageFile(filePath);
 			return found ? { path: found, search: url.search, hash: url.hash } : undefined;
 		} catch (_) {
@@ -3852,10 +4444,11 @@ func nodeCompatJSSource() string {
 		var main = readPackage(path.resolve(packagePath, 'package.json')).main;
 		if (main) {
 			var mainPath = path.resolve(packagePath, main);
-			var found = tryFile(mainPath) || tryExtensions(mainPath, moduleExtensions) || tryExtensions(path.resolve(mainPath, 'index'), moduleExtensions);
+			var exts = moduleExtensions();
+			var found = tryFile(mainPath, false) || tryExtensions(mainPath, exts, false) || tryExtensions(path.resolve(mainPath, 'index'), exts, false);
 			if (found) return found;
 		}
-		return tryExtensions(path.resolve(packagePath, 'index'), moduleExtensions) || undefined;
+		return tryExtensions(path.resolve(packagePath, 'index'), moduleExtensions(), false) || undefined;
 	}
 	// fileRequest is the request for the module of the file absPath, whose
 	// URL has the query search and the fragment hash.
@@ -3872,15 +4465,31 @@ func nodeCompatJSSource() string {
 	function evaluateImport(request) {
 		if (request.kind === 'builtin') return builtinNamespace(builtinModuleExports(request.id));
 		if (request.kind === 'dependency') return commonJSNamespace(request.exports);
-		if (request.format === 'json' && stringIndexOf(request.url, '?') !== -1) {
-			// The JSON module of a URL with a query is its own, not the
-			// one require shares with import(), as in Node.
-			var jsonExports = parseJSONModule(loadModuleNative(request.path)[0], request.path);
-			return moduleNamespace(['default'], function() { return jsonExports; });
+		if (request.format === 'json') return jsonNamespace(request);
+		var filename = request.path;
+		if (stringEndsWith(filename, '.node')) {
+			// An addon, which Ramune cannot load: it fails as it does in
+			// Node with --no-addons.
+			nodeModule('internal/util').emitExperimentalWarning('Importing addons');
+			throw dlopenDisabledError();
 		}
-		var moduleObj = loadFileModule(request.path, undefined, true);
+		// As Node's createCJSModuleWrap and loadCJSModuleWithModuleLoad: the
+		// module is in the cache before it loads, and import() takes what
+		// Module._load returns (which a replaced Module._load may give
+		// without loading the module).
+		var moduleObj = cjsEmplaceModuleCacheEntry(filename);
+		var exports;
+		var loadedNow = false;
+		if (!moduleObj.loaded && weakMapGet(moduleEvaluations, moduleObj) === undefined) {
+			weakMapSet(moduleLoadKinds, moduleObj, 'import');
+			try {
+				exports = wrapModuleLoad(filename, undefined, false, kShouldSkipModuleHooks);
+			} finally {
+				weakMapDelete(moduleLoadKinds, moduleObj);
+			}
+			loadedNow = true;
+		}
 		var format = weakMapGet(moduleFormats, moduleObj);
-		if (format === 'json') return moduleNamespace(['default'], function() { return moduleObj.exports; });
 		if (format === 'module' || format === 'module-async') {
 			var evaluation = weakMapGet(moduleEvaluations, moduleObj);
 			if (evaluation !== undefined) {
@@ -3888,11 +4497,49 @@ func nodeCompatJSSource() string {
 			}
 			return esModuleNamespace(moduleObj);
 		}
-		if (weakMapGet(pluginModules, moduleObj) === true) return commonJSNamespace(moduleObj.exports);
+		if (loadedNow) {
+			if (!moduleObj.loaded) {
+				moduleObj.exports = exports;
+				moduleObj.loaded = true;
+			}
+		} else {
+			exports = weakMapGet(moduleLoadExports, moduleObj);
+			if (exports === undefined) exports = moduleObj.exports;
+		}
+		weakMapDelete(moduleLoadExports, moduleObj);
+		if (weakMapGet(pluginModules, moduleObj) === true) return commonJSNamespace(exports);
 		// A module that require loaded before has no export names yet.
 		var exportNames = weakMapGet(moduleExportNames, moduleObj);
-		if (exportNames === undefined) exportNames = cjsPreparseModuleExports(request.path, true);
-		return commonJSNamespace(moduleObj.exports, exportNames);
+		if (exportNames === undefined) exportNames = cjsPreparseModuleExports(filename, true);
+		return commonJSNamespace(exports, exportNames);
+	}
+	// jsonNamespace is the namespace of the JSON module of request, as
+	// Node's json translator makes it: the module of the file in the cache
+	// of require, if it is loaded, or a new one that goes into the cache,
+	// unless the URL has a query or a fragment, which makes the module its
+	// own.
+	function jsonNamespace(request) {
+		var url = request.url;
+		var modulePath = request.path;
+		var shared = stringIndexOf(url, '?') === -1 && stringIndexOf(url, '#') === -1;
+		var module;
+		if (shared) {
+			module = Module._cache[modulePath];
+			if (module && module.loaded) {
+				var cachedExports = module.exports;
+				return moduleNamespace(['default'], function() { return cachedExports; });
+			}
+		}
+		var source = moduleReadNative(modulePath);
+		var exports;
+		try {
+			exports = jsonParse(stripBOM(source));
+		} catch (err) {
+			err.message = modulePath + ': ' + err.message;
+			throw err;
+		}
+		if (shared) Module._cache[modulePath] = { exports: exports, loaded: true };
+		return moduleNamespace(['default'], function() { return exports; });
 	}
 
 	// moduleNamespace returns a module namespace object, as ECMAScript's
@@ -4007,11 +4654,15 @@ func nodeCompatJSSource() string {
 	}
 	// builtinNamespace is the namespace of a builtin module, as Node's
 	// getESMFacade makes it: default is the module, and its other exports
-	// are the module's own enumerable properties when it was imported.
+	// are the module's own enumerable properties when it was imported, with
+	// the values they had then, or when module.syncBuiltinESMExports() ran
+	// last (builtinFacades).
+	var builtinFacades = [];
 	function builtinNamespace(exports) {
 		var values = { __proto__: null };
 		var names = objectKeys(exports);
 		for (var i = 0; i < names.length; i++) values[names[i]] = exports[names[i]];
+		arrayPush(builtinFacades, { exports: exports, names: arraySlice(names), values: values });
 		values['default'] = exports;
 		arrayPush(names, 'default');
 		return moduleNamespace(names, function(name) { return values[name]; });
@@ -4048,41 +4699,7 @@ func nodeCompatJSSource() string {
 		globalThis.exports = globalThis.module.exports;
 	}
 
-	// module.createRequire(filename) is Node's: the require function of a
-	// module of the file filename, a file URL or an absolute path (of a
-	// directory, when it ends in a separator).
-	var createRequireError = 'must be a file URL object, file URL string, or absolute path string';
-	function createRequire(filenameOrURL) {
-		var filepath;
-		if (isURL(filenameOrURL) || (typeof filenameOrURL === 'string' && !path.isAbsolute(filenameOrURL))) {
-			try {
-				filepath = fileURLToFilePath(new fileURLConstructor(filenameOrURL));
-			} catch (_) {
-				throw new (resolutionErrors().ERR_INVALID_ARG_VALUE)('filename', filenameOrURL, createRequireError);
-			}
-		} else if (typeof filenameOrURL !== 'string') {
-			throw new (resolutionErrors().ERR_INVALID_ARG_VALUE)('filename', filenameOrURL, createRequireError);
-		} else {
-			filepath = filenameOrURL;
-		}
-		var trailingSlash = stringEndsWith(filepath, '/') || (isWindows && stringEndsWith(filepath, '\\'));
-		var proxyPath = trailingSlash ? path.join(filepath, 'noop.js') : filepath;
-		var proxyModule = new Module(proxyPath);
-		proxyModule.filename = proxyPath;
-		proxyModule.paths = nodeModulePaths(proxyModule.path);
-		return makeRequire(proxyModule);
-	}
-	// module.isBuiltin(moduleName) is whether require takes moduleName for a
-	// builtin module.
-	function isBuiltin(moduleName) {
-		return typeof moduleName === 'string' && normalizeRequirableId(moduleName) !== undefined;
-	}
 	globalThis.module.createRequire = createRequire;
-	_modules['module'] = {
-		createRequire: createRequire,
-		isBuiltin: isBuiltin,
-		Module: { createRequire: createRequire, isBuiltin: isBuiltin }
-	};
 
 	// --- The program: what ramune run, RunFile and a worker thread run
 	// (program.go). ramuneUtil.program starts it and runs its entry, as
@@ -4168,21 +4785,28 @@ func nodeCompatJSSource() string {
 				var module;
 				var base;
 				if (kind === 'main') {
+					// The main module, as Module._load makes it for
+					// Module.runMain, and loads it (load).
 					module = new Module(name, null);
-					module.filename = name;
-					module.paths = nodeModulePaths(module.path);
+					setOwnProperty(p, 'mainModule', module);
+					setOwnProperty(module.require, 'main', p.mainModule);
 					module.id = '.';
-					mainModule = module;
-					p.mainModule = module;
-					_cache[name] = module;
+					module[kIsMainSymbol] = true;
+					Module._cache[name] = module;
+					module[kIsCachedByESMLoader] = false;
+					module[kURL] = undefined;
+					module[kFormat] = undefined;
+					module.filename = name;
+					module.paths = Module._nodeModulePaths(module.path);
 					base = module.path;
 					globalThis.__filename = name;
 					globalThis.__dirname = base;
 				} else if (kind === 'eval') {
+					// evalScript's module (lib/internal/process/execution.js).
 					base = __go_cwd();
 					module = new Module(name);
 					module.filename = path.join(base, name);
-					module.paths = nodeModulePaths(base);
+					module.paths = Module._nodeModulePaths(base);
 					globalThis.__filename = name;
 					globalThis.__dirname = '.';
 				} else {
@@ -4191,11 +4815,9 @@ func nodeCompatJSSource() string {
 					return;
 				}
 				entryModule = module;
-				var req = makeRequire(module);
-				moduleRequires.set(module, req);
 				globalThis.module = module;
 				globalThis.exports = module.exports;
-				globalThis.require = req;
+				globalThis.require = makeRequireFunction(module);
 			},
 			// runEntry(entry, shape) runs the entry: a script for shape
 			// 'script'; for 'function' a function, or the source of a
@@ -4206,17 +4828,28 @@ func nodeCompatJSSource() string {
 			// with top-level await. What it throws is uncaught.
 			runEntry: function(entry, shape) {
 				var result = entry;
+				// The main module runs as _compile runs a module.
+				var main = entryKind === 'main';
+				if (main) {
+					if (requireDepth === 0) statCache = new resolutionMapConstructor();
+					entryModule[kIsExecuting] = true;
+				}
 				try {
 					if (typeof entry !== 'function') {
 						result = indirectEval(entry + '\n//# sourceURL=' + stringReplace(entryName, /[\r\n]/g, ' '));
 					}
 					if (shape !== 'script') {
 						var entryFunction = result(importFunction(programReferrer()));
-						result = reflectApply(entryFunction, entryKind === 'main' ? entryModule.exports : undefined, []);
+						result = reflectApply(entryFunction, main ? entryModule.exports : undefined, []);
 					}
 				} catch (error) {
 					webEvents.reportException(error);
 					return;
+				} finally {
+					if (main) {
+						entryModule[kIsExecuting] = false;
+						if (requireDepth === 0) statCache = null;
+					}
 				}
 				if (shape === 'async') {
 					followEntry(result);

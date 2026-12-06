@@ -57,12 +57,14 @@ func transformSource(filename, source string, commonJS bool) (string, error) {
 	feedName := filepath.Base(filename)
 	if commonJS {
 		module = core.ModuleKindCommonJS
-		// .mjs / .cjs force their module kind regardless of CompilerOptions.
-		// Rename the feed so tsgo treats it as ambiguous .js and honours
-		// Module=CommonJS. The source content is plain JS in either case.
+		// .mjs, .cjs, .mts and .cts force their module kind regardless of
+		// CompilerOptions. Rename the feed so tsgo treats it as ambiguous
+		// .js or .ts and honours Module=CommonJS.
 		switch strings.ToLower(filepath.Ext(feedName)) {
 		case ".mjs", ".cjs":
 			feedName = strings.TrimSuffix(feedName, filepath.Ext(feedName)) + ".js"
+		case ".mts", ".cts":
+			feedName = strings.TrimSuffix(feedName, filepath.Ext(feedName)) + ".ts"
 		}
 	}
 	r, err := tsgotranspile.Transpile(source, tsgotranspile.Options{
@@ -80,20 +82,15 @@ func transformSource(filename, source string, commonJS bool) (string, error) {
 	return r.JS, nil
 }
 
-// goLoadModuleFunc returns __go_load_module(path), which reads the file of a
-// module and compiles it for the module wrapper (nodecompat.go): TypeScript
-// loses its types and an ES module becomes CommonJS, and import() calls
-// become calls of the module's import function (internal/importcall). It
-// returns [code, format], where format is "json", "commonjs", "module" (an
-// ES module) or "module-async" (one with top-level await, which its
-// CommonJS keeps, for an async module wrapper).
-func (r *Runtime) goLoadModuleFunc() GoFunc {
+// goModuleReadFunc returns __go_module_read(path), the source of the file of
+// a module, as the CommonJS loader reads it (Node's defaultLoadImpl:
+// fs.readFileSync(filename, 'utf8')).
+func (r *Runtime) goModuleReadFunc() GoFunc {
 	return func(args []any) (any, error) {
 		if len(args) < 1 {
-			return nil, fmt.Errorf("load: path required")
+			return nil, fmt.Errorf("module read: path required")
 		}
 		absPath, _ := args[0].(string)
-
 		if err := r.perms.CheckRead(absPath); err != nil {
 			return nil, err
 		}
@@ -101,31 +98,68 @@ func (r *Runtime) goLoadModuleFunc() GoFunc {
 		if err != nil {
 			return nil, err
 		}
-		source := string(data)
+		return string(data), nil
+	}
+}
 
-		ext := filepath.Ext(absPath)
-		if ext == ".json" {
-			return []any{source, "json"}, nil
+// goModuleCompileFunc returns __go_module_compile(source, filename, format),
+// which compiles the source of a module for the module wrapper, as
+// Module.prototype._compile is given it (nodecompat.go). format is the
+// format the loader found for the file, or undefined:
+//
+//   - "commonjs": the source is CommonJS as it is;
+//   - "module": an ES module, which becomes CommonJS;
+//   - "typescript", "commonjs-typescript", "module-typescript": TypeScript,
+//     which loses its types; tsgo's CommonJS emit makes its ESM syntax
+//     CommonJS whatever the format says, as Ramune runs TypeScript;
+//   - undefined: an ES module if it has ESM syntax, else CommonJS.
+//
+// In each, import() calls become calls of the module's import function
+// (internal/importcall). It returns [code, format], where format is
+// "commonjs", "module" (an ES module) or "module-async" (one with top-level
+// await, which its CommonJS keeps, for an async module wrapper).
+func (r *Runtime) goModuleCompileFunc() GoFunc {
+	return func(args []any) (any, error) {
+		if len(args) < 2 {
+			return nil, fmt.Errorf("module compile: source and filename required")
 		}
-
-		isTS := ext == ".ts" || ext == ".tsx"
-		isESM := isESMSource(absPath, source)
-		format := "commonjs"
+		source, _ := args[0].(string)
+		filename, _ := args[1].(string)
+		format := ""
+		if len(args) > 2 {
+			format, _ = args[2].(string)
+		}
+		isTS := false
+		var isESM bool
+		switch format {
+		case "commonjs":
+		case "module":
+			isESM = true
+		case "module-typescript":
+			isTS, isESM = true, true
+		case "commonjs-typescript":
+			isTS = true
+		case "typescript":
+			isTS = true
+			isESM = esmImportRe.MatchString(source)
+		default:
+			isESM = esmImportRe.MatchString(source)
+		}
+		outFormat := "commonjs"
 		if isESM {
-			format = "module"
-			if tsgotranspile.HasTopLevelAwait(source, absPath) {
-				format = "module-async"
+			outFormat = "module"
+			if tsgotranspile.HasTopLevelAwait(source, filename) {
+				outFormat = "module-async"
 			}
 		}
 
 		// import() calls are rewritten before tsgo, whose CommonJS emit would
 		// make them require() calls.
-		source = importcall.Rewrite(source, absPath)
+		code := importcall.Rewrite(source, filename)
 		// One tsgo pass covers both TS type-stripping and ESM->CJS conversion.
-		// require() is a CJS context, so any TS file loaded here must emit CJS
-		// regardless of whether the source happens to use ESM syntax.
 		if isTS || isESM {
-			source, err = transformSource(absPath, source, isTS || isESM)
+			var err error
+			code, err = transformSource(filename, code, true)
 			if err != nil {
 				return nil, err
 			}
@@ -133,7 +167,7 @@ func (r *Runtime) goLoadModuleFunc() GoFunc {
 
 		// The code is a function body in the module wrapper, where a
 		// hashbang is not valid syntax.
-		return []any{hashbangToComment(source), format}, nil
+		return []any{hashbangToComment(code), outFormat}, nil
 	}
 }
 

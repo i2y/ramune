@@ -46,9 +46,8 @@ func vmJSSource() string {
 		return vm.runInNewContext(this._code, sandbox, opts);
 	};
 
-	if (globalThis.require && globalThis.require._modules) {
-		globalThis.require._modules['vm'] = vm;
-	}
+	var ramuneUtil = globalThis.__ramuneUtil;
+	if (ramuneUtil && typeof ramuneUtil.setBuiltinModule === 'function') ramuneUtil.setBuiltinModule('vm', vm);
 })();
 `
 }

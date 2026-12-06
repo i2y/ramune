@@ -196,7 +196,7 @@ func fsWatchJSSource() string {
 		}
 	};
 
-	var fs = globalThis.require._modules && globalThis.require._modules['fs'];
+	var fs = globalThis.__ramuneUtil.loadBuiltinModule('fs');
 	if (!fs) return;
 
 	fs.watch = function(path, opts, listener) {

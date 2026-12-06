@@ -268,9 +268,8 @@ func dnsJSSource() string {
 			reverse: function(ip) { return _dnsPromise(__go_dns_reverse, ip); }
 		}
 	};
-	if (typeof globalThis.require !== 'undefined' && globalThis.require._modules) {
-		globalThis.require._modules['dns'] = dns;
-	}
+	var ramuneUtil = globalThis.__ramuneUtil;
+	if (ramuneUtil && typeof ramuneUtil.setBuiltinModule === 'function') ramuneUtil.setBuiltinModule('dns', dns);
 })();
 `
 }

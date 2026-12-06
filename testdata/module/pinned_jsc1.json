@@ -1,0 +1,14 @@
+{
+  "2": {
+    "result": [
+      "registerHooks",
+      "register",
+      "stripTypeScriptTypes",
+      "findSourceMap",
+      "SourceMap",
+      "getSourceMapsSupport",
+      "setSourceMapsSupport"
+    ],
+    "reason": "Ramune has no module customization hooks (registerHooks, register), no TypeScript type stripping API and no source map support"
+  }
+}

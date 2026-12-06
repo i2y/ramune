@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -64,6 +65,16 @@ func init() {
 		exitCode, _, err := r.runProgram(context.Background(), start, filename, entry, shape)
 		return exitCode, err
 	}
+}
+
+// mainModulePath is the file of the main module whose entry is the file
+// abs, an absolute path: its real path, as Node's Module._findPath gives it
+// for a main module (toRealPath), or abs when it has none.
+func mainModulePath(abs string) string {
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	return abs
 }
 
 // startProgramAs starts a program on the main thread whose entry, of kind

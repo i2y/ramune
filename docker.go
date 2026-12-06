@@ -615,8 +615,7 @@ func dockerModuleJS() string {
 		});
 	};
 
-	if (typeof globalThis.require !== 'undefined' && globalThis.require._modules) {
-		globalThis.require._modules['dockerode'] = Docker;
-	}
+	var ramuneUtil = globalThis.__ramuneUtil;
+	if (ramuneUtil && typeof ramuneUtil.setBuiltinModule === 'function') ramuneUtil.setBuiltinModule('dockerode', Docker);
 })();`
 }

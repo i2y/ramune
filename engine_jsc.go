@@ -705,6 +705,11 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 			initErr <- fmt.Errorf("ramune: failed to load bundle: %w", err)
 			return
 		}
+		if err := r.registerDependenciesLocked(cfg.dependencies); err != nil {
+			releaseCtx()
+			initErr <- fmt.Errorf("ramune: failed to register bundled packages: %w", err)
+			return
+		}
 	}
 
 	// Clean up initialization artifacts.

@@ -1,0 +1,102 @@
+{
+  "2": {
+    "result": [
+      "registerHooks",
+      "register",
+      "stripTypeScriptTypes",
+      "findSourceMap",
+      "SourceMap",
+      "getSourceMapsSupport",
+      "setSourceMapsSupport"
+    ],
+    "reason": "Ramune has no module customization hooks (registerHooks, register), no TypeScript type stripping API and no source map support"
+  },
+  "1": {
+    "result": [
+      "length: number c",
+      "name: string c",
+      "arguments: accessor get arguments -",
+      "caller: accessor get caller -",
+      "prototype: object w",
+      "_stat: accessor get set c",
+      "_cache: object w e c",
+      "_pathCache: object w e c",
+      "_extensions: object w e c",
+      "globalPaths: object w e c",
+      "wrap: accessor get set",
+      "wrapper: accessor get set",
+      "isBuiltin: function isBuiltin/1 w e c",
+      "_readPackage: accessor get set c",
+      "_findPath: function /3 w e c",
+      "_nodeModulePaths: function /1 w e c",
+      "_resolveLookupPaths: function /2 w e c",
+      "_load: function /3 w e c",
+      "_resolveFilename: function /4 w e c",
+      "createRequire: function createRequire/1 w e c",
+      "_initPaths: function /0 w e c",
+      "_preloadModules: function /1 w e c",
+      "syncBuiltinESMExports: function syncBuiltinESMExports/0 w e c",
+      "Module: function Module/0 w e c",
+      "builtinModules: object w e c",
+      "runMain: function executeUserEntryPoint/0 w e c",
+      "constants: object w e c",
+      "enableCompileCache: function enableCompileCache/1 w e c",
+      "findPackageJSON: function findPackageJSON/1 w e c",
+      "flushCompileCache: function flushCompileCache/0 w e c",
+      "getCompileCacheDir: function getCompileCacheDir/0 w e c"
+    ],
+    "reason": "Ekuma gives sloppy-mode functions own arguments and caller properties, and Ramune's Node layer (nodecompat.go) is sloppy code where Node's lib is strict"
+  },
+  "10": {
+    "result": [
+      [
+        "length",
+        "name",
+        "arguments",
+        "caller",
+        "prototype",
+        "resolve",
+        "main",
+        "extensions",
+        "cache"
+      ],
+      [
+        "length",
+        "name",
+        "arguments",
+        "caller",
+        "prototype",
+        "paths"
+      ],
+      "require",
+      1,
+      "resolve",
+      2,
+      "paths",
+      "w e c",
+      true
+    ],
+    "reason": "Ekuma gives sloppy-mode functions own arguments and caller properties, and Ramune's Node layer (nodecompat.go) is sloppy code where Node's lib is strict"
+  },
+  "44": {
+    "result": [
+      "target",
+      "target",
+      "target",
+      "target",
+      "<root>/19-create-require/target.js",
+      [
+        "length",
+        "name",
+        "arguments",
+        "caller",
+        "prototype",
+        "resolve",
+        "main",
+        "extensions",
+        "cache"
+      ]
+    ],
+    "reason": "Ekuma gives sloppy-mode functions own arguments and caller properties, and Ramune's Node layer (nodecompat.go) is sloppy code where Node's lib is strict"
+  }
+}

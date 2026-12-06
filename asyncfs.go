@@ -273,7 +273,7 @@ func asyncFSJSSource() string {
 	};
 
 	// Patch fs module to add real async methods.
-	var fs = globalThis.require._modules && globalThis.require._modules['fs'];
+	var fs = globalThis.__ramuneUtil.loadBuiltinModule('fs');
 	if (!fs) return;
 
 	function fsAsync(goFn, id, args, resolveFn, rejectFn) {

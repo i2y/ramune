@@ -449,14 +449,20 @@ func runCmd(args []string) {
 		}
 	}()
 
-	// Set __filename and __dirname.
+	// The entry as Node takes it: process.argv[1] is its absolute path
+	// (path.resolve), and the main module is that file's real path
+	// (resolveMainPath in lib/internal/modules/run_main.js).
+	argv1 := filename
 	if filename != "-" {
-		abs, _ := os.Getwd()
-		if !strings.HasPrefix(filename, "/") {
-			filename = abs + "/" + filename
+		if abs, err := filepath.Abs(filename); err == nil {
+			argv1 = abs
+		}
+		filename = argv1
+		if real, err := filepath.EvalSymlinks(argv1); err == nil {
+			filename = real
 		}
 		rt.Exec(fmt.Sprintf(`globalThis.__filename = %q; globalThis.__dirname = %q;`,
-			filename, filename[:strings.LastIndex(filename, "/")]))
+			filename, filepath.Dir(filename)))
 	}
 
 	// Provide process.argv: ["ramune", <script>, ...remaining args].
@@ -465,7 +471,7 @@ func runCmd(args []string) {
 		if fs.NArg() > 1 {
 			scriptArgs = fs.Args()[1:]
 		}
-		argv := []string{"ramune", filename}
+		argv := []string{"ramune", argv1}
 		argv = append(argv, scriptArgs...)
 		jsArgv, _ := json.Marshal(argv)
 		rt.Exec(fmt.Sprintf(`if(typeof process!=='undefined')process.argv=%s;`, string(jsArgv)))
@@ -1482,8 +1488,9 @@ globalThis.jest = {
 };
 
 (function() {
-	if (typeof globalThis.require === 'function' && globalThis.require._modules) {
-		globalThis.require._modules['bun:test'] = {
+	var ramuneUtil = globalThis.__ramuneUtil;
+	if (ramuneUtil && typeof ramuneUtil.setBuiltinModule === 'function') {
+		ramuneUtil.setBuiltinModule('bun:test', {
 			describe: globalThis.describe,
 			test: globalThis.test,
 			it: globalThis.it,
@@ -1495,7 +1502,7 @@ globalThis.jest = {
 			jest: globalThis.jest,
 			mock: globalThis.jest.fn,
 			spyOn: globalThis.jest.spyOn
-		};
+		});
 	}
 })();
 `

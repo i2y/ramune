@@ -431,6 +431,10 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 			initErr <- fmt.Errorf("ramune: failed to load bundle: %w", err)
 			return
 		}
+		if err := r.registerDependenciesLocked(cfg.dependencies); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to register bundled packages: %w", err)
+			return
+		}
 	}
 
 	initErr <- nil

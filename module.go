@@ -42,7 +42,7 @@ func (r *Runtime) LoadModule(m Module) error {
 }
 
 // loadModuleLocked registers module exports as Go callbacks and creates
-// the JS module object in require._modules.
+// the JS module object, which require and import() load by its name.
 // Must be called on the dedicated JSC goroutine.
 func (r *Runtime) loadModuleLocked(m Module) error {
 	if m.Name == "" {
@@ -68,12 +68,9 @@ func (r *Runtime) loadModuleLocked(m Module) error {
 		jsName, goName := parts[0], parts[1]
 		fmt.Fprintf(&js, "m[%q]=function(){return %s.apply(null,Array.prototype.slice.call(arguments));};", jsName, goName)
 	}
-	// Register in require._modules if available (NodeCompat enabled).
-	fmt.Fprintf(&js, "if(typeof globalThis.require==='function'&&globalThis.require._modules){")
-	fmt.Fprintf(&js, "globalThis.require._modules[%q]=m;", m.Name)
-	// Also register with node: prefix.
-	fmt.Fprintf(&js, "globalThis.require._modules['node:'+%q]=m;", m.Name)
-	js.WriteString("}")
+	// Register it as a module require and import() load by name, when
+	// NodeCompat is enabled.
+	fmt.Fprintf(&js, "var u=globalThis.__ramuneUtil;if(u&&typeof u.setBuiltinModule==='function')u.setBuiltinModule(%q,m);", m.Name)
 	js.WriteString("})();")
 
 	if err := r.execLocked(js.String()); err != nil {

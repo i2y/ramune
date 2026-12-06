@@ -625,9 +625,8 @@ func sqliteJSSource() string {
 	};
 
 	// Register as bun:sqlite module.
-	if (typeof globalThis.require === 'function' && globalThis.require._modules) {
-		globalThis.require._modules['bun:sqlite'] = _sqliteModule;
-	}
+	var ramuneUtil = globalThis.__ramuneUtil;
+	if (ramuneUtil && typeof ramuneUtil.setBuiltinModule === 'function') ramuneUtil.setBuiltinModule('bun:sqlite', _sqliteModule);
 	// Also store on globalThis for direct access and require fallback.
 	globalThis.__sqliteModule = _sqliteModule;
 })();

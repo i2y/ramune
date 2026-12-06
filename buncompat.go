@@ -1030,9 +1030,8 @@ func bunCompatJSSource() string {
 				loaders.push({ filter: opts.filter, namespace: opts.namespace || 'file', loader: opts.loader, callback: callback });
 			},
 			module: function(name, exports) {
-				if (globalThis.require && globalThis.require._modules) {
-					globalThis.require._modules[name] = exports;
-				}
+				var ramuneUtil = globalThis.__ramuneUtil;
+				if (ramuneUtil && typeof ramuneUtil.setBuiltinModule === 'function') ramuneUtil.setBuiltinModule(name, exports);
 			}
 		};
 		if (pluginDef.setup) pluginDef.setup(build);

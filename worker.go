@@ -363,8 +363,11 @@ func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerO
 	// The import() calls of eval code call the program's import function
 	// (internal/importcall).
 	kind, name, script, shape := "eval", "[worker eval]", importcall.Rewrite(opts.Code, ""), entryScript
+	argvName := name
 	if !opts.Eval {
-		kind, name = "main", opts.Filename
+		// process.argv[1] is the file name the Worker was given, and the
+		// main module its real path, as in Node.
+		kind, name, argvName = "main", mainModulePath(opts.Filename), opts.Filename
 		if err := parent.perms.CheckRead(opts.Filename); err != nil {
 			fail(err.Error(), "")
 		} else if source, err := os.ReadFile(opts.Filename); err != nil {
@@ -373,7 +376,7 @@ func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerO
 			} else {
 				fail(err.Error(), "")
 			}
-		} else if compiled, asyncEntry, esm, err := compileRunFile(opts.Filename, source); err != nil {
+		} else if compiled, asyncEntry, esm, err := compileRunFile(name, source); err != nil {
 			fail(err.Error(), "")
 		} else {
 			script, shape = entrySource(compiled, asyncEntry)
@@ -392,7 +395,7 @@ func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerO
 				return err
 			}
 			defer start.Close()
-			v, err := start.Call(kind, name)
+			v, err := start.Call(kind, name, argvName)
 			if err != nil {
 				return err
 			}
@@ -767,11 +770,12 @@ if (!isMainThread) {
 
 	objectDefineProperty(globalThis, '__ramuneWorker', {
 		value: {
-			// start(kind, name) starts the worker's program (program.go),
-			// whose entry is name, of kind 'eval' or 'main'. The worker's
-			// first message, which start takes once the Runtime is
-			// installed, gives argv, workerData and the environment data.
-			start: function(kind, name) {
+			// start(kind, name, argvName) starts the worker's program
+			// (program.go), whose entry is name, of kind 'eval' or 'main',
+			// and process.argv[1] argvName. The worker's first message,
+			// which start takes once the Runtime is installed, gives argv,
+			// workerData and the environment data.
+			start: function(kind, name, argvName) {
 				parentPort = messaging.adoptPort(selfInfo[1]);
 				var startItem = messaging.receiveNow(parentPort);
 				if (startItem !== undefined && !startItem.messageError) {
@@ -783,7 +787,7 @@ if (!isMainThread) {
 				}
 				var process = globalThis.process;
 				if (startData !== null) {
-					process.argv = [startData.argv0, name].concat(startData.argv);
+					process.argv = [startData.argv0, argvName].concat(startData.argv);
 				}
 				ramuneUtil.program.start(kind, name, { end: workerEnd, stopped: selfNatives.halted, worker: true });
 				// A first message that could not be deserialized is
