@@ -1984,6 +1984,8 @@ func nodeCompatJSSource() string {
 		'string_decoder': true,
 		'util/types': true,
 		'events': true,
+		'readline': true,
+		'readline/promises': true,
 		'stream': true,
 		'stream/promises': true,
 		'stream/consumers': true,
@@ -2027,63 +2029,6 @@ func nodeCompatJSSource() string {
 				this.columns = size.columns;
 				this.rows = size.rows;
 				this.getWindowSize = function() { return [this.columns, this.rows]; };
-			}
-		},
-		'readline': {
-			createInterface: function(opts) {
-				var input = opts.input || opts;
-				var rl = new (nodeEventEmitter())();
-				var lineQueue = [];
-				var waiters = [];
-				var closed = false;
-
-				rl.close = function() { closed = true; rl.emit('close'); for (var i = 0; i < waiters.length; i++) waiters[i]({value: undefined, done: true}); waiters = []; };
-
-				if (input && input.on) {
-					var buffer = '';
-					input.on('data', function(chunk) {
-						buffer += String(chunk);
-						var lines = buffer.split('\n');
-						buffer = lines.pop();
-						for (var i = 0; i < lines.length; i++) {
-							var line = lines[i];
-							rl.emit('line', line);
-							if (waiters.length > 0) {
-								waiters.shift()({value: line, done: false});
-							} else {
-								lineQueue.push(line);
-							}
-						}
-					});
-					input.on('end', function() {
-						if (buffer) {
-							rl.emit('line', buffer);
-							if (waiters.length > 0) waiters.shift()({value: buffer, done: false});
-							else lineQueue.push(buffer);
-						}
-						closed = true;
-						rl.emit('close');
-						for (var i = 0; i < waiters.length; i++) waiters[i]({value: undefined, done: true});
-						waiters = [];
-					});
-				}
-
-				// Make readline async-iterable (for await...of support).
-				rl[Symbol.asyncIterator] = function() {
-					return {
-						next: function() {
-							if (lineQueue.length > 0) {
-								return Promise.resolve({value: lineQueue.shift(), done: false});
-							}
-							if (closed) {
-								return Promise.resolve({value: undefined, done: true});
-							}
-							return new Promise(function(resolve) { waiters.push(resolve); });
-						},
-						return: function() { return Promise.resolve({value: undefined, done: true}); }
-					};
-				};
-				return rl;
 			}
 		},
 		'querystring': {
@@ -3348,20 +3293,11 @@ func nodeCompatJSSource() string {
 		};
 	});
 	// The public modules Node's modules require, as user code has them:
-	// util, and timers, whose functions a script that replaces them on the
+	// util, os, and timers, whose functions a script that replaces them on the
 	// module replaces for Node's modules too, as in Node.
 	ramuneUtilBridge.provideNodeModule('util', function() { return builtinModuleExports('util'); });
 	ramuneUtilBridge.provideNodeModule('timers', function() { return builtinModuleExports('timers'); });
-	// FileHandle.readLines() makes a readline Interface over a stream:
-	// the runtime's readline interface.
-	ramuneUtilBridge.provideNodeModule('internal/readline/interface', function() {
-		return {
-			__proto__: null,
-			Interface: function Interface(options) {
-				return builtinModuleExports('readline').createInterface(options);
-			}
-		};
-	});
+	ramuneUtilBridge.provideNodeModule('os', function() { return builtinModuleExports('os'); });
 
 	// builtinModuleExports returns the exports of the builtin module name
 	// (one of Node's own, or one of Ramune's), or undefined if there is

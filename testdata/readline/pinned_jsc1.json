@@ -1,0 +1,50 @@
+{
+  "5": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "scenario": "create-input-type-errors",
+        "missing": {
+          "object": "[object Object]",
+          "props": {
+            "error": {
+              "object": "[object Object]",
+              "props": {
+                "name": "TypeError",
+                "code": null,
+                "message": "undefined is not an object (evaluating 'options.history')"
+              }
+            }
+          }
+        },
+        "nullInput": {
+          "object": "[object Object]",
+          "props": {
+            "error": {
+              "object": "[object Object]",
+              "props": {
+                "name": "TypeError",
+                "code": null,
+                "message": "null is not an object (evaluating 'options.history')"
+              }
+            }
+          }
+        },
+        "emptyObject": {
+          "object": "[object Object]",
+          "props": {
+            "error": {
+              "object": "[object Object]",
+              "props": {
+                "name": "TypeError",
+                "code": null,
+                "message": "input.on is not a function. (In 'input.on('error', onerror)', 'input.on' is undefined)"
+              }
+            }
+          }
+        }
+      }
+    },
+    "reason": "JavaScriptCore throws its own TypeError messages for property reads and calls on undefined, null, and non-function values"
+  }
+}

@@ -1103,7 +1103,7 @@ Linux does not need JIT setup.
 | stream | 95% (Node's own lib/stream.js and internal streams) | | Buffer | 99% (Node's own lib/buffer.js and string_decoder) |
 | http/https | 80% (createServer with streaming response) | | assert | 80% |
 | http2 | 75% (connect, createServer, trailers, multiplexing) | | dns | basic |
-| net/tls | 70% (+ net.createServer) | | readline | 70% |
+| net/tls | 70% (+ net.createServer) | | readline | 95% (Node's own lib/readline.js and readline/promises) |
 | worker_threads | 90% (Node's Worker and MessagePort API, structured clone, SharedArrayBuffer, Atomics.waitAsync; terminate() stops busy workers; no resource limits) | | querystring | 80% |
 | vm | 70% | | perf_hooks | basic |
 | timers | 95% (Timeout and Immediate objects: ref/unref, hasRef, refresh, close, Symbol.dispose) | | timers/promises | 95% (setTimeout, setImmediate, setInterval async iterator, scheduler, AbortSignal) |
