@@ -34,23 +34,31 @@ func (f *JSFunc) Call(args ...any) (any, error) {
 	var result any
 	err := ErrAlreadyClosed
 	f.rt.dispatch(func() {
-		jsArgs := make([]any, len(args))
-		for i, arg := range args {
-			jsVal, e := f.rt.goToJS(arg)
-			if e != nil {
-				err = fmt.Errorf("ramune: JSFunc.Call arg %d: %w", i, e)
-				return
-			}
-			jsArgs[i] = jsVal
-		}
-		ret, e := f.rt.call(f.fn, jsArgs...)
-		if e != nil {
-			err = f.rt.jsError("JSFunc.Call", e)
-			return
-		}
-		result, err = f.rt.jsToGoCallback(ret), nil
+		result, err = f.callLocked(args...)
 	})
 	return result, err
+}
+
+// callLocked is Call for code that runs on the engine goroutine: a GoFunc,
+// or a manager's ProcessEvents. It skips dispatch, whose check for the
+// engine goroutine costs a stack trace.
+func (f *JSFunc) callLocked(args ...any) (any, error) {
+	if f == nil || f.closed.Load() {
+		return nil, ErrNilValue
+	}
+	jsArgs := make([]any, len(args))
+	for i, arg := range args {
+		jsVal, e := f.rt.goToJS(arg)
+		if e != nil {
+			return nil, fmt.Errorf("ramune: JSFunc.Call arg %d: %w", i, e)
+		}
+		jsArgs[i] = jsVal
+	}
+	ret, e := f.rt.call(f.fn, jsArgs...)
+	if e != nil {
+		return nil, f.rt.jsError("JSFunc.Call", e)
+	}
+	return f.rt.jsToGoCallback(ret), nil
 }
 
 // Close releases the JavaScript function reference.

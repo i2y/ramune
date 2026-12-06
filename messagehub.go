@@ -242,7 +242,8 @@ func newMessagePortManager(r *Runtime) *messagePortManager {
 	return &messagePortManager{r: r, hub: processMessageHub, owned: map[uint64]*hubEndpoint{}}
 }
 
-// deliverMessage calls deliver with m.
+// deliverMessage calls deliver with m. It runs on the engine goroutine:
+// from ProcessEvents, or from a GoFunc (hub_receive).
 func (pm *messagePortManager) deliverMessage(id uint64, m *hubMessage) error {
 	if pm.deliver == nil {
 		return nil
@@ -257,7 +258,7 @@ func (pm *messagePortManager) deliverMessage(id uint64, m *hubMessage) error {
 	for _, b := range m.buffers {
 		args = append(args, b)
 	}
-	_, err := pm.deliver.Call(args...)
+	_, err := pm.deliver.callLocked(args...)
 	return err
 }
 

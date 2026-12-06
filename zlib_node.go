@@ -166,7 +166,7 @@ func (m *zlibManager) deliver(res zlibWriteResult) error {
 	if res.err != nil {
 		message, code, errno = res.err.message, res.err.code, res.err.errno
 	}
-	_, err := onWrite.Call(float64(res.id), float64(res.availIn), float64(res.availOut), output, message, code, float64(errno))
+	_, err := onWrite.callLocked(float64(res.id), float64(res.availIn), float64(res.availOut), output, message, code, float64(errno))
 	return err
 }
 

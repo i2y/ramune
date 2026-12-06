@@ -39,39 +39,46 @@ func (f *JSFunc) Call(args ...any) (any, error) {
 	var result any
 	var err error
 	f.rt.dispatch(func() {
-		roots := jsTempRoots{r: f.rt}
-		defer roots.release()
-		jsArgs := make([]uintptr, len(args))
-		for i, arg := range args {
-			jsVal, e := roots.conv(arg)
-			if e != nil {
-				err = fmt.Errorf("ramune: JSFunc.Call arg %d: %w", i, e)
-				return
-			}
-			jsArgs[i] = jsVal
-		}
-
-		var exc uintptr
-		ret := f.rt.jsObjectCallAsFunction(
-			f.rt.ctx, f.ptr, 0,
-			uint64(len(jsArgs)), jsArgs,
-			&exc,
-		)
-		if ret == 0 {
-			if exc != 0 {
-				msg, stack := f.rt.getExceptionInfo(exc)
-				err = &JSError{Context: "JSFunc.Call", Message: msg, Stack: stack}
-				return
-			}
-			err = &JSError{Context: "JSFunc.Call", Message: "JavaScript exception occurred"}
-			return
-		}
-
-		// Converting ret takes several calls and can run JS.
-		roots.keep(ret)
-		result = f.rt.jsToGoCallback(ret)
+		result, err = f.callLocked(args...)
 	})
 	return result, err
+}
+
+// callLocked is Call for code that runs on the engine goroutine: a GoFunc,
+// or a manager's ProcessEvents. It skips dispatch, whose check for the
+// engine goroutine costs a stack trace.
+func (f *JSFunc) callLocked(args ...any) (any, error) {
+	if f == nil || f.closed.Load() {
+		return nil, ErrNilValue
+	}
+	roots := jsTempRoots{r: f.rt}
+	defer roots.release()
+	jsArgs := make([]uintptr, len(args))
+	for i, arg := range args {
+		jsVal, e := roots.conv(arg)
+		if e != nil {
+			return nil, fmt.Errorf("ramune: JSFunc.Call arg %d: %w", i, e)
+		}
+		jsArgs[i] = jsVal
+	}
+
+	var exc uintptr
+	ret := f.rt.jsObjectCallAsFunction(
+		f.rt.ctx, f.ptr, 0,
+		uint64(len(jsArgs)), jsArgs,
+		&exc,
+	)
+	if ret == 0 {
+		if exc != 0 {
+			msg, stack := f.rt.getExceptionInfo(exc)
+			return nil, &JSError{Context: "JSFunc.Call", Message: msg, Stack: stack}
+		}
+		return nil, &JSError{Context: "JSFunc.Call", Message: "JavaScript exception occurred"}
+	}
+
+	// Converting ret takes several calls and can run JS.
+	roots.keep(ret)
+	return f.rt.jsToGoCallback(ret), nil
 }
 
 // Close releases the JavaScript function reference.
