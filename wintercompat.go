@@ -31,67 +31,145 @@ func winterTCJSSource() string {
 (function() {
 	// --- atob / btoa ---
 	// https://html.spec.whatwg.org/multipage/webappapis.html#atob
-	var base64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-	function invalidCharacter(message) {
-		return new DOMException(message, 'InvalidCharacterError');
-	}
-	// The WebIDL conversion to DOMString, which a Symbol fails.
-	function domString(value, method) {
-		if (typeof value === 'symbol') throw new TypeError("Failed to execute '" + method + "': a Symbol cannot be converted to a string");
-		return String(value);
-	}
-	if (typeof globalThis.btoa === 'undefined') {
-		globalThis.btoa = function btoa(data) {
-			if (arguments.length === 0) throw new TypeError("Failed to execute 'btoa': 1 argument required");
-			data = domString(data, 'btoa');
-			for (var i = 0; i < data.length; i++) {
-				if (data.charCodeAt(i) > 255) throw invalidCharacter('The string to be encoded contains characters outside of the Latin1 range.');
-			}
+	// Node's atob and btoa globals are its buffer module's functions, and the
+	// buffer module here exports these globals (nodelib/buffer.js). So they
+	// behave as Node's: its errors, and the error classes of the simdutf
+	// forgiving-base64 decoder Node uses. They read only what they captured
+	// here, before user code could replace it.
+	(function installBase64() {
+		if (typeof globalThis.atob !== 'undefined' && typeof globalThis.btoa !== 'undefined') return;
+		var ramuneUtil = globalThis.__ramuneUtil;
+		var DOMExceptionCtor = globalThis.DOMException;
+		var Uint8ArrayCtor = Uint8Array;
+		var call = Function.prototype.call;
+		var uncurry = call.bind.bind(call);
+		var stringCharCodeAt = String.prototype.charCodeAt;
+		var charCodeAtUncurried = uncurry(stringCharCodeAt);
+		var stringPrototype = String.prototype;
+		var getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+		var defineProperty = Object.defineProperty;
+		var mathFloor = Math.floor;
+		var fromCharCodeApply = Function.prototype.apply.bind(String.fromCharCode, null);
+		var fromBase64 = typeof Uint8Array.fromBase64 === 'function' ? Uint8Array.fromBase64 : undefined;
+		var toBase64 = typeof Uint8Array.prototype.toBase64 === 'function' ? uncurry(Uint8Array.prototype.toBase64) : undefined;
+		var typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+		var lengthGetter = getOwnPropertyDescriptor(typedArrayPrototype, 'length').get;
+		var lengthOf = uncurry(lengthGetter);
+		var bufferOf = uncurry(getOwnPropertyDescriptor(typedArrayPrototype, 'buffer').get);
+		var byteOffsetOf = uncurry(getOwnPropertyDescriptor(typedArrayPrototype, 'byteOffset').get);
+		var base64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+		var base64Values = new Int8Array(128).fill(-1);
+		for (var k = 0; k < 64; k++) base64Values[base64Alphabet.charCodeAt(k)] = k;
+
+		// s.charCodeAt(i) calls the intrinsic as long as String.prototype's
+		// charCodeAt is still it, at a fraction of the cost of the uncurried
+		// call; each conversion checks that once.
+		function directCharCodeAt(s, i) { return s.charCodeAt(i); }
+		function charCodeAtFunction() {
+			var d = getOwnPropertyDescriptor(stringPrototype, 'charCodeAt');
+			return d !== undefined && d.value === stringCharCodeAt ? directCharCodeAt : charCodeAtUncurried;
+		}
+		function missingArgs() {
+			return new (ramuneUtil.requireNode('internal/errors').codes.ERR_MISSING_ARGS)('input');
+		}
+		function invalidCharacter(message) {
+			return new DOMExceptionCtor(message, 'InvalidCharacterError');
+		}
+		// The string of the bytes' values. fromCharCode reads the length of
+		// each window, which inherits it from %TypedArray%.prototype unless
+		// the window has its own, given when that getter was replaced.
+		function latin1(bytes, n) {
+			var d = getOwnPropertyDescriptor(typedArrayPrototype, 'length');
+			var intact = d !== undefined && d.get === lengthGetter;
+			var buffer = bufferOf(bytes);
+			var base = byteOffsetOf(bytes);
 			var out = '';
-			i = 0;
-			while (i < data.length) {
-				var a = data.charCodeAt(i++), b = i < data.length ? data.charCodeAt(i++) : NaN, c = i < data.length ? data.charCodeAt(i++) : NaN;
-				var n = (a << 16) | ((isNaN(b) ? 0 : b) << 8) | (isNaN(c) ? 0 : c);
-				out += base64Alphabet[(n >> 18) & 63] + base64Alphabet[(n >> 12) & 63];
-				out += isNaN(b) ? '=' : base64Alphabet[(n >> 6) & 63];
-				out += isNaN(c) ? '=' : base64Alphabet[n & 63];
+			for (var i = 0; i < n; i += 8192) {
+				var count = n - i < 8192 ? n - i : 8192;
+				var w = new Uint8ArrayCtor(buffer, base + i, count);
+				if (!intact) defineProperty(w, 'length', { __proto__: null, value: count });
+				out += fromCharCodeApply(w);
+			}
+			return out;
+		}
+
+		globalThis.btoa = function btoa(input) {
+			if (arguments.length === 0) throw missingArgs();
+			input = ` + "`${input}`" + `;
+			var charCodeAt = charCodeAtFunction();
+			var n = input.length;
+			var bytes = new Uint8ArrayCtor(n);
+			for (var i = 0; i < n; i++) {
+				var c = charCodeAt(input, i);
+				if (c > 0xff) throw invalidCharacter('Invalid character');
+				bytes[i] = c;
+			}
+			if (toBase64 !== undefined) return toBase64(bytes);
+			var out = '';
+			for (i = 0; i < n; i += 3) {
+				var x = (bytes[i] << 16) | (i + 1 < n ? bytes[i + 1] << 8 : 0) | (i + 2 < n ? bytes[i + 2] : 0);
+				out += base64Alphabet[(x >> 18) & 63] + base64Alphabet[(x >> 12) & 63];
+				out += i + 1 < n ? base64Alphabet[(x >> 6) & 63] : '=';
+				out += i + 2 < n ? base64Alphabet[x & 63] : '=';
 			}
 			return out;
 		};
-	}
-	if (typeof globalThis.atob === 'undefined') {
-		var base64Values = new Int8Array(128);
-		base64Values.fill(-1);
-		for (var k = 0; k < base64Alphabet.length; k++) base64Values[base64Alphabet.charCodeAt(k)] = k;
-		// https://infra.spec.whatwg.org/#forgiving-base64-decode
-		globalThis.atob = function atob(data) {
-			if (arguments.length === 0) throw new TypeError("Failed to execute 'atob': 1 argument required");
-			data = domString(data, 'atob').replace(/[\t\n\f\r ]+/g, '');
-			var length = data.length;
-			if (length % 4 === 0 && length > 0 && data.charCodeAt(length - 1) === 0x3D) {
-				length--;
-				if (data.charCodeAt(length - 1) === 0x3D) length--;
-			}
-			if (length % 4 === 1) throw invalidCharacter('The string to be decoded is not correctly encoded.');
-			var out = '', buffer = 0, bits = 0;
-			for (var i = 0; i < length; i++) {
-				var c = data.charCodeAt(i);
-				var value = c < 0x80 ? base64Values[c] : -1;
-				if (value < 0) throw invalidCharacter('The string to be decoded is not correctly encoded.');
-				buffer = (buffer << 6) | value;
+
+		// The forgiving-base64 decode of input into bytes, which returns the
+		// number of bytes or a negative number: -1 when one digit is left over
+		// (after ASCII whitespace is removed and one or two final "=" are set
+		// aside), -2 for an invalid character or "=".
+		function decode(input, bytes) {
+			var charCodeAt = charCodeAtFunction();
+			var digits = 0;
+			var pads = 0;
+			var bits = 0;
+			var value = 0;
+			var k = 0;
+			for (var i = 0; i < input.length; i++) {
+				var c = charCodeAt(input, i);
+				if (c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d || c === 0x20) continue;
+				if (c === 0x3d) {
+					pads++;
+					continue;
+				}
+				var d = c < 0x80 ? base64Values[c] : -1;
+				if (pads > 0 || d < 0) return -2;
+				digits++;
+				value = (value << 6) | d;
 				bits += 6;
-				if (bits === 24) {
-					out += String.fromCharCode(buffer >> 16, (buffer >> 8) & 0xFF, buffer & 0xFF);
-					buffer = 0;
-					bits = 0;
+				if (bits >= 8) {
+					bits -= 8;
+					bytes[k++] = (value >> bits) & 0xff;
 				}
 			}
-			// 12 or 18 bits are left over: their last 4 or 2 are discarded.
-			if (bits === 12) out += String.fromCharCode(buffer >> 4);
-			else if (bits === 18) out += String.fromCharCode(buffer >> 10, (buffer >> 2) & 0xFF);
-			return out;
+			if (pads > 2) return -2;
+			if (digits % 4 === 1) return -1;
+			if (pads > 0 && (digits + pads) % 4 !== 0) return -2;
+			return k;
+		}
+
+		globalThis.atob = function atob(input) {
+			if (arguments.length === 0) throw missingArgs();
+			input = ` + "`${input}`" + `;
+			// Uint8Array.fromBase64 is the same decoder, without the error
+			// classes; it runs first and the loop only for invalid input.
+			if (fromBase64 !== undefined) {
+				var decoded;
+				try {
+					decoded = fromBase64(input);
+				} catch (e) {
+					decoded = undefined;
+				}
+				if (decoded !== undefined) return latin1(decoded, lengthOf(decoded));
+			}
+			var bytes = new Uint8ArrayCtor(mathFloor(input.length * 3 / 4) + 3);
+			var n = decode(input, bytes);
+			if (n === -2) throw invalidCharacter('Invalid character');
+			if (n === -1) throw invalidCharacter('The string to be decoded is not correctly encoded.');
+			return latin1(bytes, n);
 		};
-	}
+	})();
 
 	// --- WebAssembly.compileStreaming / instantiateStreaming ---
 	// https://webassembly.github.io/spec/web-api/#streaming-modules

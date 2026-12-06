@@ -26,7 +26,7 @@ func TestDgramSendReceive(t *testing.T) {
 				globalThis.__dgramPort = server.address().port;
 			});
 			server.on('message', function(msg, rinfo) {
-				globalThis.__dgramReceived.push(msg);
+				globalThis.__dgramReceived.push(msg.toString());
 			});
 			globalThis.__dgramServer = server;
 			return 'ok';

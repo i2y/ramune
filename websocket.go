@@ -24,17 +24,20 @@ type wsConn struct {
 
 // wsEvent is a WebSocket event queued for delivery to JS.
 type wsEvent struct {
-	Kind   string `json:"kind"`   // "open", "message", "close", "error"
-	ConnID int    `json:"connId"` // connection ID
-	Data   string `json:"data,omitempty"`
+	Kind      string `json:"kind"`   // "open", "message", "close", "error"
+	ConnID    int    `json:"connId"` // connection ID
+	Data      string `json:"data,omitempty"`
+	PayloadID int    `json:"payloadId,omitempty"`
+	Binary    bool   `json:"binary,omitempty"`
 }
 
 // wsManager tracks active WebSocket connections for a bunServerState.
 type wsManager struct {
-	mu     sync.Mutex
-	conns  map[int]*wsConn
-	events []wsEvent
-	nextID int
+	mu       sync.Mutex
+	conns    map[int]*wsConn
+	events   []wsEvent
+	nextID   int
+	payloads *bytePayloadStore
 
 	// wakeFn is set by installWebSocket to r.Wake; it's called after
 	// every events append so the event loop doesn't sit on its
@@ -51,10 +54,11 @@ func (wm *wsManager) wake() {
 	}
 }
 
-func newWSManager() *wsManager {
+func newWSManager(payloads *bytePayloadStore) *wsManager {
 	return &wsManager{
-		conns:  make(map[int]*wsConn),
-		nextID: 1,
+		conns:    make(map[int]*wsConn),
+		nextID:   1,
+		payloads: payloads,
 	}
 }
 
@@ -160,14 +164,14 @@ func (wm *wsManager) readLoop(id int, ws *wsConn) {
 		}
 
 		wm.mu.Lock()
-		wm.events = append(wm.events, wsEvent{Kind: "message", ConnID: id, Data: *msg})
+		wm.events = append(wm.events, wsEvent{Kind: "message", ConnID: id, PayloadID: wm.payloads.add(msg.data), Binary: msg.binary})
 		wm.mu.Unlock()
 		wm.wake()
 	}
 }
 
 // send sends a text message to a WebSocket connection.
-func (wm *wsManager) send(id int, data string) error {
+func (wm *wsManager) send(id int, data []byte, binary bool) error {
 	wm.mu.Lock()
 	ws, ok := wm.conns[id]
 	wm.mu.Unlock()
@@ -181,7 +185,11 @@ func (wm *wsManager) send(id int, data string) error {
 		return fmt.Errorf("ws connection %d is closed", id)
 	}
 
-	return writeWSFrame(ws.bufrw.Writer, 1, []byte(data)) // opcode 1 = text
+	opcode := byte(1)
+	if binary {
+		opcode = 2
+	}
+	return writeWSFrame(ws.bufrw.Writer, opcode, data)
 }
 
 // closeConn sends a close frame and closes the connection.
@@ -275,7 +283,12 @@ const maxWSFrameSize = 16 << 20 // 16 MB
 
 // readWSFrame reads a single WebSocket frame. Returns the message text,
 // or nil for close frames. Handles masking and responds to Ping with Pong.
-func (wm *wsManager) readWSFrame(ws *wsConn) (*string, error) {
+type wsMessage struct {
+	data   []byte
+	binary bool
+}
+
+func (wm *wsManager) readWSFrame(ws *wsConn) (*wsMessage, error) {
 	r := ws.bufrw.Reader
 
 	header := make([]byte, 2)
@@ -339,8 +352,7 @@ func (wm *wsManager) readWSFrame(ws *wsConn) (*string, error) {
 	case 10: // Pong — ignore.
 		return wm.readWSFrame(ws)
 	case 1, 2: // Text or Binary.
-		msg := string(payload)
-		return &msg, nil
+		return &wsMessage{data: append([]byte(nil), payload...), binary: opcode == 2}, nil
 	default:
 		return nil, fmt.Errorf("unsupported websocket opcode: %d", opcode)
 	}
@@ -394,7 +406,7 @@ func writeWSFrame(w *bufio.Writer, opcode byte, payload []byte) error {
 // installWebSocket registers WebSocket Go callbacks and JS glue.
 // Must be called with rt.mu held (called from installBunCompat).
 func (r *Runtime) installWebSocket() error {
-	wm := newWSManager()
+	wm := newWSManager(r.bytePayloads)
 	wm.wakeFn = r.Wake
 	r.bunSrv.wsMgr = wm
 
@@ -404,8 +416,16 @@ func (r *Runtime) installWebSocket() error {
 			return nil, fmt.Errorf("ws_send: connId and data required")
 		}
 		connID, _ := args[0].(float64)
-		data, _ := args[1].(string)
-		return nil, wm.send(int(connID), data)
+		var data []byte
+		binaryData := false
+		switch v := args[1].(type) {
+		case []byte:
+			data = v
+			binaryData = true
+		case string:
+			data = []byte(v)
+		}
+		return nil, wm.send(int(connID), data, binaryData)
 	}); err != nil {
 		return err
 	}

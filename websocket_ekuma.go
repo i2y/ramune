@@ -23,14 +23,15 @@ func (s *bunServerState) processWSEvents(r *Runtime) {
 		return
 	}
 	for _, ev := range events {
-		var data string
 		switch ev.Kind {
 		case "open", "close":
-		case "message", "error":
-			data = ev.Data
+			r.call(handle, ev.Kind, ev.ConnID, "", 0, false)
+		case "message":
+			r.call(handle, ev.Kind, ev.ConnID, "", ev.PayloadID, ev.Binary)
+		case "error":
+			r.call(handle, ev.Kind, ev.ConnID, ev.Data, 0, false)
 		default:
 			continue
 		}
-		r.call(handle, ev.Kind, ev.ConnID, data)
 	}
 }

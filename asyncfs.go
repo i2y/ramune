@@ -11,18 +11,20 @@ import (
 
 // fsManager handles asynchronous filesystem operations.
 type fsManager struct {
-	mu      sync.Mutex
-	events  []fsEvent
-	wakeFn  func()
-	pending atomic.Int32 // number of in-flight async ops
+	mu       sync.Mutex
+	events   []fsEvent
+	wakeFn   func()
+	pending  atomic.Int32 // number of in-flight async ops
+	payloads *bytePayloadStore
 }
 
 type fsEvent struct {
-	ID   int    `json:"id"`
-	Kind string `json:"kind"`           // "readFile", "writeFile", "stat", "readdir"
-	Data string `json:"data"`           // result data or error message
-	Err  bool   `json:"err"`            // true if error
-	Code string `json:"code,omitempty"` // error code: "ENOENT", "EACCES", etc.
+	ID        int    `json:"id"`
+	Kind      string `json:"kind"`                // "readFile", "writeFile", "stat", "readdir"
+	Data      string `json:"data"`                // result data or error message
+	PayloadID int    `json:"payloadId,omitempty"` // readFile bytes in the payload store
+	Err       bool   `json:"err"`                 // true if error
+	Code      string `json:"code,omitempty"`      // error code: "ENOENT", "EACCES", etc.
 }
 
 func fsErrorCode(err error) string {
@@ -38,8 +40,8 @@ func fsErrorCode(err error) string {
 	return "ERR"
 }
 
-func newFSManager() *fsManager {
-	return &fsManager{}
+func newFSManager(payloads *bytePayloadStore) *fsManager {
+	return &fsManager{payloads: payloads}
 }
 
 // deny delivers err, a refusal of the Runtime's permission policy, as the
@@ -62,7 +64,7 @@ func (fm *fsManager) readFile(id int, path string) {
 		if err != nil {
 			fm.events = append(fm.events, fsEvent{ID: id, Kind: "readFile", Err: true, Data: err.Error(), Code: fsErrorCode(err)})
 		} else {
-			fm.events = append(fm.events, fsEvent{ID: id, Kind: "readFile", Data: string(data)})
+			fm.events = append(fm.events, fsEvent{ID: id, Kind: "readFile", PayloadID: fm.payloads.add(data)})
 		}
 		fm.mu.Unlock()
 		if fm.wakeFn != nil {
@@ -71,10 +73,10 @@ func (fm *fsManager) readFile(id int, path string) {
 	}()
 }
 
-func (fm *fsManager) writeFile(id int, path, content string) {
+func (fm *fsManager) writeFile(id int, path string, content []byte) {
 	fm.pending.Add(1)
 	go func() {
-		err := os.WriteFile(path, []byte(content), 0644)
+		err := os.WriteFile(path, content, 0644)
 		fm.pending.Add(-1)
 		fm.mu.Lock()
 		if err != nil {
@@ -166,7 +168,7 @@ func (fm *fsManager) hasActive() bool {
 
 // installAsyncFS sets up the async fs Go callbacks and JS delivery function.
 func (r *Runtime) installAsyncFS() error {
-	fm := newFSManager()
+	fm := newFSManager(r.bytePayloads)
 	fm.wakeFn = r.Wake
 	r.fsMgr = fm
 
@@ -191,7 +193,7 @@ func (r *Runtime) installAsyncFS() error {
 		}
 		id := int(args[0].(float64))
 		path, _ := args[1].(string)
-		data, _ := args[2].(string)
+		data, _ := args[2].([]byte)
 		if err := r.perms.CheckWrite(path); err != nil {
 			fm.deny(id, "writeFile", err)
 			return nil, nil
@@ -238,6 +240,8 @@ func (r *Runtime) installAsyncFS() error {
 func asyncFSJSSource() string {
 	return `
 (function() {
+	var requireNode = globalThis.__ramuneUtil.requireNode;
+	var takeBytePayload = globalThis.__ramuneUtil.bytePayloadTake;
 	var _fsCallbacks = {};
 	var _fsNextID = 1;
 
@@ -246,14 +250,17 @@ func asyncFSJSSource() string {
 		for (var i = 0; i < events.length; i++) {
 			var ev = events[i];
 			var cb = _fsCallbacks[ev.id];
-			if (!cb) continue;
+			if (!cb) {
+				if (ev.payloadId) takeBytePayload(ev.payloadId);
+				continue;
+			}
 			delete _fsCallbacks[ev.id];
 			if (ev.err) {
 				var err = new Error(ev.data);
 				err.code = ev.code || 'ERR';
 				cb.reject(err);
 			} else {
-				cb.resolve(ev.data);
+				cb.resolve(ev.payloadId ? takeBytePayload(ev.payloadId) : ev.data);
 			}
 		}
 	};
@@ -269,17 +276,22 @@ func asyncFSJSSource() string {
 
 	fs.readFile = function(path, opts, cb) {
 		if (typeof opts === 'function') { cb = opts; opts = null; }
-		var isText = opts === 'utf8' || opts === 'utf-8' || (opts && opts.encoding);
+		var encoding = typeof opts === 'string' ? opts : (opts && opts.encoding);
 		var id = _fsNextID++;
+		function convert(u8) {
+			var B = requireNode('buffer').Buffer;
+			var buf = B.from(u8.buffer, u8.byteOffset, u8.byteLength);
+			return encoding ? buf.toString(encoding) : buf;
+		}
 		if (cb) {
 			fsAsync(__go_async_fs_read, id, [String(path)],
-				function(data) { cb(null, isText ? data : globalThis.Buffer.from(data)); },
+				function(data) { cb(null, convert(data)); },
 				function(err) { cb(err); });
 		} else {
 			var p = {};
 			var promise = new Promise(function(res, rej) { p.resolve = res; p.reject = rej; });
 			fsAsync(__go_async_fs_read, id, [String(path)],
-				function(data) { p.resolve(isText ? data : globalThis.Buffer.from(data)); },
+				function(data) { p.resolve(convert(data)); },
 				function(err) { p.reject(err); });
 			return promise;
 		}
@@ -289,12 +301,12 @@ func asyncFSJSSource() string {
 		if (typeof opts === 'function') { cb = opts; opts = null; }
 		var id = _fsNextID++;
 		if (cb) {
-			fsAsync(__go_async_fs_write, id, [String(path), String(data)],
+			fsAsync(__go_async_fs_write, id, [String(path), typeof data === 'string' ? requireNode('buffer').Buffer.from(data, (typeof opts === 'string' ? opts : (opts && opts.encoding)) || 'utf8') : data],
 				function() { cb(null); }, function(err) { cb(err); });
 		} else {
 			var p = {};
 			var promise = new Promise(function(res, rej) { p.resolve = res; p.reject = rej; });
-			fsAsync(__go_async_fs_write, id, [String(path), String(data)],
+			fsAsync(__go_async_fs_write, id, [String(path), typeof data === 'string' ? requireNode('buffer').Buffer.from(data, (typeof opts === 'string' ? opts : (opts && opts.encoding)) || 'utf8') : data],
 				function() { p.resolve(); }, function(err) { p.reject(err); });
 			return promise;
 		}

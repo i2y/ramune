@@ -207,6 +207,7 @@ type Runtime struct {
 	udpMgr             *udpManager         // UDP/dgram manager
 	webviewMgr         *webviewManager     // WebView manager
 	workerMgr          *workerManager      // worker threads manager
+	bytePayloads       *bytePayloadStore   // binary event payloads, taken once by JS
 	http2Mgr           *http2Manager       // HTTP/2 session manager
 	waitAsyncCount     atomic.Int32        // pending Atomics.waitAsync operations
 	nativePromiseCount atomic.Int32        // pending Go *promise.Promise[T] -> JS Promise bridges
@@ -310,11 +311,12 @@ func newRuntime(opts []Option) (*Runtime, error) {
 	}
 
 	rt := &Runtime{
-		handle: handle,
-		callCh: make(chan func(), 64),
-		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
-		wakeCh: make(chan struct{}, 1),
+		handle:       handle,
+		bytePayloads: newBytePayloadStore(),
+		callCh:       make(chan func(), 64),
+		stopCh:       make(chan struct{}),
+		doneCh:       make(chan struct{}),
+		wakeCh:       make(chan struct{}, 1),
 	}
 	if cfg.gc != nil {
 		rt.gcConfig = *cfg.gc
@@ -640,6 +642,12 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 		}
 	}
 
+	if err := r.captureStartupGlobalsLocked(); err != nil {
+		releaseCtx()
+		initErr <- fmt.Errorf("ramune: failed to capture startup globals: %w", err)
+		return
+	}
+
 	// Install user-provided modules.
 	for _, m := range cfg.modules {
 		if err := r.loadModuleLocked(m); err != nil {
@@ -720,6 +728,9 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 func (r *Runtime) Close() error {
 	r.closeOnce.Do(func() {
 		r.closed.Store(true)
+		if r.bytePayloads != nil {
+			r.bytePayloads.clear()
+		}
 		if r.webcryptoKeys != nil {
 			r.webcryptoKeys.clear()
 		}
@@ -858,12 +869,23 @@ func (r *Runtime) EvalWithContext(ctx context.Context, code string) (*Value, err
 // evalScriptLocked evaluates JS and returns its result or its exception.
 // Must be called on the dedicated JSC goroutine.
 func (r *Runtime) evalScriptLocked(code, context string) (uintptr, error) {
+	return r.evalScriptURLLocked(code, "", context)
+}
+
+// evalScriptURLLocked is evalScriptLocked for a script with a name, which
+// stack traces show as the URL of its frames.
+func (r *Runtime) evalScriptURLLocked(code, sourceURL, context string) (uintptr, error) {
 	r.drainUnprotectQueue()
 	jsStr := r.jsStringCreate(code)
 	defer r.jsStringRelease(jsStr)
+	var url uintptr
+	if sourceURL != "" {
+		url = r.jsStringCreate(sourceURL)
+		defer r.jsStringRelease(url)
+	}
 
 	var exc uintptr
-	result := r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, &exc)
+	result := r.jsEvaluateScript(r.ctx, jsStr, 0, url, 0, &exc)
 	if result == 0 {
 		if exc != 0 {
 			msg, stack := r.getExceptionInfo(exc)

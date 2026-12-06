@@ -1,0 +1,40 @@
+{
+  "45": {
+    "result": {
+      "error": "RangeError",
+      "code": null,
+      "message": "invalid index -1"
+    },
+    "reason": "Ekuma throws its own RangeError message for the negative byteOffset that Node's fromArrayBuffer passes to the typed array constructor"
+  },
+  "48": {
+    "result": [
+      0,
+      0
+    ],
+    "reason": "Ramune emulates SharedArrayBuffer with a proxy store because the engine SharedArrayBuffer cannot be used by the native typed-array constructors"
+  },
+  "209": {
+    "result": {
+      "code": null,
+      "error": "TypeError",
+      "message": "cannot mix BigInt and other types, use explicit conversions"
+    },
+    "reason": "Ekuma throws its own mixed BigInt TypeError message and capitalization"
+  },
+  "214": {
+    "result": [
+      4,
+      8,
+      16,
+      24,
+      {
+        "hex": "3fc0000000000080400921fb54442d18010000000000f87f",
+        "isBuffer": true,
+        "length": 24,
+        "view": "[object Uint8Array]"
+      }
+    ],
+    "reason": "Ekuma writes a nonzero NaN payload bit pattern through Float64Array, unlike V8/JSC"
+  }
+}

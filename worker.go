@@ -120,7 +120,8 @@ func goWorkerCreate(wm *workerManager) GoFunc {
 			})
 
 			rt.RegisterFunc("__go_parent_drain", func(args []any) (any, error) {
-				var msgs []string
+				// An empty array, not null, when no message is waiting.
+				msgs := []string{}
 				for {
 					select {
 					case msg := <-w.msgToWorker:
@@ -205,7 +206,7 @@ func goWorkerDrain(wm *workerManager) GoFunc {
 			return "[]", nil
 		}
 
-		var msgs []string
+		msgs := []string{}
 		for {
 			select {
 			case msg := <-w.msgToParent:

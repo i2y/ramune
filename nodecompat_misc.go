@@ -1,6 +1,7 @@
 package ramune
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -83,9 +84,9 @@ func goUrlParse(args []any) (any, error) {
 }
 
 // goSpawnSync implements child_process.spawnSync.
-// args: [command, argsJSON, optionsJSON]
-// Returns JSON: {status, stdout, stderr, error}
-func goSpawnSync(args []any) (any, error) {
+// args: [command, argsJSON, optionsJSON, input]
+// Returns JSON: {status, stdoutPayload, stderrPayload, error}.
+func goSpawnSync(payloads *bytePayloadStore, args []any) (any, error) {
 	if len(args) < 1 {
 		return nil, fmt.Errorf("spawnSync: command required")
 	}
@@ -123,11 +124,18 @@ func goSpawnSync(args []any) (any, error) {
 		}
 		cmd.Env = env
 	}
-	if opts.Input != "" {
+	if len(args) > 3 {
+		switch input := args[3].(type) {
+		case []byte:
+			cmd.Stdin = bytes.NewReader(input)
+		case string:
+			cmd.Stdin = strings.NewReader(input)
+		}
+	} else if opts.Input != "" {
 		cmd.Stdin = strings.NewReader(opts.Input)
 	}
 
-	var stdout, stderr strings.Builder
+	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
@@ -143,10 +151,10 @@ func goSpawnSync(args []any) (any, error) {
 	}
 
 	result := map[string]any{
-		"status": exitCode,
-		"stdout": stdout.String(),
-		"stderr": stderr.String(),
-		"error":  errMsg,
+		"status":        exitCode,
+		"stdoutPayload": payloads.add(stdout.Bytes()),
+		"stderrPayload": payloads.add(stderr.Bytes()),
+		"error":         errMsg,
 	}
 	out, _ := json.Marshal(result)
 	return string(out), nil
@@ -189,7 +197,7 @@ func goExecSync(args []any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return string(out), nil
+	return out, nil
 }
 
 // goSpawnAsync implements child_process.spawn with stdin/stdout streaming.
@@ -315,7 +323,7 @@ func goExecFileSync(args []any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return string(out), nil
+	return out, nil
 }
 
 // guessPlatform returns the current OS name (matching Node.js process.platform).

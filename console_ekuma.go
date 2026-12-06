@@ -12,7 +12,6 @@ import (
 var (
 	inspectNodeScriptOnce sync.Once
 	inspectLazyUnbound    *ekuma.UnboundScript
-	inspectNodeUnbound    *ekuma.UnboundScript
 	inspectNodeParseErr   error
 )
 
@@ -21,6 +20,18 @@ var (
 // shim captures both hooks and removes them before user code runs.
 func (r *Runtime) installConsoleHooksLocked() error {
 	if err := r.execLocked("globalThis.__go_console_backend = 'ekuma';"); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_compile_node_module", func(args []any) (any, error) {
+		if len(args) == 0 {
+			return nil, nil
+		}
+		id, _ := args[0].(string)
+		return r.compileNodeModuleLocked(id)
+	}); err != nil {
+		return err
+	}
+	if err := r.installNodeNativesLocked(); err != nil {
 		return err
 	}
 	fn := r.vm.FuncOf("__go_inspect_promise", func(_ ekuma.Value, args []ekuma.Value) (any, error) {
@@ -50,22 +61,14 @@ func (r *Runtime) installConsoleHooksLocked() error {
 func (r *Runtime) evalInspectModuleLocked() error {
 	inspectNodeScriptOnce.Do(func() {
 		inspectLazyUnbound, inspectNodeParseErr = ekuma.ParseUnboundScript(scriptName+"#lazy", inspectLazyJS)
-		if inspectNodeParseErr != nil {
-			return
-		}
-		inspectNodeUnbound, inspectNodeParseErr = ekuma.ParseUnboundScript(scriptName, inspectNodeJS+inspectNodeInvokeJS)
 	})
 	if inspectNodeParseErr != nil {
 		return r.jsError("Parse inspect", inspectNodeParseErr)
 	}
 	lazyScript := r.vm.BindScript(inspectLazyUnbound)
-	inspectScript := r.vm.BindScript(inspectNodeUnbound)
 	ctx, leave := r.entry()
 	defer leave()
 	if _, err := lazyScript.Evaluate(ctx); err != nil {
-		return r.jsError("Exec", err)
-	}
-	if _, err := inspectScript.Evaluate(ctx); err != nil {
 		return r.jsError("Exec", err)
 	}
 	return nil

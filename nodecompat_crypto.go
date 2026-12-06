@@ -18,7 +18,6 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/x509"
-	"encoding/hex"
 	"encoding/pem"
 	"fmt"
 	"hash"
@@ -43,7 +42,7 @@ func goCryptoRandomBytes(args []any) (any, error) {
 	if _, err := rand.Read(buf); err != nil {
 		return nil, err
 	}
-	return hex.EncodeToString(buf), nil
+	return buf, nil
 }
 
 func newHashFunc(algorithm string) (hash.Hash, error) {
@@ -73,16 +72,16 @@ func goCryptoHash(args []any) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("hash: algorithm must be string")
 	}
-	data, ok := args[1].(string)
+	data, ok := args[1].([]byte)
 	if !ok {
-		return nil, fmt.Errorf("hash: data must be string")
+		return nil, fmt.Errorf("hash: data must be bytes")
 	}
 	h, err := newHashFunc(algorithm)
 	if err != nil {
 		return nil, err
 	}
-	h.Write([]byte(data))
-	return hex.EncodeToString(h.Sum(nil)), nil
+	h.Write(data)
+	return h.Sum(nil), nil
 }
 
 // goCryptoHmac computes an HMAC.
@@ -95,21 +94,21 @@ func goCryptoHmac(args []any) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("hmac: algorithm must be string")
 	}
-	data, ok := args[1].(string)
+	data, ok := args[1].([]byte)
 	if !ok {
-		return nil, fmt.Errorf("hmac: data must be string")
+		return nil, fmt.Errorf("hmac: data must be bytes")
 	}
-	key, ok := args[2].(string)
+	key, ok := args[2].([]byte)
 	if !ok {
-		return nil, fmt.Errorf("hmac: key must be string")
+		return nil, fmt.Errorf("hmac: key must be bytes")
 	}
 	newFunc, err := newHashConstructor(algorithm)
 	if err != nil {
 		return nil, err
 	}
-	mac := hmac.New(newFunc, []byte(key))
-	mac.Write([]byte(data))
-	return hex.EncodeToString(mac.Sum(nil)), nil
+	mac := hmac.New(newFunc, key)
+	mac.Write(data)
+	return mac.Sum(nil), nil
 }
 
 func newHashConstructor(algorithm string) (func() hash.Hash, error) {
@@ -133,23 +132,20 @@ func goZlibGzip(args []any) (any, error) {
 	if len(args) < 1 {
 		return nil, fmt.Errorf("gzipSync: data required")
 	}
-	data, _ := args[0].(string)
+	data, _ := args[0].([]byte)
 	var buf bytes.Buffer
 	w := gzip.NewWriter(&buf)
-	w.Write([]byte(data))
+	w.Write(data)
 	w.Close()
-	return hex.EncodeToString(buf.Bytes()), nil
+	return buf.Bytes(), nil
 }
 
 func goZlibGunzip(args []any) (any, error) {
 	if len(args) < 1 {
 		return nil, fmt.Errorf("gunzipSync: data required")
 	}
-	data, _ := args[0].(string)
-	compressed, err := hex.DecodeString(data)
-	if err != nil {
-		return nil, err
-	}
+	data, _ := args[0].([]byte)
+	compressed := data
 	r, err := gzip.NewReader(bytes.NewReader(compressed))
 	if err != nil {
 		return nil, err
@@ -159,66 +155,60 @@ func goZlibGunzip(args []any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return string(out), nil
+	return out, nil
 }
 
 func goZlibDeflate(args []any) (any, error) {
 	if len(args) < 1 {
 		return nil, fmt.Errorf("deflateSync: data required")
 	}
-	data, _ := args[0].(string)
+	data, _ := args[0].([]byte)
 	var buf bytes.Buffer
 	w, _ := flate.NewWriter(&buf, flate.DefaultCompression)
-	w.Write([]byte(data))
+	w.Write(data)
 	w.Close()
-	return hex.EncodeToString(buf.Bytes()), nil
+	return buf.Bytes(), nil
 }
 
 func goZlibInflate(args []any) (any, error) {
 	if len(args) < 1 {
 		return nil, fmt.Errorf("inflateSync: data required")
 	}
-	data, _ := args[0].(string)
-	compressed, err := hex.DecodeString(data)
-	if err != nil {
-		return nil, err
-	}
+	data, _ := args[0].([]byte)
+	compressed := data
 	r := flate.NewReader(bytes.NewReader(compressed))
 	defer r.Close()
 	out, err := io.ReadAll(r)
 	if err != nil {
 		return nil, err
 	}
-	return string(out), nil
+	return out, nil
 }
 
 func goZlibBrotliCompress(args []any) (any, error) {
 	if len(args) < 1 {
 		return nil, fmt.Errorf("brotliCompressSync: data required")
 	}
-	data, _ := args[0].(string)
+	data, _ := args[0].([]byte)
 	var buf bytes.Buffer
 	w := brotli.NewWriter(&buf)
-	w.Write([]byte(data))
+	w.Write(data)
 	w.Close()
-	return hex.EncodeToString(buf.Bytes()), nil
+	return buf.Bytes(), nil
 }
 
 func goZlibBrotliDecompress(args []any) (any, error) {
 	if len(args) < 1 {
 		return nil, fmt.Errorf("brotliDecompressSync: data required")
 	}
-	data, _ := args[0].(string)
-	compressed, err := hex.DecodeString(data)
-	if err != nil {
-		return nil, err
-	}
+	data, _ := args[0].([]byte)
+	compressed := data
 	r := brotli.NewReader(bytes.NewReader(compressed))
 	out, err := io.ReadAll(r)
 	if err != nil {
 		return nil, err
 	}
-	return string(out), nil
+	return out, nil
 }
 
 func goCryptoCipher(args []any) (any, error) {
@@ -226,18 +216,9 @@ func goCryptoCipher(args []any) (any, error) {
 		return nil, fmt.Errorf("cipher: algorithm, key, iv, data required")
 	}
 	algorithm, _ := args[0].(string)
-	keyHex, _ := args[1].(string)
-	ivHex, _ := args[2].(string)
-	data, _ := args[3].(string)
-
-	key, err := hex.DecodeString(keyHex)
-	if err != nil {
-		return nil, fmt.Errorf("cipher: invalid key hex: %w", err)
-	}
-	iv, err := hex.DecodeString(ivHex)
-	if err != nil {
-		return nil, fmt.Errorf("cipher: invalid iv hex: %w", err)
-	}
+	key, _ := args[1].([]byte)
+	iv, _ := args[2].([]byte)
+	data, _ := args[3].([]byte)
 
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -246,11 +227,11 @@ func goCryptoCipher(args []any) (any, error) {
 
 	switch {
 	case strings.HasSuffix(algorithm, "-cbc"):
-		plaintext := pkcs7Pad([]byte(data), aes.BlockSize)
+		plaintext := pkcs7Pad(data, aes.BlockSize)
 		ciphertext := make([]byte, len(plaintext))
 		mode := gocipher.NewCBCEncrypter(block, iv)
 		mode.CryptBlocks(ciphertext, plaintext)
-		return hex.EncodeToString(ciphertext), nil
+		return ciphertext, nil
 	default:
 		return nil, fmt.Errorf("cipher: unsupported algorithm %s", algorithm)
 	}
@@ -261,22 +242,9 @@ func goCryptoDecipher(args []any) (any, error) {
 		return nil, fmt.Errorf("decipher: algorithm, key, iv, data required")
 	}
 	algorithm, _ := args[0].(string)
-	keyHex, _ := args[1].(string)
-	ivHex, _ := args[2].(string)
-	dataHex, _ := args[3].(string)
-
-	key, err := hex.DecodeString(keyHex)
-	if err != nil {
-		return nil, fmt.Errorf("decipher: invalid key hex: %w", err)
-	}
-	iv, err := hex.DecodeString(ivHex)
-	if err != nil {
-		return nil, fmt.Errorf("decipher: invalid iv hex: %w", err)
-	}
-	ciphertext, err := hex.DecodeString(dataHex)
-	if err != nil {
-		return nil, fmt.Errorf("decipher: invalid data hex: %w", err)
-	}
+	key, _ := args[1].([]byte)
+	iv, _ := args[2].([]byte)
+	ciphertext, _ := args[3].([]byte)
 
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -289,7 +257,7 @@ func goCryptoDecipher(args []any) (any, error) {
 		mode := gocipher.NewCBCDecrypter(block, iv)
 		mode.CryptBlocks(plaintext, ciphertext)
 		plaintext = pkcs7Unpad(plaintext)
-		return string(plaintext), nil
+		return plaintext, nil
 	default:
 		return nil, fmt.Errorf("decipher: unsupported algorithm %s", algorithm)
 	}
@@ -340,18 +308,18 @@ func goCryptoScrypt(args []any) (any, error) {
 	if len(args) < 3 {
 		return nil, fmt.Errorf("scryptSync: password, salt, and keylen required")
 	}
-	password, _ := args[0].(string)
-	salt, _ := args[1].(string)
+	password, _ := args[0].([]byte)
+	salt, _ := args[1].([]byte)
 	keylen, ok := args[2].(float64)
 	if !ok {
 		return nil, fmt.Errorf("scryptSync: keylen must be number")
 	}
 	// Node.js defaults: N=16384, r=8, p=1
-	key, err := scrypt.Key([]byte(password), []byte(salt), 16384, 8, 1, int(keylen))
+	key, err := scrypt.Key(password, salt, 16384, 8, 1, int(keylen))
 	if err != nil {
 		return nil, err
 	}
-	return hex.EncodeToString(key), nil
+	return key, nil
 }
 
 // goCryptoPbkdf2 implements crypto.pbkdf2Sync.
@@ -360,8 +328,8 @@ func goCryptoPbkdf2(args []any) (any, error) {
 	if len(args) < 5 {
 		return nil, fmt.Errorf("pbkdf2Sync: password, salt, iterations, keylen, digest required")
 	}
-	password, _ := args[0].(string)
-	salt, _ := args[1].(string)
+	password, _ := args[0].([]byte)
+	salt, _ := args[1].([]byte)
 	iterations, _ := args[2].(float64)
 	keylen, _ := args[3].(float64)
 	digest, _ := args[4].(string)
@@ -370,11 +338,11 @@ func goCryptoPbkdf2(args []any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	key, err2 := pbkdf2.Key(hashFunc, password, []byte(salt), int(iterations), int(keylen))
+	key, err2 := pbkdf2.Key(hashFunc, string(password), salt, int(iterations), int(keylen))
 	if err2 != nil {
 		return nil, err2
 	}
-	return hex.EncodeToString(key), nil
+	return key, nil
 }
 
 // goCryptoSign signs data with a PEM-encoded private key.
@@ -384,10 +352,10 @@ func goCryptoSign(args []any) (any, error) {
 		return nil, fmt.Errorf("sign: algorithm, data, and privateKey required")
 	}
 	algorithm, _ := args[0].(string)
-	data, _ := args[1].(string)
+	data, _ := args[1].([]byte)
 	keyPEM, _ := args[2].(string)
 
-	hashAlgo, hashVal, err := hashData(algorithm, []byte(data))
+	hashAlgo, hashVal, err := hashData(algorithm, data)
 	if err != nil {
 		return nil, err
 	}
@@ -417,13 +385,13 @@ func goCryptoSign(args []any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return hex.EncodeToString(sig), nil
+		return sig, nil
 	case *ecdsa.PrivateKey:
 		sig, err := ecdsa.SignASN1(rand.Reader, k, hashVal)
 		if err != nil {
 			return nil, err
 		}
-		return hex.EncodeToString(sig), nil
+		return sig, nil
 	default:
 		return nil, fmt.Errorf("sign: unsupported key type %T", key)
 	}
@@ -436,18 +404,13 @@ func goCryptoVerify(args []any) (any, error) {
 		return nil, fmt.Errorf("verify: algorithm, data, publicKey, and signature required")
 	}
 	algorithm, _ := args[0].(string)
-	data, _ := args[1].(string)
+	data, _ := args[1].([]byte)
 	keyPEM, _ := args[2].(string)
-	sigHex, _ := args[3].(string)
+	sig, _ := args[3].([]byte)
 
-	hashAlgo, hashVal, err := hashData(algorithm, []byte(data))
+	hashAlgo, hashVal, err := hashData(algorithm, data)
 	if err != nil {
 		return nil, err
-	}
-
-	sig, err := hex.DecodeString(sigHex)
-	if err != nil {
-		return nil, fmt.Errorf("verify: invalid signature hex: %w", err)
 	}
 
 	block, _ := pem.Decode([]byte(keyPEM))

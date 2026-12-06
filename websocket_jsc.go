@@ -25,7 +25,7 @@ func (s *bunServerState) processWSEvents(r *Runtime) {
 		case "open":
 			code = fmt.Sprintf("__wsHandleEvent('open',%d,'')", ev.ConnID)
 		case "message":
-			code = `__wsHandleEvent('message',` + strconv.Itoa(ev.ConnID) + `,"` + escJS(ev.Data) + `")`
+			code = `__wsHandleEvent('message',` + strconv.Itoa(ev.ConnID) + `,'',` + strconv.Itoa(ev.PayloadID) + `,` + strconv.FormatBool(ev.Binary) + `)`
 		case "close":
 			code = fmt.Sprintf("__wsHandleEvent('close',%d,'')", ev.ConnID)
 		case "error":

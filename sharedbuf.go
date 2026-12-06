@@ -586,6 +586,7 @@ func sharedArrayBufferJSSource() string {
 	Object.keys(_types).forEach(function(name) {
 		var info = _types[name];
 		var constructor = new Proxy(info.orig, {
+			__proto__: null,
 			construct: function(target, args, newTarget) {
 				var buffer = args[0];
 				if (buffer !== null && typeof buffer === 'object' && buffer._sabId !== undefined) {

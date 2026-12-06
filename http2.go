@@ -32,9 +32,10 @@ const (
 )
 
 type h2Event struct {
-	Kind    h2EventKind       `json:"kind"`
-	Data    string            `json:"data,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
+	Kind      h2EventKind       `json:"kind"`
+	Data      string            `json:"data,omitempty"`
+	PayloadID int               `json:"payloadId,omitempty"`
+	Headers   map[string]string `json:"headers,omitempty"`
 }
 
 // h2Stream represents one HTTP/2 stream (request/response pair).
@@ -78,14 +79,16 @@ type http2Manager struct {
 	streamID int
 	wakeFn   func()
 	checkNet func(address string) error // the Runtime's network permission
+	payloads *bytePayloadStore
 }
 
-func newHTTP2Manager(checkNet func(address string) error) *http2Manager {
+func newHTTP2Manager(checkNet func(address string) error, payloads *bytePayloadStore) *http2Manager {
 	return &http2Manager{
 		sessions: make(map[int]*h2Session),
 		nextID:   1,
 		streamID: 1,
 		checkNet: checkNet,
+		payloads: payloads,
 	}
 }
 
@@ -458,7 +461,7 @@ func goH2Request(m *http2Manager) GoFunc {
 				n, readErr := resp.Body.Read(buf)
 				if n > 0 {
 					st.mu.Lock()
-					st.events = append(st.events, h2Event{Kind: h2EventData, Data: string(buf[:n])})
+					st.events = append(st.events, h2Event{Kind: h2EventData, PayloadID: m.payloads.add(append([]byte(nil), buf[:n]...))})
 					st.mu.Unlock()
 					if m.wakeFn != nil {
 						m.wakeFn()
@@ -507,9 +510,9 @@ func goH2StreamWrite(m *http2Manager) GoFunc {
 		if err != nil {
 			return nil, err
 		}
-		data, _ := args[2].(string)
+		data, _ := args[2].([]byte)
 		if st.pipeW != nil {
-			if _, err := st.pipeW.Write([]byte(data)); err != nil {
+			if _, err := st.pipeW.Write(data); err != nil {
 				return nil, err
 			}
 		}
@@ -684,7 +687,7 @@ func goH2CreateServer(m *http2Manager, useTLS bool) GoFunc {
 					n, readErr := req.Body.Read(buf)
 					if n > 0 {
 						st.mu.Lock()
-						st.events = append(st.events, h2Event{Kind: h2EventData, Data: string(buf[:n])})
+						st.events = append(st.events, h2Event{Kind: h2EventData, PayloadID: m.payloads.add(append([]byte(nil), buf[:n]...))})
 						st.mu.Unlock()
 						if m.wakeFn != nil {
 							m.wakeFn()
@@ -790,7 +793,8 @@ func goH2ServerStreamWrite(m *http2Manager) GoFunc {
 			return nil, err
 		}
 		if st.serverW != nil {
-			st.serverW.Write([]byte(args[2].(string)))
+			data, _ := args[2].([]byte)
+			st.serverW.Write(data)
 			if f, ok := st.serverW.(http.Flusher); ok {
 				f.Flush()
 			}
@@ -847,7 +851,7 @@ func goH2SendTrailers(m *http2Manager) GoFunc {
 // ---------- installation ----------
 
 func (r *Runtime) installHTTP2() error {
-	m := newHTTP2Manager(func(address string) error { return r.perms.CheckNet(address) })
+	m := newHTTP2Manager(func(address string) error { return r.perms.CheckNet(address) }, r.bytePayloads)
 	m.wakeFn = r.Wake
 	r.http2Mgr = m
 
@@ -877,8 +881,18 @@ func (r *Runtime) installHTTP2() error {
 func http2JSSource() string {
 	return strings.TrimSpace(`
 (function() {
+	var requireNode = globalThis.__ramuneUtil.requireNode;
+	var takeBytePayload = globalThis.__ramuneUtil.bytePayloadTake;
 	var EventEmitter = globalThis.require('events').EventEmitter;
 	var stream = globalThis.require('stream');
+
+	// The bytes of a chunk given to _write: a string is encoded as Writable
+	// says ('buffer' is what it passes with a Buffer).
+	function chunkBytes(chunk, encoding) {
+		if (typeof chunk !== 'string') return chunk;
+		var Buffer = requireNode('buffer').Buffer;
+		return Buffer.from(chunk, Buffer.isEncoding(encoding) ? encoding : 'utf8');
+	}
 
 	var __activeSessions = {};
 
@@ -971,7 +985,7 @@ func http2JSSource() string {
 		}
 		_write(chunk, encoding, cb) {
 			try {
-				__go_h2_stream_write(this._sessId, this._streamId, String(chunk));
+				__go_h2_stream_write(this._sessId, this._streamId, chunkBytes(chunk, encoding));
 			} catch(e) {
 				this.emit('error', e);
 			}
@@ -1007,7 +1021,7 @@ func http2JSSource() string {
 		}
 		_write(chunk, encoding, cb) {
 			try {
-				__go_h2_server_write(this._sessId, this._streamId, String(chunk));
+				__go_h2_server_write(this._sessId, this._streamId, chunkBytes(chunk, encoding));
 			} catch(e) {
 				this.emit('error', e);
 			}
@@ -1072,7 +1086,7 @@ func http2JSSource() string {
 							st._headers = sev.headers;
 							st.emit('response', sev.headers, 0);
 						} else if (sev.kind === 'data') {
-							st.push(sev.data);
+							var u8 = takeBytePayload(sev.payloadId); var B = requireNode('buffer').Buffer; st.push(B.from(u8.buffer, u8.byteOffset, u8.byteLength));
 						} else if (sev.kind === 'trailers') {
 							st._trailers = sev.headers;
 							st.emit('trailers', sev.headers);

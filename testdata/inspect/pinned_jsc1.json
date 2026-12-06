@@ -1,4 +1,4 @@
 {
  "84": "[Object: null prototype] {}",
- "94": "{\n  a: [Getter: <Inspection threw (Error: boom\n      at a (<anonymous>)\n      at formatProperty (<anonymous>)\n      at formatRaw (<anonymous>)\n      at formatValue (<anonymous>)\n      at <anonymous>)>]\n}"
+ "94": "{\n  a: [Getter: <Inspection threw (Error: boom\n      at a (<anonymous>)\n      at formatProperty (node:internal/util/inspect:2722:42)\n      at formatRaw (node:internal/util/inspect:1512:23)\n      at formatValue (node:internal/util/inspect:1255:28)\n      at <anonymous>)>]\n}"
 }

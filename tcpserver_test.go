@@ -42,8 +42,8 @@ func TestTCPServerBasic(t *testing.T) {
 			var received = [];
 			var server = net.createServer(function(sock) {
 				sock.on('data', function(data) {
-					received.push(data);
-					sock.write('echo:' + data);
+					received.push(data.toString());
+					sock.write('echo:' + data.toString());
 				});
 			});
 			server.listen(0, function() {

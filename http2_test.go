@@ -144,6 +144,7 @@ func TestHTTP2Trailers(t *testing.T) {
 				var req = session.request({':method': 'POST', ':path': '/rpc'});
 				var trailers = null;
 				req.on('response', function(headers) {});
+				req.on('data', function() {});
 				req.on('trailers', function(t) { trailers = t; });
 				req.on('end', function() {
 					session.close();

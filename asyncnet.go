@@ -29,22 +29,25 @@ type asyncSocket struct {
 }
 
 type socketEvent struct {
-	Kind string `json:"Kind"` // "data", "end", "close", "error", "connect"
-	Data string `json:"Data,omitempty"`
+	Kind      string `json:"Kind"` // "data", "end", "close", "error", "connect"
+	Data      string `json:"Data,omitempty"`
+	PayloadID int    `json:"PayloadID,omitempty"`
 }
 
 // socketManager tracks active sockets for a Runtime.
 type socketManager struct {
-	mu      sync.Mutex
-	sockets map[int]*asyncSocket
-	nextID  int
-	wakeFn  func()
+	mu       sync.Mutex
+	sockets  map[int]*asyncSocket
+	nextID   int
+	wakeFn   func()
+	payloads *bytePayloadStore
 }
 
-func newSocketManager() *socketManager {
+func newSocketManager(payloads *bytePayloadStore) *socketManager {
 	return &socketManager{
-		sockets: make(map[int]*asyncSocket),
-		nextID:  1,
+		sockets:  make(map[int]*asyncSocket),
+		nextID:   1,
+		payloads: payloads,
 	}
 }
 
@@ -58,7 +61,7 @@ func (sm *socketManager) startReader(sock *asyncSocket) {
 			n, err := reader.Read(buf)
 			if n > 0 {
 				sock.mu.Lock()
-				sock.events = append(sock.events, socketEvent{Kind: sockEventData, Data: string(buf[:n])})
+				sock.events = append(sock.events, socketEvent{Kind: sockEventData, PayloadID: sm.payloads.add(append([]byte(nil), buf[:n]...))})
 				sock.mu.Unlock()
 				if sm.wakeFn != nil {
 					sm.wakeFn()
@@ -122,26 +125,26 @@ func (sm *socketManager) registerExisting(conn net.Conn) int {
 	return id
 }
 
-func (sm *socketManager) write(id int, data string) error {
+func (sm *socketManager) write(id int, data []byte) error {
 	sm.mu.Lock()
 	sock, ok := sm.sockets[id]
 	sm.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("socket %d not found", id)
 	}
-	_, err := io.WriteString(sock.conn, data)
+	_, err := sock.conn.Write(data)
 	return err
 }
 
-func (sm *socketManager) end(id int, data string) error {
+func (sm *socketManager) end(id int, data []byte) error {
 	sm.mu.Lock()
 	sock, ok := sm.sockets[id]
 	sm.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("socket %d not found", id)
 	}
-	if data != "" {
-		io.WriteString(sock.conn, data)
+	if len(data) != 0 {
+		sock.conn.Write(data)
 	}
 	// Close write side (half-close for TCP).
 	if tc, ok := sock.conn.(*net.TCPConn); ok {
@@ -267,7 +270,7 @@ func goNetWrite(sm *socketManager) GoFunc {
 			return nil, fmt.Errorf("write: id and data required")
 		}
 		id, _ := args[0].(float64)
-		data, _ := args[1].(string)
+		data, _ := args[1].([]byte)
 		return nil, sm.write(int(id), data)
 	}
 }
@@ -278,9 +281,9 @@ func goNetEnd(sm *socketManager) GoFunc {
 			return nil, fmt.Errorf("end: id required")
 		}
 		id, _ := args[0].(float64)
-		data := ""
+		var data []byte
 		if len(args) > 1 {
-			data, _ = args[1].(string)
+			data, _ = args[1].([]byte)
 		}
 		return nil, sm.end(int(id), data)
 	}
@@ -319,7 +322,7 @@ func goNetHasActive(sm *socketManager) GoFunc {
 
 // installAsyncNet registers the async networking callbacks.
 func (r *Runtime) installAsyncNet() error {
-	sm := newSocketManager()
+	sm := newSocketManager(r.bytePayloads)
 	sm.wakeFn = r.Wake
 	r.sockMgr = sm
 
@@ -357,6 +360,8 @@ func (r *Runtime) installAsyncNet() error {
 func asyncNetJSSource() string {
 	return strings.TrimSpace(`
 (function() {
+	var requireNode = globalThis.__ramuneUtil.requireNode;
+	var takeBytePayload = globalThis.__ramuneUtil.bytePayloadTake;
 	var EventEmitter = globalThis.require('events').EventEmitter;
 	var netModule = globalThis.require('net');
 
@@ -366,6 +371,7 @@ func asyncNetJSSource() string {
 			this._id = null;
 			this._connected = false;
 			this._destroyed = false;
+			this._decoder = null;
 			this.readable = true;
 			this.writable = true;
 			this.remoteAddress = '';
@@ -401,9 +407,12 @@ func asyncNetJSSource() string {
 			return self;
 		}
 		write(data, encoding, cb) {
-			if (typeof encoding === 'function') { cb = encoding; }
+			if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
 			if (this._id != null) {
-				try { __go_net_write(this._id, String(data)); }
+				try {
+					var out = typeof data === 'string' ? requireNode('buffer').Buffer.from(data, encoding || 'utf8') : data;
+					__go_net_write(this._id, out);
+				}
 				catch(e) { this.emit('error', e); }
 			}
 			if (cb) cb();
@@ -411,8 +420,12 @@ func asyncNetJSSource() string {
 		}
 		end(data, encoding, cb) {
 			if (typeof data === 'function') { cb = data; data = undefined; }
+			if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
 			if (this._id != null) {
-				try { __go_net_end(this._id, data ? String(data) : ''); }
+				try {
+					var out = typeof data === 'string' ? requireNode('buffer').Buffer.from(data, encoding || 'utf8') : data;
+					__go_net_end(this._id, out);
+				}
 				catch(e) {}
 			}
 			if (cb) cb();
@@ -427,7 +440,10 @@ func asyncNetJSSource() string {
 			this.emit('close');
 			return this;
 		}
-		setEncoding() { return this; }
+		setEncoding(encoding) {
+			this._decoder = new (requireNode('string_decoder').StringDecoder)(encoding);
+			return this;
+		}
 		setNoDelay() { return this; }
 		setKeepAlive() { return this; }
 		setTimeout(ms, cb) {
@@ -473,16 +489,31 @@ func asyncNetJSSource() string {
 		for (var s = 0; s < ids.length; s++) {
 			var id = ids[s];
 			var sock = __activeSockets[id];
-			if (!sock) continue;
 			var events = eventsMap[id];
+			if (!sock) {
+				for (var d = 0; d < events.length; d++) if (events[d].PayloadID) takeBytePayload(events[d].PayloadID);
+				continue;
+			}
 			for (var i = 0; i < events.length; i++) {
 				var ev = events[i];
 				if (ev.Kind === 'connect') {
 					sock._connected = true;
 					sock.emit('connect');
 				} else if (ev.Kind === 'data') {
-					sock.emit('data', ev.Data);
+					var u8 = takeBytePayload(ev.PayloadID);
+					var buf = requireNode('buffer').Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
+					if (sock._decoder === null) {
+						sock.emit('data', buf);
+					} else {
+						// A character split between chunks waits for the rest.
+						var text = sock._decoder.write(buf);
+						if (text.length !== 0) sock.emit('data', text);
+					}
 				} else if (ev.Kind === 'end') {
+					if (sock._decoder !== null) {
+						var rest = sock._decoder.end();
+						if (rest.length !== 0) sock.emit('data', rest);
+					}
 					sock.emit('end');
 				} else if (ev.Kind === 'error') {
 					sock.emit('error', new Error(ev.Data));

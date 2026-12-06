@@ -58,9 +58,12 @@ func (r *Runtime) printFunc(w io.Writer) GoFunc {
 func (r *Runtime) rawWriteFunc(w io.Writer) GoFunc {
 	return func(args []any) (any, error) {
 		if len(args) > 0 {
-			if text, ok := args[0].(string); ok {
-				_, _ = io.WriteString(w, text)
-			} else {
+			switch data := args[0].(type) {
+			case string:
+				_, _ = io.WriteString(w, data)
+			case []byte:
+				_, _ = w.Write(data)
+			default:
 				fmt.Fprint(w, args[0])
 			}
 		}

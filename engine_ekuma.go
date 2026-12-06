@@ -64,6 +64,7 @@ type Runtime struct {
 	udpMgr             *udpManager
 	webviewMgr         *webviewManager
 	workerMgr          *workerManager
+	bytePayloads       *bytePayloadStore
 	http2Mgr           *http2Manager
 	waitAsyncCount     atomic.Int32
 	nativePromiseCount atomic.Int32 // pending Go *promise.Promise[T] -> JS Promise bridges
@@ -206,10 +207,11 @@ func newRuntime(opts []Option) (*Runtime, error) {
 	}
 
 	r := &Runtime{
-		callCh: make(chan func(), 64),
-		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
-		wakeCh: make(chan struct{}, 1),
+		bytePayloads: newBytePayloadStore(),
+		callCh:       make(chan func(), 64),
+		stopCh:       make(chan struct{}),
+		doneCh:       make(chan struct{}),
+		wakeCh:       make(chan struct{}, 1),
 	}
 	if limits := cfg.resourceLimits; limits != nil && limits.MaxExecutionTime > 0 {
 		r.jsCtx, r.jsCancel = context.WithTimeout(context.Background(), limits.MaxExecutionTime)
@@ -386,6 +388,11 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 		}
 	}
 
+	if err := r.captureStartupGlobalsLocked(); err != nil {
+		initErr <- fmt.Errorf("ramune: failed to capture startup globals: %w", err)
+		return
+	}
+
 	// Install user-provided modules.
 	for _, m := range cfg.modules {
 		if err := r.loadModuleLocked(m); err != nil {
@@ -505,6 +512,9 @@ func (r *Runtime) dispatch(fn func()) {
 func (r *Runtime) Close() error {
 	r.closeOnce.Do(func() {
 		r.closed.Store(true)
+		if r.bytePayloads != nil {
+			r.bytePayloads.clear()
+		}
 		if r.webcryptoKeys != nil {
 			r.webcryptoKeys.clear()
 		}

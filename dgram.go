@@ -9,11 +9,12 @@ import (
 )
 
 type udpEvent struct {
-	Kind    string `json:"Kind"`
-	ID      int    `json:"ID"`
-	Data    string `json:"Data,omitempty"`
-	Address string `json:"Address,omitempty"`
-	Port    int    `json:"Port,omitempty"`
+	Kind      string `json:"Kind"`
+	ID        int    `json:"ID"`
+	Data      string `json:"Data,omitempty"`
+	PayloadID int    `json:"PayloadID,omitempty"`
+	Address   string `json:"Address,omitempty"`
+	Port      int    `json:"Port,omitempty"`
 }
 
 type udpSocket struct {
@@ -24,17 +25,19 @@ type udpSocket struct {
 }
 
 type udpManager struct {
-	mu      sync.Mutex
-	sockets map[int]*udpSocket
-	events  []udpEvent
-	nextID  int
-	wakeFn  func()
+	mu       sync.Mutex
+	sockets  map[int]*udpSocket
+	events   []udpEvent
+	nextID   int
+	wakeFn   func()
+	payloads *bytePayloadStore
 }
 
-func newUDPManager(wakeFn func()) *udpManager {
+func newUDPManager(wakeFn func(), payloads *bytePayloadStore) *udpManager {
 	return &udpManager{
-		sockets: make(map[int]*udpSocket),
-		wakeFn:  wakeFn,
+		sockets:  make(map[int]*udpSocket),
+		wakeFn:   wakeFn,
+		payloads: payloads,
 	}
 }
 
@@ -91,7 +94,7 @@ func (m *udpManager) bind(id int, port int, address string) (int, error) {
 	return actualPort, nil
 }
 
-func (m *udpManager) send(id int, data string, port int, address string) error {
+func (m *udpManager) send(id int, data []byte, port int, address string) error {
 	m.mu.Lock()
 	sock, ok := m.sockets[id]
 	if !ok {
@@ -156,12 +159,13 @@ func (m *udpManager) readLoop(sock *udpSocket) {
 			return
 		}
 		m.mu.Lock()
+		payload := append([]byte(nil), buf[:n]...)
 		m.events = append(m.events, udpEvent{
-			Kind:    "message",
-			ID:      sock.id,
-			Data:    string(buf[:n]),
-			Address: addr.IP.String(),
-			Port:    addr.Port,
+			Kind:      "message",
+			ID:        sock.id,
+			PayloadID: m.payloads.add(payload),
+			Address:   addr.IP.String(),
+			Port:      addr.Port,
 		})
 		m.mu.Unlock()
 		if m.wakeFn != nil {
@@ -204,7 +208,7 @@ func (m *udpManager) closeAll() {
 }
 
 func (r *Runtime) installDgram() error {
-	mgr := newUDPManager(r.Wake)
+	mgr := newUDPManager(r.Wake, r.bytePayloads)
 	r.udpMgr = mgr
 
 	if err := r.registerFuncLocked("__go_dgram_create", func(args []any) (any, error) {
@@ -257,7 +261,7 @@ func (r *Runtime) installDgram() error {
 			return nil, fmt.Errorf("dgram send: id, data, port, address required")
 		}
 		id, _ := args[0].(float64)
-		data, _ := args[1].(string)
+		data, _ := args[1].([]byte)
 		port, _ := args[2].(float64)
 		address, _ := args[3].(string)
 		if err := r.perms.CheckNet(netAddress(address, int(port))); err != nil {
@@ -284,6 +288,8 @@ func (r *Runtime) installDgram() error {
 func dgramJSSource() string {
 	return strings.TrimSpace(`
 (function() {
+	var requireNode = globalThis.__ramuneUtil.requireNode;
+	var takeBytePayload = globalThis.__ramuneUtil.bytePayloadTake;
 	var EventEmitter = globalThis.require('events').EventEmitter;
 	var __activeDgramSockets = {};
 
@@ -321,7 +327,7 @@ func dgramJSSource() string {
 				port = args[0];
 				address = args[1];
 			}
-			if (typeof msg !== 'string') msg = String(msg);
+			if (typeof msg === 'string') msg = requireNode('buffer').Buffer.from(msg);
 			try {
 				__go_dgram_send(this._id, msg, port, address || '127.0.0.1');
 				if (cb) cb(null);
@@ -349,10 +355,12 @@ func dgramJSSource() string {
 		for (var i = 0; i < events.length; i++) {
 			var ev = events[i];
 			var sock = __activeDgramSockets[String(ev.ID)];
+			var u8 = ev.Kind === 'message' ? takeBytePayload(ev.PayloadID) : null;
 			if (!sock) continue;
 			if (ev.Kind === 'message') {
-				var rinfo = { address: ev.Address, port: ev.Port, family: 'IPv4', size: ev.Data.length };
-				sock.emit('message', ev.Data, rinfo);
+				var B = requireNode('buffer').Buffer;
+				var rinfo = { address: ev.Address, port: ev.Port, family: 'IPv4', size: u8.length };
+				sock.emit('message', B.from(u8.buffer, u8.byteOffset, u8.byteLength), rinfo);
 			} else if (ev.Kind === 'listening') {
 				sock.emit('listening');
 			} else if (ev.Kind === 'error') {

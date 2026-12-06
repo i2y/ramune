@@ -1,5 +1,7 @@
 package ramune
 
+import "sync"
+
 // bufferSourceViewJS evaluates to a function that tells which values scripts
 // pass to Go are bytes. Given an ArrayBuffer, a SharedArrayBuffer or a view on
 // one (a typed array or a DataView), it returns a new Uint8Array over the
@@ -56,3 +58,40 @@ const bufferSourceViewJS = `(function() {
 		return undefined;
 	};
 })()`
+
+// bytePayloadStore carries binary event payloads outside JSON. The JSON
+// event carries only the numeric id; the receiving JavaScript takes the
+// payload once, which deletes it. Payload slices belong to the store until
+// then and must not be mutated by their producer.
+type bytePayloadStore struct {
+	mu   sync.Mutex
+	next int
+	data map[int][]byte
+}
+
+func newBytePayloadStore() *bytePayloadStore {
+	return &bytePayloadStore{next: 1, data: make(map[int][]byte)}
+}
+
+func (s *bytePayloadStore) add(b []byte) int {
+	s.mu.Lock()
+	id := s.next
+	s.next++
+	s.data[id] = b
+	s.mu.Unlock()
+	return id
+}
+
+func (s *bytePayloadStore) take(id int) []byte {
+	s.mu.Lock()
+	b := s.data[id]
+	delete(s.data, id)
+	s.mu.Unlock()
+	return b
+}
+
+func (s *bytePayloadStore) clear() {
+	s.mu.Lock()
+	s.data = make(map[int][]byte)
+	s.mu.Unlock()
+}

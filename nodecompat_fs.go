@@ -21,7 +21,7 @@ func goReadFile(args []any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return string(data), nil
+	return data, nil
 }
 
 func goWriteFile(args []any) (any, error) {
@@ -32,11 +32,11 @@ func goWriteFile(args []any) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("writeFileSync: path must be string")
 	}
-	data, ok := args[1].(string)
+	data, ok := args[1].([]byte)
 	if !ok {
-		return nil, fmt.Errorf("writeFileSync: data must be string")
+		return nil, fmt.Errorf("writeFileSync: data must be bytes")
 	}
-	return nil, os.WriteFile(path, []byte(data), 0o644)
+	return nil, os.WriteFile(path, data, 0o644)
 }
 
 func goFileExists(args []any) (any, error) {
@@ -142,16 +142,16 @@ func goAppendFile(args []any) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("appendFileSync: path must be string")
 	}
-	data, ok := args[1].(string)
+	data, ok := args[1].([]byte)
 	if !ok {
-		return nil, fmt.Errorf("appendFileSync: data must be string")
+		return nil, fmt.Errorf("appendFileSync: data must be bytes")
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	_, err = f.WriteString(data)
+	_, err = f.Write(data)
 	return nil, err
 }
 

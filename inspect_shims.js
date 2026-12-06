@@ -14,9 +14,15 @@ var globalObject = globalThis;
 var consoleBackend = globalObject.__go_console_backend;
 var inspectPromiseHook = globalObject.__go_inspect_promise;
 var loadNodeInspectGo = globalObject.__go_load_node_inspect;
+var compileNodeModuleGo = globalObject.__go_compile_node_module;
+var nodeNativesGo = globalObject.__go_node_natives;
+var consolePlatform = globalObject.__go_console_platform;
 delete globalObject.__go_console_backend;
 delete globalObject.__go_inspect_promise;
 delete globalObject.__go_load_node_inspect;
+delete globalObject.__go_compile_node_module;
+delete globalObject.__go_node_natives;
+delete globalObject.__go_console_platform;
 
 var objectGetOwnPropertyDescriptors = Object.getOwnPropertyDescriptors;
 var objectDefineProperty = Object.defineProperty;
@@ -65,16 +71,20 @@ function captureOwn(object) {
 var startupGlobalNames = objectGetOwnPropertyNames(globalObject);
 
 var namespaceCaptures = objectCreate(null);
-var namespaceNames = ['JSON', 'Math', 'Reflect'];
+var namespaceNames = ['Atomics', 'JSON', 'Math', 'Reflect'];
 for (var ni = 0; ni < namespaceNames.length; ni++) {
 	namespaceCaptures[namespaceNames[ni]] = captureOwn(globalObject[namespaceNames[ni]]);
 }
 
 var intrinsicNames = [
-	'AggregateError', 'Array', 'ArrayBuffer', 'BigInt', 'Boolean', 'DataView',
-	'Date', 'Error', 'Function', 'Map', 'Number', 'Object', 'RangeError',
-	'RegExp', 'Set', 'SharedArrayBuffer', 'String', 'Symbol', 'TypeError',
-	'Uint8Array', 'WeakMap', 'WeakSet',
+	'AggregateError', 'Array', 'ArrayBuffer', 'BigInt', 'BigInt64Array',
+	'BigUint64Array', 'Boolean', 'DataView', 'Date', 'Error', 'EvalError',
+	'FinalizationRegistry', 'Float16Array', 'Float32Array', 'Float64Array',
+	'Function', 'Int8Array', 'Int16Array', 'Int32Array', 'Iterator', 'Map',
+	'Number', 'Object', 'RangeError', 'ReferenceError', 'RegExp', 'Set',
+	'SharedArrayBuffer', 'String', 'Symbol', 'SyntaxError', 'TypeError',
+	'URIError', 'Uint8Array', 'Uint8ClampedArray', 'Uint16Array', 'Uint32Array',
+	'WeakMap', 'WeakRef', 'WeakSet',
 ];
 var intrinsicCaptures = objectCreate(null);
 for (var ii = 0; ii < intrinsicNames.length; ii++) {
@@ -529,63 +539,43 @@ function makeLazyContext() {
 		SymbolPrototypeGetDescription: uncurriedPrototypeGetter('Symbol', 'description'),
 		inspectPromiseHook: inspectPromiseHook,
 		types: types,
+		consolePlatform: consolePlatform,
 	};
 }
 
-function finishInspectLoad(exported) {
-	loadedExports = exported;
-	inspectModuleLoaded = true;
-	utilBridge.inspect = exported.inspect;
-	utilBridge.format = exported.format;
-	utilBridge.formatWithOptions = exported.formatWithOptions;
-	utilBridge.stripVTControlCharacters = exported.stripVTControlCharacters;
-	return exported;
-}
+var nodeLoaderReady = false;
+var nodeLoaderLoading = false;
+var nodeRequireInternal;
+var nodeModuleCache;
+var nodePrimordials;
 
-function ensureInspectModule() {
-	if (inspectModuleLoaded) return loadedExports;
-	if (inspectModuleLoading) throw new errorConstructor('recursive util.inspect module load');
-	if (typeof loadNodeInspectGo !== 'function') throw new errorConstructor('util.inspect loader is not available');
-	inspectModuleLoading = true;
-	var finished = false;
+function ensureNodeLoader() {
+	if (nodeLoaderReady) return;
+	if (nodeLoaderLoading) throw new errorConstructor('recursive Node module loader initialization');
+	if (typeof loadNodeInspectGo !== 'function') throw new errorConstructor('Node module loader is not available');
+	nodeLoaderLoading = true;
+	var ready = false;
 	try {
-		moduleObject = { exports: {} };
-		var exportsObject = moduleObject.exports;
-		var processShim = {
+		var state = {
 			__proto__: null,
-			cwd: function cwd() {
-				var processObject = globalObject.process;
-				if (processObject && typeof processObject.cwd === 'function') return processObject.cwd();
-				throw new errorConstructor('process.cwd() is not available');
-			},
-		};
-		var inspectState = {
-			__proto__: null,
-			exports: exportsObject,
-			require: undefined,
-			module: moduleObject,
-			process: processShim,
-			internalBinding: undefined,
-			primordials: undefined,
+			process: makeNodeProcess(),
 			lazyContext: makeLazyContext(),
+			compileNodeModule: compileNodeModuleGo,
+			nodeNatives: nodeNativesGo,
+			modules: objectCreate(null),
+			uint8Array: startupUint8Array,
+			webBlob: startupBlob,
+			webFile: startupFile,
+			webResolveObjectURL: startupResolveObjectURL,
+			domException: startupDOMException,
+			atob: startupAtob,
+			btoa: startupBtoa,
+			loader: undefined,
 		};
 		objectDefineProperty(globalObject, '__ramuneInspectState', {
 			__proto__: null,
-			value: inspectState,
+			value: state,
 			writable: true,
-			enumerable: false,
-			configurable: true,
-		});
-		objectDefineProperty(globalObject, '__ramuneInspectFinish', {
-			__proto__: null,
-			value: function finishInspectInstall() {
-				var exported = moduleObject.exports;
-				finished = true;
-				delete globalObject.__ramuneInspectState;
-				delete globalObject.__ramuneInspectFinish;
-				return finishInspectLoad(exported);
-			},
-			writable: false,
 			enumerable: false,
 			configurable: true,
 		});
@@ -593,25 +583,142 @@ function ensureInspectModule() {
 			loadNodeInspectGo();
 		} finally {
 			delete globalObject.__ramuneInspectState;
-			delete globalObject.__ramuneInspectFinish;
 		}
-		if (!finished) throw new errorConstructor('util.inspect module did not finish installing');
-		if (!inspectModuleLoaded) throw new errorConstructor('util.inspect module did not export its API');
-		return loadedExports;
+		if (state.loader === undefined || state.loader === null) throw new errorConstructor('Node module loader did not initialize');
+		nodeRequireInternal = state.loader.requireInternal;
+		nodeModuleCache = state.modules;
+		nodePrimordials = state.loader.primordials;
+		ready = true;
 	} finally {
-		inspectModuleLoading = false;
-		if (!inspectModuleLoaded) {
-			loadedExports = undefined;
-			moduleObject = undefined;
-		}
+		nodeLoaderLoading = false;
+		nodeLoaderReady = ready;
 	}
+}
+
+// The binding modules (the ports of Node's C++ bindings, and through them
+// the Go natives) take only the arguments the Node modules pass them. User
+// code reaches this bridge, so it does not serve them.
+function isBindingId(id) {
+	return typeof id === 'string' &&
+		(StringPrototypeIndexOf(id, 'binding:') === 0 || StringPrototypeIndexOf(id, 'node:binding:') === 0);
+}
+function requireNodeModule(id) {
+	if (isBindingId(id)) throw new errorConstructor('Unknown internal module: ' + id);
+	ensureNodeLoader();
+	return nodeRequireInternal(id);
+}
+function nodeModuleIsLoaded(id) {
+	return nodeLoaderReady && nodeModuleCache !== undefined && reflectGetOwnPropertyDescriptor(nodeModuleCache, id) !== undefined;
+}
+function loadInspectModule() {
+	return requireNodeModule('internal/util/inspect');
+}
+
+// The globals that later install steps define, which the Node modules use
+// as Node's internals use theirs: the typed array constructors (wrapped by
+// the SharedArrayBuffer polyfill), Blob, File, blob URLs, DOMException, atob,
+// btoa and process. captureStartupGlobals runs once, after the last install step and
+// before any user code (captureStartupGlobalsLocked in nodelib.go).
+var startupBlob;
+var startupFile;
+var startupResolveObjectURL;
+var startupUint8Array;
+var startupDOMException;
+var startupAtob;
+var startupBtoa;
+var startupProcess;
+var startupProcessVersions;
+var startupProcessPlatform;
+function captureStartupGlobals() {
+	delete utilBridge.captureStartupGlobals;
+	objectFreeze(utilBridge);
+	if (typeof globalObject.Uint8Array === 'function') startupUint8Array = globalObject.Uint8Array;
+	if (typeof globalObject.Blob === 'function') startupBlob = globalObject.Blob;
+	if (typeof globalObject.File === 'function') startupFile = globalObject.File;
+	if (typeof globalObject.DOMException === 'function') startupDOMException = globalObject.DOMException;
+	if (typeof globalObject.atob === 'function') startupAtob = globalObject.atob;
+	if (typeof globalObject.btoa === 'function') startupBtoa = globalObject.btoa;
+	var webInternal = globalObject.__ramuneWebInternal;
+	if (webInternal && typeof webInternal.resolveBlobURL === 'function' && typeof webInternal.parseURL === 'function') {
+		var parseURL = webInternal.parseURL;
+		var resolveBlobURL = webInternal.resolveBlobURL;
+		// Node's resolveObjectURL (lib/internal/blob.js) over the runtime's
+		// blob URL store.
+		startupResolveObjectURL = function resolveObjectURL(url) {
+			url = `${url}`;
+			try {
+				var record = parseURL(url, null);
+				if (record === null || record === undefined || record.scheme !== 'blob') return undefined;
+				var entry = resolveBlobURL(record);
+				return entry === null ? undefined : entry.object;
+			} catch (e) {
+				return undefined;
+			}
+		};
+	}
+	var processObject = globalObject.process;
+	if (processObject !== null && typeof processObject === 'object') {
+		startupProcess = processObject;
+		var versions = processObject.versions;
+		startupProcessVersions = objectCreate(null);
+		if (versions !== null && typeof versions === 'object') {
+			var versionKeys = reflectOwnKeys(versions);
+			for (var vi = 0; vi < versionKeys.length; vi++) {
+				var versionKey = versionKeys[vi];
+				if (typeof versionKey === 'string') startupProcessVersions[versionKey] = versions[versionKey];
+			}
+		}
+		if (typeof processObject.platform === 'string') startupProcessPlatform = processObject.platform;
+	}
+}
+
+// The process object the Node modules see. Node passes its internals the
+// process object itself; here the runtime's process supplies the values it
+// has, read when the modules ask for them, as Node's internals read theirs.
+function makeNodeProcess() {
+	var real = startupProcess;
+	return {
+		__proto__: null,
+		platform: startupProcessPlatform || consolePlatform || 'linux',
+		versions: startupProcessVersions || objectCreate(null),
+		get env() {
+			var env = real === undefined ? undefined : real.env;
+			return env !== null && typeof env === 'object' ? env : objectCreate(null);
+		},
+		get stderr() {
+			return real === undefined ? undefined : real.stderr;
+		},
+		get noDeprecation() {
+			return real === undefined ? false : real.noDeprecation;
+		},
+		get features() {
+			var features = real === undefined ? undefined : real.features;
+			return features !== null && typeof features === 'object' ? features : objectCreate(null);
+		},
+		cwd: function cwd() {
+			if (real !== undefined && typeof real.cwd === 'function') return real.cwd();
+			return '/';
+		},
+		// Ramune: the runtime's process has no emitWarning yet; the warnings
+		// Node's modules emit are dropped until it does.
+		emitWarning: function emitWarning(warning, type, code, ctor) {
+			if (real !== undefined && typeof real.emitWarning === 'function') {
+				return reflectApply(real.emitWarning, real, [warning, type, code, ctor]);
+			}
+		},
+	};
 }
 
 utilBridge = {
 	__proto__: null,
 	types: types,
-	load: ensureInspectModule,
-	isLoaded: function isLoaded() { return inspectModuleLoaded; },
+	load: loadInspectModule,
+	isLoaded: function isLoaded() { return nodeModuleIsLoaded('internal/util/inspect'); },
+	requireNode: requireNodeModule,
+	isNodeLoaded: nodeModuleIsLoaded,
+	isLoaderLoaded: function isLoaderLoaded() { return nodeLoaderReady; },
+	captureStartupGlobals: captureStartupGlobals,
+	primordialKeys: function primordialKeys() { ensureNodeLoader(); var keys = reflectOwnKeys(nodePrimordials); var out = []; for (var i = 0; i < keys.length; i++) if (typeof keys[i] === 'string') out[out.length] = keys[i]; return out; },
 };
 objectDefineProperty(globalObject, '__ramuneUtil', {
 	__proto__: null,

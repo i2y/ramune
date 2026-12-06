@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -53,13 +54,16 @@ func runInspectCorpus(t *testing.T, corpus, nodeJSON, pinnedJSON string) {
 	if len(got) != len(want) {
 		t.Fatalf("result count got %d, want %d", len(got), len(want))
 	}
+	// The SharedArrayBuffer polyfill shows its buffer id, and ids are
+	// process-wide: the value depends on the tests that ran before.
+	sabID := regexp.MustCompile(`_sabId: \d+`)
 	mismatches := 0
 	for i := range want {
 		expected := want[i]
 		if pin, ok := pinned[strconv.Itoa(i)]; ok {
 			expected = pin
 		}
-		if got[i] != expected {
+		if sabID.ReplaceAllString(got[i], "_sabId: N") != sabID.ReplaceAllString(expected, "_sabId: N") {
 			mismatches++
 			t.Errorf("case %d mismatch\ngot:  %q\nwant: %q", i, got[i], expected)
 		}

@@ -30,6 +30,28 @@ func NodeCompat() Option {
 // installNodeCompat sets up the Node.js compatibility layer.
 // Must be called with rt.mu held.
 func (r *Runtime) installNodeCompat() error {
+	// Binary event payloads cross outside JSON: the event carries the id of
+	// its bytes in r.bytePayloads, which JavaScript takes once. The script
+	// below captures both functions for the Node.js layers and deletes them.
+	if err := r.registerFuncLocked("__go_byte_payload_take", func(args []any) (any, error) {
+		if len(args) < 1 {
+			return nil, fmt.Errorf("byte payload: id required")
+		}
+		id, _ := args[0].(float64)
+		return r.bytePayloads.take(int(id)), nil
+	}); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_byte_payload_put", func(args []any) (any, error) {
+		if len(args) < 1 {
+			return nil, fmt.Errorf("byte payload: bytes required")
+		}
+		b, _ := args[0].([]byte)
+		return float64(r.bytePayloads.add(b)), nil
+	}); err != nil {
+		return err
+	}
+
 	// Register Go-backed functions.
 	if err := r.registerFuncLocked("__go_read_file", func(args []any) (any, error) {
 		if len(args) < 1 {
@@ -118,7 +140,7 @@ func (r *Runtime) installNodeCompat() error {
 				}
 			}
 		}
-		return goSpawnSync(args)
+		return goSpawnSync(r.bytePayloads, args)
 	}); err != nil {
 		return err
 	}
@@ -399,6 +421,16 @@ func nodeCompatJSSource() string {
 	var stringIndexOf = uncurryThis(String.prototype.indexOf);
 	var stringSlice = uncurryThis(String.prototype.slice);
 	var ramuneUtilBridge = globalThis.__ramuneUtil;
+	var bytePayloadTake = globalThis.__go_byte_payload_take;
+	var bytePayloadPut = globalThis.__go_byte_payload_put;
+	delete globalThis.__go_byte_payload_take;
+	delete globalThis.__go_byte_payload_put;
+	objectDefineProperty(ramuneUtilBridge, 'bytePayloadTake', {
+		__proto__: null, value: bytePayloadTake, writable: false, enumerable: false, configurable: false
+	});
+	objectDefineProperty(ramuneUtilBridge, 'bytePayloadPut', {
+		__proto__: null, value: bytePayloadPut, writable: false, enumerable: false, configurable: false
+	});
 
 	// --- path ---
 	var path = {
@@ -446,20 +478,58 @@ func nodeCompatJSSource() string {
 	};
 	path.posix = path;
 
+	function nodeBufferClass() {
+		return ramuneUtilBridge.requireNode('buffer').Buffer;
+	}
+	function bufferFromUint8(u8) {
+		var B = nodeBufferClass();
+		return B.from(u8.buffer, u8.byteOffset, u8.byteLength);
+	}
+	function newStringDecoder(encoding) {
+		return new (ramuneUtilBridge.requireNode('string_decoder').StringDecoder)(encoding);
+	}
+	// A child's stdout or stderr emits Buffers, or strings after
+	// setEncoding, a character split between chunks waiting for the rest.
+	function childOutput() {
+		var out = new EventEmitter();
+		out._decoder = null;
+		out.setEncoding = function(encoding) { out._decoder = newStringDecoder(encoding); return out; };
+		return out;
+	}
+	function emitChildOutput(out, u8) {
+		if (u8.length === 0) return;
+		if (out._decoder === null) { out.emit('data', bufferFromUint8(u8)); return; }
+		var text = out._decoder.write(bufferFromUint8(u8));
+		if (text.length !== 0) out.emit('data', text);
+	}
+	function endChildOutput(out) {
+		if (out._decoder !== null) {
+			var rest = out._decoder.end();
+			if (rest.length !== 0) out.emit('data', rest);
+		}
+		out.emit('end');
+	}
+	function bytesForWrite(data, encoding) {
+		if (typeof data === 'string') return nodeBufferClass().from(data, encoding || 'utf8');
+		return data;
+	}
+
 	// --- fs ---
 	var fs = {
 		readFileSync: function(p, opts) {
-			var result = __go_read_file(String(p));
-			if (opts === 'utf8' || opts === 'utf-8' || (opts && opts.encoding)) {
-				return result;
-			}
-			return { toString: function() { return result; } };
+			var bytes = __go_read_file(String(p));
+			var buf = bufferFromUint8(bytes);
+			var encoding = typeof opts === 'string' ? opts : (opts && opts.encoding);
+			if (encoding) return buf.toString(encoding);
+			return buf;
 		},
-		writeFileSync: function(p, data) {
-			__go_write_file(String(p), String(data));
+		writeFileSync: function(p, data, opts) {
+			var encoding = typeof opts === 'string' ? opts : (opts && opts.encoding);
+			__go_write_file(String(p), bytesForWrite(data, encoding));
 		},
-		appendFileSync: function(p, data) {
-			__go_append_file(String(p), String(data));
+		appendFileSync: function(p, data, opts) {
+			var encoding = typeof opts === 'string' ? opts : (opts && opts.encoding);
+			__go_append_file(String(p), bytesForWrite(data, encoding));
 		},
 		existsSync: function(p) {
 			return __go_file_exists(String(p));
@@ -539,30 +609,55 @@ func nodeCompatJSSource() string {
 		chmodSync: function(p, mode) { __go_chmod(String(p), mode); },
 		symlinkSync: function(target, p) { __go_symlink(String(target), String(p)); },
 		readlinkSync: function(p) { return __go_readlink(String(p)); },
+		// The bytes start to end (inclusive) of the file, in chunks of
+		// highWaterMark bytes (64 KiB, as Node's ReadStream), as strings when
+		// an encoding is given.
 		createReadStream: function(p, opts) {
-			var rs = new (_modules['stream'].Readable)({ read: function() {} });
+			if (typeof opts === 'string') opts = { encoding: opts };
+			var rs = new (_modules['stream'].Readable)({ read: function() {}, encoding: opts && opts.encoding });
+			var content;
 			try {
-				var content = __go_read_file(String(p));
-				// Chunk into 4096-byte pieces.
-				var chunkSize = (opts && opts.highWaterMark) || 4096;
-				for (var i = 0; i < content.length; i += chunkSize) {
-					rs.push(content.slice(i, i + chunkSize));
-				}
-				rs.push(null);
-			} catch(e) { rs.emit('error', e); }
+				content = bufferFromUint8(__go_read_file(String(p)));
+			} catch (e) {
+				// Node opens the file asynchronously and reports a failure then.
+				queueMicrotask(function() { rs.destroy(e); });
+				return rs;
+			}
+			var start = opts && opts.start !== undefined ? opts.start : 0;
+			var end = opts && opts.end !== undefined ? Math.min(opts.end + 1, content.length) : content.length;
+			var chunkSize = (opts && opts.highWaterMark) || 65536;
+			for (var i = start; i < end; i += chunkSize) rs.push(content.subarray(i, Math.min(i + chunkSize, end)));
+			rs.push(null);
 			return rs;
 		},
-		createWriteStream: function(p) {
+		// Each chunk is appended to the file as it is written. The file is
+		// created, or truncated unless the flags append, at once.
+		createWriteStream: function(p, opts) {
+			var path = String(p);
+			var flags = (opts && typeof opts === 'object' && opts.flags) || 'w';
+			var openError = null;
+			try {
+				if (flags[0] === 'a') __go_append_file(path, new Uint8Array(0));
+				else __go_write_file(path, new Uint8Array(0));
+			} catch (e) {
+				openError = e;
+			}
 			var ws = new (_modules['stream'].Writable)({
-				write: function(chunk, enc, cb) { cb(); }
+				write: function(chunk, encoding, cb) {
+					try {
+						__go_append_file(path, bytesForWrite(chunk, encoding));
+					} catch (e) {
+						cb(e);
+						return;
+					}
+					cb();
+				}
 			});
-			var origEnd = ws.end.bind(ws);
-			ws.end = function(chunk, enc, cb) {
-				if (chunk) ws._chunks.push(chunk);
-				try { __go_write_file(String(p), ws._chunks.join('')); }
-				catch(e) { ws.emit('error', e); }
-				return origEnd(undefined, enc, cb);
-			};
+			ws.path = p;
+			// Node opens the file asynchronously and reports a failure then;
+			// the stream closes after it finishes.
+			if (openError !== null) queueMicrotask(function() { ws.destroy(openError); });
+			ws.on('finish', function() { queueMicrotask(function() { ws.emit('close'); }); });
 			return ws;
 		},
 		renameSync: function(oldPath, newPath) {
@@ -592,7 +687,7 @@ func nodeCompatJSSource() string {
 	};
 	// Async callback versions — wrap sync operations in setTimeout(cb, 0).
 	fs.readFile = function(path, opts, cb) {
-		if (typeof opts === 'function') { cb = opts; opts = 'utf8'; }
+		if (typeof opts === 'function') { cb = opts; opts = undefined; }
 		try { var data = fs.readFileSync(path, opts); if (cb) setTimeout(function() { cb(null, data); }, 0); }
 		catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
 	};
@@ -625,35 +720,44 @@ func nodeCompatJSSource() string {
 		rm: function(p, opts) { try { fs.rmSync(p, opts); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
 		copyFile: function(src, dest) { try { fs.copyFileSync(src, dest); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
 		rename: function(o, n) { try { fs.renameSync(o, n); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
-		appendFile: function(p, data) { try { fs.appendFileSync(p, data); return Promise.resolve(); } catch(e) { return Promise.reject(e); } }
+		appendFile: function(p, data) { try { fs.appendFileSync(p, data); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
+		unlink: function(p) { try { fs.unlinkSync(p); return Promise.resolve(); } catch(e) { return Promise.reject(e); } }
 	};
 
 	// --- child_process ---
 	var child_process = {
 		spawnSync: function(cmd, args, opts) {
 			var argsJSON = args ? JSON.stringify(args) : '[]';
-			var optsJSON = opts ? JSON.stringify({cwd: opts.cwd, env: opts.env, input: opts.input ? String(opts.input) : ''}) : '{}';
-			var result = JSON.parse(__go_spawn_sync(cmd, argsJSON, optsJSON));
+			var encoding = opts && opts.encoding;
+			var input = opts && opts.input !== undefined && opts.input !== null ? bytesForWrite(opts.input, encoding) : undefined;
+			var optsJSON = opts ? JSON.stringify({cwd: opts.cwd, env: opts.env}) : '{}';
+			var result = JSON.parse(__go_spawn_sync(cmd, argsJSON, optsJSON, input));
+			var outbuf = bufferFromUint8(bytePayloadTake(result.stdoutPayload));
+			var errbuf = bufferFromUint8(bytePayloadTake(result.stderrPayload));
+			// 'buffer', the default, keeps the Buffers.
+			if (encoding && encoding !== 'buffer') { outbuf = outbuf.toString(encoding); errbuf = errbuf.toString(encoding); }
 			return {
 				status: result.status,
-				stdout: result.stdout,
-				stderr: result.stderr,
+				stdout: outbuf,
+				stderr: errbuf,
 				error: result.error ? new Error(result.error) : null,
-				output: [null, result.stdout, result.stderr]
+				output: [null, outbuf, errbuf]
 			};
 		},
 		execSync: function(cmd, opts) {
 			var o = {};
 			if (opts) { o.cwd = opts.cwd; if (opts.env) o.env = opts.env; }
 			var optsJSON = JSON.stringify(o);
-			return __go_exec_sync(cmd, optsJSON);
+			var out = bufferFromUint8(__go_exec_sync(cmd, optsJSON));
+			return opts && opts.encoding ? out.toString(opts.encoding) : out;
 		},
 		execFileSync: function(file, args, opts) {
 			var argsJSON = args ? JSON.stringify(args) : '[]';
 			var o = {};
 			if (opts) { o.cwd = opts.cwd; if (opts.env) o.env = opts.env; }
 			var optsJSON = JSON.stringify(o);
-			return __go_exec_file_sync(file, argsJSON, optsJSON);
+			var out = bufferFromUint8(__go_exec_file_sync(file, argsJSON, optsJSON));
+			return opts && opts.encoding ? out.toString(opts.encoding) : out;
 		},
 		spawn: function(cmd, args, opts) {
 			// Deferred-execution spawn: collects input, runs synchronously when
@@ -671,13 +775,12 @@ func nodeCompatJSSource() string {
 				if (executed) return;
 				executed = true;
 				var argsJSON = args ? JSON.stringify(args) : '[]';
-				var input = inputChunks.join('');
+				var input = inputChunks.length ? nodeBufferClass().concat(inputChunks) : undefined;
 				var optsJSON = JSON.stringify({
 					cwd: (opts && opts.cwd) || '',
-					env: (opts && opts.env) || null,
-					input: input
+					env: (opts && opts.env) || null
 				});
-				var raw = __go_spawn_sync(cmd, argsJSON, optsJSON);
+				var raw = __go_spawn_sync(cmd, argsJSON, optsJSON, input);
 				result = JSON.parse(raw);
 			}
 
@@ -701,11 +804,9 @@ func nodeCompatJSSource() string {
 			child.exitCode = null;
 			child.connected = true;
 
-			child.stdout = new EventEmitter();
-			child.stdout.setEncoding = function() { return this; };
+			child.stdout = childOutput();
 			child.stdout.pipe = function(dest) { return dest; };
-			child.stderr = new EventEmitter();
-			child.stderr.setEncoding = function() { return this; };
+			child.stderr = childOutput();
 
 			var stdinEnded = false;
 			var execScheduled = false;
@@ -717,21 +818,10 @@ func nodeCompatJSSource() string {
 					if (executed) return;
 					doExec();
 					child.exitCode = result.status;
-					// Fire stdout data events line by line.
-					if (result.stdout) {
-						var lines = result.stdout.split('\n');
-						for (var i = 0; i < lines.length; i++) {
-							var chunk = lines[i];
-							if (i < lines.length - 1) chunk += '\n';
-							else if (chunk === '') continue;
-							child.stdout.emit('data', chunk);
-						}
-						child.stdout.emit('end');
-					}
-					if (result.stderr) {
-						child.stderr.emit('data', result.stderr);
-						child.stderr.emit('end');
-					}
+					emitChildOutput(child.stdout, bytePayloadTake(result.stdoutPayload));
+					endChildOutput(child.stdout);
+					emitChildOutput(child.stderr, bytePayloadTake(result.stderrPayload));
+					endChildOutput(child.stderr);
 					child.emit('close', result.status);
 					child.emit('exit', result.status);
 				});
@@ -740,17 +830,19 @@ func nodeCompatJSSource() string {
 			child.stdin = new EventEmitter();
 			child.stdin.writable = true;
 			child.stdin.write = function(data) {
-				inputChunks.push(String(data));
+				inputChunks.push(bytesForWrite(data));
 				// Schedule execution after all writes in this tick.
 				scheduleExec();
 				return true;
 			};
 			child.stdin.end = function(data) {
-				if (data) inputChunks.push(String(data));
+				if (data) inputChunks.push(bytesForWrite(data));
 				stdinEnded = true;
 				scheduleExec();
 			};
 
+			// The child must run even when nobody writes to stdin or listens.
+			scheduleExec();
 			child.kill = function(signal) { child.killed = true; child.emit('exit', null, signal || 'SIGTERM'); };
 			child.ref = function() { return child; };
 			child.unref = function() { return child; };
@@ -817,13 +909,13 @@ func nodeCompatJSSource() string {
 		if (typeof __go_process_exit === 'function') __go_process_exit(p._exitCode);
 	};
 	p.stdout = {
-		write: function(s) { __go_stdout_raw(String(s)); return true; },
+		write: function(s) { __go_stdout_raw(s); return true; },
 		isTTY: __go_tty_isatty(1),
 		columns: (function() { try { return JSON.parse(__go_tty_getsize(1)).columns; } catch(e) { return 80; } })(),
 		rows: (function() { try { return JSON.parse(__go_tty_getsize(1)).rows; } catch(e) { return 24; } })()
 	};
 	p.stderr = {
-		write: function(s) { __go_stderr_raw(String(s)); return true; },
+		write: function(s) { __go_stderr_raw(s); return true; },
 		isTTY: __go_tty_isatty(2)
 	};
 	p.nextTick = function(fn) { queueMicrotask(fn); };
@@ -1055,6 +1147,24 @@ func nodeCompatJSSource() string {
 		return dest;
 	};
 
+	function concatStreamChunks(chunks) {
+		var binary = false;
+		for (var i = 0; i < chunks.length; i++) {
+			if (typeof chunks[i] !== 'string') { binary = true; break; }
+		}
+		if (!binary) return chunks.join('');
+		var B = nodeBufferClass();
+		var list = [];
+		for (var j = 0; j < chunks.length; j++) {
+			var chunk = chunks[j];
+			if (typeof chunk === 'string') list.push(B.from(chunk));
+			else if (B.isBuffer(chunk)) list.push(chunk);
+			else if (ArrayBuffer.isView(chunk)) list.push(B.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+			else list.push(B.from(String(chunk)));
+		}
+		return B.concat(list);
+	}
+
 	// --- stream ---
 	class Readable extends EventEmitter {
 		constructor(opts) {
@@ -1069,67 +1179,92 @@ func nodeCompatJSSource() string {
 			this._readableBytes = 0;
 			this._pipes = [];
 			this._destroyed = false;
+			this._decoder = null;
 			if (opts && opts.read) this._read = opts.read;
 			if (opts && opts.destroy) this._destroy = opts.destroy;
+			if (opts && opts.encoding) this.setEncoding(opts.encoding);
 		}
 		get readableFlowing() { return this._flowing; }
+		get readableEncoding() { return this._decoder === null ? null : this._decoder.encoding; }
 		get readableEnded() { return this._readableEnded; }
 		get readableLength() { return this._readableBytes; }
 		_read() {}
-		push(chunk) {
-			if (chunk === null) {
-				this._ended = true;
-				this._readableEnded = true;
-				if (this._flowing !== false || this._buffer.length === 0) {
-					this.emit('end');
+		_scheduleEnd() {
+			if (this._endScheduled || this._readableEnded) return;
+			this._endScheduled = true;
+			var self = this;
+			// Node emits 'end' from process.nextTick (endReadableNT).
+			queueMicrotask(function() {
+				self._endScheduled = false;
+				if (!self._readableEnded && self._ended && self._buffer.length === 0) {
+					self._readableEnded = true;
+					self.emit('end');
 				}
+			});
+		}
+		push(chunk, encoding) {
+			if (chunk === null) {
+				if (this._decoder !== null && !this._ended) {
+					var rest = this._decoder.end();
+					if (rest.length !== 0) this._addChunk(rest);
+				}
+				this._ended = true;
+				if (this._buffer.length === 0) this._scheduleEnd();
 				return false;
 			}
-			var clen = this.objectMode ? 1 : (typeof chunk === 'string' ? chunk.length : (chunk && chunk.length || 0));
-			this._readableBytes += clen;
-			if (this._flowing) {
-				this._readableBytes -= clen;
-				this.emit('data', chunk);
-			} else {
-				var wasEmpty = this._buffer.length === 0;
-				this._buffer.push(chunk);
-				if (wasEmpty) this.emit('readable');
+			if (this._decoder !== null && !this.objectMode) {
+				// As Node's readableAddChunk: bytes go through the decoder, and
+				// so does a string in another encoding than the decoder's.
+				if (typeof chunk !== 'string') {
+					chunk = this._decoder.write(chunk);
+				} else if ((encoding || 'utf8') !== this._decoder.encoding) {
+					chunk = this._decoder.write(nodeBufferClass().from(chunk, encoding || 'utf8'));
+				}
+				if (chunk.length === 0) return this._readableBytes < this.readableHighWaterMark;
 			}
+			this._addChunk(chunk);
 			return this._readableBytes < this.readableHighWaterMark;
+		}
+		_addChunk(chunk) {
+			if (this._flowing) {
+				this.emit('data', chunk);
+				return;
+			}
+			this._readableBytes += this.objectMode ? 1 : (typeof chunk === 'string' ? chunk.length : (chunk && chunk.length || 0));
+			var wasEmpty = this._buffer.length === 0;
+			this._buffer.push(chunk);
+			if (wasEmpty) this.emit('readable');
 		}
 		read(size) {
 			if (this._buffer.length === 0) {
-				if (this._ended && !this._readableEnded) {
-					this._readableEnded = true;
-					this.emit('end');
-				}
+				if (this._ended) this._scheduleEnd();
 				return null;
 			}
 			if (size === undefined || size === null || size === 0) {
 				if (this.objectMode) {
 					var item = this._buffer.shift();
 					this._readableBytes--;
-					if (this._buffer.length === 0 && this._ended) {
-						this._readableEnded = true;
-						setImmediate(this.emit.bind(this, 'end'));
-					}
+					if (this._buffer.length === 0 && this._ended) this._scheduleEnd();
 					return item;
 				}
-				var all = this._buffer.join('');
+				var all = concatStreamChunks(this._buffer);
 				this._buffer = [];
 				this._readableBytes = 0;
-				if (this._ended) {
-					this._readableEnded = true;
-					setImmediate(this.emit.bind(this, 'end'));
-				}
+				if (this._ended) this._scheduleEnd();
 				return all;
 			}
 			var result = '';
-			while (result.length < size && this._buffer.length > 0) {
+			var parts = [];
+			var partLength = 0;
+			while (partLength < size && this._buffer.length > 0) {
 				var c = this._buffer.shift();
-				this._readableBytes -= (typeof c === 'string' ? c.length : (c && c.length || 0));
-				result += c;
+				var clen = typeof c === 'string' ? c.length : (c && c.length || 0);
+				this._readableBytes -= clen;
+				parts.push(c);
+				partLength += clen;
 			}
+			if (parts.length === 0) return null;
+			result = concatStreamChunks(parts);
 			return result || null;
 		}
 		unshift(chunk) {
@@ -1181,10 +1316,7 @@ func nodeCompatJSSource() string {
 				this._readableBytes -= this.objectMode ? 1 : (typeof c === 'string' ? c.length : (c && c.length || 0));
 				this.emit('data', c);
 			}
-			if (this._ended && !this._readableEnded) {
-				this._readableEnded = true;
-				this.emit('end');
-			}
+			if (this._ended) this._scheduleEnd();
 			this._read(0);
 			return this;
 		}
@@ -1192,7 +1324,17 @@ func nodeCompatJSSource() string {
 			this._flowing = false;
 			return this;
 		}
-		setEncoding() { return this; }
+		// Chunks are decoded from now on, and the buffered ones at once, as
+		// Node's Readable.prototype.setEncoding does.
+		setEncoding(encoding) {
+			var decoder = newStringDecoder(encoding);
+			this._decoder = decoder;
+			var content = '';
+			for (var i = 0; i < this._buffer.length; i++) content += decoder.write(this._buffer[i]);
+			this._buffer = content === '' ? [] : [content];
+			this._readableBytes = content.length;
+			return this;
+		}
 		destroy(err) {
 			if (this._destroyed) return this;
 			this._destroyed = true;
@@ -1281,7 +1423,6 @@ func nodeCompatJSSource() string {
 	class Writable extends EventEmitter {
 		constructor(opts) {
 			super();
-			this._chunks = [];
 			this._finished = false;
 			this._writing = false;
 			this._writableEnded = false;
@@ -1306,7 +1447,6 @@ func nodeCompatJSSource() string {
 				this._corkedChunks.push({ chunk: chunk, encoding: encoding || 'utf8', cb: cb });
 				return false;
 			}
-			this._chunks.push(chunk);
 			var clen = this.objectMode ? 1 : (typeof chunk === 'string' ? chunk.length : (chunk && chunk.length || 0));
 			this.writableLength += clen;
 			var self = this;
@@ -1372,7 +1512,6 @@ func nodeCompatJSSource() string {
 	class Duplex extends Readable {
 		constructor(opts) {
 			super(opts);
-			this._chunks = [];
 			this._finished = false;
 			this._writing = false;
 			this._writableEnded = false;
@@ -1657,267 +1796,30 @@ func nodeCompatJSSource() string {
 	}
 
 	// --- Buffer ---
-	if (typeof globalThis.Buffer === 'undefined') {
-		var _fBuf = new ArrayBuffer(8);
-		var _fDV = new DataView(_fBuf);
-		var _te = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
-		function _toNeedle(val) {
-			return typeof val === 'object' ? val._data : (typeof val === 'number' ? String.fromCharCode(val) : String(val));
-		}
-		function _u8ToStr(bytes) {
-			var s = '';
-			for (var i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + 8192, bytes.length)));
-			return s;
-		}
-		function BufferObj(data) {
-			this._data = data || '';
-			this.length = this._data.length;
-			this._isBuffer = true;
-		}
-		BufferObj.prototype.toString = function(encoding, start, end) {
-			var d = this._data;
-			if (start !== undefined || end !== undefined) d = d.slice(start || 0, end !== undefined ? end : d.length);
-			if (!encoding || encoding === 'utf8' || encoding === 'utf-8') {
-				var nonASCII = false;
-				for (var i = 0; i < d.length; i++) { if (d.charCodeAt(i) > 127) { nonASCII = true; break; } }
-				if (!nonASCII) return d;
-				var arr = new Uint8Array(d.length);
-				for (var i = 0; i < d.length; i++) arr[i] = d.charCodeAt(i);
-				return new TextDecoder('utf-8').decode(arr);
-			}
-			if (encoding === 'hex') {
-				var hex = '';
-				for (var i = 0; i < d.length; i++) {
-					hex += ('0' + d.charCodeAt(i).toString(16)).slice(-2);
+	// The global Buffer is Node's buffer module's Buffer, loaded through
+	// Ramune's lazy internal-module graph on the first get. Like Node's, the
+	// property stays an accessor whose setter replaces the value the getter
+	// returns; a set before the first get loads nothing.
+	(function installLazyBuffer() {
+		var bufferValue;
+		var bufferLoaded = false;
+		objectDefineProperty(globalThis, 'Buffer', {
+			__proto__: null,
+			get() {
+				if (!bufferLoaded) {
+					bufferValue = ramuneUtilBridge.requireNode('buffer').Buffer;
+					bufferLoaded = true;
 				}
-				return hex;
-			}
-			if (encoding === 'base64' || encoding === 'base64url') {
-				var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-				var b64 = '';
-				for (var i = 0; i < d.length; i += 3) {
-					var b0 = d.charCodeAt(i), b1 = i+1 < d.length ? d.charCodeAt(i+1) : 0, b2 = i+2 < d.length ? d.charCodeAt(i+2) : 0;
-					b64 += chars[(b0>>2)&63] + chars[((b0&3)<<4)|((b1>>4)&15)];
-					b64 += i+1 < d.length ? chars[((b1&15)<<2)|((b2>>6)&3)] : '=';
-					b64 += i+2 < d.length ? chars[b2&63] : '=';
-				}
-				if (encoding === 'base64url') return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-				return b64;
-			}
-			if (encoding === 'ascii') {
-				var s = '';
-				for (var i = 0; i < d.length; i++) s += String.fromCharCode(d.charCodeAt(i) & 0x7F);
-				return s;
-			}
-			if (encoding === 'latin1' || encoding === 'binary') {
-				return d;
-			}
-			if (encoding === 'utf16le' || encoding === 'ucs2' || encoding === 'ucs-2') {
-				var s = '';
-				for (var i = 0; i + 1 < d.length; i += 2) {
-					s += String.fromCharCode(d.charCodeAt(i) | (d.charCodeAt(i + 1) << 8));
-				}
-				return s;
-			}
-			return d;
-		};
-		BufferObj.prototype.slice = function(start, end) {
-			return new BufferObj(this._data.slice(start, end));
-		};
-		BufferObj.prototype.copy = function(target, targetStart) {
-			targetStart = targetStart || 0;
-			var src = this._data;
-			for (var i = 0; i < src.length && (targetStart + i) < target.length; i++) {
-				target._data = target._data.substring(0, targetStart + i) + src[i] + target._data.substring(targetStart + i + 1);
-			}
-		};
-		BufferObj.prototype.equals = function(other) {
-			return this._data === other._data;
-		};
-		BufferObj.prototype.indexOf = function(val, byteOffset) {
-			return this._data.indexOf(_toNeedle(val), byteOffset);
-		};
-		BufferObj.prototype.lastIndexOf = function(val, byteOffset) {
-			var needle = _toNeedle(val);
-			return byteOffset !== undefined ? this._data.lastIndexOf(needle, byteOffset) : this._data.lastIndexOf(needle);
-		};
-		BufferObj.prototype.includes = function(val, byteOffset) {
-			return this.indexOf(val, byteOffset) !== -1;
-		};
-		BufferObj.prototype.write = function(str, offset) {
-			offset = offset || 0;
-			this._data = this._data.substring(0, offset) + str + this._data.substring(offset + str.length);
-			this.length = this._data.length;
-			return str.length;
-		};
-		BufferObj.prototype.toJSON = function() {
-			var arr = [];
-			for (var i = 0; i < this._data.length; i++) arr.push(this._data.charCodeAt(i));
-			return { type: 'Buffer', data: arr };
-		};
-		BufferObj.prototype.readUInt8 = function(offset) { return this._data.charCodeAt(offset || 0) & 0xFF; };
-		BufferObj.prototype.readInt8 = function(offset) { var v = this.readUInt8(offset); return v > 127 ? v - 256 : v; };
-		BufferObj.prototype.readUInt16BE = function(offset) { offset = offset || 0; return (this.readUInt8(offset) << 8) | this.readUInt8(offset+1); };
-		BufferObj.prototype.readUInt16LE = function(offset) { offset = offset || 0; return this.readUInt8(offset) | (this.readUInt8(offset+1) << 8); };
-		BufferObj.prototype.readUInt32BE = function(offset) { offset = offset || 0; return ((this.readUInt8(offset) << 24) | (this.readUInt8(offset+1) << 16) | (this.readUInt8(offset+2) << 8) | this.readUInt8(offset+3)) >>> 0; };
-		BufferObj.prototype.readUInt32LE = function(offset) { offset = offset || 0; return (this.readUInt8(offset) | (this.readUInt8(offset+1) << 8) | (this.readUInt8(offset+2) << 16) | (this.readUInt8(offset+3) << 24)) >>> 0; };
-		BufferObj.prototype.readInt16BE = function(offset) { var v = this.readUInt16BE(offset); return v > 32767 ? v - 65536 : v; };
-		BufferObj.prototype.readInt16LE = function(offset) { var v = this.readUInt16LE(offset); return v > 32767 ? v - 65536 : v; };
-		BufferObj.prototype.readInt32BE = function(offset) { var v = this.readUInt32BE(offset); return v > 2147483647 ? v - 4294967296 : v; };
-		BufferObj.prototype.readInt32LE = function(offset) { var v = this.readUInt32LE(offset); return v > 2147483647 ? v - 4294967296 : v; };
-		BufferObj.prototype.writeUInt8 = function(val, offset) { offset = offset || 0; this._data = this._data.substring(0,offset) + String.fromCharCode(val & 0xFF) + this._data.substring(offset+1); this.length = this._data.length; return offset + 1; };
-		BufferObj.prototype.writeUInt16BE = function(val, offset) { offset = offset || 0; this.writeUInt8((val >> 8) & 0xFF, offset); this.writeUInt8(val & 0xFF, offset+1); return offset + 2; };
-		BufferObj.prototype.writeUInt16LE = function(val, offset) { offset = offset || 0; this.writeUInt8(val & 0xFF, offset); this.writeUInt8((val >> 8) & 0xFF, offset+1); return offset + 2; };
-		BufferObj.prototype.writeUInt32BE = function(val, offset) { offset = offset || 0; this.writeUInt8((val >> 24) & 0xFF, offset); this.writeUInt8((val >> 16) & 0xFF, offset+1); this.writeUInt8((val >> 8) & 0xFF, offset+2); this.writeUInt8(val & 0xFF, offset+3); return offset + 4; };
-		BufferObj.prototype.writeUInt32LE = function(val, offset) { offset = offset || 0; this.writeUInt8(val & 0xFF, offset); this.writeUInt8((val >> 8) & 0xFF, offset+1); this.writeUInt8((val >> 16) & 0xFF, offset+2); this.writeUInt8((val >> 24) & 0xFF, offset+3); return offset + 4; };
-		BufferObj.prototype.writeInt8 = function(val, offset) { this.writeUInt8(val < 0 ? val + 256 : val, offset); return (offset || 0) + 1; };
-		BufferObj.prototype.writeInt16BE = function(val, offset) { this.writeUInt16BE(val < 0 ? val + 65536 : val, offset); return (offset || 0) + 2; };
-		BufferObj.prototype.writeInt16LE = function(val, offset) { this.writeUInt16LE(val < 0 ? val + 65536 : val, offset); return (offset || 0) + 2; };
-		BufferObj.prototype.writeInt32BE = function(val, offset) { this.writeUInt32BE(val < 0 ? val + 4294967296 : val, offset); return (offset || 0) + 4; };
-		BufferObj.prototype.writeInt32LE = function(val, offset) { this.writeUInt32LE(val < 0 ? val + 4294967296 : val, offset); return (offset || 0) + 4; };
-		BufferObj.prototype.readFloatBE = function(offset) { offset = offset || 0; for (var i = 0; i < 4; i++) _fDV.setUint8(i, this._data.charCodeAt(offset + i)); return _fDV.getFloat32(0, false); };
-		BufferObj.prototype.readFloatLE = function(offset) { offset = offset || 0; for (var i = 0; i < 4; i++) _fDV.setUint8(i, this._data.charCodeAt(offset + i)); return _fDV.getFloat32(0, true); };
-		BufferObj.prototype.readDoubleBE = function(offset) { offset = offset || 0; for (var i = 0; i < 8; i++) _fDV.setUint8(i, this._data.charCodeAt(offset + i)); return _fDV.getFloat64(0, false); };
-		BufferObj.prototype.readDoubleLE = function(offset) { offset = offset || 0; for (var i = 0; i < 8; i++) _fDV.setUint8(i, this._data.charCodeAt(offset + i)); return _fDV.getFloat64(0, true); };
-		BufferObj.prototype.writeFloatBE = function(val, offset) { offset = offset || 0; _fDV.setFloat32(0, val, false); var s = ''; for (var i = 0; i < 4; i++) s += String.fromCharCode(_fDV.getUint8(i)); this._data = this._data.substring(0, offset) + s + this._data.substring(offset + 4); this.length = this._data.length; return offset + 4; };
-		BufferObj.prototype.writeFloatLE = function(val, offset) { offset = offset || 0; _fDV.setFloat32(0, val, true); var s = ''; for (var i = 0; i < 4; i++) s += String.fromCharCode(_fDV.getUint8(i)); this._data = this._data.substring(0, offset) + s + this._data.substring(offset + 4); this.length = this._data.length; return offset + 4; };
-		BufferObj.prototype.writeDoubleBE = function(val, offset) { offset = offset || 0; _fDV.setFloat64(0, val, false); var s = ''; for (var i = 0; i < 8; i++) s += String.fromCharCode(_fDV.getUint8(i)); this._data = this._data.substring(0, offset) + s + this._data.substring(offset + 8); this.length = this._data.length; return offset + 8; };
-		BufferObj.prototype.writeDoubleLE = function(val, offset) { offset = offset || 0; _fDV.setFloat64(0, val, true); var s = ''; for (var i = 0; i < 8; i++) s += String.fromCharCode(_fDV.getUint8(i)); this._data = this._data.substring(0, offset) + s + this._data.substring(offset + 8); this.length = this._data.length; return offset + 8; };
-		BufferObj.prototype.fill = function(val, offset, end) {
-			offset = offset || 0; end = end || this.length;
-			var ch = typeof val === 'number' ? String.fromCharCode(val) : (val ? String(val).charAt(0) : '\0');
-			for (var i = offset; i < end; i++) { this._data = this._data.substring(0,i) + ch + this._data.substring(i+1); }
-			return this;
-		};
-		BufferObj.prototype.compare = function(other) {
-			var a = this._data, b = other._data;
-			if (a < b) return -1;
-			if (a > b) return 1;
-			return 0;
-		};
-		BufferObj.prototype.subarray = BufferObj.prototype.slice;
-		BufferObj.prototype.swap16 = function() {
-			if (this.length % 2 !== 0) throw new RangeError('Buffer size must be a multiple of 16-bits');
-			var d = this._data, s = '';
-			for (var i = 0; i < d.length; i += 2) s += d.charAt(i+1) + d.charAt(i);
-			this._data = s; return this;
-		};
-		BufferObj.prototype.swap32 = function() {
-			if (this.length % 4 !== 0) throw new RangeError('Buffer size must be a multiple of 32-bits');
-			var d = this._data, s = '';
-			for (var i = 0; i < d.length; i += 4) s += d.charAt(i+3) + d.charAt(i+2) + d.charAt(i+1) + d.charAt(i);
-			this._data = s; return this;
-		};
-		BufferObj.prototype.swap64 = function() {
-			if (this.length % 8 !== 0) throw new RangeError('Buffer size must be a multiple of 64-bits');
-			var d = this._data, s = '';
-			for (var i = 0; i < d.length; i += 8) s += d.charAt(i+7) + d.charAt(i+6) + d.charAt(i+5) + d.charAt(i+4) + d.charAt(i+3) + d.charAt(i+2) + d.charAt(i+1) + d.charAt(i);
-			this._data = s; return this;
-		};
-		BufferObj.prototype.readBigUInt64BE = function(offset) {
-			offset = offset || 0;
-			var hi = BigInt(this.readUInt32BE(offset)), lo = BigInt(this.readUInt32BE(offset + 4));
-			return (hi << 32n) | lo;
-		};
-		BufferObj.prototype.readBigUInt64LE = function(offset) {
-			offset = offset || 0;
-			var lo = BigInt(this.readUInt32LE(offset)), hi = BigInt(this.readUInt32LE(offset + 4));
-			return (hi << 32n) | lo;
-		};
-		BufferObj.prototype.readBigInt64BE = function(offset) {
-			var v = this.readBigUInt64BE(offset);
-			return v >= 0x8000000000000000n ? v - 0x10000000000000000n : v;
-		};
-		BufferObj.prototype.readBigInt64LE = function(offset) {
-			var v = this.readBigUInt64LE(offset);
-			return v >= 0x8000000000000000n ? v - 0x10000000000000000n : v;
-		};
-		BufferObj.prototype.writeBigUInt64BE = function(val, offset) {
-			offset = offset || 0; val = BigInt(val);
-			this.writeUInt32BE(Number((val >> 32n) & 0xFFFFFFFFn), offset);
-			this.writeUInt32BE(Number(val & 0xFFFFFFFFn), offset + 4);
-			return offset + 8;
-		};
-		BufferObj.prototype.writeBigUInt64LE = function(val, offset) {
-			offset = offset || 0; val = BigInt(val);
-			this.writeUInt32LE(Number(val & 0xFFFFFFFFn), offset);
-			this.writeUInt32LE(Number((val >> 32n) & 0xFFFFFFFFn), offset + 4);
-			return offset + 8;
-		};
-		BufferObj.prototype.writeBigInt64BE = function(val, offset) {
-			return this.writeBigUInt64BE(val < 0n ? val + 0x10000000000000000n : val, offset);
-		};
-		BufferObj.prototype.writeBigInt64LE = function(val, offset) {
-			return this.writeBigUInt64LE(val < 0n ? val + 0x10000000000000000n : val, offset);
-		};
-		BufferObj.prototype[Symbol.iterator] = function() {
-			var i = 0, d = this._data;
-			return { next: function() { return i < d.length ? { value: d.charCodeAt(i++), done: false } : { done: true }; } };
-		};
-
-		globalThis.Buffer = {
-			from: function(data, encoding) {
-				if (typeof data === 'string') {
-					if (encoding === 'hex') {
-						var s = '';
-						for (var i = 0; i < data.length; i += 2) {
-							s += String.fromCharCode(parseInt(data.substr(i, 2), 16));
-						}
-						return new BufferObj(s);
-					}
-					if (encoding === 'base64') {
-						if (typeof atob === 'function') return new BufferObj(atob(data));
-						return new BufferObj(data);
-					}
-					return new BufferObj(data);
-				}
-				if (Array.isArray(data)) {
-					return new BufferObj(String.fromCharCode.apply(null, data));
-				}
-				if (data && data._isBuffer) {
-					return new BufferObj(data._data);
-				}
-				if (data instanceof ArrayBuffer) {
-					var bo = encoding || 0, len = arguments[2] !== undefined ? arguments[2] : data.byteLength - bo;
-					return new BufferObj(_u8ToStr(new Uint8Array(data, bo, len)));
-				}
-				if (ArrayBuffer.isView(data)) {
-					return new BufferObj(_u8ToStr(new Uint8Array(data.buffer, data.byteOffset, data.byteLength)));
-				}
-				return new BufferObj('');
+				return bufferValue;
 			},
-			alloc: function(size, fill, encoding) {
-				var pat = '\0';
-				if (fill !== undefined && fill !== null) {
-					if (typeof fill === 'number') { pat = String.fromCharCode(fill & 0xFF); }
-					else if (typeof fill === 'string') {
-						pat = fill;
-						if (encoding === 'hex') { pat = ''; for (var i = 0; i < fill.length; i += 2) pat += String.fromCharCode(parseInt(fill.substr(i, 2), 16)); }
-					} else if (fill._isBuffer) { pat = fill._data; }
-				}
-				var s = '';
-				for (var i = 0; i < size; i++) s += pat.charAt(i % pat.length);
-				return new BufferObj(s);
+			set(value) {
+				bufferValue = value;
+				bufferLoaded = true;
 			},
-			allocUnsafe: function(size) { return globalThis.Buffer.alloc(size); },
-			isBuffer: function(obj) { return obj instanceof BufferObj || (obj && obj._isBuffer === true); },
-			concat: function(list, totalLength) {
-				var s = '';
-				for (var i = 0; i < list.length; i++) s += list[i]._data || list[i].toString();
-				return new BufferObj(s);
-			},
-			byteLength: function(str, encoding) {
-				if (!encoding || encoding === 'utf8' || encoding === 'utf-8') return _te ? _te.encode(str).length : str.length;
-				if (encoding === 'hex') return str.length >>> 1;
-				if (encoding === 'base64') { var pad = 0; if (str[str.length - 1] === '=') pad++; if (str[str.length - 2] === '=') pad++; return Math.ceil(str.length * 3 / 4) - pad; }
-				if (encoding === 'utf16le' || encoding === 'ucs2' || encoding === 'ucs-2') return str.length * 2;
-				return str.length;
-			},
-			isEncoding: function() { return true; },
-			compare: function(a, b) { return a.compare(b); },
-			poolSize: 8192
-		};
-	}
+			enumerable: false,
+			configurable: true
+		});
+	})();
 
 	// --- console extensions ---
 	// The Console Standard implementation is installed by the runtime.
@@ -1945,23 +1847,10 @@ func nodeCompatJSSource() string {
 	// --- crypto ---
 	var crypto = {
 		randomBytes: function(n) {
-			var hexStr = __go_crypto_random_bytes(n);
-			return {
-				_hex: hexStr,
-				toString: function(enc) {
-					if (enc === 'hex') return hexStr;
-					// Convert hex to raw characters.
-					var s = '';
-					for (var i = 0; i < hexStr.length; i += 2) {
-						s += String.fromCharCode(parseInt(hexStr.substr(i, 2), 16));
-					}
-					return s;
-				},
-				length: n
-			};
+			return bufferFromUint8(__go_crypto_random_bytes(n));
 		},
 		randomUUID: function() {
-			var hexStr = __go_crypto_random_bytes(16);
+			var hexStr = bufferFromUint8(__go_crypto_random_bytes(16)).toString('hex');
 			var h = hexStr.split('');
 			// Set version (4) and variant (8-b).
 			h[12] = '4';
@@ -1971,89 +1860,62 @@ func nodeCompatJSSource() string {
 				h.slice(20,32).join('');
 		},
 		createHash: function(algorithm) {
-			var _data = '';
+			var chunks = [];
 			return {
-				update: function(data) { _data += String(data); return this; },
+				update: function(data, inputEncoding) {
+					chunks.push(bytesForWrite(data, inputEncoding));
+					return this;
+				},
 				digest: function(encoding) {
-					var hex = __go_crypto_hash(algorithm, _data);
-					if (encoding === 'hex') return hex;
-					if (encoding === 'base64') {
-						// Hex to bytes to base64.
-						var bytes = [];
-						for (var i = 0; i < hex.length; i += 2) {
-							bytes.push(parseInt(hex.substr(i, 2), 16));
-						}
-						// Use btoa if available, otherwise return hex.
-						if (typeof btoa === 'function') {
-							return btoa(String.fromCharCode.apply(null, bytes));
-						}
-						return hex;
-					}
-					return hex;
+					var input = nodeBufferClass().concat(chunks);
+					var out = bufferFromUint8(__go_crypto_hash(algorithm, input));
+					return encoding ? out.toString(encoding) : out;
 				}
 			};
 		},
 		createHmac: function(algorithm, key) {
-			var _data = '';
+			var chunks = [];
 			return {
-				update: function(data) { _data += String(data); return this; },
+				update: function(data, inputEncoding) { chunks.push(bytesForWrite(data, inputEncoding)); return this; },
 				digest: function(encoding) {
-					var hex = __go_crypto_hmac(algorithm, _data, String(key));
-					if (encoding === 'hex') return hex;
-					if (encoding === 'base64') {
-						var bytes = [];
-						for (var i = 0; i < hex.length; i += 2) {
-							bytes.push(parseInt(hex.substr(i, 2), 16));
-						}
-						if (typeof btoa === 'function') {
-							return btoa(String.fromCharCode.apply(null, bytes));
-						}
-						return hex;
-					}
-					return hex;
+					var input = nodeBufferClass().concat(chunks);
+					var out = bufferFromUint8(__go_crypto_hmac(algorithm, input, bytesForWrite(key)));
+					return encoding ? out.toString(encoding) : out;
 				}
 			};
 		},
 		scryptSync: function(password, salt, keylen) {
-			var hex = __go_crypto_scrypt(String(password), String(salt), keylen);
-			return globalThis.Buffer.from(hex, 'hex');
+			return bufferFromUint8(__go_crypto_scrypt(bytesForWrite(password), bytesForWrite(salt), keylen));
 		},
 		pbkdf2Sync: function(password, salt, iterations, keylen, digest) {
-			var hex = __go_crypto_pbkdf2(String(password), String(salt), iterations, keylen, digest || 'sha1');
-			return globalThis.Buffer.from(hex, 'hex');
+			return bufferFromUint8(__go_crypto_pbkdf2(bytesForWrite(password), bytesForWrite(salt), iterations, keylen, digest || 'sha1'));
 		},
 		createCipheriv: function(algorithm, key, iv) {
-			var _data = '';
-			var keyHex = globalThis.Buffer.isBuffer(key) ? key.toString('hex') : globalThis.Buffer.from(String(key)).toString('hex');
-			var ivHex = globalThis.Buffer.isBuffer(iv) ? iv.toString('hex') : globalThis.Buffer.from(String(iv)).toString('hex');
+			var chunks = [];
 			return {
 				update: function(data, inputEnc, outputEnc) {
-					_data += String(data);
-					return '';
+					chunks.push(bytesForWrite(data, inputEnc));
+					return outputEnc ? '' : bufferFromUint8(new Uint8Array(0));
 				},
 				final: function(encoding) {
-					var hex = __go_crypto_cipher(algorithm, keyHex, ivHex, _data);
-					if (encoding === 'hex') return hex;
-					return globalThis.Buffer.from(hex, 'hex');
+					var input = nodeBufferClass().concat(chunks);
+					var out = bufferFromUint8(__go_crypto_cipher(algorithm, bytesForWrite(key), bytesForWrite(iv), input));
+					return encoding ? out.toString(encoding) : out;
 				},
 				setAutoPadding: function() { return this; }
 			};
 		},
 		createDecipheriv: function(algorithm, key, iv) {
-			var _data = '';
-			var keyHex = globalThis.Buffer.isBuffer(key) ? key.toString('hex') : globalThis.Buffer.from(String(key)).toString('hex');
-			var ivHex = globalThis.Buffer.isBuffer(iv) ? iv.toString('hex') : globalThis.Buffer.from(String(iv)).toString('hex');
+			var chunks = [];
 			return {
 				update: function(data, inputEnc) {
-					if (inputEnc === 'hex') _data += data;
-					else if (globalThis.Buffer.isBuffer(data)) _data += data.toString('hex');
-					else _data += globalThis.Buffer.from(String(data)).toString('hex');
-					return '';
+					chunks.push(bytesForWrite(data, inputEnc));
+					return bufferFromUint8(new Uint8Array(0));
 				},
 				final: function(encoding) {
-					var plain = __go_crypto_decipher(algorithm, keyHex, ivHex, _data);
-					if (encoding === 'utf8' || encoding === 'utf-8') return plain;
-					return globalThis.Buffer.from(plain);
+					var input = nodeBufferClass().concat(chunks);
+					var out = bufferFromUint8(__go_crypto_decipher(algorithm, bytesForWrite(key), bytesForWrite(iv), input));
+					return encoding ? out.toString(encoding) : out;
 				},
 				setAutoPadding: function() { return this; }
 			};
@@ -2062,52 +1924,45 @@ func nodeCompatJSSource() string {
 			if (max === undefined) { max = min; min = 0; }
 			return __go_crypto_random_int(min, max);
 		},
+		// As crypto_timing.cc: two BufferSources of the same byte length.
 		timingSafeEqual: function(a, b) {
-			var sa = a._data || a.toString();
-			var sb = b._data || b.toString();
-			if (sa.length !== sb.length) return false;
-			var diff = 0;
-			for (var i = 0; i < sa.length; i++) {
-				diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+			function bytesOf(v, name) {
+				if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+				if (v instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer)) return new Uint8Array(v);
+				var err = new TypeError('The "' + name + '" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.');
+				err.code = 'ERR_INVALID_ARG_TYPE';
+				throw err;
 			}
+			var aa = bytesOf(a, 'buf1'), bb = bytesOf(b, 'buf2');
+			if (aa.length !== bb.length) {
+				var lengthErr = new RangeError('Input buffers must have the same byte length');
+				lengthErr.code = 'ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH';
+				throw lengthErr;
+			}
+			var diff = 0;
+			for (var i = 0; i < aa.length; i++) diff |= aa[i] ^ bb[i];
 			return diff === 0;
 		},
 		createSign: function(algorithm) {
-			var _data = '';
+			var chunks = [];
 			return {
-				update: function(data) { _data += String(data); return this; },
+				update: function(data, inputEncoding) { chunks.push(bytesForWrite(data, inputEncoding)); return this; },
 				sign: function(privateKey, encoding) {
 					var keyPEM = typeof privateKey === 'string' ? privateKey : (privateKey.key || String(privateKey));
-					var hex = __go_crypto_sign(algorithm, _data, keyPEM);
-					if (encoding === 'hex') return hex;
-					if (encoding === 'base64') {
-						var bytes = [];
-						for (var i = 0; i < hex.length; i += 2) bytes.push(parseInt(hex.substr(i, 2), 16));
-						if (typeof btoa === 'function') return btoa(String.fromCharCode.apply(null, bytes));
-						return hex;
-					}
-					return globalThis.Buffer ? globalThis.Buffer.from(hex, 'hex') : hex;
+					var input = nodeBufferClass().concat(chunks);
+					var out = bufferFromUint8(__go_crypto_sign(algorithm, input, keyPEM));
+					return encoding ? out.toString(encoding) : out;
 				}
 			};
 		},
 		createVerify: function(algorithm) {
-			var _data = '';
+			var chunks = [];
 			return {
-				update: function(data) { _data += String(data); return this; },
+				update: function(data, inputEncoding) { chunks.push(bytesForWrite(data, inputEncoding)); return this; },
 				verify: function(publicKey, signature, encoding) {
 					var keyPEM = typeof publicKey === 'string' ? publicKey : (publicKey.key || String(publicKey));
-					var sigHex;
-					if (encoding === 'hex') sigHex = signature;
-					else if (encoding === 'base64') {
-						var raw = (typeof atob === 'function') ? atob(signature) : '';
-						sigHex = '';
-						for (var i = 0; i < raw.length; i++) sigHex += ('0' + raw.charCodeAt(i).toString(16)).slice(-2);
-					} else if (globalThis.Buffer && globalThis.Buffer.isBuffer(signature)) {
-						sigHex = signature.toString('hex');
-					} else {
-						sigHex = String(signature);
-					}
-					return __go_crypto_verify(algorithm, _data, keyPEM, sigHex);
+					var input = nodeBufferClass().concat(chunks);
+					return __go_crypto_verify(algorithm, input, keyPEM, bytesForWrite(signature, encoding));
 				}
 			};
 		},
@@ -2385,7 +2240,6 @@ func nodeCompatJSSource() string {
 		'os': osModule,
 		'util': util,
 		'crypto': crypto,
-		'buffer': { Buffer: globalThis.Buffer },
 		'process': globalThis.process,
 		'net': {
 			Socket: function() { this._events = {}; this.connect = function() { return this; }; this.write = function() { return true; }; this.end = function() {}; this.destroy = function() {}; this.on = function(e,f) { return this; }; },
@@ -2399,7 +2253,7 @@ func nodeCompatJSSource() string {
 					this.statusCode = raw.status;
 					this.statusMessage = raw.statusText || '';
 					this.headers = raw.headers || {};
-					this._body = raw.body || '';
+					this._bodyPayload = raw.bodyPayload || 0;
 					this.httpVersion = '1.1';
 					this.method = null;
 					this.url = '';
@@ -2407,10 +2261,9 @@ func nodeCompatJSSource() string {
 				}
 				_deliver() {
 					var self = this;
-					if (self._body) {
-						var lines = self._body.match(/.{1,4096}/g) || [];
-						for (var i = 0; i < lines.length; i++) self.push(lines[i]);
-					}
+					var u8 = self._bodyPayload ? bytePayloadTake(self._bodyPayload) : new Uint8Array(0);
+					var buf = bufferFromUint8(u8);
+					for (var i = 0; i < buf.length; i += 4096) self.push(buf.subarray(i, Math.min(i + 4096, buf.length)));
 					self.push(null);
 					self.complete = true;
 				}
@@ -2421,17 +2274,27 @@ func nodeCompatJSSource() string {
 				constructor(opts, cb) {
 					super();
 					this._opts = opts;
-					this._body = '';
+					this._chunks = [];
 					this._callback = cb;
 				}
-				write(data) { this._body += String(data); return true; }
-				end(data) {
-					if (data) this._body += String(data);
+				write(data, encoding, cb) {
+					if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+					this._chunks.push(bytesForWrite(data, encoding));
+					if (cb) queueMicrotask(cb);
+					return true;
+				}
+				end(data, encoding, cb) {
+					if (typeof data === 'function') { cb = data; data = undefined; }
+					else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+					if (data !== undefined && data !== null) this._chunks.push(bytesForWrite(data, encoding));
+					if (cb) this.once('finish', cb);
+					this.emit('finish');
 					var o = this._opts;
 					var url = (o.protocol || 'http:') + '//' + (o.hostname || o.host || 'localhost') + (o.port ? ':' + o.port : '') + (o.path || o.pathname || '/');
-					var optsJSON = JSON.stringify({ method: o.method || 'GET', headers: o.headers || {}, body: this._body });
+					var body = this._chunks.length ? nodeBufferClass().concat(this._chunks) : undefined;
+					var optsJSON = JSON.stringify({ method: o.method || 'GET', headers: o.headers || {} });
 					try {
-						var raw = JSON.parse(__go_http_request(url, optsJSON));
+						var raw = JSON.parse(__go_http_request(url, optsJSON, body));
 						var res = new IncomingMessage(raw);
 						if (this._callback) this._callback(res);
 						this.emit('response', res);
@@ -2476,7 +2339,7 @@ func nodeCompatJSSource() string {
 								fetch: function(req) {
 									return new Promise(function(resolve) {
 										var url = new URL(req.url);
-										var nodeReq = new IncomingMessage({status: 0, body: ''});
+										var nodeReq = new IncomingMessage({status: 0});
 										nodeReq.method = req.method;
 										nodeReq.url = url.pathname + (url.search || '');
 										nodeReq.httpVersion = '1.1';
@@ -2488,7 +2351,7 @@ func nodeCompatJSSource() string {
 										nodeReq.socket = { remoteAddress: '127.0.0.1', remotePort: 0, localAddress: '0.0.0.0', localPort: 0 };
 										nodeReq.connection = nodeReq.socket;
 
-										var resStatus = 200, resHeaders = {}, resBody = '', streaming = false, streamCtrl = null;
+										var resStatus = 200, resHeaders = {}, resBodyChunks = [], streaming = false, streamCtrl = null;
 										var nodeRes = new EventEmitter();
 										nodeRes.statusCode = 200;
 										nodeRes.statusMessage = 'OK';
@@ -2511,29 +2374,36 @@ func nodeCompatJSSource() string {
 										nodeRes.cork = function() {};
 										nodeRes.uncork = function() {};
 										nodeRes.flushHeaders = function() { nodeRes.headersSent = true; };
-										nodeRes.write = function(c) {
+										nodeRes.write = function(c, encoding, cb) {
+											if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+											var chunk = bytesForWrite(c, encoding);
 											nodeRes.headersSent = true;
 											if (!streaming && typeof ReadableStream !== 'undefined') {
 												streaming = true;
 												var rs = new ReadableStream({
-													start: function(ctrl) { streamCtrl = ctrl; ctrl.enqueue(new TextEncoder().encode(String(c))); }
+													start: function(ctrl) { streamCtrl = ctrl; ctrl.enqueue(chunk); }
 												});
 												resolve(new Response(rs, { status: resStatus, headers: resHeaders }));
 											} else if (streamCtrl) {
-												streamCtrl.enqueue(new TextEncoder().encode(String(c)));
+												streamCtrl.enqueue(chunk);
 											} else {
-												resBody += String(c);
+												resBodyChunks.push(chunk);
 											}
+											if (cb) queueMicrotask(cb);
 											return true;
 										};
-										nodeRes.end = function(d) {
+										nodeRes.end = function(d, encoding, cb) {
+											if (typeof d === 'function') { cb = d; d = undefined; }
+											else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+											if (cb) nodeRes.once('finish', cb);
 											nodeRes.writableEnded = true;
 											if (streaming) {
-												if (d) streamCtrl.enqueue(new TextEncoder().encode(String(d)));
+												if (d !== undefined && d !== null) streamCtrl.enqueue(bytesForWrite(d, encoding));
 												streamCtrl.close();
 											} else {
-												if (d) resBody += String(d);
+												if (d !== undefined && d !== null) resBodyChunks.push(bytesForWrite(d, encoding));
 												nodeRes.headersSent = true;
+												var resBody = resBodyChunks.length ? nodeBufferClass().concat(resBodyChunks) : undefined;
 												resolve(new Response(resBody, { status: resStatus, headers: resHeaders }));
 											}
 											nodeRes.writableFinished = true;
@@ -2542,9 +2412,12 @@ func nodeCompatJSSource() string {
 										};
 
 										self._handler(nodeReq, nodeRes);
-										var body = req._body || '';
-										if (body) { nodeReq.push(body); }
-										nodeReq.push(null);
+										// The body arrives after the handler has attached its
+										// listeners, as in Node.
+										req.arrayBuffer().then(function(body) {
+											if (body.byteLength !== 0) nodeReq.push(bufferFromUint8(new Uint8Array(body)));
+											nodeReq.push(null);
+										}, function(err) { nodeReq.destroy(err); });
 									});
 								}
 							});
@@ -2581,32 +2454,13 @@ func nodeCompatJSSource() string {
 				Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0,
 				BROTLI_OPERATION_PROCESS: 0, BROTLI_OPERATION_FLUSH: 1, BROTLI_OPERATION_FINISH: 2
 			},
-			gzipSync: function(data) {
-				var s = typeof data === 'string' ? data : data.toString();
-				return globalThis.Buffer.from(__go_zlib_gzip(s), 'hex');
-			},
-			gunzipSync: function(data) {
-				var hexStr = (data && data._isBuffer) ? data.toString('hex') : String(data);
-				return globalThis.Buffer.from(__go_zlib_gunzip(hexStr));
-			},
-			deflateSync: function(data) {
-				var s = typeof data === 'string' ? data : data.toString();
-				return globalThis.Buffer.from(__go_zlib_deflate(s), 'hex');
-			},
-			inflateSync: function(data) {
-				var hexStr = (data && data._isBuffer) ? data.toString('hex') : String(data);
-				return globalThis.Buffer.from(__go_zlib_inflate(hexStr));
-			},
-			brotliCompressSync: function(data) {
-				var s = typeof data === 'string' ? data : data.toString();
-				return globalThis.Buffer.from(__go_zlib_brotli_compress(s), 'hex');
-			},
-			brotliDecompressSync: function(data) {
-				var hexStr = (data && data._isBuffer) ? data.toString('hex') : String(data);
-				return globalThis.Buffer.from(__go_zlib_brotli_decompress(hexStr));
-			}
+			gzipSync: function(data) { return bufferFromUint8(__go_zlib_gzip(bytesForWrite(data))); },
+			gunzipSync: function(data) { return bufferFromUint8(__go_zlib_gunzip(bytesForWrite(data))); },
+			deflateSync: function(data) { return bufferFromUint8(__go_zlib_deflate(bytesForWrite(data))); },
+			inflateSync: function(data) { return bufferFromUint8(__go_zlib_inflate(bytesForWrite(data))); },
+			brotliCompressSync: function(data) { return bufferFromUint8(__go_zlib_brotli_compress(bytesForWrite(data))); },
+			brotliDecompressSync: function(data) { return bufferFromUint8(__go_zlib_brotli_decompress(bytesForWrite(data))); }
 		},
-		'string_decoder': { StringDecoder: function() { this.write = function(b) { return b.toString(); }; this.end = function() { return ''; }; } },
 		'tty': {
 			isatty: function(fd) { return __go_tty_isatty(typeof fd === 'number' ? fd : 0); },
 			ReadStream: function(fd) {
@@ -2766,6 +2620,9 @@ func nodeCompatJSSource() string {
 			var builtinName = mod;
 			if (!_modules[builtinName] && stringIndexOf(mod, 'node:') === 0) {
 				builtinName = stringSlice(mod, 5);
+			}
+			if (builtinName === 'buffer' || builtinName === 'string_decoder' || builtinName === 'util/types') {
+				return ramuneUtilBridge.requireNode(builtinName);
 			}
 			if (_modules[builtinName]) {
 				if (builtinName === 'util') ensureUtilInspect();

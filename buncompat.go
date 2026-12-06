@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -578,26 +577,6 @@ func asyncRespKey(reqID int) string {
 	return "__resp" + strconv.Itoa(reqID)
 }
 
-// encodeBodyForJS prepares an HTTP request body string for safe
-// transport into a JS string literal. The Go->JS path goes through
-// JSStringCreateWithUTF8CString on JSC and ekuma.VM.ValueOf on Ekuma, which
-// both take UTF-8, so any non-UTF-8 byte sequence corrupts the string. We pass non-
-// printable ASCII control bytes (apart from tab / CR / LF) and any
-// 0x80+ byte through base64 instead; the JS side detects the b64
-// flag and decodes back into a Uint8Array Request body.
-func encodeBodyForJS(body string) (encoded string, isB64 bool) {
-	if body == "" {
-		return "", false
-	}
-	for i := 0; i < len(body); i++ {
-		c := body[i]
-		if (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c >= 0x80 {
-			return base64.StdEncoding.EncodeToString([]byte(body)), true
-		}
-	}
-	return body, false
-}
-
 // incomingRequestHref returns the URL of a request a server received for the
 // request target, as the Request constructor makes it from "http://localhost"
 // + target: parsed and serialized by the URL parser. ok is false when that
@@ -648,9 +627,9 @@ func setHeaderPairs(h http.Header, pairs [][2]string) {
 // Formats:
 //   - "__stream__:ID\nstatus\nheadersJSON" — streaming response
 //   - "__file__:/path\nstatus\nheadersJSON" — static file response
-//   - "__bytes_b64__:<base64>\nstatus\nheadersJSON" — buffered response with binary body
+//   - "__bytes_id__:<id>\nstatus\nheadersJSON" — buffered response with binary body
 //   - "status\nheadersJSON\nbody" — normal buffered response
-func parseHTTPResponse(raw string) httpResponse {
+func parseHTTPResponse(raw string, payloads *bytePayloadStore) httpResponse {
 	// Streaming response.
 	if strings.HasPrefix(raw, "__stream__:") {
 		parts := strings.SplitN(raw, "\n", 3)
@@ -672,17 +651,14 @@ func parseHTTPResponse(raw string) httpResponse {
 		return resp
 	}
 
-	// Binary buffered response: body bytes carried as base64 because
-	// the inline-string wire format cannot transport arbitrary bytes
-	// through JS UTF-8 string semantics. Decode straight back into the
-	// httpResponse.Body string (Go strings are byte-equivalent).
-	if strings.HasPrefix(raw, "__bytes_b64__:") {
+	// Binary buffered response: the payload store carries the bytes.
+	if strings.HasPrefix(raw, "__bytes_id__:") {
 		parts := strings.SplitN(raw, "\n", 3)
 		resp := httpResponse{Status: 200}
 		if len(parts) >= 1 {
-			b64 := strings.TrimPrefix(parts[0], "__bytes_b64__:")
-			if body, err := base64.StdEncoding.DecodeString(b64); err == nil {
-				resp.Body = string(body)
+			idStr := strings.TrimPrefix(parts[0], "__bytes_id__:")
+			if id, err := strconv.Atoi(idStr); err == nil {
+				resp.Body = string(payloads.take(id))
 			}
 		}
 		if len(parts) >= 2 {
@@ -759,7 +735,7 @@ func goBunFileRead(args []any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return string(data), nil
+	return data, nil
 }
 
 func goBunFileWrite(args []any) (any, error) {
@@ -767,8 +743,8 @@ func goBunFileWrite(args []any) (any, error) {
 		return nil, fmt.Errorf("write: path and data required")
 	}
 	path, _ := args[0].(string)
-	data, _ := args[1].(string)
-	return float64(len(data)), os.WriteFile(path, []byte(data), 0o644)
+	data, _ := args[1].([]byte)
+	return float64(len(data)), os.WriteFile(path, data, 0o644)
 }
 
 func goBunFileSize(args []any) (any, error) {
@@ -820,14 +796,9 @@ func goBunJSONCParse(args []any) (any, error) {
 func bunCompatJSSource() string {
 	return strings.TrimSpace(`
 (function() {
+	var bytePayloadTake = globalThis.__ramuneUtil.bytePayloadTake;
+	var bytePayloadPut = globalThis.__ramuneUtil.bytePayloadPut;
 	// Pre-compiled request handler — avoids re-parsing JS on every request.
-	function __bytesToBase64(bytes) {
-		var binary = '';
-		for (var i = 0; i < bytes.length; i += 8192) {
-			binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
-		}
-		return (typeof btoa === 'function') ? btoa(binary) : Buffer.from(binary, 'binary').toString('base64');
-	}
 	globalThis.__bunExtract = function(r) {
 		var s = r.status || 200;
 		var wi = globalThis.__ramuneWebInternal;
@@ -850,8 +821,9 @@ func bunCompatJSSource() string {
 		if (kind === 'text') return s + '\n' + hd + '\n' + snapshot.text;
 		if (kind === 'none') return s + '\n' + hd + '\n';
 		if (kind === 'bytes') {
-			// The buffered-string wire format carries only text; bytes go as base64.
-			return '__bytes_b64__:' + __bytesToBase64(snapshot.bytes) + '\n' + s + '\n' + hd;
+			// The buffered-string wire format carries only text; bytes go
+			// through the payload store.
+			return '__bytes_id__:' + bytePayloadPut(snapshot.bytes) + '\n' + s + '\n' + hd;
 		}
 		if (kind === 'stream') {
 			var streamId = __go_stream_create_js2go();
@@ -862,17 +834,6 @@ func bunCompatJSSource() string {
 		return s + '\n' + hd + '\n' + (typeof r.body === 'string' ? r.body : '');
 	};
 
-	// Decode a base64 marker-prefixed body string (set by the Go side
-	// when the incoming request body is not valid UTF-8 text). Returns
-	// either the original body parameter or a Uint8Array.
-	function __decodeIncomingBody(body, isB64) {
-		if (!isB64 || !body) return body;
-		var bin = (typeof atob === 'function') ? atob(body) : Buffer.from(body, 'base64').toString('binary');
-		var bytes = new Uint8Array(bin.length);
-		for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i) & 0xff;
-		return bytes;
-	}
-
 	// The Request for a received request. url is already parsed and
 	// serialized (incomingRequestHref), so createRequest does not parse it.
 	function __incomingRequest(url, init) {
@@ -881,13 +842,12 @@ func bunCompatJSSource() string {
 	}
 
 	// Fast path for HTTP-only requests (no WebSocket overhead).
-	globalThis.__bunHandleFast = function(method, url, body, headers, bodyIsB64) {
+	// The body, if any, is the byte payload bodyPayloadId.
+	globalThis.__bunHandleFast = function(method, url, headers, bodyPayloadId) {
+		var body = bodyPayloadId ? bytePayloadTake(bodyPayloadId) : undefined;
 		var h = globalThis.__bunFetchHandler;
 		if (!h) return '503\n\n';
-		var bodyArg = __decodeIncomingBody(body, bodyIsB64);
-		var r = h(__incomingRequest(url, {
-			method: method, body: bodyArg || undefined, headers: headers
-		}));
+		var r = h(__incomingRequest(url, { method: method, body: body, headers: headers }));
 		if (r && typeof r.then === 'function') {
 			globalThis.__bunPendingPromise = r;
 			return '__async__';
@@ -896,13 +856,11 @@ func bunCompatJSSource() string {
 	};
 
 	// WebSocket-aware path — passes server and reqId for upgrades.
-	globalThis.__bunHandle = function(reqId, method, url, body, headers, bodyIsB64) {
+	globalThis.__bunHandle = function(reqId, method, url, headers, bodyPayloadId) {
+		var body = bodyPayloadId ? bytePayloadTake(bodyPayloadId) : undefined;
 		var h = globalThis.__bunFetchHandler;
 		if (!h) return '503\n\n';
-		var bodyArg = __decodeIncomingBody(body, bodyIsB64);
-		var req = __incomingRequest(url, {
-			method: method, body: bodyArg || undefined, headers: headers
-		});
+		var req = __incomingRequest(url, { method: method, body: body, headers: headers });
 		req._reqId = reqId;
 		var r = h(req, globalThis.__bunServerObj);
 		if (r === undefined && globalThis.__bunLastUpgradeOk) {
@@ -920,7 +878,7 @@ func bunCompatJSSource() string {
 	var __wsConns = {};
 
 	// WebSocket event handler — called from Go via processWSEvents.
-	globalThis.__wsHandleEvent = function(kind, connId, data) {
+	globalThis.__wsHandleEvent = function(kind, connId, data, payloadId, isBinary) {
 		var handlers = globalThis.__bunWSHandlers;
 		if (!handlers) return;
 		if (kind === 'open') {
@@ -928,7 +886,10 @@ func bunCompatJSSource() string {
 				_id: connId,
 				data: null,
 				readyState: 1,
-				send: function(msg) { __go_ws_send(connId, String(msg)); },
+				send: function(msg) {
+					var binary = typeof msg === 'object' && msg !== null && (ArrayBuffer.isView(msg) || msg instanceof ArrayBuffer);
+					__go_ws_send(connId, binary ? msg : String(msg));
+				},
 				close: function() {
 					this.readyState = 3;
 					__go_ws_close(connId);
@@ -941,7 +902,9 @@ func bunCompatJSSource() string {
 		} else if (kind === 'message') {
 			var ws = __wsConns[connId];
 			if (ws && handlers.message) {
-				try { handlers.message(ws, data); } catch(e) {}
+				var u8 = payloadId ? bytePayloadTake(payloadId) : new Uint8Array(0);
+				var msg = isBinary ? u8 : new TextDecoder().decode(u8);
+				try { handlers.message(ws, msg); } catch(e) {}
 			}
 		} else if (kind === 'close') {
 			var ws = __wsConns[connId];
@@ -997,10 +960,14 @@ func bunCompatJSSource() string {
 		},
 
 		file: function(path) {
+			function readBytes() { return __go_bun_file_read(path); }
+			function readText() { return new TextDecoder().decode(readBytes()); }
 			return {
 				_path: path,
-				text: function() { return Promise.resolve(__go_bun_file_read(path)); },
-				json: function() { return Promise.resolve(JSON.parse(__go_bun_file_read(path))); },
+				bytes: function() { return Promise.resolve(readBytes()); },
+				arrayBuffer: function() { var u8 = readBytes(); return Promise.resolve(u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength)); },
+				text: function() { return Promise.resolve(readText()); },
+				json: function() { return Promise.resolve(JSON.parse(readText())); },
 				size: (function() { try { return __go_bun_file_size(path); } catch(e) { return 0; } })(),
 				name: path.split('/').pop(),
 				exists: function() { try { __go_bun_file_size(path); return true; } catch(e) { return false; } }
@@ -1008,7 +975,8 @@ func bunCompatJSSource() string {
 		},
 
 		write: function(path, data) {
-			return Promise.resolve(__go_bun_file_write(path, String(data)));
+			var out = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+			return Promise.resolve(__go_bun_file_write(path, out));
 		},
 
 		env: globalThis.process ? process.env : {},

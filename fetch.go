@@ -540,7 +540,7 @@ func (r *Runtime) installFetch() error {
 
 	// Legacy sync fetch for simple cases.
 	if err := r.registerFuncLocked("__go_http_request", func(args []any) (any, error) {
-		return goHTTPRequest(r.perms, args)
+		return goHTTPRequest(r.perms, r.bytePayloads, args)
 	}); err != nil {
 		return err
 	}
@@ -826,7 +826,7 @@ func urlAddress(u *url.URL) string {
 
 // goHTTPRequest performs a synchronous HTTP request (legacy path) to a host
 // perms allows, following redirects only to hosts it allows.
-func goHTTPRequest(perms *Permissions, args []any) (any, error) {
+func goHTTPRequest(perms *Permissions, payloads *bytePayloadStore, args []any) (any, error) {
 	if len(args) < 1 {
 		return nil, fmt.Errorf("fetch: URL required")
 	}
@@ -836,7 +836,6 @@ func goHTTPRequest(perms *Permissions, args []any) (any, error) {
 	}
 
 	method := "GET"
-	var body string
 	headers := make(map[string]string)
 
 	if len(args) > 1 {
@@ -844,7 +843,6 @@ func goHTTPRequest(perms *Permissions, args []any) (any, error) {
 			var opts struct {
 				Method  string            `json:"method"`
 				Headers map[string]string `json:"headers"`
-				Body    string            `json:"body"`
 			}
 			json.Unmarshal([]byte(optsRaw), &opts)
 			if opts.Method != "" {
@@ -853,13 +851,14 @@ func goHTTPRequest(perms *Permissions, args []any) (any, error) {
 			if opts.Headers != nil {
 				headers = opts.Headers
 			}
-			body = opts.Body
 		}
 	}
 
 	var bodyReader io.Reader
-	if body != "" {
-		bodyReader = strings.NewReader(body)
+	if len(args) > 2 {
+		if body, ok := args[2].([]byte); ok && len(body) > 0 {
+			bodyReader = bytes.NewReader(body)
+		}
 	}
 
 	req, err := http.NewRequest(method, url, bodyReader)
@@ -896,10 +895,10 @@ func goHTTPRequest(perms *Permissions, args []any) (any, error) {
 	}
 
 	result := map[string]any{
-		"status":     resp.StatusCode,
-		"statusText": resp.Status,
-		"headers":    respHeaders,
-		"body":       string(respBody),
+		"status":      resp.StatusCode,
+		"statusText":  resp.Status,
+		"headers":     respHeaders,
+		"bodyPayload": payloads.add(respBody),
 	}
 	out, _ := json.Marshal(result)
 	return string(out), nil

@@ -3,6 +3,7 @@
 package ramune
 
 import (
+	"strconv"
 	"time"
 )
 
@@ -91,13 +92,16 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 
 	// Build arguments as JSC values and call the handler function directly.
 	// This avoids JS source parsing and compilation per request.
-	bodyEnc, bodyB64 := encodeBodyForJS(req.Body)
+	// The body goes through the payload store, as bytes.
+	bodyPayloadID := 0
+	if req.Body != "" {
+		bodyPayloadID = r.bytePayloads.add([]byte(req.Body))
+	}
 	roots := jsTempRoots{r: r}
 	defer roots.release()
 	methodJS, _ := roots.conv(req.Method)
 	urlJS, _ := roots.conv(req.URL)
-	bodyJS, _ := roots.conv(bodyEnc)
-	bodyB64JS := r.jsValueMakeBoolean(r.ctx, bodyB64)
+	bodyPayloadIDJS := r.jsValueMakeNumber(r.ctx, float64(bodyPayloadID))
 
 	// Parse pre-marshaled headers JSON to a JS object.
 	hdCode := r.jsStringCreate("(" + req.HeadersJSON + ")")
@@ -111,19 +115,15 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 	if s.wsEnabled && s.handlers.handle != 0 {
 		reqIDJS := r.jsValueMakeNumber(r.ctx, float64(req.ID))
 		fnObj := r.jsValueToObject(r.ctx, s.handlers.handle, nil)
-		args := []uintptr{reqIDJS, methodJS, urlJS, bodyJS, headersJS, bodyB64JS}
+		args := []uintptr{reqIDJS, methodJS, urlJS, headersJS, bodyPayloadIDJS}
 		result = r.jsObjectCallAsFunction(r.ctx, fnObj, 0, uint64(len(args)), args, nil)
 	} else if s.handlers.fast != 0 {
 		fnObj := r.jsValueToObject(r.ctx, s.handlers.fast, nil)
-		args := []uintptr{methodJS, urlJS, bodyJS, headersJS, bodyB64JS}
+		args := []uintptr{methodJS, urlJS, headersJS, bodyPayloadIDJS}
 		result = r.jsObjectCallAsFunction(r.ctx, fnObj, 0, uint64(len(args)), args, nil)
 	} else {
 		// Fallback to eval (first request before cache is ready).
-		b64Flag := "false"
-		if bodyB64 {
-			b64Flag = "true"
-		}
-		code := `__bunHandleFast("` + escJS(req.Method) + `","` + escJS(req.URL) + `","` + escJS(bodyEnc) + `",` + req.HeadersJSON + `,` + b64Flag + `)`
+		code := `__bunHandleFast("` + escJS(req.Method) + `","` + escJS(req.URL) + `",` + req.HeadersJSON + `,` + strconv.Itoa(bodyPayloadID) + `)`
 		jsStr := r.jsStringCreate(code)
 		result = r.jsEvaluateScript(r.ctx, jsStr, 0, 0, 0, nil)
 		r.jsStringRelease(jsStr)
@@ -220,6 +220,6 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 	}
 
 	// Parse response format.
-	resp := parseHTTPResponse(raw)
+	resp := parseHTTPResponse(raw, r.bytePayloads)
 	s.respond(req.ID, resp)
 }

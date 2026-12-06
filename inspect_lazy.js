@@ -276,6 +276,10 @@ function buildPrimordials() {
 		return SafeIterator;
 	}
 
+	result.SafeArrayIterator = createSafeIterator(
+		result.ArrayPrototypeSymbolIterator,
+		result.ArrayIteratorPrototypeNext,
+	);
 	result.SafeStringIterator = createSafeIterator(
 		result.StringPrototypeSymbolIterator,
 		result.StringIteratorPrototypeNext,
@@ -345,7 +349,34 @@ function buildPrimordials() {
 			setIteratorPrototype,
 		);
 	}
+	if (intrinsicCaptures.WeakMap !== undefined) {
+		result.SafeWeakMap = makeSafe(
+			intrinsicCaptures.WeakMap,
+			class SafeWeakMap extends intrinsicCaptures.WeakMap.original {},
+		);
+	}
+	if (intrinsicCaptures.WeakSet !== undefined) {
+		result.SafeWeakSet = makeSafe(
+			intrinsicCaptures.WeakSet,
+			class SafeWeakSet extends intrinsicCaptures.WeakSet.original {},
+		);
+	}
+	if (intrinsicCaptures.WeakRef !== undefined) {
+		result.SafeWeakRef = makeSafe(
+			intrinsicCaptures.WeakRef,
+			class SafeWeakRef extends intrinsicCaptures.WeakRef.original {},
+		);
+	}
 
+	if (result.ErrorCaptureStackTrace === undefined) {
+		result.ErrorCaptureStackTrace = function errorCaptureStackTrace() {};
+	}
+	if (result.SafeArrayIterator === undefined) {
+		result.SafeArrayIterator = createSafeIterator(
+			result.ArrayPrototypeSymbolIterator,
+			result.ArrayIteratorPrototypeNext,
+		);
+	}
 	objectSetPrototypeOf(result, null);
 	objectFreeze(result);
 	primordials = result;
@@ -355,25 +386,19 @@ function buildPrimordials() {
 var moduleSupport;
 function buildModuleSupport() {
 	if (moduleSupport !== undefined) return moduleSupport;
-	var ArrayIsArrayP = primordials.ArrayIsArray;
-	var ArrayPrototypeJoinP = primordials.ArrayPrototypeJoin;
-	var ArrayPrototypeSliceP = primordials.ArrayPrototypeSlice;
-	var ArrayPrototypePushP = primordials.ArrayPrototypePush;
-	var ArrayPrototypeIncludesP = primordials.ArrayPrototypeIncludes;
-	var ArrayPrototypeIndexOfP = primordials.ArrayPrototypeIndexOf;
-	var ArrayPrototypeSpliceP = primordials.ArrayPrototypeSplice;
-	var FunctionPrototypeSymbolHasInstanceP = primordials.FunctionPrototypeSymbolHasInstance;
-	var JSONStringifyP = primordials.JSONStringify;
-	var RegExpPrototypeExecP = primordials.RegExpPrototypeExec;
-	var RegExpPrototypeSymbolReplaceP = primordials.RegExpPrototypeSymbolReplace;
-	var StringPrototypeEndsWithP = primordials.StringPrototypeEndsWith;
-	var StringPrototypeIncludesP = primordials.StringPrototypeIncludes;
-	var StringPrototypeIndexOfP = primordials.StringPrototypeIndexOf;
-	var StringPrototypeSliceP = primordials.StringPrototypeSlice;
-	var StringPrototypeToLowerCaseP = primordials.StringPrototypeToLowerCase;
-	var NumberPrototypeToStringP = primordials.NumberPrototypeToString;
-	var SetPrototypeHasP = primordials.SetPrototypeHas;
+	var P = primordials;
+	var ErrorCtor = errorConstructor;
 
+	// A field of a descriptor in a startup snapshot, read as an own property.
+	function capturedField(capture, key, field) {
+		if (capture === undefined) return undefined;
+		var entry = reflectGetOwnPropertyDescriptor(capture.descriptors, key);
+		if (entry === undefined) return undefined;
+		var fieldEntry = reflectGetOwnPropertyDescriptor(entry.value, field);
+		return fieldEntry === undefined ? undefined : fieldEntry.value;
+	}
+
+	// internalBinding('util'), from src/node_util.cc.
 	function internalGetConstructorName(obj) {
 		if (ArrayIsArray(obj)) return 'Array';
 		if (isMap(obj)) return 'Map';
@@ -400,7 +425,7 @@ function buildModuleSupport() {
 	var arrayIndexRegExp = /^(0|[1-9][0-9]*)$/;
 	function isArrayIndexKey(key) {
 		return typeof key === 'string' &&
-			RegExpPrototypeExecP(arrayIndexRegExp, key) !== null &&
+			P.RegExpPrototypeExec(arrayIndexRegExp, key) !== null &&
 			numberConstructor(key) < 4294967295;
 	}
 	function getOwnNonIndexProperties(obj, filter) {
@@ -410,7 +435,7 @@ function buildModuleSupport() {
 			var key = keys[i];
 			if (isArrayIndexKey(key)) continue;
 			if (filter === 2 && !ObjectPrototypePropertyIsEnumerable(obj, key)) continue;
-			ArrayPrototypePushP(out, key);
+			P.ArrayPrototypePush(out, key);
 		}
 		return out;
 	}
@@ -426,6 +451,90 @@ function buildModuleSupport() {
 		return undefined;
 	}
 
+	// The script name of each frame of a stack trace that runs JavaScript
+	// source ('' when the source has no name), in V8's CurrentStackTrace
+	// order. Frames of native functions are left out, as V8 leaves them out.
+	// JavaScriptCore writes a frame as `name@url:line:column`, Ekuma as
+	// `    at name (url:line:column)` or `    at url:line:column`.
+	var stackPositionRegExp = /:\d+:\d+$/;
+	function stackScriptNames(stack) {
+		var names = [];
+		var lines = P.StringPrototypeSplit(stack, '\n');
+		for (var i = 0; i < lines.length; i++) {
+			var line = lines[i];
+			var location;
+			if (consoleBackend === 'ekuma') {
+				var at = P.StringPrototypeIndexOf(line, '    at ');
+				if (at !== 0) continue;
+				location = P.StringPrototypeSlice(line, 7);
+				if (P.StringPrototypeEndsWith(location, ')')) {
+					location = P.StringPrototypeSlice(location, P.StringPrototypeLastIndexOf(location, '(') + 1, location.length - 1);
+				}
+			} else {
+				var sign = P.StringPrototypeIndexOf(line, '@');
+				location = sign === -1 ? line : P.StringPrototypeSlice(line, sign + 1);
+				if (location === '[native code]') continue;
+				if (location === '') {
+					P.ArrayPrototypePush(names, '');
+					continue;
+				}
+			}
+			var position = P.RegExpPrototypeExec(stackPositionRegExp, location);
+			if (position === null) continue;
+			P.ArrayPrototypePush(names, P.StringPrototypeSlice(location, 0, position.index));
+		}
+		return names;
+	}
+	// IsInsideNodeModules: whether the first of the innermost framesLimit
+	// frames of the caller's stack that is not Node's own, and has a script
+	// name, comes from a node_modules directory.
+	function isInsideNodeModules(framesLimit) {
+		var limit = typeof framesLimit === 'number' && (framesLimit | 0) === framesLimit ? framesLimit : 10;
+		var stack;
+		var limitDescriptor = reflectGetOwnPropertyDescriptor(ErrorCtor, 'stackTraceLimit');
+		var writable = limitDescriptor !== undefined && limitDescriptor.writable === true;
+		var userLimit = writable ? limitDescriptor.value : undefined;
+		if (writable) ErrorCtor.stackTraceLimit = limit + 1;
+		try {
+			stack = new ErrorCtor().stack;
+		} finally {
+			if (writable) ErrorCtor.stackTraceLimit = userLimit;
+		}
+		if (typeof stack !== 'string') return false;
+		// The first frame is this function's.
+		var names = stackScriptNames(stack);
+		var count = P.MathMin(names.length, limit + 1);
+		for (var i = 1; i < count; i++) {
+			var name = names[i];
+			if (name.length === 0 || P.StringPrototypeStartsWith(name, 'node:')) continue;
+			return P.StringPrototypeIncludes(name, '/node_modules/') ||
+				P.StringPrototypeIncludes(name, '\\node_modules\\') ||
+				P.StringPrototypeIncludes(name, '/node_modules\\') ||
+				P.StringPrototypeIncludes(name, '\\node_modules/');
+		}
+		return false;
+	}
+
+	// DefineLazyProperties: target gets, for each key, the named export of the
+	// module source (an id), or the exports of the module source[key].
+	// Ramune: V8's lazy data properties cannot be made from JavaScript, so the
+	// modules are required at once and the properties made with their values,
+	// as Node's properties are once read.
+	function defineLazyProperties(target, source, keys, enumerable) {
+		var isEnumerable = enumerable === undefined || enumerable === true;
+		for (var i = 0; i < keys.length; i++) {
+			var key = keys[i];
+			var value = typeof source === 'string' ? requireInternal(source)[key] : requireInternal(source[key]);
+			P.ObjectDefineProperty(target, key, {
+				__proto__: null,
+				value: value,
+				writable: true,
+				enumerable: isEnumerable,
+				configurable: true,
+			});
+		}
+	}
+
 	var utilBinding = {
 		__proto__: null,
 		constants: {
@@ -436,716 +545,178 @@ function buildModuleSupport() {
 			kFulfilled: 1,
 			kRejected: 2,
 		},
+		privateSymbols: {
+			__proto__: null,
+			arrow_message_private_symbol: P.Symbol('arrow_message_private_symbol'),
+			decorated_private_symbol: P.Symbol('decorated_private_symbol'),
+		},
 		getOwnNonIndexProperties: getOwnNonIndexProperties,
 		getPromiseDetails: getPromiseDetails,
 		getProxyDetails: function getProxyDetails() { return undefined; },
 		previewEntries: function previewEntries() {
-			throw new errorConstructor('previewEntries is not available in Ramune');
+			throw new ErrorCtor('previewEntries is not available in Ramune');
 		},
 		getConstructorName: internalGetConstructorName,
 		getExternalValue: function getExternalValue() {
-			throw new errorConstructor('getExternalValue is not available in Ramune');
+			throw new ErrorCtor('getExternalValue is not available in Ramune');
+		},
+		isInsideNodeModules: isInsideNodeModules,
+		defineLazyProperties: defineLazyProperties,
+		constructSharedArrayBuffer: function constructSharedArrayBuffer(size) { return new P.SharedArrayBuffer(size); },
+		guessHandleType: function guessHandleType() { return 5; },
+		sleep: function sleep() {},
+	};
+
+	var messagingBinding = { __proto__: null, DOMException: state.domException };
+	var constantsBinding = { __proto__: null, os: { __proto__: null, signals: { __proto__: null } } };
+	var configBinding = { __proto__: null, hasIntl: false };
+
+	var nodeNatives;
+	var nodeNativesLoaded = false;
+	var ramuneBinding = {
+		__proto__: null,
+		backend: consoleBackend,
+		startupGlobalNames: startupGlobalNames,
+		// The global Uint8Array at startup, which the SharedArrayBuffer
+		// polyfill may have wrapped.
+		uint8Array: state.uint8Array,
+		// The global atob and btoa, which the buffer module exports.
+		atob: state.atob,
+		btoa: state.btoa,
+		// The functions whose replacement nodebinding/string_bytes.js detects.
+		intrinsics: {
+			__proto__: null,
+			charCodeAt: capturedField(intrinsicCaptures.String && intrinsicCaptures.String.prototype, 'charCodeAt', 'value'),
+			typedArrayLength: capturedField(typedArrayCapture && typedArrayCapture.prototype, 'length', 'get'),
+		},
+		// Go versions of the loops of nodebinding/string_bytes.js, on the
+		// backends that have them (nodenatives_ekuma.go).
+		nodeNatives: function() {
+			if (!nodeNativesLoaded) {
+				nodeNatives = typeof state.nodeNatives === 'function' ? state.nodeNatives() : undefined;
+				nodeNativesLoaded = true;
+			}
+			return nodeNatives;
+		},
+		// The engine's longest string, in code units: JavaScriptCore's
+		// String::MaxLength, or what the backend's natives report.
+		stringMaxLength: function() {
+			var natives = ramuneBinding.nodeNatives();
+			return natives !== undefined ? natives.kStringMaxLength : 2147483647;
 		},
 	};
-	var configBinding = { __proto__: null, hasIntl: false };
-	var ramuneBinding = { __proto__: null, backend: consoleBackend, startupGlobalNames: startupGlobalNames };
 
+	// The bindings implemented as modules of nodebinding/.
+	var bindingModules = {
+		__proto__: null,
+		buffer: 'binding:buffer',
+		string_decoder: 'binding:string_decoder',
+		icu: 'binding:icu',
+	};
 	function internalBinding(name) {
+		if (bindingModules[name] !== undefined) return requireInternal(bindingModules[name]);
 		if (name === 'util') return utilBinding;
+		if (name === 'types') return types;
+		if (name === 'constants') return constantsBinding;
 		if (name === 'config') return configBinding;
 		if (name === 'ramune') return ramuneBinding;
-		throw new errorConstructor('Unknown internal binding: ' + name);
+		if (name === 'messaging') return messagingBinding;
+		if (name === 'uv') return { __proto__: null, errmap: new P.Map() };
+		throw new ErrorCtor('Unknown internal binding: ' + name);
 	}
-
-	var colorRegExp = /\u001b\[\d\d?m/g;
-	var customInspectSymbol = symbolFor('nodejs.util.inspect.custom');
-	function removeColors(str) {
-		return RegExpPrototypeSymbolReplaceP(colorRegExp, str, '');
-	}
-	function utilIsError(e) {
-		return isNativeError(e) || FunctionPrototypeSymbolHasInstanceP(errorConstructor, e);
-	}
-	function join(output, separator) {
-		var str = '';
-		if (output.length !== 0) {
-			var lastIndex = output.length - 1;
-			for (var i = 0; i < lastIndex; i++) {
-				str += output[i];
-				str += separator;
-			}
-			str += output[lastIndex];
-		}
-		return str;
-	}
-	var internalUtil = {
-		__proto__: null,
-		customInspectSymbol: customInspectSymbol,
-		isError: utilIsError,
-		join: join,
-		removeColors: removeColors,
-	};
-
-	var maxStackErrorName;
-	var maxStackErrorMessage;
-	function isStackOverflowError(err) {
-		if (maxStackErrorMessage === undefined) {
-			try {
-				function overflowStack() { overflowStack(); }
-				overflowStack();
-			} catch (overflow) {
-				maxStackErrorMessage = overflow.message;
-				maxStackErrorName = overflow.name;
-			}
-		}
-		return err && err.name === maxStackErrorName && err.message === maxStackErrorMessage;
-	}
-	var internalErrors = {
-		__proto__: null,
-		isStackOverflowError: isStackOverflowError,
-	};
-
-	function internalAssertionError(message) {
-		var suffix = 'This is caused by either a bug in Node.js or incorrect usage of Node.js internals.\n' +
-			'Please open an issue with this stack trace at https://github.com/nodejs/node/issues\n';
-		var err = new errorConstructor(message === undefined ? suffix : message + '\n' + suffix);
-		err.code = 'ERR_INTERNAL_ASSERTION';
-		return err;
-	}
-	function assert(value, message) {
-		if (!value) throw internalAssertionError(message);
-	}
-	assert.fail = function fail(message) {
-		throw internalAssertionError(message);
-	};
-
-	function lazyInspect(value, options) {
-		var inspect = moduleObject && moduleObject.exports && moduleObject.exports.inspect;
-		if (typeof inspect === 'function') return inspect(value, options);
-		return ObjectPrototypeToString(value);
-	}
-	function determineSpecificType(value) {
-		if (value === null) return 'null';
-		if (value === undefined) return 'undefined';
-		var type = typeof value;
-		if (type === 'bigint') return 'type bigint (' + value + 'n)';
-		if (type === 'number') {
-			if (value === 0) return 1 / value === -Infinity ? 'type number (-0)' : 'type number (0)';
-			if (value !== value) return 'type number (NaN)';
-			if (value === Infinity) return 'type number (Infinity)';
-			if (value === -Infinity) return 'type number (-Infinity)';
-			return 'type number (' + value + ')';
-		}
-		if (type === 'boolean') return value ? 'type boolean (true)' : 'type boolean (false)';
-		if (type === 'symbol') return 'type symbol (' + stringConstructor(value) + ')';
-		if (type === 'function') return 'function ' + value.name;
-		if (type === 'object') {
-			var constructor = value.constructor;
-			var name = constructor === undefined || constructor === null ? undefined : constructor.name;
-			if (typeof name === 'string' && name !== '') return 'an instance of ' + name;
-			return '' + lazyInspect(value, { depth: -1 });
-		}
-		if (type === 'string') {
-			if (value.length > 28) value = StringPrototypeSliceP(value, 0, 25) + '...';
-			if (StringPrototypeIndexOfP(value, "'") === -1) return "type string ('" + value + "')";
-			return 'type string (' + JSONStringifyP(value) + ')';
-		}
-		var inspected = lazyInspect(value, { colors: false });
-		if (inspected.length > 28) inspected = StringPrototypeSliceP(inspected, 0, 25) + '...';
-		return 'type ' + type + ' (' + inspected + ')';
-	}
-	function formatList(array, type) {
-		if (type === undefined) type = 'and';
-		switch (array.length) {
-			case 0: return '';
-			case 1: return '' + array[0];
-			case 2: return array[0] + ' ' + type + ' ' + array[1];
-			case 3: return array[0] + ', ' + array[1] + ', ' + type + ' ' + array[2];
-			default:
-				return ArrayPrototypeJoinP(ArrayPrototypeSliceP(array, 0, -1), ', ') + ', ' + type + ' ' + array[array.length - 1];
-		}
-	}
-	var invalidArgTypes = ['string', 'function', 'number', 'object', 'Function', 'Object', 'boolean', 'bigint', 'symbol'];
-	var classRegExp = /^[A-Z][a-zA-Z0-9]*$/;
-	function invalidArgTypeMessage(name, expected, actual) {
-		if (!ArrayIsArrayP(expected)) expected = [expected];
-		var msg = 'The ';
-		if (StringPrototypeEndsWithP(name, ' argument')) msg += name + ' ';
-		else {
-			var type = StringPrototypeIncludesP(name, '.') ? 'property' : 'argument';
-			msg += '"' + name + '" ' + type + ' ';
-		}
-		msg += 'must be ';
-		var expectedTypes = [];
-		var instances = [];
-		var other = [];
-		for (var i = 0; i < expected.length; i++) {
-			var value = expected[i];
-			if (ArrayPrototypeIncludesP(invalidArgTypes, value)) ArrayPrototypePushP(expectedTypes, StringPrototypeToLowerCaseP(value));
-			else if (RegExpPrototypeExecP(classRegExp, value) !== null) ArrayPrototypePushP(instances, value);
-			else ArrayPrototypePushP(other, value);
-		}
-		if (instances.length > 0) {
-			var pos = ArrayPrototypeIndexOfP(expectedTypes, 'object');
-			if (pos !== -1) {
-				ArrayPrototypeSpliceP(expectedTypes, pos, 1);
-				ArrayPrototypePushP(instances, 'Object');
-			}
-		}
-		if (expectedTypes.length > 0) {
-			msg += (expectedTypes.length > 1 ? 'one of type ' : 'of type ') + formatList(expectedTypes, 'or');
-			if (instances.length > 0 || other.length > 0) msg += ' or ';
-		}
-		if (instances.length > 0) {
-			msg += 'an instance of ' + formatList(instances, 'or');
-			if (other.length > 0) msg += ' or ';
-		}
-		if (other.length > 0) {
-			if (other.length > 1) msg += 'one of ' + formatList(other, 'or');
-			else {
-				if (StringPrototypeToLowerCaseP(other[0]) !== other[0]) msg += 'an ';
-				msg += other[0];
-			}
-		}
-		msg += '. Received ' + determineSpecificType(actual);
-		return msg;
-	}
-	function makeInvalidArgType(name, expected, actual) {
-		var err = new typeErrorConstructor(invalidArgTypeMessage(name, expected, actual));
-		err.code = 'ERR_INVALID_ARG_TYPE';
-		return err;
-	}
-	var kValidateObjectAllowNullable = 1 << 0;
-	var kValidateObjectAllowArray = 1 << 1;
-	var kValidateObjectAllowFunction = 1 << 2;
-	function validateObject(value, name, options) {
-		if (options === undefined) options = 0;
-		if (options === 0) {
-			if (value === null || ArrayIsArrayP(value) || typeof value !== 'object') {
-				throw makeInvalidArgType(name, 'Object', value);
-			}
-			return;
-		}
-		if ((kValidateObjectAllowNullable & options) === 0 && value === null) {
-			throw makeInvalidArgType(name, 'Object', value);
-		}
-		if ((kValidateObjectAllowArray & options) === 0 && ArrayIsArrayP(value)) {
-			throw makeInvalidArgType(name, 'Object', value);
-		}
-		var throwOnFunction = (kValidateObjectAllowFunction & options) === 0;
-		var typeofValue = typeof value;
-		if (typeofValue !== 'object' && (throwOnFunction || typeofValue !== 'function')) {
-			throw makeInvalidArgType(name, 'Object', value);
-		}
-	}
-	function validateString(value, name) {
-		if (typeof value !== 'string') throw makeInvalidArgType(name, 'string', value);
-	}
-	var internalValidators = {
-		__proto__: null,
-		validateObject: validateObject,
-		validateString: validateString,
-		kValidateObjectAllowArray: kValidateObjectAllowArray,
-	};
-
-	var hexTable = new arrayConstructor(256);
-	for (var hexI = 0; hexI < 256; hexI++) hexTable[hexI] = (hexI < 16 ? '0' : '') + NumberPrototypeToStringP(hexI, 16);
-	function hexSlice(buf, start, end) {
-		var len = buf.length;
-		if (!start || start < 0) start = 0;
-		if (!end || end < 0 || end > len) end = len;
-		var out = '';
-		for (var i = start; i < end; i++) out += hexTable[buf[i]];
-		return out;
-	}
-	var internalBuffer = { __proto__: null, hexSlice: hexSlice };
 
 	function encodeFilePath(path) {
 		var encoded = encodeURIFunction(path);
-		encoded = RegExpPrototypeSymbolReplaceP(/%/g, encoded, '%25');
-		encoded = RegExpPrototypeSymbolReplaceP(/\?/g, encoded, '%3F');
-		encoded = RegExpPrototypeSymbolReplaceP(/#/g, encoded, '%23');
-		encoded = RegExpPrototypeSymbolReplaceP(/\n/g, encoded, '%0A');
-		encoded = RegExpPrototypeSymbolReplaceP(/\r/g, encoded, '%0D');
-		encoded = RegExpPrototypeSymbolReplaceP(/\t/g, encoded, '%09');
+		encoded = encoded.replace(/%/g, '%25').replace(/\?/g, '%3F').replace(/#/g, '%23').replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/\t/g, '%09');
 		return encoded;
-	}
-	function pathToFileURL(path) {
-		var resolved = stringConstructor(path);
-		if (resolved[0] !== '/') resolved = '/' + resolved;
-		return { href: 'file://' + encodeFilePath(resolved) };
-	}
-	function isURLInstance(value) {
-		var urlConstructor = globalObject.URL;
-		return typeof urlConstructor === 'function' && value instanceof urlConstructor;
 	}
 	var internalURL = {
 		__proto__: null,
-		pathToFileURL: pathToFileURL,
-		isURLInstance: isURLInstance,
-	};
-
-	var builtinModuleNames = new setConstructor([
-
- "_http_agent",
- "_http_client",
- "_http_common",
- "_http_incoming",
- "_http_outgoing",
- "_http_server",
- "_tls_common",
- "_tls_wrap",
- "assert",
- "assert/strict",
- "async_hooks",
- "buffer",
- "child_process",
- "cluster",
- "console",
- "constants",
- "crypto",
- "dgram",
- "diagnostics_channel",
- "dns",
- "dns/promises",
- "domain",
- "events",
- "fs",
- "fs/promises",
- "http",
- "http2",
- "https",
- "inspector",
- "inspector/promises",
- "module",
- "net",
- "os",
- "path",
- "path/posix",
- "path/win32",
- "perf_hooks",
- "process",
- "punycode",
- "querystring",
- "readline",
- "readline/promises",
- "repl",
- "stream",
- "stream/consumers",
- "stream/promises",
- "stream/web",
- "string_decoder",
- "sys",
- "timers",
- "timers/promises",
- "tls",
- "trace_events",
- "tty",
- "url",
- "util",
- "util/types",
- "v8",
- "vm",
- "wasi",
- "worker_threads",
- "zlib",
- "internal/abort_controller",
- "internal/assert",
- "internal/assert/assertion_error",
- "internal/assert/myers_diff",
- "internal/assert/utils",
- "internal/async_context_frame",
- "internal/async_hooks",
- "internal/async_local_storage/async_context_frame",
- "internal/async_local_storage/async_hooks",
- "internal/async_local_storage/run_scope",
- "internal/bench_runner/benchmark",
- "internal/bench_runner/benchmarks_stream",
- "internal/bench_runner/cli",
- "internal/bench_runner/harness",
- "internal/bench_runner/reporter/json",
- "internal/bench_runner/reporter/spec",
- "internal/bench_runner/runner",
- "internal/blob",
- "internal/blocklist",
- "internal/bootstrap/node",
- "internal/bootstrap/shadow_realm",
- "internal/bootstrap/switches/does_not_own_process_state",
- "internal/bootstrap/switches/does_own_process_state",
- "internal/bootstrap/switches/is_main_thread",
- "internal/bootstrap/switches/is_not_main_thread",
- "internal/bootstrap/web/exposed-wildcard",
- "internal/bootstrap/web/exposed-window-or-worker",
- "internal/buffer",
- "internal/child_process",
- "internal/child_process/serialization",
- "internal/cli_table",
- "internal/cluster/child",
- "internal/cluster/primary",
- "internal/cluster/round_robin_handle",
- "internal/cluster/shared_handle",
- "internal/cluster/utils",
- "internal/cluster/worker",
- "internal/console/constructor",
- "internal/console/global",
- "internal/constants",
- "internal/crypto/aes",
- "internal/crypto/argon2",
- "internal/crypto/certificate",
- "internal/crypto/cfrg",
- "internal/crypto/chacha20_poly1305",
- "internal/crypto/cipher",
- "internal/crypto/diffiehellman",
- "internal/crypto/ec",
- "internal/crypto/hash",
- "internal/crypto/hashnames",
- "internal/crypto/hkdf",
- "internal/crypto/kem",
- "internal/crypto/kem_hybrids",
- "internal/crypto/keygen",
- "internal/crypto/keys",
- "internal/crypto/mac",
- "internal/crypto/ml_dsa",
- "internal/crypto/ml_kem",
- "internal/crypto/pbkdf2",
- "internal/crypto/provider_mac",
- "internal/crypto/random",
- "internal/crypto/rsa",
- "internal/crypto/scrypt",
- "internal/crypto/sig",
- "internal/crypto/util",
- "internal/crypto/webcrypto",
- "internal/crypto/webcrypto_util",
- "internal/crypto/webidl",
- "internal/crypto/x509",
- "internal/data_url",
- "internal/debugger/inspect",
- "internal/debugger/inspect_client",
- "internal/debugger/inspect_helpers",
- "internal/debugger/inspect_probe",
- "internal/debugger/inspect_repl",
- "internal/deps/acorn/acorn-walk/dist/walk",
- "internal/deps/acorn/acorn/dist/acorn",
- "internal/deps/amaro/dist/internal",
- "internal/deps/minimatch/index",
- "internal/deps/undici/undici",
- "internal/deps/v8/tools/arguments",
- "internal/deps/v8/tools/codemap",
- "internal/deps/v8/tools/consarray",
- "internal/deps/v8/tools/csvparser",
- "internal/deps/v8/tools/logreader",
- "internal/deps/v8/tools/profile",
- "internal/deps/v8/tools/profile_view",
- "internal/deps/v8/tools/sourcemap",
- "internal/deps/v8/tools/splaytree",
- "internal/deps/v8/tools/tickprocessor",
- "internal/deps/v8/tools/tickprocessor-driver",
- "internal/dgram",
- "internal/dns/callback_resolver",
- "internal/dns/promises",
- "internal/dns/utils",
- "internal/dtls/dtls",
- "internal/dtls/state",
- "internal/dtls/stats",
- "internal/dtls/symbols",
- "internal/encoding",
- "internal/encoding/single-byte",
- "internal/encoding/util",
- "internal/error_serdes",
- "internal/errors",
- "internal/errors/error_source",
- "internal/event_target",
- "internal/events/abort_listener",
- "internal/events/symbols",
- "internal/ffi-shared-buffer",
- "internal/ffi/fast-api",
- "internal/ffi/vfs",
- "internal/file",
- "internal/fixed_queue",
- "internal/freelist",
- "internal/freeze_intrinsics",
- "internal/fs/cp/cp",
- "internal/fs/cp/cp-sync",
- "internal/fs/dir",
- "internal/fs/glob",
- "internal/fs/promises",
- "internal/fs/read/context",
- "internal/fs/recursive_watch",
- "internal/fs/rimraf",
- "internal/fs/streams",
- "internal/fs/sync_write_stream",
- "internal/fs/utils",
- "internal/fs/watchers",
- "internal/heap_utils",
- "internal/histogram",
- "internal/http",
- "internal/http/agent",
- "internal/http/client",
- "internal/http/common",
- "internal/http/incoming",
- "internal/http/outgoing",
- "internal/http/server",
- "internal/http2/compat",
- "internal/http2/core",
- "internal/http2/util",
- "internal/inspector/network",
- "internal/inspector/network_http",
- "internal/inspector/network_http2",
- "internal/inspector/network_resources",
- "internal/inspector/network_undici",
- "internal/inspector/webstorage",
- "internal/inspector_async_hook",
- "internal/inspector_network_tracking",
- "internal/js_stream_socket",
- "internal/legacy/processbinding",
- "internal/linkedlist",
- "internal/locks",
- "internal/main/bench_runner",
- "internal/main/check_syntax",
- "internal/main/embedding",
- "internal/main/eval_stdin",
- "internal/main/eval_string",
- "internal/main/inspect",
- "internal/main/mksnapshot",
- "internal/main/print_help",
- "internal/main/prof_process",
- "internal/main/repl",
- "internal/main/run_main_module",
- "internal/main/test_runner",
- "internal/main/watch_mode",
- "internal/main/worker_thread",
- "internal/mime",
- "internal/modules/cjs/loader",
- "internal/modules/customization_hooks",
- "internal/modules/esm/assert",
- "internal/modules/esm/create_dynamic_module",
- "internal/modules/esm/get_format",
- "internal/modules/esm/hooks",
- "internal/modules/esm/load",
- "internal/modules/esm/loader",
- "internal/modules/esm/module_job",
- "internal/modules/esm/module_map",
- "internal/modules/esm/resolve",
- "internal/modules/esm/shared_constants",
- "internal/modules/esm/translators",
- "internal/modules/esm/utils",
- "internal/modules/esm/worker",
- "internal/modules/helpers",
- "internal/modules/package_json_reader",
- "internal/modules/package_map",
- "internal/modules/run_main",
- "internal/modules/typescript",
- "internal/navigator",
- "internal/net",
- "internal/options",
- "internal/per_context/domexception",
- "internal/per_context/messageport",
- "internal/per_context/primordials",
- "internal/perf/event_loop_delay",
- "internal/perf/event_loop_utilization",
- "internal/perf/nodetiming",
- "internal/perf/observe",
- "internal/perf/performance",
- "internal/perf/performance_entry",
- "internal/perf/resource_timing",
- "internal/perf/timerify",
- "internal/perf/usertiming",
- "internal/perf/utils",
- "internal/priority_queue",
- "internal/process/execution",
- "internal/process/finalization",
- "internal/process/per_thread",
- "internal/process/permission",
- "internal/process/pre_execution",
- "internal/process/promises",
- "internal/process/report",
- "internal/process/signal",
- "internal/process/task_queues",
- "internal/process/warning",
- "internal/process/worker_thread_only",
- "internal/promise_hooks",
- "internal/querystring",
- "internal/quic/diagnostics",
- "internal/quic/quic",
- "internal/quic/state",
- "internal/quic/stats",
- "internal/quic/symbols",
- "internal/readline/callbacks",
- "internal/readline/emitKeypressEvents",
- "internal/readline/interface",
- "internal/readline/promises",
- "internal/readline/utils",
- "internal/repl",
- "internal/repl/await",
- "internal/repl/completion",
- "internal/repl/highlight",
- "internal/repl/history",
- "internal/repl/utils",
- "internal/socket_list",
- "internal/socketaddress",
- "internal/source_map/prepare_stack_trace",
- "internal/source_map/source_map",
- "internal/source_map/source_map_cache",
- "internal/source_map/source_map_cache_map",
- "internal/stream_base_commons",
- "internal/streams/add-abort-signal",
- "internal/streams/compose",
- "internal/streams/destroy",
- "internal/streams/duplex",
- "internal/streams/duplexify",
- "internal/streams/duplexpair",
- "internal/streams/end-of-stream",
- "internal/streams/fast-utf8-stream",
- "internal/streams/from",
- "internal/streams/iter/broadcast",
- "internal/streams/iter/classic",
- "internal/streams/iter/consumers",
- "internal/streams/iter/duplex",
- "internal/streams/iter/from",
- "internal/streams/iter/pull",
- "internal/streams/iter/push",
- "internal/streams/iter/ringbuffer",
- "internal/streams/iter/share",
- "internal/streams/iter/transform",
- "internal/streams/iter/types",
- "internal/streams/iter/utils",
- "internal/streams/iter/webidl",
- "internal/streams/lazy_transform",
- "internal/streams/legacy",
- "internal/streams/operators",
- "internal/streams/passthrough",
- "internal/streams/pipeline",
- "internal/streams/readable",
- "internal/streams/state",
- "internal/streams/transform",
- "internal/streams/utils",
- "internal/streams/writable",
- "internal/test/binding",
- "internal/test/transfer",
- "internal/test_runner/assert",
- "internal/test_runner/coverage",
- "internal/test_runner/harness",
- "internal/test_runner/mock/loader",
- "internal/test_runner/mock/mock",
- "internal/test_runner/mock/mock_timers",
- "internal/test_runner/reporter/dot",
- "internal/test_runner/reporter/junit",
- "internal/test_runner/reporter/lcov",
- "internal/test_runner/reporter/rerun",
- "internal/test_runner/reporter/spec",
- "internal/test_runner/reporter/tap",
- "internal/test_runner/reporter/utils",
- "internal/test_runner/reporter/v8-serializer",
- "internal/test_runner/runner",
- "internal/test_runner/snapshot",
- "internal/test_runner/tag_filter",
- "internal/test_runner/test",
- "internal/test_runner/tests_stream",
- "internal/test_runner/utils",
- "internal/timers",
- "internal/tls/common",
- "internal/tls/secure-context",
- "internal/tls/wrap",
- "internal/trace_events",
- "internal/trace_events_async_hooks",
- "internal/tty",
- "internal/url",
- "internal/util",
- "internal/util/colors",
- "internal/util/comparisons",
- "internal/util/debounce",
- "internal/util/debuglog",
- "internal/util/diff",
- "internal/util/inspect",
- "internal/util/inspector",
- "internal/util/parse_args/parse_args",
- "internal/util/parse_args/utils",
- "internal/util/throttle",
- "internal/util/trace_sigint",
- "internal/util/types",
- "internal/v8/cpu_profiler",
- "internal/v8/heap_profile",
- "internal/v8/startup_snapshot",
- "internal/v8_prof_polyfill",
- "internal/validators",
- "internal/vfs/dir",
- "internal/vfs/errors",
- "internal/vfs/fd",
- "internal/vfs/file_handle",
- "internal/vfs/file_system",
- "internal/vfs/provider",
- "internal/vfs/provider_registry",
- "internal/vfs/providers/composable",
- "internal/vfs/providers/memory",
- "internal/vfs/providers/real",
- "internal/vfs/providers/sea",
- "internal/vfs/providers/ziparchive",
- "internal/vfs/root",
- "internal/vfs/router",
- "internal/vfs/sea",
- "internal/vfs/setup",
- "internal/vfs/stats",
- "internal/vfs/streams",
- "internal/vfs/watcher",
- "internal/vm",
- "internal/vm/module",
- "internal/wasm_web_api",
- "internal/watch_mode/files_watcher",
- "internal/watchdog",
- "internal/webidl",
- "internal/webstorage",
- "internal/webstreams/adapters",
- "internal/webstreams/compression",
- "internal/webstreams/encoding",
- "internal/webstreams/queuingstrategies",
- "internal/webstreams/readablestream",
- "internal/webstreams/transfer",
- "internal/webstreams/transformstream",
- "internal/webstreams/util",
- "internal/webstreams/writablestream",
- "internal/webworker",
- "internal/worker",
- "internal/worker/clone_dom_exception",
- "internal/worker/io",
- "internal/worker/js_transferable",
- "internal/worker/messaging",
- "internal/zip",
- "internal/zip/archive",
- "internal/zip/binary",
- "internal/zip/buffer",
- "internal/zip/compression",
- "internal/zip/constants",
- "internal/zip/content-size",
- "internal/zip/dos",
- "internal/zip/entry",
- "internal/zip/extra-fields",
- "internal/zip/file",
- "internal/zip/fs-util",
- "internal/zip/header-builders",
- "internal/zip/headers",
- "node:ffi",
- "node:sea",
- "node:sqlite",
- "node:test",
- "node:test/reporters"
-	]);
-	var realmModule = {
-		__proto__: null,
-		BuiltinModule: {
-			__proto__: null,
-			exists: function exists(id) { return SetPrototypeHasP(builtinModuleNames, id); },
+		pathToFileURL: function pathToFileURL(path) {
+			var resolved = stringConstructor(path);
+			if (resolved[0] !== '/') resolved = '/' + resolved;
+			return { href: 'file://' + encodeFilePath(resolved) };
+		},
+		isURLInstance: function isURLInstance(value) {
+			var urlConstructor = globalObject.URL;
+			return typeof urlConstructor === 'function' && value instanceof urlConstructor;
 		},
 	};
+	var realmModule = {
+		__proto__: null,
+		BuiltinModule: { __proto__: null, exists: function exists(id) { return id === 'buffer' || id === 'string_decoder' || id === 'util/types' || id === 'util'; } },
+	};
+	var optionsModule = {
+		__proto__: null,
+		getOptionValue: function getOptionValue(name) {
+			if (name === '--pending-deprecation' || name === '--no-deprecation' || name === '--zero-fill-buffers') return false;
+			return '';
+		},
+	};
+	var startupSnapshotModule = {
+		__proto__: null,
+		namespace: { __proto__: null, isBuildingSnapshot: function isBuildingSnapshot() { return false; }, addDeserializeCallback: function addDeserializeCallback() {} },
+	};
+	var ttyModule = { __proto__: null, getColorDepth: function getColorDepth() { return 1; } };
+	// Blob and File are the web platform's implementations, captured before
+	// user code ran, in place of Node's internal/blob and internal/file.
+	var blobModule = {
+		__proto__: null,
+		Blob: state.webBlob,
+		resolveObjectURL: state.webResolveObjectURL,
+	};
+	var fileModule = { __proto__: null, File: state.webFile };
 
+	var embedded = {
+		__proto__: null,
+		'buffer': true,
+		'string_decoder': true,
+		'internal/buffer': true,
+		'internal/errors': true,
+		'internal/validators': true,
+		'internal/util': true,
+		'internal/util/types': true,
+		'internal/util/inspect': true,
+		'internal/util/colors': true,
+		'internal/assert': true,
+		'util/types': true,
+		'binding:string_bytes': true,
+		'binding:buffer': true,
+		'binding:string_decoder': true,
+		'binding:icu': true,
+	};
+	var shims = {
+		__proto__: null,
+		'internal/bootstrap/realm': realmModule,
+		'internal/url': internalURL,
+		'internal/options': optionsModule,
+		'internal/v8/startup_snapshot': startupSnapshotModule,
+		'internal/tty': ttyModule,
+		'internal/blob': blobModule,
+		'internal/file': fileModule,
+	};
+	function normalizeId(id) { return typeof id === 'string' && id.indexOf('node:') === 0 ? id.slice(5) : id; }
 	function requireInternal(id) {
-		if (id === 'internal/util') return internalUtil;
-		if (id === 'internal/errors') return internalErrors;
-		if (id === 'internal/util/types') return types;
-		if (id === 'internal/assert') return assert;
-		if (id === 'internal/bootstrap/realm') return realmModule;
-		if (id === 'internal/validators') return internalValidators;
-		if (id === 'internal/buffer') return internalBuffer;
-		if (id === 'internal/url') return internalURL;
-		throw new errorConstructor('Unknown internal module: ' + id);
+		id = normalizeId(id);
+		var cached = P.ReflectGetOwnPropertyDescriptor(state.modules, id);
+		if (cached !== undefined) return cached.value.exports;
+		if (embedded[id] === true) {
+			var moduleObject = { exports: {} };
+			P.ObjectDefineProperty(state.modules, id, { __proto__: null, value: moduleObject, writable: true, enumerable: false, configurable: true });
+			var wrapper = state.compileNodeModule(id);
+			try {
+				reflectApply(wrapper, moduleObject.exports, [moduleObject.exports, requireInternal, moduleObject, state.process, internalBinding, primordials]);
+			} catch (e) {
+				delete state.modules[id];
+				throw e;
+			}
+			return moduleObject.exports;
+		}
+		if (shims[id] !== undefined && P.ReflectGetOwnPropertyDescriptor(shims, id) !== undefined) {
+			P.ObjectDefineProperty(state.modules, id, { __proto__: null, value: { exports: shims[id] }, writable: true, enumerable: false, configurable: true });
+			return shims[id];
+		}
+		throw new ErrorCtor('Unknown internal module: ' + id);
 	}
 
 	moduleSupport = {
@@ -1156,10 +727,13 @@ function buildModuleSupport() {
 	return moduleSupport;
 }
 
-
 var builtPrimordials = buildPrimordials();
 var support = buildModuleSupport();
 state.primordials = builtPrimordials;
-state.internalBinding = support.internalBinding;
-state.require = support.requireInternal;
+state.loader = {
+	__proto__: null,
+	requireInternal: support.requireInternal,
+	internalBinding: support.internalBinding,
+	primordials: builtPrimordials,
+};
 })();

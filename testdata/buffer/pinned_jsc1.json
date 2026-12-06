@@ -1,0 +1,25 @@
+{
+  "45": {
+    "result": {
+      "error": "RangeError",
+      "code": null,
+      "message": "byteOffset cannot be negative"
+    },
+    "reason": "JavaScriptCore throws its own RangeError message for the negative byteOffset that Node's fromArrayBuffer passes to the typed array constructor"
+  },
+  "48": {
+    "result": [
+      0,
+      0
+    ],
+    "reason": "Ramune emulates SharedArrayBuffer with a proxy store because the engine SharedArrayBuffer cannot be used by the native typed-array constructors"
+  },
+  "209": {
+    "result": {
+      "error": "TypeError",
+      "code": null,
+      "message": "Invalid mix of BigInt and other type in bitwise 'and' operation."
+    },
+    "reason": "JavaScriptCore throws its own TypeError message for mixed BigInt and number arithmetic"
+  }
+}

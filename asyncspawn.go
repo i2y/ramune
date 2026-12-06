@@ -25,9 +25,10 @@ type asyncProcess struct {
 }
 
 type processEvent struct {
-	Kind string // "stdout", "stderr", "exit", "error"
-	Data string
-	Code int
+	Kind      string // "stdout", "stderr", "exit", "error"
+	Data      string
+	PayloadID int
+	Code      int
 }
 
 // processManager tracks all async processes for a Runtime.
@@ -36,12 +37,14 @@ type processManager struct {
 	processes map[int]*asyncProcess
 	nextID    int
 	wakeFn    func() // wakes event loop when events arrive
+	payloads  *bytePayloadStore
 }
 
-func newProcessManager() *processManager {
+func newProcessManager(payloads *bytePayloadStore) *processManager {
 	return &processManager{
 		processes: make(map[int]*asyncProcess),
 		nextID:    1,
+		payloads:  payloads,
 	}
 }
 
@@ -96,15 +99,20 @@ func (pm *processManager) spawnProcess(command string, args []string, cwd string
 	// Read stdout in background goroutine.
 	go func() {
 		defer ioWg.Done()
-		scanner := bufio.NewScanner(stdout)
-		scanner.Buffer(make([]byte, 1024*1024), 1024*1024) // 1MB line buffer
-		for scanner.Scan() {
-			line := scanner.Text()
-			proc.mu.Lock()
-			proc.events = append(proc.events, processEvent{Kind: "stdout", Data: line + "\n"})
-			proc.mu.Unlock()
-			if pm.wakeFn != nil {
-				pm.wakeFn()
+		reader := bufio.NewReader(stdout)
+		for {
+			chunk, err := reader.ReadBytes('\n')
+			if len(chunk) > 0 {
+				payload := append([]byte(nil), chunk...)
+				proc.mu.Lock()
+				proc.events = append(proc.events, processEvent{Kind: "stdout", PayloadID: pm.payloads.add(payload)})
+				proc.mu.Unlock()
+				if pm.wakeFn != nil {
+					pm.wakeFn()
+				}
+			}
+			if err != nil {
+				break
 			}
 		}
 	}()
@@ -112,14 +120,20 @@ func (pm *processManager) spawnProcess(command string, args []string, cwd string
 	// Read stderr in background goroutine.
 	go func() {
 		defer ioWg.Done()
-		scanner := bufio.NewScanner(stderr)
-		for scanner.Scan() {
-			line := scanner.Text()
-			proc.mu.Lock()
-			proc.events = append(proc.events, processEvent{Kind: "stderr", Data: line + "\n"})
-			proc.mu.Unlock()
-			if pm.wakeFn != nil {
-				pm.wakeFn()
+		reader := bufio.NewReader(stderr)
+		for {
+			chunk, err := reader.ReadBytes('\n')
+			if len(chunk) > 0 {
+				payload := append([]byte(nil), chunk...)
+				proc.mu.Lock()
+				proc.events = append(proc.events, processEvent{Kind: "stderr", PayloadID: pm.payloads.add(payload)})
+				proc.mu.Unlock()
+				if pm.wakeFn != nil {
+					pm.wakeFn()
+				}
+			}
+			if err != nil {
+				break
 			}
 		}
 	}()
@@ -179,14 +193,14 @@ func (pm *processManager) drainEvents(id int) []processEvent {
 }
 
 // writeStdin writes data to the process's stdin.
-func (pm *processManager) writeStdin(id int, data string) error {
+func (pm *processManager) writeStdin(id int, data []byte) error {
 	pm.mu.Lock()
 	proc, ok := pm.processes[id]
 	pm.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("process %d not found", id)
 	}
-	_, err := io.WriteString(proc.stdin, data)
+	_, err := proc.stdin.Write(data)
 	return err
 }
 
@@ -263,7 +277,7 @@ func (pm *processManager) processEvents(r *Runtime) {
 		key := itoa(pe.id)
 		evs := make([]map[string]any, len(pe.events))
 		for i, e := range pe.events {
-			evs[i] = map[string]any{"Kind": e.Kind, "Data": e.Data, "Code": e.Code}
+			evs[i] = map[string]any{"Kind": e.Kind, "Data": e.Data, "PayloadID": e.PayloadID, "Code": e.Code}
 		}
 		evMap[key] = evs
 	}
@@ -311,7 +325,7 @@ func goAsyncSpawnWrite(pm *processManager) GoFunc {
 			return nil, fmt.Errorf("write: pid and data required")
 		}
 		id, _ := args[0].(float64)
-		data, _ := args[1].(string)
+		data, _ := args[1].([]byte)
 		return nil, pm.writeStdin(int(id), data)
 	}
 }
@@ -360,7 +374,7 @@ func goAsyncSpawnHasActive(pm *processManager) GoFunc {
 // installAsyncSpawn registers the async spawn callbacks.
 // Must be called with rt.mu held.
 func (r *Runtime) installAsyncSpawn() error {
-	pm := newProcessManager()
+	pm := newProcessManager(r.bytePayloads)
 	pm.wakeFn = r.Wake
 	r.procMgr = pm
 
@@ -389,9 +403,36 @@ func (r *Runtime) installAsyncSpawn() error {
 func asyncSpawnJSSource() string {
 	return strings.TrimSpace(`
 (function() {
+	var requireNode = globalThis.__ramuneUtil.requireNode;
+	var takeBytePayload = globalThis.__ramuneUtil.bytePayloadTake;
 	// Override spawn to use async process management.
 	var cp = globalThis.require('child_process');
 	var EventEmitter = globalThis.require('events').EventEmitter;
+
+	// A child's stdout or stderr emits Buffers, or strings after
+	// setEncoding, a character split between chunks waiting for the rest.
+	function childOutput() {
+		var out = new EventEmitter();
+		out._decoder = null;
+		out.setEncoding = function(encoding) {
+			out._decoder = new (requireNode('string_decoder').StringDecoder)(encoding);
+			return out;
+		};
+		return out;
+	}
+	function emitChildOutput(out, u8) {
+		var buf = requireNode('buffer').Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
+		if (out._decoder === null) { out.emit('data', buf); return; }
+		var text = out._decoder.write(buf);
+		if (text.length !== 0) out.emit('data', text);
+	}
+	function endChildOutput(out) {
+		if (out._decoder !== null) {
+			var rest = out._decoder.end();
+			if (rest.length !== 0) out.emit('data', rest);
+		}
+		out.emit('end');
+	}
 
 	var origSpawn = cp.spawn;
 	cp.spawn = function(cmd, args, opts) {
@@ -418,21 +459,19 @@ func asyncSpawnJSSource() string {
 		child.exitCode = null;
 		child.connected = true;
 
-		child.stdout = new EventEmitter();
-		child.stdout.setEncoding = function() { return this; };
+		child.stdout = childOutput();
 		child.stdout.pipe = function(dest) {
 			child.stdout.on('data', function(chunk) { dest.write(chunk); });
 			child.stdout.on('end', function() { dest.end(); });
 			return dest;
 		};
 
-		child.stderr = new EventEmitter();
-		child.stderr.setEncoding = function() { return this; };
+		child.stderr = childOutput();
 
 		child.stdin = new EventEmitter();
 		child.stdin.writable = true;
 		child.stdin.write = function(data) {
-			try { __go_async_spawn_write(pid, String(data)); } catch(e) {}
+			try { var B = requireNode('buffer').Buffer; __go_async_spawn_write(pid, typeof data === 'string' ? B.from(data) : data); } catch(e) {}
 			return true;
 		};
 		child.stdin.end = function(data) {
@@ -461,18 +500,21 @@ func asyncSpawnJSSource() string {
 		for (var p = 0; p < pids.length; p++) {
 			var pid = pids[p];
 			var child = __activeProcesses[pid];
-			if (!child) continue;
 			var events = eventsMap[pid];
+			if (!child) {
+				for (var d = 0; d < events.length; d++) if (events[d].PayloadID) takeBytePayload(events[d].PayloadID);
+				continue;
+			}
 			for (var i = 0; i < events.length; i++) {
 				var ev = events[i];
 				if (ev.Kind === 'stdout') {
-					child.stdout.emit('data', ev.Data);
+					emitChildOutput(child.stdout, takeBytePayload(ev.PayloadID));
 				} else if (ev.Kind === 'stderr') {
-					child.stderr.emit('data', ev.Data);
+					emitChildOutput(child.stderr, takeBytePayload(ev.PayloadID));
 				} else if (ev.Kind === 'exit') {
 					child.exitCode = ev.Code;
-					child.stdout.emit('end');
-					child.stderr.emit('end');
+					endChildOutput(child.stdout);
+					endChildOutput(child.stderr);
 					child.emit('close', ev.Code);
 					child.emit('exit', ev.Code);
 					delete __activeProcesses[pid];

@@ -61,7 +61,11 @@ func (s *bunServerState) ensureHandlerCached(r *Runtime) {
 func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 	s.ensureHandlerCached(r)
 
-	bodyEnc, bodyB64 := encodeBodyForJS(req.Body)
+	// The body goes through the payload store, as bytes.
+	bodyPayloadID := 0
+	if req.Body != "" {
+		bodyPayloadID = r.bytePayloads.add([]byte(req.Body))
+	}
 	headers, err := r.builtins.jsonParse.Invoke(context.Background(), req.HeadersJSON)
 	if err != nil {
 		headers = ekuma.Null
@@ -69,9 +73,9 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 	var result ekuma.Value
 	switch {
 	case s.wsEnabled && s.handlers.handle.Type() == ekuma.TypeFunction:
-		result, err = r.call(s.handlers.handle, req.ID, req.Method, req.URL, bodyEnc, headers, bodyB64)
+		result, err = r.call(s.handlers.handle, req.ID, req.Method, req.URL, headers, bodyPayloadID)
 	case s.handlers.fast.Type() == ekuma.TypeFunction:
-		result, err = r.call(s.handlers.fast, req.Method, req.URL, bodyEnc, headers, bodyB64)
+		result, err = r.call(s.handlers.fast, req.Method, req.URL, headers, bodyPayloadID)
 	default:
 		err = errors.New("__bunHandleFast is not defined")
 	}
@@ -100,7 +104,7 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 		}
 	}
 
-	s.respond(req.ID, parseHTTPResponse(raw))
+	s.respond(req.ID, parseHTTPResponse(raw, r.bytePayloads))
 }
 
 // awaitResponse waits for the promise that an async handler left in

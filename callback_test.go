@@ -644,7 +644,7 @@ func TestNodeCompat(t *testing.T) {
 	v4, err := r.Eval(`
 		var cp = require('child_process');
 		var result = cp.spawnSync('echo', ['hello']);
-		result.stdout.trim();
+		result.stdout.toString().trim();
 	`)
 	if err != nil {
 		t.Fatal(err)
@@ -893,16 +893,17 @@ func TestQuerystring(t *testing.T) {
 func TestStreamReadable(t *testing.T) {
 	r := sharedNodeCompat(t)
 
-	v, err := r.Eval(`
-		var stream = require('stream');
-		var chunks = [];
-		var rs = new stream.Readable({ read: function() {} });
-		rs.on('data', function(chunk) { chunks.push(chunk); });
-		rs.on('end', function() { chunks.push('END'); });
-		rs.push('hello ');
-		rs.push('world');
-		rs.push(null);
-		JSON.stringify(chunks);
+	v, err := r.EvalAsync(`
+		new Promise(function(resolve) {
+			var stream = require('stream');
+			var chunks = [];
+			var rs = new stream.Readable({ read: function() {} });
+			rs.on('data', function(chunk) { chunks.push(chunk); });
+			rs.on('end', function() { chunks.push('END'); resolve(JSON.stringify(chunks)); });
+			rs.push('hello ');
+			rs.push('world');
+			rs.push(null);
+		})
 	`)
 	if err != nil {
 		t.Fatal(err)

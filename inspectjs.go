@@ -16,25 +16,14 @@ var inspectShimsJS string
 var inspectLazyJS string
 
 // inspectNodeJS is Node.js v26.14.0's lib/internal/util/inspect.js in Node's
-// internal-module wrapper. It ends with the wrapper's closing `})`, so
-// inspectNodeInvokeJS completes the call expression when the two strings are
-// concatenated for evaluation.
+// internal-module wrapper, a function expression that the internal-module
+// loader evaluates and calls like the other modules of nodelib/.
 //
 //go:embed inspect_node.js
 var inspectNodeJS string
 
 // consoleRuntimeJS is the shared Console Standard implementation. It uses the
-// inspection API installed by inspectNodeJS.
+// inspection API of inspectNodeJS.
 //
 //go:embed console_runtime.js
 var consoleRuntimeJS string
-
-const inspectNodeInvokeJS = `
-(globalThis.__ramuneInspectState.exports,
- globalThis.__ramuneInspectState.require,
- globalThis.__ramuneInspectState.module,
- globalThis.__ramuneInspectState.process,
- globalThis.__ramuneInspectState.internalBinding,
- globalThis.__ramuneInspectState.primordials);
-globalThis.__ramuneInspectFinish();
-`
