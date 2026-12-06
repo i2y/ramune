@@ -1,0 +1,85 @@
+{
+  "0": {
+    "result": [
+      "crc32",
+      "crc32c",
+      "Deflate",
+      "Inflate",
+      "Gzip",
+      "Gunzip",
+      "DeflateRaw",
+      "InflateRaw",
+      "Unzip",
+      "BrotliCompress",
+      "BrotliDecompress",
+      "ZstdCompress",
+      "ZstdDecompress",
+      "deflate",
+      "deflateSync",
+      "gzip",
+      "gzipSync",
+      "deflateRaw",
+      "deflateRawSync",
+      "unzip",
+      "unzipSync",
+      "inflate",
+      "inflateSync",
+      "gunzip",
+      "gunzipSync",
+      "inflateRaw",
+      "inflateRawSync",
+      "brotliCompress",
+      "brotliCompressSync",
+      "brotliDecompress",
+      "brotliDecompressSync",
+      "zstdCompress",
+      "zstdCompressSync",
+      "zstdDecompress",
+      "zstdDecompressSync",
+      "createDeflate",
+      "createInflate",
+      "createDeflateRaw",
+      "createInflateRaw",
+      "createGzip",
+      "createGunzip",
+      "createUnzip",
+      "createBrotliCompress",
+      "createBrotliDecompress",
+      "createZstdCompress",
+      "createZstdDecompress",
+      "constants",
+      "codes"
+    ],
+    "reason": "Node.js's ZIP API (ZipEntry, ZipFile, ZipBuffer, createZipArchive, createZipArchiveSync, zipFiles, getMaxZipContentSize, setMaxZipContentSize) is not implemented"
+  },
+  "171": {
+    "result": [
+      "throw",
+      "Error",
+      "ERR_ZLIB_INITIALIZATION_FAILED",
+      null,
+      "Initialization failed"
+    ],
+    "reason": "Brotli custom dictionaries are not supported: github.com/andybalholm/brotli's API has no prepared dictionaries"
+  },
+  "172": {
+    "result": [
+      "throw",
+      "Error",
+      "ERR_ZLIB_INITIALIZATION_FAILED",
+      null,
+      "zstd is not supported"
+    ],
+    "reason": "zstd is not supported: Ramune has no Go zstd implementation with libzstd's streaming semantics"
+  },
+  "173": {
+    "result": [
+      "throw",
+      "Error",
+      "ERR_ZLIB_INITIALIZATION_FAILED",
+      null,
+      "zstd is not supported"
+    ],
+    "reason": "zstd is not supported: Ramune has no Go zstd implementation with libzstd's streaming semantics"
+  }
+}

@@ -1,4 +1,4 @@
-// Differential harness for Node's modules (testdata/buffer, testdata/streams):
+// Differential harness for Node's modules (testdata/<module>/cases*.js):
 // `node run.js <cases.js>` and `ramune run run.js <cases.js>` print the same JSON when the
 // implementations agree. A cases file exports an array of functions; each result is
 // serialized without relying on the Buffer under test.

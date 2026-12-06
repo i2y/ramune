@@ -1,9 +1,6 @@
 package ramune
 
 import (
-	"bytes"
-	"compress/flate"
-	"compress/gzip"
 	"crypto"
 	"crypto/aes"
 	gocipher "crypto/cipher"
@@ -21,10 +18,8 @@ import (
 	"encoding/pem"
 	"fmt"
 	"hash"
-	"io"
 	"strings"
 
-	"github.com/andybalholm/brotli"
 	"golang.org/x/crypto/scrypt"
 )
 
@@ -126,89 +121,6 @@ func newHashConstructor(algorithm string) (func() hash.Hash, error) {
 	default:
 		return nil, fmt.Errorf("unsupported hash algorithm: %s", algorithm)
 	}
-}
-
-func goZlibGzip(args []any) (any, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("gzipSync: data required")
-	}
-	data, _ := args[0].([]byte)
-	var buf bytes.Buffer
-	w := gzip.NewWriter(&buf)
-	w.Write(data)
-	w.Close()
-	return buf.Bytes(), nil
-}
-
-func goZlibGunzip(args []any) (any, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("gunzipSync: data required")
-	}
-	data, _ := args[0].([]byte)
-	compressed := data
-	r, err := gzip.NewReader(bytes.NewReader(compressed))
-	if err != nil {
-		return nil, err
-	}
-	defer r.Close()
-	out, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func goZlibDeflate(args []any) (any, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("deflateSync: data required")
-	}
-	data, _ := args[0].([]byte)
-	var buf bytes.Buffer
-	w, _ := flate.NewWriter(&buf, flate.DefaultCompression)
-	w.Write(data)
-	w.Close()
-	return buf.Bytes(), nil
-}
-
-func goZlibInflate(args []any) (any, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("inflateSync: data required")
-	}
-	data, _ := args[0].([]byte)
-	compressed := data
-	r := flate.NewReader(bytes.NewReader(compressed))
-	defer r.Close()
-	out, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func goZlibBrotliCompress(args []any) (any, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("brotliCompressSync: data required")
-	}
-	data, _ := args[0].([]byte)
-	var buf bytes.Buffer
-	w := brotli.NewWriter(&buf)
-	w.Write(data)
-	w.Close()
-	return buf.Bytes(), nil
-}
-
-func goZlibBrotliDecompress(args []any) (any, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("brotliDecompressSync: data required")
-	}
-	data, _ := args[0].([]byte)
-	compressed := data
-	r := brotli.NewReader(bytes.NewReader(compressed))
-	out, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 func goCryptoCipher(args []any) (any, error) {

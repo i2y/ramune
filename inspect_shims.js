@@ -581,6 +581,8 @@ function ensureNodeLoader() {
 			btoa: startupBtoa,
 			console: startupConsole,
 			isBlob: startupIsBlob,
+			zlibNatives: startupZlibNatives,
+			queueTask: startupQueueTask,
 			webGlobals: startupWebGlobals,
 			eventTargetStates: startupEventTargetStates,
 			loadHooks: nodeModuleLoadHooks,
@@ -646,6 +648,15 @@ var startupProcessVersions;
 var startupProcessPlatform;
 var startupConsole;
 var startupIsBlob;
+// The Go natives of nodebinding/zlib.js (zlib_node.go), registered by the
+// Node.js compatibility layer, and the event loop's task queue, where the
+// completions of asynchronous compression writes run.
+var startupZlibNatives;
+var startupQueueTask;
+var zlibNativeNames = [
+	'new', 'initZlib', 'initBrotli', 'initZstd', 'setParam', 'writeSync', 'write',
+	'params', 'reset', 'close', 'onWrite', 'crc32', 'crc32c', 'versionNum',
+];
 // Symbol.dispose and Symbol.asyncDispose as the install steps leave them:
 // the Node.js compatibility layer defines them where the engine does not.
 var startupSymbolDispose;
@@ -706,6 +717,16 @@ function captureStartupGlobals() {
 	if (globalObject.console !== null && typeof globalObject.console === 'object') startupConsole = globalObject.console;
 	var webInternal = globalObject.__ramuneWebInternal;
 	if (webInternal && typeof webInternal.isBlob === 'function') startupIsBlob = webInternal.isBlob;
+	if (typeof globalObject.__go_zlib_new === 'function') {
+		startupZlibNatives = objectCreate(null);
+		for (var zi = 0; zi < zlibNativeNames.length; zi++) {
+			var zlibName = '__go_zlib_' + zlibNativeNames[zi];
+			startupZlibNatives[zlibNativeNames[zi]] = globalObject[zlibName];
+			delete globalObject[zlibName];
+		}
+	}
+	var eventLoop = globalObject.__eventLoop;
+	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.queueTask === 'function') startupQueueTask = eventLoop.queueTask;
 	if (webInternal && typeof webInternal.resolveBlobURL === 'function' && typeof webInternal.parseURL === 'function') {
 		var parseURL = webInternal.parseURL;
 		var resolveBlobURL = webInternal.resolveBlobURL;

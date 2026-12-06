@@ -575,6 +575,13 @@ function buildModuleSupport() {
 
 	var messagingBinding = { __proto__: null, DOMException: state.domException };
 	var constantsBinding = { __proto__: null, os: { __proto__: null, signals: { __proto__: null } } };
+	// zlib's constants are its binding's (DefineZlibConstants).
+	P.ObjectDefineProperty(constantsBinding, 'zlib', {
+		__proto__: null,
+		get: function zlib() { return requireInternal('binding:zlib').constants; },
+		enumerable: true,
+		configurable: false,
+	});
 	var configBinding = { __proto__: null, hasIntl: false };
 
 	var nodeNatives;
@@ -604,6 +611,10 @@ function buildModuleSupport() {
 			}
 			return nodeNatives;
 		},
+		// The Go natives of nodebinding/zlib.js, and the task queue where the
+		// completions of its asynchronous writes run.
+		zlib: state.zlibNatives,
+		queueTask: state.queueTask,
 		// The engine's longest string, in code units: JavaScriptCore's
 		// String::MaxLength, or what the backend's natives report.
 		stringMaxLength: function() {
@@ -618,6 +629,7 @@ function buildModuleSupport() {
 		buffer: 'binding:buffer',
 		string_decoder: 'binding:string_decoder',
 		icu: 'binding:icu',
+		zlib: 'binding:zlib',
 	};
 	function internalBinding(name) {
 		if (bindingModules[name] !== undefined) return requireInternal(bindingModules[name]);
@@ -702,8 +714,13 @@ function buildModuleSupport() {
 	var abortControllerModule = { __proto__: null, AbortController: web.AbortController, AbortSignal: web.AbortSignal };
 	var encodingModule = { __proto__: null, TextEncoder: web.TextEncoder, TextDecoder: web.TextDecoder };
 	var taskQueuesModule = { __proto__: null, queueMicrotask: web.queueMicrotask };
-	// Ramune installs no async hooks.
-	var internalAsyncHooksModule = { __proto__: null, enabledHooksExist: function enabledHooksExist() { return false; } };
+	// Ramune installs no async hooks. owner_symbol is the symbol of
+	// internalBinding('symbols') that names the object a handle belongs to.
+	var internalAsyncHooksModule = {
+		__proto__: null,
+		enabledHooksExist: function enabledHooksExist() { return false; },
+		symbols: { __proto__: null, owner_symbol: P.Symbol('owner_symbol') },
+	};
 	var streamWebModule = {
 		__proto__: null,
 		ReadableStream: web.ReadableStream,
@@ -854,10 +871,12 @@ function buildModuleSupport() {
 		'internal/streams/utils': true,
 		'internal/streams/writable': true,
 		'util/types': true,
+		'zlib': true,
 		'binding:string_bytes': true,
 		'binding:buffer': true,
 		'binding:string_decoder': true,
 		'binding:icu': true,
+		'binding:zlib': true,
 	};
 	var shims = {
 		__proto__: null,

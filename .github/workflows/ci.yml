@@ -70,6 +70,7 @@ jobs:
           go test -run "^Test[^DWHP]|^TestPool|^TestPerm|^TestProcess" -count=1 -timeout 120s .
           go test -count=1 -timeout 120s ./cmd/ramune
           go test -count=1 -timeout 300s ./cmd/ramune-toolchain
+          go test -count=1 -timeout 120s ./internal/zlib
         env:
           CGO_ENABLED: "0"
 

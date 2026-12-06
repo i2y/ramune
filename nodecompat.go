@@ -259,22 +259,7 @@ func (r *Runtime) installNodeCompat() error {
 	}); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_zlib_gzip", goZlibGzip); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_zlib_gunzip", goZlibGunzip); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_zlib_deflate", goZlibDeflate); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_zlib_inflate", goZlibInflate); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_zlib_brotli_compress", goZlibBrotliCompress); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_zlib_brotli_decompress", goZlibBrotliDecompress); err != nil {
+	if err := r.installZlibLocked(); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_process_exit", func(args []any) (any, error) {
@@ -408,7 +393,7 @@ func (r *Runtime) installNodeCompat() error {
 // Go callback implementations are in:
 //   nodecompat_fs.go     — filesystem operations
 //   nodecompat_path.go   — path, env, cwd, hrtime
-//   nodecompat_crypto.go — crypto, zlib
+//   nodecompat_crypto.go — crypto
 //   nodecompat_misc.go   — os, url, spawn, exec
 
 func nodeCompatJSSource() string {
@@ -1815,7 +1800,8 @@ func nodeCompatJSSource() string {
 		'stream': true,
 		'stream/promises': true,
 		'stream/consumers': true,
-		'stream/web': true
+		'stream/web': true,
+		'zlib': true
 	};
 	objectDefineProperty(ramuneUtilBridge, 'defineBuiltinModule', {
 		__proto__: null, value: defineBuiltinModule, writable: false, enumerable: false, configurable: false
@@ -1837,24 +1823,6 @@ func nodeCompatJSSource() string {
 		'util': util,
 		'crypto': crypto,
 		'process': globalThis.process,
-		'zlib': {
-			constants: {
-				Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3,
-				Z_FINISH: 4, Z_BLOCK: 5, Z_TREES: 6,
-				Z_OK: 0, Z_STREAM_END: 1, Z_NEED_DICT: 2, Z_ERRNO: -1,
-				Z_STREAM_ERROR: -2, Z_DATA_ERROR: -3, Z_MEM_ERROR: -4,
-				Z_BUF_ERROR: -5, Z_VERSION_ERROR: -6,
-				Z_NO_COMPRESSION: 0, Z_BEST_SPEED: 1, Z_BEST_COMPRESSION: 9, Z_DEFAULT_COMPRESSION: -1,
-				Z_FILTERED: 1, Z_HUFFMAN_ONLY: 2, Z_RLE: 3, Z_FIXED: 4, Z_DEFAULT_STRATEGY: 0,
-				BROTLI_OPERATION_PROCESS: 0, BROTLI_OPERATION_FLUSH: 1, BROTLI_OPERATION_FINISH: 2
-			},
-			gzipSync: function(data) { return bufferFromUint8(__go_zlib_gzip(bytesForWrite(data))); },
-			gunzipSync: function(data) { return bufferFromUint8(__go_zlib_gunzip(bytesForWrite(data))); },
-			deflateSync: function(data) { return bufferFromUint8(__go_zlib_deflate(bytesForWrite(data))); },
-			inflateSync: function(data) { return bufferFromUint8(__go_zlib_inflate(bytesForWrite(data))); },
-			brotliCompressSync: function(data) { return bufferFromUint8(__go_zlib_brotli_compress(bytesForWrite(data))); },
-			brotliDecompressSync: function(data) { return bufferFromUint8(__go_zlib_brotli_decompress(bytesForWrite(data))); }
-		},
 		'tty': {
 			isatty: function(fd) { return __go_tty_isatty(typeof fd === 'number' ? fd : 0); },
 			ReadStream: function(fd) {
