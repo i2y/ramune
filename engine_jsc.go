@@ -100,8 +100,8 @@ type Runtime struct {
 	// through callCh to a goroutine permanently pinned to one OS thread.
 	callCh chan func()   // dispatch JSC operations to dedicated goroutine
 	stopCh chan struct{} // signal the dedicated goroutine to exit
-	// runLoop runs the engine thread's native run loop between operations,
-	// for JSC's deferred work (runloop_jsc_*.go).
+	// runLoop is the engine thread's native run loop, which JSC's deferred
+	// work runs on; the thread sleeps in it when idle (runloop_jsc*.go).
 	runLoop jscRunLoop
 	doneCh  chan struct{} // closed when dedicated goroutine has exited
 	wakeCh  chan struct{} // wakes event loop when async events arrive (buffered 1)
@@ -358,6 +358,11 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 	// This goroutine stays pinned to this OS thread for its entire lifetime.
 
 	r.jscGID.Store(goid())
+
+	// The run loop must exist before the VM: on Linux the VM takes the
+	// thread-default GLib main context when it is created.
+	r.runLoop.start()
+	defer r.runLoop.exit()
 
 	// Bind JSC function pointers from the dlopen handle on this thread.
 	if err := r.bindFunctions(); err != nil {
@@ -678,10 +683,29 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 	// Signal successful initialization.
 	initErr <- nil
 
-	// Main dispatch loop: process JSC operations from callCh. The run loop's
-	// waker sends its task through callCh too.
-	r.runLoop.start(r.callCh, r.stopCh)
+	// Main dispatch loop: run the operations sent to callCh, and let the run
+	// loop's waker task in among them (runloop_jsc.go).
+	r.runLoop.startWaker(r.callCh, r.stopCh)
 	for {
+		select {
+		case fn := <-r.callCh:
+			fn()
+			r.runLoop.afterWork()
+			continue
+		case <-r.stopCh:
+			return
+		default:
+		}
+		if fn, stopped, ok := r.runLoop.idleWait(r.callCh, r.stopCh); ok {
+			if stopped {
+				return
+			}
+			if fn != nil {
+				fn()
+				r.runLoop.afterWork()
+			}
+			continue
+		}
 		select {
 		case fn := <-r.callCh:
 			fn()
@@ -789,9 +813,11 @@ func (r *Runtime) Close() error {
 			debug.SetGCPercent(prevGC)
 			close(done)
 		}
+		r.runLoop.wake()
 		<-done
 		// Signal the dedicated goroutine to exit and wait.
 		close(r.stopCh)
+		r.runLoop.wake()
 		<-r.doneCh
 	})
 	return nil
@@ -966,6 +992,7 @@ func (r *Runtime) dispatch(fn func()) {
 		fn()
 		close(done)
 	}:
+		r.runLoop.wake()
 		<-done
 	case <-r.doneCh:
 		// JSC goroutine already exited (runtime closed).

@@ -2,7 +2,6 @@ package ramune
 
 import (
 	"io"
-	"runtime"
 	"testing"
 	"time"
 )
@@ -10,9 +9,6 @@ import (
 // JavaScriptCore runs FinalizationRegistry cleanup from the engine thread's
 // run loop (runloop_jsc_*.go); Ekuma runs it after Go's garbage collector.
 func TestFinalizationRegistryCallbacksRun(t *testing.T) {
-	if !testBackendEkuma && runtime.GOOS != "darwin" {
-		t.Skip("Ramune does not run JavaScriptCore's run loop on this platform yet")
-	}
 	r, err := New(WithStdout(io.Discard), WithStderr(io.Discard))
 	if err != nil {
 		t.Skipf("runtime unavailable: %v", err)
