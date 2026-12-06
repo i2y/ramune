@@ -22,32 +22,27 @@ func (r *Runtime) RegisterFunc(name string, fn GoFunc) error {
 }
 
 // registerFuncLocked registers a Go function. Must be called with rt.mu held.
-// Uses a single purego callback (dispatcher) shared across all registered
-// functions, avoiding the 2048 callback limit.
+// Each function is a host function of its own, made with the Runtime's one
+// purego callback (purego has a fixed number of callback slots, so a callback
+// per function would run out). The callback finds the Go function by the
+// function object JSC calls it with, and converts the arguments where JSC
+// passes them: no JavaScript wrapper, arguments array or id crosses the FFI.
 func (r *Runtime) registerFuncLocked(name string, fn GoFunc) error {
 	if err := r.ensureDispatcher(); err != nil {
 		return err
 	}
 
-	// Store function by ID.
-	id := len(r.goFuncs)
-	r.goFuncs = append(r.goFuncs, fn)
-
-	// Create JS wrapper: globalThis.name = function() { return __dispatch(id, arguments); }
 	jsName := r.jsStringCreate(name)
 	defer r.jsStringRelease(jsName)
 
-	// Use Eval to create a function that calls __dispatch with the ID.
-	code := r.jsStringCreate(
-		`(function(id) { return function() { return __dispatch(id, Array.prototype.slice.call(arguments)); }; })(` +
-			itoa(id) + `)`)
-	defer r.jsStringRelease(code)
-
-	var exc uintptr
-	fnObj := r.jsEvaluateScript(r.ctx, code, 0, 0, 0, &exc)
+	fnObj := r.jsObjectMakeFunctionWithCallback(r.ctx, jsName, r.goFuncCallback)
 	if fnObj == 0 {
-		return &JSError{Context: "RegisterFunc", Message: "failed to create wrapper"}
+		return &JSError{Context: "RegisterFunc", Message: "failed to create the function"}
 	}
+	// JSC does not move objects, so the function's address names it for as
+	// long as it lives. A collected function's address can only be reused by
+	// a function registered later, which replaces the entry.
+	r.goFuncs[fnObj] = fn
 
 	global := r.jsContextGetGlobalObject(r.ctx)
 	r.jsObjectSetProperty(r.ctx, global, jsName, fnObj, 0, nil)
@@ -55,38 +50,28 @@ func (r *Runtime) registerFuncLocked(name string, fn GoFunc) error {
 	return nil
 }
 
-// ensureDispatcher creates the single __dispatch callback (once per Runtime).
+// ensureDispatcher creates the callback of every registered Go function
+// (once per Runtime).
 func (r *Runtime) ensureDispatcher() error {
-	if r.dispatcherReady {
+	if r.goFuncCallback != 0 {
 		return nil
 	}
 
-	// Create ONE purego callback for the entire Runtime.
-	// Serialize via puregoMu — purego.NewCallback uses global state.
+	// Serialize via puregoMu: purego.NewCallback uses global state.
 	puregoMu.Lock()
 	cb := purego.NewCallback(func(ctx, function, thisObject uintptr, argc uint64, argv, exc uintptr) uintptr {
-		// First argument is the function ID, rest are actual arguments.
-		if argc < 1 {
+		fn, ok := r.goFuncs[function]
+		if !ok {
 			return r.jsValueMakeUndefined(r.ctx)
 		}
 
-		// Get function ID from first argument.
-		idPtr := *(*uintptr)(unsafe.Pointer(argv))
-		id := int(r.jsValueToNumber(r.ctx, idPtr, nil))
-
-		if id < 0 || id >= len(r.goFuncs) {
-			return r.jsValueMakeUndefined(r.ctx)
+		goArgs := make([]any, argc)
+		for i := range goArgs {
+			arg := *(*uintptr)(unsafe.Pointer(argv + uintptr(i)*unsafe.Sizeof(uintptr(0))))
+			goArgs[i] = r.jsToGoCallback(arg)
 		}
 
-		// Get actual arguments (second argument is the args array).
-		var goArgs []any
-		if argc >= 2 {
-			argsPtr := *(*uintptr)(unsafe.Pointer(argv + unsafe.Sizeof(uintptr(0))))
-			goArgs = r.jsArrayToGoSlice(argsPtr)
-		}
-
-		// Call the Go function.
-		result, err := r.goFuncs[id](goArgs)
+		result, err := fn(goArgs)
 		if err != nil {
 			if exc != 0 {
 				errStr := r.jsStringCreate(err.Error())
@@ -103,53 +88,14 @@ func (r *Runtime) ensureDispatcher() error {
 		}
 		return jsVal
 	})
-
 	puregoMu.Unlock()
 
 	r.callbacks = append(r.callbacks, cb)
-
-	// Register __dispatch as a global JSC function.
-	dispatchName := r.jsStringCreate("__dispatch")
-	defer r.jsStringRelease(dispatchName)
-
-	fnObj := r.jsObjectMakeFunctionWithCallback(r.ctx, dispatchName, cb)
-	global := r.jsContextGetGlobalObject(r.ctx)
-	r.jsObjectSetProperty(r.ctx, global, dispatchName, fnObj, 0, nil)
-
-	r.dispatcherReady = true
+	r.goFuncs = make(map[uintptr]GoFunc)
+	r.goFuncCallback = cb
 	return nil
 }
 
-// jsArrayToGoSlice converts a JS array to []any for callback arguments.
-func (r *Runtime) jsArrayToGoSlice(arrPtr uintptr) []any {
-	if arrPtr == 0 {
-		return nil
-	}
-
-	// Get array length.
-	lengthName := r.jsStringCreate("length")
-	defer r.jsStringRelease(lengthName)
-
-	obj := r.jsValueToObject(r.ctx, arrPtr, nil)
-	if obj == 0 {
-		return nil
-	}
-
-	lengthVal := r.jsObjectGetProperty(r.ctx, obj, lengthName, nil)
-	if lengthVal == 0 {
-		return nil
-	}
-	length := int(r.jsValueToNumber(r.ctx, lengthVal, nil))
-
-	result := make([]any, length)
-	for i := 0; i < length; i++ {
-		elem := r.jsObjectGetPropertyAtIndex(r.ctx, obj, uint32(i), nil)
-		result[i] = r.jsToGoCallback(elem)
-	}
-	return result
-}
-
-// itoa converts int to string without importing strconv.
 // jsToGoCallback converts a JSValueRef to a Go value without returning *Value.
 // This avoids mutex deadlock since callbacks run with the mutex already held.
 // Functions become *JSFunc; ArrayBuffers, typed arrays and DataViews become a

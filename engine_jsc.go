@@ -190,8 +190,8 @@ type Runtime struct {
 	jsonParseFn        uintptr             // cached JSON.parse JSObjectRef
 	copyBytesFn        uintptr             // copies a buffer's bytes into a new Uint8Array (bytes_jsc.go)
 	runTaskFn          uintptr             // cached __eventLoop.runTask (eventloop_jsc.go)
-	goFuncs            []GoFunc            // registered Go functions (ID dispatch)
-	dispatcherReady    bool                // single dispatcher callback created
+	goFuncs            map[uintptr]GoFunc  // registered Go functions, by their JS function object
+	goFuncCallback     uintptr             // the purego callback of every registered Go function
 	nativeMethodSeq    int                 // counter for unique native method callback names
 	nativeReg          *nativeTypeRegistry // per-type struct callback registry
 	fsMgr              *fsManager          // async filesystem manager
