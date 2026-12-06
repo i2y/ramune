@@ -8,6 +8,13 @@ import _ "embed"
 //go:embed inspect_shims.js
 var inspectShimsJS string
 
+// inspectLazyJS reconstructs primordials and Node's internal modules from
+// the startup snapshots immediately before the inspect module runs. It is not
+// evaluated at Runtime construction.
+//
+//go:embed inspect_lazy.js
+var inspectLazyJS string
+
 // inspectNodeJS is Node.js v26.14.0's lib/internal/util/inspect.js in Node's
 // internal-module wrapper. It ends with the wrapper's closing `})`, so
 // inspectNodeInvokeJS completes the call expression when the two strings are

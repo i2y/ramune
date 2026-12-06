@@ -36,9 +36,8 @@ func (r *Runtime) installConsole() error {
 	if err := r.execLocked(inspectShimsJS); err != nil {
 		return fmt.Errorf("install inspect shims: %w", err)
 	}
-	if err := r.execLocked(inspectNodeJS + inspectNodeInvokeJS); err != nil {
-		return fmt.Errorf("install Node inspect: %w", err)
-	}
+	// Node's inspect module is intentionally not evaluated here. The shim
+	// evaluates it through the backend loader the first time inspection is needed.
 	if err := r.execLocked(consoleRuntimeJS); err != nil {
 		return fmt.Errorf("install console: %w", err)
 	}

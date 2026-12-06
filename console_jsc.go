@@ -5,7 +5,27 @@ package ramune
 // installConsoleHooksLocked installs the backend-specific inspection hooks.
 // The JavaScriptCore C API does not expose a Promise's state. The backend
 // marker lets the inspect port convert JavaScriptCore's native stack syntax;
-// the port reads and deletes it during installation.
+// the shim captures it before user code runs. The inspect loader is likewise
+// temporary: the shim captures it and removes it before installation returns.
 func (r *Runtime) installConsoleHooksLocked() error {
-	return r.execLocked("globalThis.__go_console_backend = 'jsc';")
+	if err := r.execLocked("globalThis.__go_console_backend = 'jsc';"); err != nil {
+		return err
+	}
+	return r.registerFuncLocked("__go_load_node_inspect", func(args []any) (any, error) {
+		if err := r.evalInspectModuleLocked(); err != nil {
+			return nil, err
+		}
+		return true, nil
+	})
+}
+
+// evalInspectModuleLocked evaluates Node's inspect module. JSC has no
+// process-wide compile cache in its C API, so each Runtime evaluates the
+// source once on first use. Nested entry from the GoFunc callback is safe:
+// dispatch() executes it directly on this Runtime's engine goroutine.
+func (r *Runtime) evalInspectModuleLocked() error {
+	if err := r.execLocked(inspectLazyJS); err != nil {
+		return err
+	}
+	return r.execLocked(inspectNodeJS + inspectNodeInvokeJS)
 }

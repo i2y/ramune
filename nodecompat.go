@@ -392,6 +392,14 @@ func (r *Runtime) installNodeCompat() error {
 func nodeCompatJSSource() string {
 	src := `
 (function() {
+	var reflectApply = Reflect.apply;
+	var functionBind = Function.prototype.bind;
+	var uncurryThis = reflectApply(functionBind, functionBind, [Function.prototype.call]);
+	var objectDefineProperty = Object.defineProperty;
+	var stringIndexOf = uncurryThis(String.prototype.indexOf);
+	var stringSlice = uncurryThis(String.prototype.slice);
+	var ramuneUtilBridge = globalThis.__ramuneUtil;
+
 	// --- path ---
 	var path = {
 		join: function() {
@@ -1594,10 +1602,6 @@ func nodeCompatJSSource() string {
 				Promise.resolve(fn.apply(null, args)).then(function(r) { cb(null, r); }, function(e) { cb(e); });
 			};
 		},
-		inspect: globalThis.__ramuneUtil.inspect,
-		format: globalThis.__ramuneUtil.format,
-		formatWithOptions: globalThis.__ramuneUtil.formatWithOptions,
-		stripVTControlCharacters: globalThis.__ramuneUtil.stripVTControlCharacters,
 		deprecate: function(fn) { return fn; },
 		debuglog: function(section) {
 			var enabled = (typeof process !== 'undefined' && process.env && process.env.NODE_DEBUG || '').split(',').indexOf(section) >= 0;
@@ -1606,11 +1610,51 @@ func nodeCompatJSSource() string {
 		debug: function(section) {
 			return util.debuglog(section);
 		},
-		types: globalThis.__ramuneUtil.types,
+		types: ramuneUtilBridge.types,
 		TextDecoder: typeof TextDecoder !== 'undefined' ? TextDecoder : function() {},
 		TextEncoder: typeof TextEncoder !== 'undefined' ? TextEncoder : function() {}
 	};
 	util.promisify.custom = typeof Symbol.for === 'function' ? Symbol.for('nodejs.util.promisify.custom') : Symbol('nodejs.util.promisify.custom');
+
+	// require('util') installs the inspection exports as ordinary data
+	// properties on this same object the first time user code requires it.
+	// Creating the util object itself must stay cheap and must not evaluate the
+	// inspect module; internal consumers use ramuneUtilBridge.load() instead.
+	// The descriptors have no prototype: user code has run by then.
+	var utilInspectInstalled = false;
+	function ensureUtilInspect() {
+		if (utilInspectInstalled) return;
+		var inspectAPI = ramuneUtilBridge.load();
+		objectDefineProperty(util, 'inspect', {
+			__proto__: null,
+			value: inspectAPI.inspect,
+			writable: true,
+			enumerable: true,
+			configurable: true
+		});
+		objectDefineProperty(util, 'format', {
+			__proto__: null,
+			value: inspectAPI.format,
+			writable: true,
+			enumerable: true,
+			configurable: true
+		});
+		objectDefineProperty(util, 'formatWithOptions', {
+			__proto__: null,
+			value: inspectAPI.formatWithOptions,
+			writable: true,
+			enumerable: true,
+			configurable: true
+		});
+		objectDefineProperty(util, 'stripVTControlCharacters', {
+			__proto__: null,
+			value: inspectAPI.stripVTControlCharacters,
+			writable: true,
+			enumerable: true,
+			configurable: true
+		});
+		utilInspectInstalled = true;
+	}
 
 	// --- Buffer ---
 	if (typeof globalThis.Buffer === 'undefined') {
@@ -2719,10 +2763,13 @@ func nodeCompatJSSource() string {
 	}
 	function makeRequire(fromDir) {
 		var req = function(mod) {
-			if (_modules[mod]) return _modules[mod];
-			if (mod.indexOf('node:') === 0) {
-				var name = mod.slice(5);
-				if (_modules[name]) return _modules[name];
+			var builtinName = mod;
+			if (!_modules[builtinName] && stringIndexOf(mod, 'node:') === 0) {
+				builtinName = stringSlice(mod, 5);
+			}
+			if (_modules[builtinName]) {
+				if (builtinName === 'util') ensureUtilInspect();
+				return _modules[builtinName];
 			}
 
 			// Dependencies() packages (globalThis)
@@ -2775,7 +2822,7 @@ func nodeCompatJSSource() string {
 
 		req.resolve = function(mod) {
 			if (_modules[mod]) return mod;
-			if (mod.indexOf('node:') === 0 && _modules[mod.slice(5)]) return mod;
+			if (stringIndexOf(mod, 'node:') === 0 && _modules[stringSlice(mod, 5)]) return mod;
 			return __go_resolve_module(mod, fromDir || _getBaseDir());
 		};
 		req.resolve.paths = function() { return null; };

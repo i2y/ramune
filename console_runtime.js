@@ -1,437 +1,508 @@
 // SPDX-License-Identifier: MIT
 // Console Standard implementation. Inspection and util.format are provided by
-// Ramune's port of Node.js v26.14.0 lib/internal/util/inspect.js.
+// Ramune's port of Node.js v26.14.0 lib/internal/util/inspect.js, loaded on
+// first use through the bridge installed by inspect_shims.js.
 
 (function() {
 'use strict';
 
-var nodeInspectBridge = globalThis.__ramuneNodeInspect;
-var inspect = nodeInspectBridge.inspect;
-var format = nodeInspectBridge.format;
-var formatWithOptions = nodeInspectBridge.formatWithOptions;
-var stripVTControlCharacters = nodeInspectBridge.stripVTControlCharacters;
-var inspectTypes = nodeInspectBridge.types;
+var utilBridge = globalThis.__ramuneUtil;
+var loadUtilModule = utilBridge.load;
+var inspectTypes = utilBridge.types;
 
-function spaces(n) { return new Array(n + 1).join(' '); }
+// Capture the intrinsics and host bridges used for the console's own
+// bookkeeping before user code can patch or replace them.
+var reflectApply = Reflect.apply;
+var functionBind = Function.prototype.bind;
+var functionCall = Function.prototype.call;
+var uncurryThis = reflectApply(functionBind, functionBind, [functionCall]);
+var arrayCtor = Array;
+var arrayJoinRaw = arrayCtor.prototype.join;
+var arrayPushRaw = arrayCtor.prototype.push;
+var arrayPopRaw = arrayCtor.prototype.pop;
+var arraySliceRaw = arrayCtor.prototype.slice;
+var arrayIndexOfRaw = arrayCtor.prototype.indexOf;
+var arrayConcatRaw = arrayCtor.prototype.concat;
+var arrayUnshiftRaw = arrayCtor.prototype.unshift;
+var stringCtor = String;
+var numberCtor = Number;
+var stringCharAtRaw = String.prototype.charAt;
+var stringSplitRaw = String.prototype.split;
+var stringIndexOfRaw = String.prototype.indexOf;
+var stringSliceRaw = String.prototype.slice;
+var numberToFixedRaw = Number.prototype.toFixed;
+var regExpExecRaw = RegExp.prototype.exec;
+var objectKeys = Object.keys;
+var objectDefineProperty = Object.defineProperty;
+var objectCreate = Object.create;
+var objectSetPrototypeOf = Object.setPrototypeOf;
+var objectPrototype = Object.prototype;
+var parseIntFn = parseInt;
+var parseFloatFn = parseFloat;
+var mathFloor = Math.floor;
+var mathMax = Math.max;
+var mapCtor = Map;
+var mapGetRaw = Map.prototype.get;
+var mapSetRaw = Map.prototype.set;
+var mapHasRaw = Map.prototype.has;
+var mapDeleteRaw = Map.prototype.delete;
+var mapForEachRaw = Map.prototype.forEach;
+var setForEachRaw = Set.prototype.forEach;
+var dateNow = Date.now;
+var errorCtor = Error;
+var symbolToStringTag = Symbol.toStringTag;
+
+// Uncurried once at install from the raw values captured above, so patching
+// builtins later cannot change them. Binding these costs a few microseconds;
+// the inspect module is what loads on first use.
+var stringIndexOf = uncurryThis(stringIndexOfRaw);
+var arrayJoin = uncurryThis(arrayJoinRaw);
+var arrayPush = uncurryThis(arrayPushRaw);
+var arrayPop = uncurryThis(arrayPopRaw);
+var arraySlice = uncurryThis(arraySliceRaw);
+var arrayIndexOf = uncurryThis(arrayIndexOfRaw);
+var arrayConcat = uncurryThis(arrayConcatRaw);
+var arrayUnshift = uncurryThis(arrayUnshiftRaw);
+var stringCharAt = uncurryThis(stringCharAtRaw);
+var stringSplit = uncurryThis(stringSplitRaw);
+var stringSlice = uncurryThis(stringSliceRaw);
+var numberToFixed = uncurryThis(numberToFixedRaw);
+var regExpExec = uncurryThis(regExpExecRaw);
+var mapGet = uncurryThis(mapGetRaw);
+var mapSet = uncurryThis(mapSetRaw);
+var mapHas = uncurryThis(mapHasRaw);
+var mapDelete = uncurryThis(mapDeleteRaw);
+var mapForEach = uncurryThis(mapForEachRaw);
+var setForEach = uncurryThis(setForEachRaw);
+var goStdoutRaw = globalThis.__go_stdout_raw;
+var goStderrRaw = globalThis.__go_stderr_raw;
+var goTTYIsatty = globalThis.__go_tty_isatty;
+var goConsoleNow = globalThis.__go_console_now;
+
+var inspectFn;
+function inspect(value, options) {
+	if (inspectFn === undefined) inspectFn = loadUtilModule().inspect;
+	return inspectFn(value, options);
+}
+
+function spaces(n) { return arrayJoin(arrayCtor(n + 1), ' '); }
 
 // Console Standard Formatter. Unlike util.format, the standard has no %j
 // conversion. https://console.spec.whatwg.org/#formatter
 function consoleFormat(args, stream) {
-  var useColors = consoleColors(stream === 'stderr' ? 'stderr' : 'stdout');
-  if (!args.length) return '';
-  if (args.length === 1 || typeof args[0] !== 'string') {
-    var plain = '';
-    for (var p = 0; p < args.length; p++) {
-      if (p) plain += ' ';
-      plain += typeof args[p] === 'string' ? args[p] : inspect(args[p], { colors: useColors });
-    }
-    return plain;
-  }
-  var first = args[0], output = '', argIndex = 1;
-  for (var i = 0; i < first.length; i++) {
-    var ch = first.charAt(i);
-    if (ch !== '%' || i + 1 >= first.length) { output += ch; continue; }
-    var spec = first.charAt(++i);
-    if (argIndex >= args.length) { output += '%' + spec; continue; }
-    var arg = args[argIndex];
-    if (spec === 's') {
-      try { output += String(arg); }
-      catch (e) { output += inspect(arg, { colors: useColors }); }
-      argIndex++;
-    }
-    else if (spec === 'd' || spec === 'i') { output += typeof arg === 'symbol' ? 'NaN' : String(parseInt(arg, 10)); argIndex++; }
-    else if (spec === 'f') { output += typeof arg === 'symbol' ? 'NaN' : String(parseFloat(arg)); argIndex++; }
-    else if (spec === 'o') { output += inspect(arg, { showHidden: true, showProxy: true, depth: 4, colors: useColors }); argIndex++; }
-    else if (spec === 'O') { output += inspect(arg, { colors: useColors }); argIndex++; }
-    else if (spec === 'c') { argIndex++; }
-    else if (spec === '%') { output += '%'; }
-    else output += '%' + spec;
-  }
-  for (; argIndex < args.length; argIndex++) {
-    if (output) output += ' ';
-    output += typeof args[argIndex] === 'string' ? args[argIndex] : inspect(args[argIndex], { colors: useColors });
-  }
-  return output;
+	var useColors = consoleColors(stream === 'stderr' ? 'stderr' : 'stdout');
+	if (!args.length) return '';
+	if (args.length === 1 || typeof args[0] !== 'string') {
+		var plain = '';
+		for (var p = 0; p < args.length; p++) {
+			if (p) plain += ' ';
+			plain += typeof args[p] === 'string' ? args[p] : inspect(args[p], { colors: useColors });
+		}
+		return plain;
+	}
+	var first = args[0], output = '', argIndex = 1;
+	for (var i = 0; i < first.length; i++) {
+		var ch = stringCharAt(first, i);
+		if (ch !== '%' || i + 1 >= first.length) { output += ch; continue; }
+		var spec = stringCharAt(first, ++i);
+		if (argIndex >= args.length) { output += '%' + spec; continue; }
+		var arg = args[argIndex];
+		if (spec === 's') {
+			try { output += stringCtor(arg); }
+			catch (e) { output += inspect(arg, { colors: useColors }); }
+			argIndex++;
+		}
+		else if (spec === 'd' || spec === 'i') { output += typeof arg === 'symbol' ? 'NaN' : stringCtor(parseIntFn(arg, 10)); argIndex++; }
+		else if (spec === 'f') { output += typeof arg === 'symbol' ? 'NaN' : stringCtor(parseFloatFn(arg)); argIndex++; }
+		else if (spec === 'o') { output += inspect(arg, { showHidden: true, showProxy: true, depth: 4, colors: useColors }); argIndex++; }
+		else if (spec === 'O') { output += inspect(arg, { colors: useColors }); argIndex++; }
+		else if (spec === 'c') { argIndex++; }
+		else if (spec === '%') { output += '%'; }
+		else output += '%' + spec;
+	}
+	// The formatted first argument is the first of the printed elements even
+	// when it is empty, so a space precedes every remaining one.
+	for (; argIndex < args.length; argIndex++) {
+		output += ' ';
+		output += typeof args[argIndex] === 'string' ? args[argIndex] : inspect(args[argIndex], { colors: useColors });
+	}
+	return output;
 }
 function consoleInspectOptions(stderrStream) {
-  return { colors: consoleColors(stderrStream ? 'stderr' : 'stdout') };
+	return { colors: consoleColors(stderrStream ? 'stderr' : 'stdout') };
 }
 var cachedStreamTTY = {};
 function streamIsTTY(which) {
-  if (cachedStreamTTY[which] !== undefined) return cachedStreamTTY[which];
-  var tty = false;
-  try { tty = !!globalThis.__go_tty_isatty(which === 'stderr' ? 2 : 1); } catch (e) {}
-  cachedStreamTTY[which] = tty;
-  return tty;
+	if (cachedStreamTTY[which] !== undefined) return cachedStreamTTY[which];
+	var tty = false;
+	try { tty = !!goTTYIsatty(which === 'stderr' ? 2 : 1); } catch (e) {}
+	cachedStreamTTY[which] = tty;
+	return tty;
 }
 function consoleColors(which) {
-  var p = globalThis.process;
-  var tty = streamIsTTY(which);
-  if (!p || !p.env) return tty;
-  var env = p.env;
-  if (env.NODE_DISABLE_COLORS || env.NO_COLOR) return false;
-  if (env.FORCE_COLOR !== undefined && env.FORCE_COLOR !== '0' && env.FORCE_COLOR !== 'false') return true;
-  if (env.FORCE_COLOR === '0' || env.FORCE_COLOR === 'false') return false;
-  return tty;
+	var p = globalThis.process;
+	var tty = streamIsTTY(which);
+	if (!p || !p.env) return tty;
+	var env = p.env;
+	if (env.NODE_DISABLE_COLORS || env.NO_COLOR) return false;
+	if (env.FORCE_COLOR !== undefined && env.FORCE_COLOR !== '0' && env.FORCE_COLOR !== 'false') return true;
+	if (env.FORCE_COLOR === '0' || env.FORCE_COLOR === 'false') return false;
+	return tty;
 }
 function writeLine(stream, text) {
-  if (stream === 'stderr') __go_stderr_raw(text + '\n');
-  else __go_stdout_raw(text + '\n');
+	if (stream === 'stderr') goStderrRaw(text + '\n');
+	else goStdoutRaw(text + '\n');
 }
 
 var consoleObject = globalThis.console;
 if (consoleObject === undefined) {
-  // Web IDL namespace object creation.
-  // https://console.spec.whatwg.org/#console-namespace
-  consoleObject = {};
-  Object.setPrototypeOf(consoleObject, Object.create(Object.prototype));
-  Object.defineProperty(globalThis, 'console', {
-    value: consoleObject,
-    writable: true,
-    enumerable: false,
-    configurable: true
-  });
-  Object.defineProperty(consoleObject, Symbol.toStringTag, {
-    value: 'console',
-    writable: false,
-    enumerable: false,
-    configurable: true
-  });
+	// Web IDL namespace object creation.
+	// https://console.spec.whatwg.org/#console-namespace
+	consoleObject = {};
+	objectSetPrototypeOf(consoleObject, objectCreate(objectPrototype));
+	objectDefineProperty(globalThis, 'console', {
+		value: consoleObject,
+		writable: true,
+		enumerable: false,
+		configurable: true
+	});
+	objectDefineProperty(consoleObject, symbolToStringTag, {
+		value: 'console',
+		writable: false,
+		enumerable: false,
+		configurable: true
+	});
 }
 
 var groupStack = [];
-var countMap = new Map();
-var timerTable = new Map();
+var countMap = new mapCtor();
+var timerTable = new mapCtor();
 function indentation() { return spaces(groupStack.length * 2); }
 function printer(stream, args, newline) {
-  // Console Standard Printer. Group indentation is prepended to every line.
-  // https://console.spec.whatwg.org/#printer
-  var text = consoleFormat(args, stream);
-  var prefix = indentation();
-  if (prefix) text = prefix + text.split('\n').join('\n' + prefix);
-  if (newline === false) writeLine(stream, text.replace(/\n$/, ''));
-  else writeLine(stream, text);
+	// Console Standard Printer. Group indentation is prepended to every line.
+	// https://console.spec.whatwg.org/#printer
+	var text = consoleFormat(args, stream);
+	var prefix = indentation();
+	if (prefix) text = prefix + arrayJoin(stringSplit(text, '\n'), '\n' + prefix);
+	if (newline === false && stringCharAt(text, text.length - 1) === '\n') text = stringSlice(text, 0, -1);
+	writeLine(stream, text);
 }
 function logger(stream, args) {
-  // Console Standard Logger and Formatter entry point.
-  // https://console.spec.whatwg.org/#logger
-  printer(stream, args, true);
+	// Console Standard Logger and Formatter entry point.
+	// https://console.spec.whatwg.org/#logger
+	printer(stream, args, true);
 }
 function labelOf(value) {
-  // Web IDL DOMString conversion with the default label "default".
-  // https://console.spec.whatwg.org/#counting
-  if (value === undefined) return 'default';
-  if (typeof value === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
-  return String(value);
+	// Web IDL DOMString conversion with the default label "default".
+	// https://console.spec.whatwg.org/#counting
+	if (value === undefined) return 'default';
+	if (typeof value === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+	return stringCtor(value);
 }
 function warning(message) {
-  writeLine('stderr', 'Warning: ' + message);
+	writeLine('stderr', 'Warning: ' + message);
 }
 function formatDuration(ms) {
-  // Port of Node's formatTime in internal/util/debuglog.
-  var hours = 0, minutes = 0, seconds = 0;
-  if (ms >= 1000) {
-    if (ms >= 60000) {
-      if (ms >= 3600000) {
-        hours = Math.floor(ms / 3600000);
-        ms = ms % 3600000;
-      }
-      minutes = Math.floor(ms / 60000);
-      ms = ms % 60000;
-    }
-    seconds = ms / 1000;
-  }
-  function pad(value) { return value < 10 ? '0' + value : String(value); }
-  if (hours !== 0 || minutes !== 0) {
-    var parts = seconds.toFixed(3).split('.');
-    var sec = parts[0], fraction = parts[1];
-    var prefix = hours !== 0 ? hours + ':' + pad(minutes) : String(minutes);
-    return prefix + ':' + pad(sec) + '.' + fraction + ' (' + (hours !== 0 ? 'h:m' : '') + 'm:ss.mmm)';
-  }
-  if (seconds !== 0) return seconds.toFixed(3) + 's';
-  return String(Number(ms.toFixed(3))) + 'ms';
+	// Port of Node's formatTime in internal/util/debuglog.
+	var hours = 0, minutes = 0, seconds = 0;
+	if (ms >= 1000) {
+		if (ms >= 60000) {
+			if (ms >= 3600000) {
+				hours = mathFloor(ms / 3600000);
+				ms = ms % 3600000;
+			}
+			minutes = mathFloor(ms / 60000);
+			ms = ms % 60000;
+		}
+		seconds = ms / 1000;
+	}
+	function pad(value) { return value < 10 ? '0' + value : stringCtor(value); }
+	if (hours !== 0 || minutes !== 0) {
+		var parts = stringSplit(numberToFixed(seconds, 3), '.');
+		var sec = parts[0], fraction = parts[1];
+		var prefix = hours !== 0 ? hours + ':' + pad(minutes) : stringCtor(minutes);
+		return prefix + ':' + pad(sec) + '.' + fraction + ' (' + (hours !== 0 ? 'h:m' : '') + 'm:ss.mmm)';
+	}
+	if (seconds !== 0) return numberToFixed(seconds, 3) + 's';
+	return stringCtor(numberCtor(numberToFixed(ms, 3))) + 'ms';
 }
 function now() {
-  return typeof globalThis.__go_console_now === 'function' ? globalThis.__go_console_now() : Date.now();
+	return typeof goConsoleNow === 'function' ? goConsoleNow() : dateNow();
+}
+function regexpTest(re, string) {
+	return regExpExec(re, string) !== null;
 }
 function normalizeTrace(stack) {
-  if (typeof stack !== 'string') return '';
-  var lines = stack.split('\n');
-  var out = [];
-  for (var i = 0; i < lines.length; i++) {
-    var line = lines[i];
-    if (!line) continue;
-    if (/^(trace|console\.trace|global code)?@?$/.test(line)) continue;
-    if (/^\s*at (?:console\.)?trace(?:Op)?\b/.test(line)) continue;
-    if (/^(?:trace|traceOp)@/.test(line)) continue;
-    if (/^\s+at\s/.test(line)) out.push(line);
-    else {
-      var at = line.indexOf('@');
-      if (at !== -1) {
-        var fn = line.slice(0, at), loc = line.slice(at + 1) || '<unknown>';
-        if (!/^(?:console\.)?trace(?:Op)?$/.test(fn)) out.push('    at ' + (fn ? fn + ' (' + loc + ')' : loc));
-      } else if (i !== 0 || !/^Error/.test(line)) out.push('    at ' + line);
-    }
-  }
-  return out.join('\n');
+	if (typeof stack !== 'string') return '';
+	var lines = stringSplit(stack, '\n');
+	var out = [];
+	for (var i = 0; i < lines.length; i++) {
+		var line = lines[i];
+		if (!line) continue;
+		if (regexpTest(/^(trace|console\.trace|global code)?@?$/, line)) continue;
+		if (regexpTest(/^\s*at (?:console\.)?trace(?:Op)?\b/, line)) continue;
+		if (regexpTest(/^(?:trace|traceOp)@/, line)) continue;
+		if (regexpTest(/^\s+at\s/, line)) arrayPush(out, line);
+		else {
+			var at = stringIndexOf(line, '@');
+			if (at !== -1) {
+				var fn = stringSlice(line, 0, at), loc = stringSlice(line, at + 1) || '<unknown>';
+				if (!regexpTest(/^(?:console\.)?trace(?:Op)?$/, fn)) arrayPush(out, '    at ' + (fn ? fn + ' (' + loc + ')' : loc));
+			} else if (i !== 0 || !regexpTest(/^Error/, line)) arrayPush(out, '    at ' + line);
+		}
+	}
+	return arrayJoin(out, '\n');
 }
 function makeTable(data, properties) {
-  // Node.js-compatible tabular rendering used by console.table().
-  // https://console.spec.whatwg.org/#table
-  if (typeof data !== 'object' || data === null) return consoleFormat([data]);
-  var rows = [];
-  var columnNames = [];
-  var hasValues = false;
-  function addColumn(name) {
-    if (columnNames.indexOf(name) === -1 && (!properties || properties.indexOf(name) !== -1)) columnNames.push(name);
-  }
-  function inspectCell(v) { return inspect(v, { depth: 1 }); }
-  var indexName = '(index)';
-  if (data instanceof Map || data instanceof Set) {
-    indexName = '(iteration index)';
-    var n = 0;
-    data.forEach(function(value, key) {
-      var row = { '(index)': String(n++) };
-      if (data instanceof Map) {
-        row.Key = inspectCell(key);
-        row.Values = inspectCell(value);
-      } else row.Values = inspectCell(value);
-      rows.push(row);
-    });
-    columnNames = data instanceof Map ? ['Key', 'Values'] : ['Values'];
-    hasValues = true;
-  } else {
-    var keys = Object.keys(data);
-    for (var ri = 0; ri < keys.length; ri++) {
-      var key = keys[ri], item = data[key];
-      var row = { '(index)': key };
-      if (item !== null && (typeof item === 'object' || typeof item === 'function')) {
-        var itemKeys = Object.keys(item);
-        for (var ik = 0; ik < itemKeys.length; ik++) addColumn(itemKeys[ik]);
-      } else hasValues = true;
-      rows.push({ key: key, row: row, item: item });
-    }
-    if (properties) columnNames = [];
-    for (var ri2 = 0; ri2 < rows.length; ri2++) {
-      var rec = rows[ri2], item2 = rec.item;
-      if (item2 !== null && (typeof item2 === 'object' || typeof item2 === 'function')) {
-        var ks = properties || Object.keys(item2);
-        for (var pk = 0; pk < ks.length; pk++) {
-          var cn = ks[pk];
-          if (properties && columnNames.indexOf(cn) === -1) columnNames.push(cn);
-          if (!properties && columnNames.indexOf(cn) === -1) columnNames.push(cn);
-          if (item2[cn] !== undefined) rec.row[cn] = inspectCell(item2[cn]);
-        }
-      } else rec.row.Values = inspectCell(item2);
-    }
-    if (hasValues && properties === undefined) columnNames.push('Values');
-    rows = rows.map(function(rec) { return rec.row; });
-  }
-  var widths = { '(index)': indexName.length };
-  for (var ci = 0; ci < columnNames.length; ci++) widths[columnNames[ci]] = columnNames[ci].length;
-  for (var wi = 0; wi < rows.length; wi++) {
-    var r = rows[wi];
-    widths['(index)'] = Math.max(widths['(index)'], String(r['(index)'] || '').length);
-    for (var cj = 0; cj < columnNames.length; cj++) {
-      var cn2 = columnNames[cj];
-      widths[cn2] = Math.max(widths[cn2], String(r[cn2] || '').length);
-    }
-  }
-  function cell(text, width) { return text + spaces(width - text.length); }
-  function border(left, mid, right) {
-    var cols = [widths['(index)'] + 2];
-    for (var bi = 0; bi < columnNames.length; bi++) cols.push(widths[columnNames[bi]] + 2);
-    var line = left;
-    for (var bj = 0; bj < cols.length; bj++) {
-      line += new Array(cols[bj] + 1).join('─');
-      line += bj === cols.length - 1 ? right : mid;
-    }
-    return line;
-  }
-  function rowLine(values) {
-    var line = '│ ' + cell(values[0], widths['(index)']) + ' ';
-    for (var vi = 0; vi < columnNames.length; vi++) line += '│ ' + cell(values[vi + 1], widths[columnNames[vi]]) + ' ';
-    return line + '│';
-  }
-  var header = [indexName];
-  for (var hi = 0; hi < columnNames.length; hi++) header.push(columnNames[hi]);
-  var lines = [border('┌', '┬', '┐'), rowLine(header), border('├', '┼', '┤')];
-  for (var li = 0; li < rows.length; li++) {
-    var rr = rows[li], vals = [String(rr['(index)'] || '')];
-    for (var li2 = 0; li2 < columnNames.length; li2++) vals.push(String(rr[columnNames[li2]] || ''));
-    lines.push(rowLine(vals));
-  }
-  lines.push(border('└', '┴', '┘'));
-  return lines.join('\n');
+	// Node.js-compatible tabular rendering used by console.table().
+	// https://console.spec.whatwg.org/#table
+	if (typeof data !== 'object' || data === null) return consoleFormat([data]);
+	var rows = [];
+	var columnNames = [];
+	var hasValues = false;
+	function addColumn(name) {
+		if (arrayIndexOf(columnNames, name) === -1 && (!properties || arrayIndexOf(properties, name) !== -1)) arrayPush(columnNames, name);
+	}
+	function inspectCell(v) { return inspect(v, { depth: 1 }); }
+	var indexName = '(index)';
+	if (inspectTypes.isMap(data) || inspectTypes.isSet(data)) {
+		indexName = '(iteration index)';
+		var n = 0;
+		var isMapTable = inspectTypes.isMap(data);
+		if (isMapTable) {
+			mapForEach(data, function(value, key) {
+				var row = { '(index)': stringCtor(n++) };
+				row.Key = inspectCell(key);
+				row.Values = inspectCell(value);
+				arrayPush(rows, row);
+			});
+		} else {
+			setForEach(data, function(value) {
+				var row = { '(index)': stringCtor(n++) };
+				row.Values = inspectCell(value);
+				arrayPush(rows, row);
+			});
+		}
+		columnNames = isMapTable ? ['Key', 'Values'] : ['Values'];
+		hasValues = true;
+	} else {
+		var keys = objectKeys(data);
+		for (var ri = 0; ri < keys.length; ri++) {
+			var key = keys[ri], item = data[key];
+			var row = { '(index)': key };
+			if (item !== null && (typeof item === 'object' || typeof item === 'function')) {
+				var itemKeys = objectKeys(item);
+				for (var ik = 0; ik < itemKeys.length; ik++) addColumn(itemKeys[ik]);
+			} else hasValues = true;
+			arrayPush(rows, { key: key, row: row, item: item });
+		}
+		if (properties) columnNames = [];
+		for (var ri2 = 0; ri2 < rows.length; ri2++) {
+			var rec = rows[ri2], item2 = rec.item;
+			if (item2 !== null && (typeof item2 === 'object' || typeof item2 === 'function')) {
+				var ks = properties || objectKeys(item2);
+				for (var pk = 0; pk < ks.length; pk++) {
+					var cn = ks[pk];
+					if (properties && arrayIndexOf(columnNames, cn) === -1) arrayPush(columnNames, cn);
+					if (!properties && arrayIndexOf(columnNames, cn) === -1) arrayPush(columnNames, cn);
+					if (item2[cn] !== undefined) rec.row[cn] = inspectCell(item2[cn]);
+				}
+			} else rec.row.Values = inspectCell(item2);
+		}
+		if (hasValues && properties === undefined) arrayPush(columnNames, 'Values');
+		var rowObjects = arrayCtor(rows.length);
+		for (var rm = 0; rm < rows.length; rm++) rowObjects[rm] = rows[rm].row;
+		rows = rowObjects;
+	}
+	var widths = { '(index)': indexName.length };
+	for (var ci = 0; ci < columnNames.length; ci++) widths[columnNames[ci]] = columnNames[ci].length;
+	for (var wi = 0; wi < rows.length; wi++) {
+		var r = rows[wi];
+		widths['(index)'] = mathMax(widths['(index)'], stringCtor(r['(index)'] || '').length);
+		for (var cj = 0; cj < columnNames.length; cj++) {
+			var cn2 = columnNames[cj];
+			widths[cn2] = mathMax(widths[cn2], stringCtor(r[cn2] || '').length);
+		}
+	}
+	function cell(text, width) { return text + spaces(width - text.length); }
+	function border(left, mid, right) {
+		var cols = [widths['(index)'] + 2];
+		for (var bi = 0; bi < columnNames.length; bi++) arrayPush(cols, widths[columnNames[bi]] + 2);
+		var line = left;
+		for (var bj = 0; bj < cols.length; bj++) {
+			line += arrayJoin(arrayCtor(cols[bj] + 1), '─');
+			line += bj === cols.length - 1 ? right : mid;
+		}
+		return line;
+	}
+	function rowLine(values) {
+		var line = '│ ' + cell(values[0], widths['(index)']) + ' ';
+		for (var vi = 0; vi < columnNames.length; vi++) line += '│ ' + cell(values[vi + 1], widths[columnNames[vi]]) + ' ';
+		return line + '│';
+	}
+	var header = [indexName];
+	for (var hi = 0; hi < columnNames.length; hi++) arrayPush(header, columnNames[hi]);
+	var lines = [border('┌', '┬', '┐'), rowLine(header), border('├', '┼', '┤')];
+	for (var li = 0; li < rows.length; li++) {
+		var rr = rows[li], vals = [stringCtor(rr['(index)'] || '')];
+		for (var li2 = 0; li2 < columnNames.length; li2++) arrayPush(vals, stringCtor(rr[columnNames[li2]] || ''));
+		arrayPush(lines, rowLine(vals));
+	}
+	arrayPush(lines, border('└', '┴', '┘'));
+	return arrayJoin(lines, '\n');
 }
 
 function defineOperation(name, fn) {
-  // Web IDL namespace operation attributes.
-  // https://console.spec.whatwg.org/#console-namespace
-  Object.defineProperty(consoleObject, name, {
-    value: fn,
-    writable: true,
-    enumerable: true,
-    configurable: true
-  });
+	// Web IDL namespace operation attributes.
+	// https://console.spec.whatwg.org/#console-namespace
+	objectDefineProperty(consoleObject, name, {
+		value: fn,
+		writable: true,
+		enumerable: true,
+		configurable: true
+	});
 }
 
 var assertOp = (...args) => {
-  // Console Standard assert.
-  // https://console.spec.whatwg.org/#assert
-  var condition = !!args[0];
-  if (condition) return;
-  var data = args.slice(1);
-  if (!data.length) data = ['Assertion failed'];
-  else if (typeof data[0] === 'string') data[0] = 'Assertion failed: ' + data[0];
-  else data.unshift('Assertion failed');
-  printer('stderr', data, true);
+	// Console Standard assert.
+	// https://console.spec.whatwg.org/#assert
+	var condition = !!args[0];
+	if (condition) return;
+	var data = arraySlice(args, 1);
+	if (!data.length) data = ['Assertion failed'];
+	else if (typeof data[0] === 'string') data[0] = 'Assertion failed: ' + data[0];
+	else arrayUnshift(data, 'Assertion failed');
+	printer('stderr', data, true);
 };
 var clearOp = () => {
-  // Console Standard clear. https://console.spec.whatwg.org/#clear
-  if (typeof __go_tty_isatty === 'function' && __go_tty_isatty(1)) __go_stdout_raw('\u001b[1;1H\u001b[0J');
-  groupStack.length = 0;
+	// Console Standard clear. https://console.spec.whatwg.org/#clear
+	if (typeof goTTYIsatty === 'function' && goTTYIsatty(1)) goStdoutRaw('\u001b[1;1H\u001b[0J');
+	groupStack.length = 0;
 };
 var countOp = (...args) => {
-  var label = labelOf(args[0]);
-  // Console Standard counting. https://console.spec.whatwg.org/#counting
-  var count = (countMap.get(label) || 0) + 1;
-  countMap.set(label, count);
-  printer('stdout', [label + ': ' + count], true);
+	var label = labelOf(args[0]);
+	// Console Standard counting. https://console.spec.whatwg.org/#counting
+	var count = (mapGet(countMap, label) || 0) + 1;
+	mapSet(countMap, label, count);
+	printer('stdout', [label + ': ' + count], true);
 };
 var countResetOp = (...args) => {
-  var label = labelOf(args[0]);
-  if (!countMap.has(label)) warning("Count for '" + label + "' does not exist");
-  countMap.delete(label);
+	var label = labelOf(args[0]);
+	if (!mapHas(countMap, label)) warning("Count for '" + label + "' does not exist");
+	mapDelete(countMap, label);
 };
 function primitiveConsoleText(value) {
-  if (value === undefined) return 'undefined';
-  if (value === null) return 'null';
-  var type = typeof value;
-  if (type === 'string') return value;
-  if (type === 'number') return value === 0 && 1 / value < 0 ? '-0' : String(value);
-  if (type === 'bigint') return String(value) + 'n';
-  if (type === 'boolean' || type === 'symbol') return String(value);
-  return null;
+	if (value === undefined) return 'undefined';
+	if (value === null) return 'null';
+	var type = typeof value;
+	if (type === 'string') return value;
+	if (type === 'number') return value === 0 && 1 / value < 0 ? '-0' : stringCtor(value);
+	if (type === 'bigint') return stringCtor(value) + 'n';
+	if (type === 'boolean' || type === 'symbol') return stringCtor(value);
+	return null;
 }
-function fastStdoutLog(args) {
-  // Fast path for the common no-group, no-substitution primitive output.
-  // It is observably identical to Logger/Formatter but avoids allocating the
-  // inspection context for every write.
-  if (groupStack.length !== 0 || consoleColors('stdout')) return false;
-  var text = null;
-  if (args.length === 1 && typeof args[0] === 'string') {
-    text = args[0];
-  } else if (args.length === 2 && typeof args[0] === 'string' && args[0].indexOf('%') === -1) {
-    var second = primitiveConsoleText(args[1]);
-    if (second !== null) text = args[0] + ' ' + second;
-  }
-  if (text === null) return false;
-  __go_stdout_raw(text + '\n');
-  return true;
+function fastLog(stream, args) {
+	// Fast path for output with no group indentation and no colors whose
+	// arguments are all primitives, unless the first one is a format string.
+	// It prints what Logger and Formatter print without loading the inspection
+	// module: without colors, inspect() of a primitive is primitiveConsoleText.
+	if (groupStack.length !== 0 || consoleColors(stream)) return false;
+	var count = args.length;
+	if (count > 1 && typeof args[0] === 'string' && stringIndexOf(args[0], '%') !== -1) return false;
+	var text = '';
+	for (var i = 0; i < count; i++) {
+		var part = primitiveConsoleText(args[i]);
+		if (part === null) return false;
+		text = i === 0 ? part : text + ' ' + part;
+	}
+	writeLine(stream, text);
+	return true;
 }
-var debugOp = (...args) => { if (!fastStdoutLog(args)) logger('stdout', args); };
+var debugOp = (...args) => { if (!fastLog('stdout', args)) logger('stdout', args); };
 var dirOp = (...args) => {
-  var item = args[0], options = args[1];
-  var opts = { customInspect: false, colors: consoleColors('stdout'), ...options };
-  writeLine('stdout', inspect(item, opts));
+	var item = args[0], options = args[1];
+	var opts = { customInspect: false, colors: consoleColors('stdout'), ...options };
+	writeLine('stdout', inspect(item, opts));
 };
 var dirxmlOp = (...args) => logger('stdout', args);
-var errorOp = (...args) => logger('stderr', args);
+var errorOp = (...args) => { if (!fastLog('stderr', args)) logger('stderr', args); };
 var groupOp = (...args) => {
-  // Console Standard grouping. https://console.spec.whatwg.org/#grouping
-  if (args.length) printer('stdout', args, true);
-  groupStack.push(consoleFormat(args));
+	// Console Standard grouping. https://console.spec.whatwg.org/#grouping
+	if (args.length) printer('stdout', args, true);
+	arrayPush(groupStack, consoleFormat(args));
 };
 var groupCollapsedOp = (...args) => {
-  if (args.length) printer('stdout', args, true);
-  groupStack.push(consoleFormat(args));
+	if (args.length) printer('stdout', args, true);
+	arrayPush(groupStack, consoleFormat(args));
 };
-var groupEndOp = () => { groupStack.pop(); };
-var infoOp = (...args) => { if (!fastStdoutLog(args)) logger('stdout', args); };
-var logOp = (...args) => { if (!fastStdoutLog(args)) logger('stdout', args); };
+var groupEndOp = () => { arrayPop(groupStack); };
+var infoOp = (...args) => { if (!fastLog('stdout', args)) logger('stdout', args); };
+var logOp = (...args) => { if (!fastLog('stdout', args)) logger('stdout', args); };
 var tableOp = (...args) => {
-  writeLine('stdout', makeTable(args[0], args[1]));
+	writeLine('stdout', makeTable(args[0], args[1]));
 };
 var timeOp = (...args) => {
-  var label = labelOf(args[0]);
-  // Console Standard timing. https://console.spec.whatwg.org/#timing
-  if (timerTable.has(label)) warning("Label '" + label + "' already exists for console.time()");
-  else timerTable.set(label, now());
+	var label = labelOf(args[0]);
+	// Console Standard timing. https://console.spec.whatwg.org/#timing
+	if (mapHas(timerTable, label)) warning("Label '" + label + "' already exists for console.time()");
+	else mapSet(timerTable, label, now());
 };
 var timeLogOp = (...args) => {
-  var label = labelOf(args[0]);
-  var data = args.slice(1);
-  if (!timerTable.has(label)) {
-    warning("No such label '" + label + "' for console.timeLog()");
-    return;
-  }
-  var elapsed = formatDuration(now() - timerTable.get(label));
-  printer('stdout', [label + ': ' + elapsed].concat(data), true);
+	var label = labelOf(args[0]);
+	var data = arraySlice(args, 1);
+	if (!mapHas(timerTable, label)) {
+		warning("No such label '" + label + "' for console.timeLog()");
+		return;
+	}
+	var elapsed = formatDuration(now() - mapGet(timerTable, label));
+	printer('stdout', arrayConcat([label + ': ' + elapsed], data), true);
 };
 var timeEndOp = (...args) => {
-  var label = labelOf(args[0]);
-  if (!timerTable.has(label)) {
-    warning("No such label '" + label + "' for console.timeEnd()");
-    return;
-  }
-  var start = timerTable.get(label);
-  timerTable.delete(label);
-  printer('stdout', [label + ': ' + formatDuration(now() - start)], true);
+	var label = labelOf(args[0]);
+	if (!mapHas(timerTable, label)) {
+		warning("No such label '" + label + "' for console.timeEnd()");
+		return;
+	}
+	var start = mapGet(timerTable, label);
+	mapDelete(timerTable, label);
+	printer('stdout', [label + ': ' + formatDuration(now() - start)], true);
 };
 var traceOp = (...args) => {
-  var message = args.length ? consoleFormat(args) : 'Trace';
-  if (args.length) message = 'Trace: ' + message;
-  var e;
-  try { throw new Error(''); } catch (err) { e = err; }
-  var stack = normalizeTrace(e && e.stack);
-  printer('stderr', [message + (stack ? '\n' + stack : '')], true);
+	var message = args.length ? consoleFormat(args) : 'Trace';
+	if (args.length) message = 'Trace: ' + message;
+	var e;
+	try { throw new errorCtor(''); } catch (err) { e = err; }
+	var stack = normalizeTrace(e && e.stack);
+	printer('stderr', [message + (stack ? '\n' + stack : '')], true);
 };
-var warnOp = (...args) => logger('stderr', args);
+var warnOp = (...args) => { if (!fastLog('stderr', args)) logger('stderr', args); };
 
 var operations = {
-  assert: assertOp,
-  clear: clearOp,
-  count: countOp,
-  countReset: countResetOp,
-  debug: debugOp,
-  dir: dirOp,
-  dirxml: dirxmlOp,
-  error: errorOp,
-  group: groupOp,
-  groupCollapsed: groupCollapsedOp,
-  groupEnd: groupEndOp,
-  info: infoOp,
-  log: logOp,
-  table: tableOp,
-  time: timeOp,
-  timeEnd: timeEndOp,
-  timeLog: timeLogOp,
-  trace: traceOp,
-  warn: warnOp
+	assert: assertOp,
+	clear: clearOp,
+	count: countOp,
+	countReset: countResetOp,
+	debug: debugOp,
+	dir: dirOp,
+	dirxml: dirxmlOp,
+	error: errorOp,
+	group: groupOp,
+	groupCollapsed: groupCollapsedOp,
+	groupEnd: groupEndOp,
+	info: infoOp,
+	log: logOp,
+	table: tableOp,
+	time: timeOp,
+	timeEnd: timeEndOp,
+	timeLog: timeLogOp,
+	trace: traceOp,
+	warn: warnOp
 };
-var opNames = Object.keys(operations);
+var opNames = objectKeys(operations);
 for (var oi = 0; oi < opNames.length; oi++) {
-  var opName = opNames[oi];
-  var op = operations[opName];
-  try { Object.defineProperty(op, 'name', { value: opName, configurable: true }); } catch (e) {}
-  defineOperation(opName, op);
+	var opName = opNames[oi];
+	var op = operations[opName];
+	try { objectDefineProperty(op, 'name', { value: opName, configurable: true }); } catch (e) {}
+	defineOperation(opName, op);
 }
-
-Object.defineProperty(globalThis, '__ramuneUtil', {
-  value: {
-    inspect: inspect,
-    format: format,
-    formatWithOptions: formatWithOptions,
-    stripVTControlCharacters: stripVTControlCharacters,
-    types: inspectTypes,
-    defaultOptions: inspect.defaultOptions,
-    colors: inspect.colors,
-    styles: inspect.styles,
-    custom: inspect.custom
-  },
-  writable: false,
-  enumerable: false,
-  configurable: true
-});
 })();

@@ -248,10 +248,10 @@ const {
   hexSlice,
 } = require('internal/buffer');
 
-// Ramune: the backend marker is installed by the console hook. Capture it once
-// for stack-format adaptation and remove the temporary global before user code.
-const ramuneInspectBackend = globalThis.__go_console_backend;
-delete globalThis.__go_console_backend;
+// Ramune: the backend marker is installed by the console hook and carried by
+// Ramune's internal binding so no temporary global remains while user code runs.
+// The shim deletes that marker after capturing it.
+const ramuneInspectBackend = internalBinding('ramune').backend;
 
 let internalUrl;
 
@@ -267,7 +267,7 @@ function isURL(value) {
 
 const builtInObjects = new SafeSet(
   ArrayPrototypeFilter(
-    ObjectGetOwnPropertyNames(globalThis),
+    internalBinding('ramune').startupGlobalNames, // Ramune: the global's names before user code, as in Node's snapshot
     (e) => RegExpPrototypeExec(/^[A-Z][a-zA-Z0-9]+$/, e) !== null,
   ),
 );
