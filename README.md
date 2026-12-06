@@ -1100,7 +1100,7 @@ Linux does not need JIT setup.
 | fs | 90% (async + sync + watch) | | os | 85% |
 | child_process | 80% | | events | 85% |
 | crypto | 85% (+ crypto.subtle) | | url | 80% |
-| stream | 85% (class extends, asyncIterator, backpressure, cork/uncork) | | Buffer | 90% |
+| stream | 85% (class extends, asyncIterator, backpressure, cork/uncork) | | Buffer | 99% (Node's own lib/buffer.js and string_decoder) |
 | http/https | 80% (createServer with streaming response) | | assert | 80% |
 | http2 | 75% (connect, createServer, trailers, multiplexing) | | dns | basic |
 | net/tls | 70% (+ net.createServer) | | readline | 70% |
