@@ -593,7 +593,11 @@ function ensureNodeLoader() {
 			btoa: startupBtoa,
 			console: startupConsole,
 			isBlob: startupIsBlob,
+			createBlob: startupCreateBlob,
+			readableStreamCancel: startupReadableStreamCancel,
 			zlibNatives: startupZlibNatives,
+			fsNative: startupFsNative,
+			loopTimers: startupLoopTimers,
 			nodeConstants: nodeConstants,
 			queueTask: startupQueueTask,
 			transferMarks: startupTransferMarks,
@@ -662,11 +666,21 @@ var startupProcessVersions;
 var startupProcessPlatform;
 var startupConsole;
 var startupIsBlob;
+// The File API's "create a Blob" over bytes and the Streams Standard's
+// ReadableStreamCancel, which Node's internal/blob and
+// internal/webstreams/readablestream export.
+var startupCreateBlob;
+var startupReadableStreamCancel;
 // The Go natives of nodebinding/zlib.js (zlib_node.go), registered by the
 // Node.js compatibility layer, and the event loop's task queue, where the
 // completions of asynchronous compression writes run.
 var startupZlibNatives;
 var startupQueueTask;
+// The Go native of nodebinding/fs.js (fs_node.go), and the event loop's
+// internal timers, which nodebinding/fs.js's StatWatcher polls with as
+// libuv's uv_fs_poll does: schedule, cancel, setKeepAlive and now.
+var startupFsNative;
+var startupLoopTimers;
 // The marks of markAsUntransferable(), which the structured serialization of
 // the web platform layer (webmessaging.go) keeps and checks.
 var startupTransferMarks;
@@ -773,6 +787,8 @@ function captureStartupGlobals() {
 	if (globalObject.console !== null && typeof globalObject.console === 'object') startupConsole = globalObject.console;
 	var webInternal = globalObject.__ramuneWebInternal;
 	if (webInternal && typeof webInternal.isBlob === 'function') startupIsBlob = webInternal.isBlob;
+	if (webInternal && typeof webInternal.createBlob === 'function') startupCreateBlob = webInternal.createBlob;
+	if (webInternal && webInternal.streams && typeof webInternal.streams.cancel === 'function') startupReadableStreamCancel = webInternal.streams.cancel;
 	if (webInternal && typeof webInternal.markAsUntransferable === 'function') {
 		startupTransferMarks = objectCreate(null);
 		startupTransferMarks.mark = webInternal.markAsUntransferable;
@@ -786,8 +802,19 @@ function captureStartupGlobals() {
 			delete globalObject[zlibName];
 		}
 	}
+	if (typeof globalObject.__go_fs === 'function') {
+		startupFsNative = globalObject.__go_fs;
+		delete globalObject.__go_fs;
+	}
 	var eventLoop = globalObject.__eventLoop;
 	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.queueTask === 'function') startupQueueTask = eventLoop.queueTask;
+	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.cancelScheduled === 'function') {
+		startupLoopTimers = objectCreate(null);
+		startupLoopTimers.schedule = eventLoop.schedule;
+		startupLoopTimers.cancel = eventLoop.cancelScheduled;
+		startupLoopTimers.setKeepAlive = eventLoop.setScheduledKeepAlive;
+		startupLoopTimers.now = eventLoop.now;
+	}
 	if (webInternal && typeof webInternal.resolveBlobURL === 'function' && typeof webInternal.parseURL === 'function') {
 		var parseURL = webInternal.parseURL;
 		var resolveBlobURL = webInternal.resolveBlobURL;

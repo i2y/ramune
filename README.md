@@ -1096,8 +1096,8 @@ Linux does not need JIT setup.
 
 | Module | Coverage | | Module | Coverage |
 |--------|----------|-|--------|----------|
-| path | 100% | | zlib | 90% (Node's own lib/zlib.js over a Go translation of zlib 1.4; Brotli without custom dictionaries; no zstd, no ZIP API) |
-| fs | 90% (async + sync + watch) | | os | 85% (os.constants as Node's, from Node's and libuv's sources for each platform; the constants module) |
+| path | 100% (Node's own lib/path.js: posix, win32, matchesGlob) | | zlib | 90% (Node's own lib/zlib.js over a Go translation of zlib 1.4; Brotli without custom dictionaries; no zstd, no ZIP API) |
+| fs | 95% (Node's own lib/fs.js and fs/promises over a Go translation of libuv's file system on macOS and Linux; fs.watch over kqueue or inotify; openAsBlob reads the file at once; Windows has a smaller implementation) | | os | 85% (os.constants as Node's, from Node's and libuv's sources for each platform; the constants module) |
 | child_process | 80% | | events | 95% (Node's own lib/events.js) |
 | crypto | 85% (+ crypto.subtle) | | url | 80% |
 | stream | 95% (Node's own lib/stream.js and internal streams) | | Buffer | 99% (Node's own lib/buffer.js and string_decoder) |

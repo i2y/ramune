@@ -47,6 +47,7 @@ test:
 	go test -count=1 -timeout 120s ./cmd/ramune
 	go test -count=1 -timeout 300s ./cmd/ramune-toolchain
 	go test -count=1 -timeout 120s ./internal/zlib
+	go test -count=1 -timeout 120s ./internal/nodefs
 
 # The toolchain tests build the ramune binary with the same tags, so lint
 # configs are evaluated on Ekuma too.

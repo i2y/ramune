@@ -781,6 +781,25 @@ func eventLoopJSSource() string {
 		scheduleSteps: function(stepsFunction, delay, keepAlive) {
 			return schedule(stepsFunction, toDelay(delay), keepAlive, true);
 		},
+		// cancelScheduled stops a timer of schedule, which clearTimeout does
+		// not reach, and setScheduledKeepAlive sets whether it keeps the event
+		// loop alive, as uv_timer_stop, uv_ref and uv_unref do a libuv timer's.
+		cancelScheduled: function(id) {
+			var key = +id | 0;
+			var t = __timers[key];
+			if (t && t.internal) {
+				t.cancelled = true;
+				delete __timers[key];
+			}
+		},
+		setScheduledKeepAlive: function(id, keepAlive) {
+			var t = __timers[+id | 0];
+			if (t && t.internal) t.keepAlive = !!keepAlive;
+		},
+		// now is the event loop's monotonic clock, in milliseconds.
+		now: function() {
+			return monotonicNow();
+		},
 		// installNodeTimers constructs the Timeout and Immediate objects of
 		// Node's timer API over this event loop's HTML-style task and timer
 		// ordering. NodeCompat installs its result over the globals; a web

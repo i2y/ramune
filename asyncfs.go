@@ -7,6 +7,8 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+
+	"github.com/i2y/ramune/internal/nodefs"
 )
 
 // fsManager handles asynchronous filesystem operations.
@@ -166,8 +168,13 @@ func (fm *fsManager) hasActive() bool {
 	return len(fm.events) > 0
 }
 
-// installAsyncFS sets up the async fs Go callbacks and JS delivery function.
+// installAsyncFS sets up the async fs Go callbacks and JS delivery function
+// of the polyfill fs, which is require('fs') only where internal/nodefs has
+// no port of libuv's file system (fs_node.go).
 func (r *Runtime) installAsyncFS() error {
+	if nodefs.Supported {
+		return nil
+	}
 	fm := newFSManager(r.bytePayloads)
 	fm.wakeFn = r.Wake
 	r.fsMgr = fm

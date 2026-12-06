@@ -3,11 +3,12 @@ package ramune
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 
 	"github.com/i2y/ramune/internal/importcall"
+	"github.com/i2y/ramune/internal/nodefs"
 )
 
 // NodeCompat installs a minimal Node.js compatibility layer into the JSC
@@ -54,47 +55,15 @@ func (r *Runtime) installNodeCompat() error {
 		return err
 	}
 
+	// require('fs') is Node's lib/fs.js over internal/nodefs (fs_node.go)
+	// where nodefs ports libuv's file system, and elsewhere the polyfill.
+	if !nodefs.Supported {
+		if err := r.installFsPolyfillLocked(); err != nil {
+			return err
+		}
+	}
+
 	// Register Go-backed functions.
-	if err := r.registerFuncLocked("__go_read_file", func(args []any) (any, error) {
-		if len(args) < 1 {
-			return nil, fmt.Errorf("readFileSync: path required")
-		}
-		path, _ := args[0].(string)
-		if err := r.perms.CheckRead(path); err != nil {
-			return nil, err
-		}
-		return goReadFile(args)
-	}); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_write_file", func(args []any) (any, error) {
-		if len(args) < 2 {
-			return nil, fmt.Errorf("writeFileSync: path and data required")
-		}
-		path, _ := args[0].(string)
-		if err := r.perms.CheckWrite(path); err != nil {
-			return nil, err
-		}
-		return goWriteFile(args)
-	}); err != nil {
-		return err
-	}
-	// existsSync reports a path it may not read as missing, as it does
-	// every other failure.
-	if err := r.registerFuncLocked("__go_file_exists", func(args []any) (any, error) {
-		if r.checkPathArg(args, pathAccess{arg: 0, read: true}) != nil {
-			return false, nil
-		}
-		return goFileExists(args)
-	}); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_mkdir", r.withPathChecks(goMkdir, pathAccess{arg: 0, write: true})); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_mkdtemp", r.withPathChecks(goMkdtemp, pathAccess{arg: 0, write: true})); err != nil {
-		return err
-	}
 	// process.env lists only the variables scripts may read.
 	if err := r.registerFuncLocked("__go_environ", func(args []any) (any, error) {
 		return environJSON(func(name string) bool { return r.perms.CheckEnv(name) == nil }), nil
@@ -161,18 +130,6 @@ func (r *Runtime) installNodeCompat() error {
 	}); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_readdir", func(args []any) (any, error) {
-		if len(args) >= 1 {
-			if p, ok := args[0].(string); ok {
-				if err := r.perms.CheckRead(p); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return goReaddir(args)
-	}); err != nil {
-		return err
-	}
 	if err := r.registerFuncLocked("__go_stat", func(args []any) (any, error) {
 		if len(args) >= 1 {
 			if p, ok := args[0].(string); ok {
@@ -182,61 +139,6 @@ func (r *Runtime) installNodeCompat() error {
 			}
 		}
 		return goStat(args)
-	}); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_realpath", func(args []any) (any, error) {
-		if len(args) >= 1 {
-			if p, ok := args[0].(string); ok {
-				if err := r.perms.CheckRead(p); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return goRealpath(args)
-	}); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_access", func(args []any) (any, error) {
-		if len(args) >= 1 {
-			if p, ok := args[0].(string); ok {
-				if err := r.perms.CheckRead(p); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return goAccess(args)
-	}); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_copy_file", func(args []any) (any, error) {
-		if len(args) >= 1 {
-			if p, ok := args[0].(string); ok {
-				if err := r.perms.CheckRead(p); err != nil {
-					return nil, err
-				}
-			}
-		}
-		if len(args) >= 2 {
-			if p, ok := args[1].(string); ok {
-				if err := r.perms.CheckWrite(p); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return goCopyFile(args)
-	}); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_rm", func(args []any) (any, error) {
-		if len(args) >= 1 {
-			if p, ok := args[0].(string); ok {
-				if err := r.perms.CheckWrite(p); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return goRm(args)
 	}); err != nil {
 		return err
 	}
@@ -252,19 +154,10 @@ func (r *Runtime) installNodeCompat() error {
 	}); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_append_file", func(args []any) (any, error) {
-		if len(args) >= 1 {
-			if p, ok := args[0].(string); ok {
-				if err := r.perms.CheckWrite(p); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return goAppendFile(args)
-	}); err != nil {
+	if err := r.installZlibLocked(); err != nil {
 		return err
 	}
-	if err := r.installZlibLocked(); err != nil {
+	if err := r.installFsLocked(); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_process_exit", func(args []any) (any, error) {
@@ -309,42 +202,6 @@ func (r *Runtime) installNodeCompat() error {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_url_parse", goUrlParse); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_chmod", r.withPathChecks(goChmod, pathAccess{arg: 0, write: true})); err != nil {
-		return err
-	}
-	// Renaming makes a file readable at its new path: it needs read access
-	// to the old path as well.
-	if err := r.registerFuncLocked("__go_rename", r.withPathChecks(goRename,
-		pathAccess{arg: 0, read: true, write: true}, pathAccess{arg: 1, write: true})); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_cp_sync", r.withPathChecks(goCpSync,
-		pathAccess{arg: 0, read: true}, pathAccess{arg: 1, write: true})); err != nil {
-		return err
-	}
-	// A symbolic link opens its target to whoever may use the link, so
-	// making one needs read and write access to the target too.
-	if err := r.registerFuncLocked("__go_symlink", func(args []any) (any, error) {
-		if err := r.checkPathArg(args, pathAccess{arg: 1, write: true}); err != nil {
-			return nil, err
-		}
-		if len(args) >= 2 {
-			target, _ := args[0].(string)
-			link, _ := args[1].(string)
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(link), target)
-			}
-			if err := r.checkPathArg([]any{target}, pathAccess{arg: 0, read: true, write: true}); err != nil {
-				return nil, err
-			}
-		}
-		return goSymlink(args)
-	}); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_readlink", r.withPathChecks(goReadlink, pathAccess{arg: 0, read: true})); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_hrtime", goHrtime); err != nil {
@@ -465,6 +322,8 @@ func nodeCompatJSSource() string {
 	});
 
 	// --- path ---
+	// The path functions of the runtime's own code (the module loaders
+	// below), over Go's path/filepath. require('path') is Node's lib/path.js.
 	var path = {
 		join: function() {
 			var args = Array.prototype.slice.call(arguments);
@@ -547,258 +406,265 @@ func nodeCompatJSSource() string {
 	}
 
 	// --- fs ---
-	// fsEncodingOption returns the encoding of the options of an fs
-	// function, a string or an object with encoding, as Node's getOptions
-	// and assertEncoding check them.
-	function fsEncodingOption(options) {
-		if (options === undefined || options === null || typeof options === 'function') return undefined;
-		var encoding;
-		if (typeof options === 'string') {
-			encoding = options;
-		} else if (typeof options === 'object') {
-			encoding = options.encoding;
-		} else {
-			throw new (nodeModule('internal/errors').codes.ERR_INVALID_ARG_TYPE)('options', ['string', 'Object'], options);
+	// require('fs') is Node's lib/fs.js (fs_node.go) where internal/nodefs
+	// ports libuv's file system; elsewhere it is fsPolyfill's object over
+	// Go's os package.
+	var nodeFsPorted = __NODE_FS__;
+	function fsPolyfill() {
+		// fsEncodingOption returns the encoding of the options of an fs
+		// function, a string or an object with encoding, as Node's getOptions
+		// and assertEncoding check them.
+		function fsEncodingOption(options) {
+			if (options === undefined || options === null || typeof options === 'function') return undefined;
+			var encoding;
+			if (typeof options === 'string') {
+				encoding = options;
+			} else if (typeof options === 'object') {
+				encoding = options.encoding;
+			} else {
+				throw new (nodeModule('internal/errors').codes.ERR_INVALID_ARG_TYPE)('options', ['string', 'Object'], options);
+			}
+			if (encoding !== 'buffer' && encoding && !Buffer.isEncoding(encoding)) {
+				throw new (nodeModule('internal/errors').codes.ERR_INVALID_ARG_VALUE)('encoding', encoding, 'is invalid encoding');
+			}
+			return encoding;
 		}
-		if (encoding !== 'buffer' && encoding && !Buffer.isEncoding(encoding)) {
-			throw new (nodeModule('internal/errors').codes.ERR_INVALID_ARG_VALUE)('encoding', encoding, 'is invalid encoding');
+		// mkdtempPrefix returns the prefix of fs.mkdtemp, a path, the bytes of
+		// one or a file URL, as a path, after the checks of Node's
+		// getValidatedPath. Node warns, once, of a prefix that ends with X:
+		// mkdtemp(3) of macOS and the BSDs takes its X's for part of the
+		// template.
+		var mkdtempWarned = false;
+		function mkdtempPrefix(prefix) {
+			var codes = nodeModule('internal/errors').codes;
+			var prefixPath = isURL(prefix) ? fileURLToFilePath(prefix) : prefix;
+			var isString = typeof prefixPath === 'string';
+			if (!isString && !(prefixPath instanceof Uint8Array)) {
+				throw new codes.ERR_INVALID_ARG_TYPE('prefix', ['string', 'Buffer', 'URL'], prefixPath);
+			}
+			var hasNull = isString && stringIndexOf(prefixPath, '\u0000') !== -1;
+			for (var i = 0; !isString && !hasNull && i < prefixPath.length; i++) hasNull = prefixPath[i] === 0;
+			if (hasNull) {
+				throw new codes.ERR_INVALID_ARG_VALUE('prefix', prefixPath, 'must be a string, Uint8Array, or URL without null bytes');
+			}
+			var endsWithX = isString ? prefixPath[prefixPath.length - 1] === 'X' : prefixPath[prefixPath.length - 1] === 0x58;
+			if (endsWithX && !mkdtempWarned) {
+				mkdtempWarned = true;
+				p.emitWarning('mkdtemp() and mkstemp() templates ending with X are not portable. For details see: https://nodejs.org/api/fs.html');
+			}
+			return isString ? prefixPath : bufferFromUint8(prefixPath).toString();
 		}
-		return encoding;
-	}
-	// mkdtempPrefix returns the prefix of fs.mkdtemp, a path, the bytes of
-	// one or a file URL, as a path, after the checks of Node's
-	// getValidatedPath. Node warns, once, of a prefix that ends with X:
-	// mkdtemp(3) of macOS and the BSDs takes its X's for part of the
-	// template.
-	var mkdtempWarned = false;
-	function mkdtempPrefix(prefix) {
-		var codes = nodeModule('internal/errors').codes;
-		var prefixPath = isURL(prefix) ? fileURLToFilePath(prefix) : prefix;
-		var isString = typeof prefixPath === 'string';
-		if (!isString && !(prefixPath instanceof Uint8Array)) {
-			throw new codes.ERR_INVALID_ARG_TYPE('prefix', ['string', 'Buffer', 'URL'], prefixPath);
-		}
-		var hasNull = isString && stringIndexOf(prefixPath, '\u0000') !== -1;
-		for (var i = 0; !isString && !hasNull && i < prefixPath.length; i++) hasNull = prefixPath[i] === 0;
-		if (hasNull) {
-			throw new codes.ERR_INVALID_ARG_VALUE('prefix', prefixPath, 'must be a string, Uint8Array, or URL without null bytes');
-		}
-		var endsWithX = isString ? prefixPath[prefixPath.length - 1] === 'X' : prefixPath[prefixPath.length - 1] === 0x58;
-		if (endsWithX && !mkdtempWarned) {
-			mkdtempWarned = true;
-			p.emitWarning('mkdtemp() and mkstemp() templates ending with X are not portable. For details see: https://nodejs.org/api/fs.html');
-		}
-		return isString ? prefixPath : bufferFromUint8(prefixPath).toString();
-	}
-	var fs = {
-		readFileSync: function(p, opts) {
-			var bytes = __go_read_file(String(p));
-			var buf = bufferFromUint8(bytes);
-			var encoding = typeof opts === 'string' ? opts : (opts && opts.encoding);
-			if (encoding) return buf.toString(encoding);
-			return buf;
-		},
-		writeFileSync: function(p, data, opts) {
-			var encoding = typeof opts === 'string' ? opts : (opts && opts.encoding);
-			__go_write_file(String(p), bytesForWrite(data, encoding));
-		},
-		appendFileSync: function(p, data, opts) {
-			var encoding = typeof opts === 'string' ? opts : (opts && opts.encoding);
-			__go_append_file(String(p), bytesForWrite(data, encoding));
-		},
-		existsSync: function(p) {
-			return __go_file_exists(String(p));
-		},
-		mkdirSync: function(p, opts) {
-			__go_mkdir(String(p));
-		},
-		// mkdtempSync(prefix, options) creates a directory whose name is
-		// prefix and six random characters, and returns its path.
-		mkdtempSync: function(prefix, opts) {
-			var encoding = fsEncodingOption(opts);
-			var created = __go_mkdtemp(mkdtempPrefix(prefix));
-			if (encoding === 'buffer') return Buffer.from(created);
-			return encoding ? Buffer.from(created).toString(encoding) : created;
-		},
-		readdirSync: function(p, opts) {
-			var withFileTypes = opts && opts.withFileTypes;
-			var raw = __go_readdir(String(p), withFileTypes ? 'true' : 'false');
-			var entries = JSON.parse(raw);
-			if (withFileTypes) {
-				return entries.map(function(e) {
+		var fs = {
+			readFileSync: function(p, opts) {
+				var bytes = __go_read_file(String(p));
+				var buf = bufferFromUint8(bytes);
+				var encoding = typeof opts === 'string' ? opts : (opts && opts.encoding);
+				if (encoding) return buf.toString(encoding);
+				return buf;
+			},
+			writeFileSync: function(p, data, opts) {
+				var encoding = typeof opts === 'string' ? opts : (opts && opts.encoding);
+				__go_write_file(String(p), bytesForWrite(data, encoding));
+			},
+			appendFileSync: function(p, data, opts) {
+				var encoding = typeof opts === 'string' ? opts : (opts && opts.encoding);
+				__go_append_file(String(p), bytesForWrite(data, encoding));
+			},
+			existsSync: function(p) {
+				return __go_file_exists(String(p));
+			},
+			mkdirSync: function(p, opts) {
+				__go_mkdir(String(p));
+			},
+			// mkdtempSync(prefix, options) creates a directory whose name is
+			// prefix and six random characters, and returns its path.
+			mkdtempSync: function(prefix, opts) {
+				var encoding = fsEncodingOption(opts);
+				var created = __go_mkdtemp(mkdtempPrefix(prefix));
+				if (encoding === 'buffer') return Buffer.from(created);
+				return encoding ? Buffer.from(created).toString(encoding) : created;
+			},
+			readdirSync: function(p, opts) {
+				var withFileTypes = opts && opts.withFileTypes;
+				var raw = __go_readdir(String(p), withFileTypes ? 'true' : 'false');
+				var entries = JSON.parse(raw);
+				if (withFileTypes) {
+					return entries.map(function(e) {
+						return {
+							name: e.name,
+							parentPath: String(p),
+							path: String(p),
+							isFile: function() { return e.isFile; },
+							isDirectory: function() { return e.isDirectory; },
+							isSymbolicLink: function() { return !!e.isSymbolicLink; },
+							isBlockDevice: function() { return false; },
+							isCharacterDevice: function() { return false; },
+							isFIFO: function() { return false; },
+							isSocket: function() { return false; }
+						};
+					});
+				}
+				return entries;
+			},
+			statSync: function(p) {
+				try {
+					var raw = __go_stat(String(p));
+					var s = JSON.parse(raw);
 					return {
-						name: e.name,
-						parentPath: String(p),
-						path: String(p),
-						isFile: function() { return e.isFile; },
-						isDirectory: function() { return e.isDirectory; },
-						isSymbolicLink: function() { return !!e.isSymbolicLink; },
+						isFile: function() { return s.isFile; },
+						isDirectory: function() { return s.isDirectory; },
+						isSymbolicLink: function() { return !!s.isSymbolicLink; },
 						isBlockDevice: function() { return false; },
 						isCharacterDevice: function() { return false; },
 						isFIFO: function() { return false; },
-						isSocket: function() { return false; }
+						isSocket: function() { return false; },
+						size: s.size,
+						mtimeMs: s.mtimeMs,
+						mtime: new Date(s.mtimeMs),
+						atimeMs: s.mtimeMs,
+						atime: new Date(s.mtimeMs),
+						ctimeMs: s.mtimeMs,
+						ctime: new Date(s.mtimeMs),
+						birthtimeMs: s.mtimeMs,
+						birthtime: new Date(s.mtimeMs),
+						mode: s.mode || 0o644,
+						nlink: 1, uid: 0, gid: 0, rdev: 0, blksize: 4096, blocks: 0, dev: 0, ino: 0
 					};
-				});
-			}
-			return entries;
-		},
-		statSync: function(p) {
-			try {
-				var raw = __go_stat(String(p));
-				var s = JSON.parse(raw);
-				return {
-					isFile: function() { return s.isFile; },
-					isDirectory: function() { return s.isDirectory; },
-					isSymbolicLink: function() { return !!s.isSymbolicLink; },
-					isBlockDevice: function() { return false; },
-					isCharacterDevice: function() { return false; },
-					isFIFO: function() { return false; },
-					isSocket: function() { return false; },
-					size: s.size,
-					mtimeMs: s.mtimeMs,
-					mtime: new Date(s.mtimeMs),
-					atimeMs: s.mtimeMs,
-					atime: new Date(s.mtimeMs),
-					ctimeMs: s.mtimeMs,
-					ctime: new Date(s.mtimeMs),
-					birthtimeMs: s.mtimeMs,
-					birthtime: new Date(s.mtimeMs),
-					mode: s.mode || 0o644,
-					nlink: 1, uid: 0, gid: 0, rdev: 0, blksize: 4096, blocks: 0, dev: 0, ino: 0
-				};
-			} catch(e) {
-				var err = new Error('ENOENT: no such file or directory: ' + p);
-				err.code = 'ENOENT';
-				throw err;
-			}
-		},
-		lstatSync: function(p) { return this.statSync(p); },
-		unlinkSync: function(p) { __go_rm(String(p), 'false'); },
-		realpathSync: (function() {
-			var f = function(p) { return __go_realpath(String(p)); };
-			f.native = f;
-			return f;
-		})(),
-		accessSync: function(p) { __go_access(String(p)); },
-		copyFileSync: function(src, dest) { __go_copy_file(String(src), String(dest)); },
-		rmSync: function(p, opts) {
-			var recursive = (opts && opts.recursive) ? 'true' : 'false';
-			__go_rm(String(p), recursive);
-		},
-		rmdirSync: function(p, opts) {
-			var recursive = (opts && opts.recursive) ? 'true' : 'false';
-			__go_rm(String(p), recursive);
-		},
-		chmodSync: function(p, mode) { __go_chmod(String(p), mode); },
-		symlinkSync: function(target, p) { __go_symlink(String(target), String(p)); },
-		readlinkSync: function(p) { return __go_readlink(String(p)); },
-		// The bytes start to end (inclusive) of the file, in chunks of
-		// highWaterMark bytes (64 KiB, as Node's ReadStream), as strings when
-		// an encoding is given.
-		createReadStream: function(p, opts) {
-			if (typeof opts === 'string') opts = { encoding: opts };
-			var rs = new (nodeStream().Readable)({ read: function() {}, encoding: opts && opts.encoding });
-			var content;
-			try {
-				content = bufferFromUint8(__go_read_file(String(p)));
-			} catch (e) {
-				// Node opens the file asynchronously and reports a failure then.
-				queueMicrotask(function() { rs.destroy(e); });
-				return rs;
-			}
-			var start = opts && opts.start !== undefined ? opts.start : 0;
-			var end = opts && opts.end !== undefined ? Math.min(opts.end + 1, content.length) : content.length;
-			var chunkSize = (opts && opts.highWaterMark) || 65536;
-			for (var i = start; i < end; i += chunkSize) rs.push(content.subarray(i, Math.min(i + chunkSize, end)));
-			rs.push(null);
-			return rs;
-		},
-		// Each chunk is appended to the file as it is written. The file is
-		// created, or truncated unless the flags append, at once.
-		createWriteStream: function(p, opts) {
-			var path = String(p);
-			var flags = (opts && typeof opts === 'object' && opts.flags) || 'w';
-			var openError = null;
-			try {
-				if (flags[0] === 'a') __go_append_file(path, new Uint8Array(0));
-				else __go_write_file(path, new Uint8Array(0));
-			} catch (e) {
-				openError = e;
-			}
-			var ws = new (nodeStream().Writable)({
-				write: function(chunk, encoding, cb) {
-					try {
-						__go_append_file(path, bytesForWrite(chunk, encoding));
-					} catch (e) {
-						cb(e);
-						return;
-					}
-					cb();
+				} catch(e) {
+					var err = new Error('ENOENT: no such file or directory: ' + p);
+					err.code = 'ENOENT';
+					throw err;
 				}
-			});
-			ws.path = p;
-			// Node opens the file asynchronously and reports a failure then.
-			// The stream closes after it finishes, as Writable does.
-			if (openError !== null) queueMicrotask(function() { ws.destroy(openError); });
-			return ws;
-		},
-		renameSync: function(oldPath, newPath) {
-			__go_rename(String(oldPath), String(newPath));
-		},
-		cpSync: function(src, dest) {
-			__go_cp_sync(String(src), String(dest));
-		}
-	};
-	// fs.constants is Node's internalBinding('constants').fs, a read-only
-	// property (lib/fs.js).
-	objectDefineProperty(fs, 'constants', {
-		__proto__: null, configurable: false, enumerable: true, writable: false, value: ramuneUtilBridge.nodeFsConstants()
-	});
-	// Async callback versions — wrap sync operations in setTimeout(cb, 0).
-	fs.readFile = function(path, opts, cb) {
-		if (typeof opts === 'function') { cb = opts; opts = undefined; }
-		try { var data = fs.readFileSync(path, opts); if (cb) setTimeout(function() { cb(null, data); }, 0); }
-		catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
-	};
-	fs.writeFile = function(path, data, opts, cb) {
-		if (typeof opts === 'function') { cb = opts; opts = {}; }
-		try { fs.writeFileSync(path, data, opts); if (cb) setTimeout(function() { cb(null); }, 0); }
-		catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
-	};
-	fs.stat = function(path, cb) {
-		try { var s = fs.statSync(path); if (cb) setTimeout(function() { cb(null, s); }, 0); }
-		catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
-	};
-	fs.readdir = function(path, opts, cb) {
-		if (typeof opts === 'function') { cb = opts; opts = {}; }
-		try { var entries = fs.readdirSync(path, opts); if (cb) setTimeout(function() { cb(null, entries); }, 0); }
-		catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
-	};
-	fs.unlink = function(path, cb) {
-		try { fs.rmSync(path); if (cb) setTimeout(function() { cb(null); }, 0); }
-		catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
-	};
-	fs.mkdtemp = function(prefix, opts, cb) {
-		if (typeof opts === 'function') { cb = opts; opts = undefined; }
-		try { var created = fs.mkdtempSync(prefix, opts); if (cb) setTimeout(function() { cb(null, created); }, 0); }
-		catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
-	};
-	// fs.promises — Promise wrappers around sync implementations.
-	fs.promises = {
-		constants: fs.constants,
-		readFile: function(p, opts) { try { return Promise.resolve(fs.readFileSync(p, opts)); } catch(e) { return Promise.reject(e); } },
-		writeFile: function(p, data) { try { fs.writeFileSync(p, data); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
-		access: function(p) { try { fs.accessSync(p); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
-		stat: function(p) { try { return Promise.resolve(fs.statSync(p)); } catch(e) { return Promise.reject(e); } },
-		readdir: function(p, opts) { try { return Promise.resolve(fs.readdirSync(p, opts)); } catch(e) { return Promise.reject(e); } },
-		mkdir: function(p, opts) { try { fs.mkdirSync(p, opts); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
-		mkdtemp: function(prefix, opts) { try { return Promise.resolve(fs.mkdtempSync(prefix, opts)); } catch(e) { return Promise.reject(e); } },
-		rm: function(p, opts) { try { fs.rmSync(p, opts); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
-		copyFile: function(src, dest) { try { fs.copyFileSync(src, dest); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
-		rename: function(o, n) { try { fs.renameSync(o, n); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
-		appendFile: function(p, data) { try { fs.appendFileSync(p, data); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
-		unlink: function(p) { try { fs.unlinkSync(p); return Promise.resolve(); } catch(e) { return Promise.reject(e); } }
-	};
+			},
+			lstatSync: function(p) { return this.statSync(p); },
+			unlinkSync: function(p) { __go_rm(String(p), 'false'); },
+			realpathSync: (function() {
+				var f = function(p) { return __go_realpath(String(p)); };
+				f.native = f;
+				return f;
+			})(),
+			accessSync: function(p) { __go_access(String(p)); },
+			copyFileSync: function(src, dest) { __go_copy_file(String(src), String(dest)); },
+			rmSync: function(p, opts) {
+				var recursive = (opts && opts.recursive) ? 'true' : 'false';
+				__go_rm(String(p), recursive);
+			},
+			rmdirSync: function(p, opts) {
+				var recursive = (opts && opts.recursive) ? 'true' : 'false';
+				__go_rm(String(p), recursive);
+			},
+			chmodSync: function(p, mode) { __go_chmod(String(p), mode); },
+			symlinkSync: function(target, p) { __go_symlink(String(target), String(p)); },
+			readlinkSync: function(p) { return __go_readlink(String(p)); },
+			// The bytes start to end (inclusive) of the file, in chunks of
+			// highWaterMark bytes (64 KiB, as Node's ReadStream), as strings when
+			// an encoding is given.
+			createReadStream: function(p, opts) {
+				if (typeof opts === 'string') opts = { encoding: opts };
+				var rs = new (nodeStream().Readable)({ read: function() {}, encoding: opts && opts.encoding });
+				var content;
+				try {
+					content = bufferFromUint8(__go_read_file(String(p)));
+				} catch (e) {
+					// Node opens the file asynchronously and reports a failure then.
+					queueMicrotask(function() { rs.destroy(e); });
+					return rs;
+				}
+				var start = opts && opts.start !== undefined ? opts.start : 0;
+				var end = opts && opts.end !== undefined ? Math.min(opts.end + 1, content.length) : content.length;
+				var chunkSize = (opts && opts.highWaterMark) || 65536;
+				for (var i = start; i < end; i += chunkSize) rs.push(content.subarray(i, Math.min(i + chunkSize, end)));
+				rs.push(null);
+				return rs;
+			},
+			// Each chunk is appended to the file as it is written. The file is
+			// created, or truncated unless the flags append, at once.
+			createWriteStream: function(p, opts) {
+				var path = String(p);
+				var flags = (opts && typeof opts === 'object' && opts.flags) || 'w';
+				var openError = null;
+				try {
+					if (flags[0] === 'a') __go_append_file(path, new Uint8Array(0));
+					else __go_write_file(path, new Uint8Array(0));
+				} catch (e) {
+					openError = e;
+				}
+				var ws = new (nodeStream().Writable)({
+					write: function(chunk, encoding, cb) {
+						try {
+							__go_append_file(path, bytesForWrite(chunk, encoding));
+						} catch (e) {
+							cb(e);
+							return;
+						}
+						cb();
+					}
+				});
+				ws.path = p;
+				// Node opens the file asynchronously and reports a failure then.
+				// The stream closes after it finishes, as Writable does.
+				if (openError !== null) queueMicrotask(function() { ws.destroy(openError); });
+				return ws;
+			},
+			renameSync: function(oldPath, newPath) {
+				__go_rename(String(oldPath), String(newPath));
+			},
+			cpSync: function(src, dest) {
+				__go_cp_sync(String(src), String(dest));
+			}
+		};
+		// fs.constants is Node's internalBinding('constants').fs, a read-only
+		// property (lib/fs.js).
+		objectDefineProperty(fs, 'constants', {
+			__proto__: null, configurable: false, enumerable: true, writable: false, value: ramuneUtilBridge.nodeFsConstants()
+		});
+		// Async callback versions — wrap sync operations in setTimeout(cb, 0).
+		fs.readFile = function(path, opts, cb) {
+			if (typeof opts === 'function') { cb = opts; opts = undefined; }
+			try { var data = fs.readFileSync(path, opts); if (cb) setTimeout(function() { cb(null, data); }, 0); }
+			catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
+		};
+		fs.writeFile = function(path, data, opts, cb) {
+			if (typeof opts === 'function') { cb = opts; opts = {}; }
+			try { fs.writeFileSync(path, data, opts); if (cb) setTimeout(function() { cb(null); }, 0); }
+			catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
+		};
+		fs.stat = function(path, cb) {
+			try { var s = fs.statSync(path); if (cb) setTimeout(function() { cb(null, s); }, 0); }
+			catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
+		};
+		fs.readdir = function(path, opts, cb) {
+			if (typeof opts === 'function') { cb = opts; opts = {}; }
+			try { var entries = fs.readdirSync(path, opts); if (cb) setTimeout(function() { cb(null, entries); }, 0); }
+			catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
+		};
+		fs.unlink = function(path, cb) {
+			try { fs.rmSync(path); if (cb) setTimeout(function() { cb(null); }, 0); }
+			catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
+		};
+		fs.mkdtemp = function(prefix, opts, cb) {
+			if (typeof opts === 'function') { cb = opts; opts = undefined; }
+			try { var created = fs.mkdtempSync(prefix, opts); if (cb) setTimeout(function() { cb(null, created); }, 0); }
+			catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
+		};
+		// fs.promises — Promise wrappers around sync implementations.
+		fs.promises = {
+			constants: fs.constants,
+			readFile: function(p, opts) { try { return Promise.resolve(fs.readFileSync(p, opts)); } catch(e) { return Promise.reject(e); } },
+			writeFile: function(p, data) { try { fs.writeFileSync(p, data); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
+			access: function(p) { try { fs.accessSync(p); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
+			stat: function(p) { try { return Promise.resolve(fs.statSync(p)); } catch(e) { return Promise.reject(e); } },
+			readdir: function(p, opts) { try { return Promise.resolve(fs.readdirSync(p, opts)); } catch(e) { return Promise.reject(e); } },
+			mkdir: function(p, opts) { try { fs.mkdirSync(p, opts); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
+			mkdtemp: function(prefix, opts) { try { return Promise.resolve(fs.mkdtempSync(prefix, opts)); } catch(e) { return Promise.reject(e); } },
+			rm: function(p, opts) { try { fs.rmSync(p, opts); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
+			copyFile: function(src, dest) { try { fs.copyFileSync(src, dest); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
+			rename: function(o, n) { try { fs.renameSync(o, n); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
+			appendFile: function(p, data) { try { fs.appendFileSync(p, data); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
+			unlink: function(p) { try { fs.unlinkSync(p); return Promise.resolve(); } catch(e) { return Promise.reject(e); } }
+		};
+		return fs;
+	}
 
 	// --- child_process ---
 	var child_process = {
@@ -2117,7 +1983,12 @@ func nodeCompatJSSource() string {
 		'stream/promises': true,
 		'stream/consumers': true,
 		'stream/web': true,
-		'zlib': true
+		'zlib': true,
+		'fs': nodeFsPorted,
+		'fs/promises': nodeFsPorted,
+		'path': true,
+		'path/posix': true,
+		'path/win32': true
 	};
 	objectDefineProperty(ramuneUtilBridge, 'defineBuiltinModule', {
 		__proto__: null, value: defineBuiltinModule, writable: false, enumerable: false, configurable: false
@@ -2131,8 +2002,6 @@ func nodeCompatJSSource() string {
 
 	var _modules = {
 		'async_hooks': async_hooks,
-		'path': path,
-		'fs': fs,
 		'child_process': child_process,
 		'url': url,
 		'util': util,
@@ -2265,6 +2134,7 @@ func nodeCompatJSSource() string {
 			return assertFn;
 		})()
 	};
+	if (!nodeFsPorted) _modules.fs = fsPolyfill();
 	// --- os ---
 	// Built on first require. Its constants are Node's: os.constants is
 	// internalBinding('constants').os, whose signals lib/os.js freezes.
@@ -3410,13 +3280,21 @@ func nodeCompatJSSource() string {
 			}
 		};
 	});
-	var startupPath = { __proto__: null };
-	var pathKeys = resolutionObjectKeys(path);
-	for (var pathKeyIndex = 0; pathKeyIndex < pathKeys.length; pathKeyIndex++) {
-		startupPath[pathKeys[pathKeyIndex]] = path[pathKeys[pathKeyIndex]];
-	}
-	startupPath.posix = startupPath;
-	ramuneUtilBridge.provideNodeModule('path', function() { return startupPath; });
+	// The public modules Node's modules require, as user code has them:
+	// util, and timers, whose functions a script that replaces them on the
+	// module replaces for Node's modules too, as in Node.
+	ramuneUtilBridge.provideNodeModule('util', function() { return builtinModuleExports('util'); });
+	ramuneUtilBridge.provideNodeModule('timers', function() { return builtinModuleExports('timers'); });
+	// FileHandle.readLines() makes a readline Interface over a stream:
+	// the runtime's readline interface.
+	ramuneUtilBridge.provideNodeModule('internal/readline/interface', function() {
+		return {
+			__proto__: null,
+			Interface: function Interface(options) {
+				return builtinModuleExports('readline').createInterface(options);
+			}
+		};
+	});
 
 	// builtinModuleExports returns the exports of the builtin module name
 	// (one of Node's own, or one of Ramune's), or undefined if there is
@@ -4389,6 +4267,7 @@ func nodeCompatJSSource() string {
 	});
 })();
 `
+	src = strings.Replace(src, "__NODE_FS__", strconv.FormatBool(nodefs.Supported), 1)
 	src = strings.Replace(src, "__PLATFORM__", guessPlatform(), 1)
 	src = strings.Replace(src, "__ARCH__", guessArch(), 1)
 	src = strings.Replace(src, "__USER_AGENT__", userAgent, 1)

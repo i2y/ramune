@@ -144,6 +144,8 @@ func (r *Runtime) goToJS(v any) (uintptr, error) {
 		return r.jsonParseToJS(val)
 	case []any:
 		return r.jsonParseToJS(val)
+	case jsArray:
+		return r.jsArrayToJS(val)
 	default:
 		rv := reflect.ValueOf(v)
 		origVal := rv
@@ -171,6 +173,28 @@ func (r *Runtime) goToJS(v any) (uintptr, error) {
 		}
 		return 0, fmt.Errorf("ramune: unsupported Go type %T", v)
 	}
+}
+
+// jsArrayToJS makes the Array of a jsArray. Its elements are kept until the
+// Array holds them, as converting one can collect what the others made.
+func (r *Runtime) jsArrayToJS(items jsArray) (uintptr, error) {
+	roots := jsTempRoots{r: r}
+	defer roots.release()
+	elems := make([]uintptr, len(items))
+	for i, item := range items {
+		jv, err := roots.conv(item)
+		if err != nil {
+			return 0, fmt.Errorf("ramune: array item %d: %w", i, err)
+		}
+		elems[i] = jv
+	}
+	var exc uintptr
+	arr := r.jsObjectMakeArray(r.ctx, uint64(len(elems)), elems, &exc)
+	runtime.KeepAlive(elems)
+	if exc != 0 {
+		return 0, &JSError{Context: "jsArray", Message: r.jsValueToGoString(exc)}
+	}
+	return arr, nil
 }
 
 // promiseToJS converts a Go *promise.Promise[T] to a JS Promise.

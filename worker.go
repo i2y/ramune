@@ -902,7 +902,7 @@ function makeWorkerClass(EventEmitter) {
 			super();
 			var codes = errorCodes();
 			var validate = validators();
-			var path = builtinModule('path');
+			var path = nodeModule('path');
 			if (options.execArgv) validate.validateArray(options.execArgv, 'options.execArgv');
 			var argv = [];
 			if (options.argv) {

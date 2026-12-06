@@ -377,6 +377,104 @@ function buildPrimordials() {
 		);
 	}
 
+	// lib/internal/per_context/primordials.js's uncurryThis and applyBind,
+	// and its SafePromise helpers, which settle through a SafePromise so
+	// that user code that changes Promise.prototype.then does not reach
+	// them.
+	result.uncurryThis = uncurryThis;
+	result.applyBind = function applyBind(fn) {
+		return reflectApply(result.FunctionPrototypeBind, result.FunctionPrototypeApply, [fn]);
+	};
+	if (promiseCapture !== undefined) {
+		var promiseConstructor = promiseCapture.original;
+		var SafePromise = makeSafe(
+			promiseCapture,
+			class SafePromise extends promiseConstructor {
+				// eslint-disable-next-line no-useless-constructor
+				constructor(executor) {
+					super(executor);
+				}
+			},
+		);
+		var promiseThen = result.PromisePrototypeThen;
+		var arrayMap = result.ArrayPrototypeMap;
+		var SafeArrayIteratorLocal = result.SafeArrayIterator;
+		var arrayToSafePromiseIterable = function (promises, mapFn) {
+			return new SafeArrayIteratorLocal(arrayMap(promises, function (promise, i) {
+				return new SafePromise(function (a, b) { promiseThen(mapFn == null ? promise : mapFn(promise, i), a, b); });
+			}));
+		};
+		result.SafePromisePrototypeFinally = function (thisPromise, onFinally) {
+			return new promiseConstructor(function (a, b) {
+				new SafePromise(function (a, b) { promiseThen(thisPromise, a, b); }).finally(onFinally).then(a, b);
+			});
+		};
+		result.SafePromiseAll = function (promises, mapFn) {
+			return new promiseConstructor(function (a, b) {
+				SafePromise.all(arrayToSafePromiseIterable(promises, mapFn)).then(a, b);
+			});
+		};
+		result.SafePromiseAllReturnArrayLike = function (promises, mapFn) {
+			return new promiseConstructor(function (resolve, reject) {
+				var length = promises.length;
+				var returnVal = new Array(length);
+				objectSetPrototypeOf(returnVal, null);
+				if (length === 0) resolve(returnVal);
+				var pendingPromises = length;
+				for (var i = 0; i < length; i++) {
+					var promise = mapFn != null ? mapFn(promises[i], i) : promises[i];
+					(function (i) {
+						promiseThen(result.PromiseResolve(promise), function (val) {
+							returnVal[i] = val;
+							if (--pendingPromises === 0) resolve(returnVal);
+						}, reject);
+					})(i);
+				}
+			});
+		};
+		result.SafePromiseAllReturnVoid = function (promises, mapFn) {
+			return new promiseConstructor(function (resolve, reject) {
+				var pendingPromises = promises.length;
+				if (pendingPromises === 0) resolve();
+				var onFulfilled = function () {
+					if (--pendingPromises === 0) resolve();
+				};
+				for (var i = 0; i < promises.length; i++) {
+					var promise = mapFn != null ? mapFn(promises[i], i) : promises[i];
+					promiseThen(result.PromiseResolve(promise), onFulfilled, reject);
+				}
+			});
+		};
+		result.SafePromiseAllSettled = function (promises, mapFn) {
+			return new promiseConstructor(function (a, b) {
+				SafePromise.allSettled(arrayToSafePromiseIterable(promises, mapFn)).then(a, b);
+			});
+		};
+		result.SafePromiseAllSettledReturnVoid = function (promises, mapFn) {
+			return new promiseConstructor(function (resolve) {
+				var pendingPromises = promises.length;
+				if (pendingPromises === 0) resolve();
+				var onSettle = function () {
+					if (--pendingPromises === 0) resolve();
+				};
+				for (var i = 0; i < promises.length; i++) {
+					var promise = mapFn != null ? mapFn(promises[i], i) : promises[i];
+					promiseThen(result.PromiseResolve(promise), onSettle, onSettle);
+				}
+			});
+		};
+		result.SafePromiseAny = function (promises, mapFn) {
+			return new promiseConstructor(function (a, b) {
+				SafePromise.any(arrayToSafePromiseIterable(promises, mapFn)).then(a, b);
+			});
+		};
+		result.SafePromiseRace = function (promises, mapFn) {
+			return new promiseConstructor(function (a, b) {
+				SafePromise.race(arrayToSafePromiseIterable(promises, mapFn)).then(a, b);
+			});
+		};
+	}
+
 	if (result.ErrorCaptureStackTrace === undefined) {
 		result.ErrorCaptureStackTrace = function errorCaptureStackTrace() {};
 	}
@@ -634,6 +732,10 @@ function buildModuleSupport() {
 		// The Go natives of nodebinding/zlib.js, and the task queue where the
 		// completions of its asynchronous writes run.
 		zlib: state.zlibNatives,
+		// The Go native of nodebinding/fs.js and fs_dir.js, fs(op, ...), and
+		// the event loop's internal timers (StatWatcher's).
+		fs: state.fsNative,
+		loopTimers: state.loopTimers,
 		// The platform's constants and libuv's errors (nodeConstants in
 		// inspect_shims.js), for binding:uv.
 		nodeConstants: state.nodeConstants,
@@ -657,6 +759,9 @@ function buildModuleSupport() {
 		icu: 'binding:icu',
 		zlib: 'binding:zlib',
 		uv: 'binding:uv',
+		fs: 'binding:fs',
+		fs_dir: 'binding:fs_dir',
+		fs_event_wrap: 'binding:fs_event_wrap',
 	};
 	function internalBinding(name) {
 		if (bindingModules[name] !== undefined) return requireInternal(bindingModules[name]);
@@ -718,6 +823,11 @@ function buildModuleSupport() {
 			var urlConstructor = globalObject.URL;
 			return typeof urlConstructor === 'function' && value instanceof urlConstructor;
 		},
+		// Node's toPathIfFileURL: the path of a file URL, or the value.
+		toPathIfFileURL: function toPathIfFileURL(fileURLOrPath) {
+			if (!internalURL.isURL(fileURLOrPath)) return fileURLOrPath;
+			return internalURL.fileURLToPath(fileURLOrPath);
+		},
 	};
 	// internalBinding('url'), for what its JavaScript users read of it.
 	var urlBinding = {
@@ -767,22 +877,6 @@ function buildModuleSupport() {
 		__proto__: null,
 		hasPackageMap: function hasPackageMap() { return false; },
 		packageMapResolve: function packageMapResolve() { return undefined; },
-	};
-	// The part of Node's internal/fs/utils that get_format uses.
-	var fsUtilsModule = {
-		__proto__: null,
-		// getValidatedPath: the path of a file URL or a path, which must be
-		// a string without null bytes.
-		getValidatedPath: function getValidatedPath(fileURLOrPath, propName) {
-			if (propName === undefined) propName = 'path';
-			var path = internalURL.isURL(fileURLOrPath) ? internalURL.fileURLToPath(fileURLOrPath) : fileURLOrPath;
-			var codes = requireInternal('internal/errors').codes;
-			if (typeof path !== 'string') throw new codes.ERR_INVALID_ARG_TYPE(propName, ['string', 'Buffer', 'URL'], path);
-			if (P.StringPrototypeIncludes(path, '\u0000')) {
-				throw new codes.ERR_INVALID_ARG_VALUE(propName, path, 'must be a string, Uint8Array, or URL without null bytes');
-			}
-			return path;
-		},
 	};
 	var realmModule = {
 		__proto__: null,
@@ -841,8 +935,48 @@ function buildModuleSupport() {
 		Blob: state.webBlob,
 		resolveObjectURL: state.webResolveObjectURL,
 		isBlob: function isBlob(object) { return state.isBlob !== undefined && state.isBlob(object); },
+		// fs.openAsBlob's Blob of a file. Node's stats the file and reads
+		// it when the Blob is read, failing with NotReadableError if it
+		// changed since; the web platform's Blob holds its bytes, so this
+		// one is the file's contents when it is made, after the same stat.
+		createBlobFromFilePath: function createBlobFromFilePath(path, options) {
+			var fs = requireInternal('fs');
+			fs.statSync(path);
+			var type = options === undefined || options === null ? undefined : options.type;
+			return state.createBlob(fs.readFileSync(path), type === undefined ? '' : type);
+		},
 	};
 	var fileModule = { __proto__: null, File: state.webFile };
+	// Node's permission model, which Ramune does not have: its own
+	// permissions are checked where node_file.cc checks the model's
+	// (nodebinding/fs_req.js), so Node's modules see the model disabled.
+	var permissionModule = P.ObjectFreeze({
+		__proto__: null,
+		isEnabled: function isEnabled() { return false; },
+		isAuditMode: function isAuditMode() { return false; },
+		has: function has(scope, reference) {
+			requireInternal('internal/validators').validateString(scope, 'scope');
+			return true;
+		},
+		drop: function drop(scope, reference) {
+			requireInternal('internal/validators').validateString(scope, 'scope');
+		},
+		availableFlags: function availableFlags() {
+			return ['--allow-fs-read', '--allow-fs-write', '--allow-fs-vfs', '--allow-addons', '--allow-child-process',
+				'--allow-net', '--allow-inspector', '--allow-wasi', '--allow-worker', '--allow-openssl-store'];
+		},
+	});
+	// Node's internal/worker/js_transferable. Ramune's structured
+	// serialization (webmessaging.go) does not take Node's transfer
+	// protocol, so marking an object transferable does nothing.
+	var jsTransferableModule = {
+		__proto__: null,
+		markTransferMode: function markTransferMode(obj, cloneable, transferable) {},
+		kClone: P.Symbol('messaging_clone_symbol'),
+		kDeserialize: P.Symbol('messaging_deserialize_symbol'),
+		kTransfer: P.Symbol('messaging_transfer_symbol'),
+		kTransferList: P.Symbol('messaging_transfer_list_symbol'),
+	};
 
 	// The web platform's classes and functions as they were at startup, in
 	// place of Node's own implementations of them.
@@ -855,6 +989,12 @@ function buildModuleSupport() {
 	var internalAsyncHooksModule = {
 		__proto__: null,
 		enabledHooksExist: function enabledHooksExist() { return false; },
+		// Without async ids, a scope of a default trigger id is the call.
+		defaultTriggerAsyncIdScope: function defaultTriggerAsyncIdScope(triggerAsyncId, block) {
+			var args = [];
+			for (var i = 2; i < arguments.length; i++) args[args.length] = arguments[i];
+			return reflectApply(block, null, args);
+		},
 		symbols: { __proto__: null, owner_symbol: P.Symbol('owner_symbol') },
 	};
 	var streamWebModule = {
@@ -1016,6 +1156,29 @@ function buildModuleSupport() {
 		'binding:icu': true,
 		'binding:zlib': true,
 		'binding:uv': true,
+		'binding:fs': true,
+		'binding:fs_req': true,
+		'binding:fs_dir': true,
+		'binding:fs_event_wrap': true,
+		'fs': true,
+		'fs/promises': true,
+		'path': true,
+		'path/posix': true,
+		'path/win32': true,
+		'internal/fs/utils': true,
+		'internal/fs/promises': true,
+		'internal/fs/streams': true,
+		'internal/fs/dir': true,
+		'internal/fs/read/context': true,
+		'internal/fs/rimraf': true,
+		'internal/fs/cp/cp': true,
+		'internal/fs/cp/cp-sync': true,
+		'internal/fs/glob': true,
+		'internal/fs/watchers': true,
+		'internal/fs/recursive_watch': true,
+		'internal/fs/sync_write_stream': true,
+		'internal/deps/minimatch/index': true,
+		'internal/streams/fast-utf8-stream': true,
 	};
 	var shims = {
 		__proto__: null,
@@ -1034,9 +1197,17 @@ function buildModuleSupport() {
 		'internal/process/task_queues': taskQueuesModule,
 		'internal/async_hooks': internalAsyncHooksModule,
 		'stream/web': streamWebModule,
+		'internal/process/permission': permissionModule,
+		'internal/worker/js_transferable': jsTransferableModule,
+		'internal/webstreams/readablestream': {
+			__proto__: null,
+			ReadableStream: web.ReadableStream,
+			readableStreamCancel: function readableStreamCancel(stream, reason) {
+				return state.readableStreamCancel(stream, reason);
+			},
+		},
 		'internal/modules/esm/utils': esmUtilsModule,
 		'internal/modules/package_map': packageMapModule,
-		'internal/fs/utils': fsUtilsModule,
 	};
 	// The shims built when first required.
 	var shimFactories = {

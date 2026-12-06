@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/fsnotify/fsnotify"
+	"github.com/i2y/ramune/internal/nodefs"
 )
 
 // fsWatchManager manages file watchers for fs.watch().
@@ -138,8 +139,13 @@ func (wm *fsWatchManager) hasActive() bool {
 	return len(wm.watchers) > 0
 }
 
-// installFSWatch sets up fs.watch() support.
+// installFSWatch sets up the polyfill fs's fs.watch(), which is
+// require('fs') only where internal/nodefs has no port of libuv's file
+// system (fs_node.go).
 func (r *Runtime) installFSWatch() error {
+	if nodefs.Supported {
+		return nil
+	}
 	wm := newFSWatchManager()
 	wm.wakeFn = r.Wake
 	r.fswatchMgr = wm

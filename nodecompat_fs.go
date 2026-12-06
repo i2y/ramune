@@ -14,6 +14,168 @@ import (
 	"syscall"
 )
 
+// installFsPolyfillLocked registers the Go functions of the polyfill fs
+// (fsPolyfill in nodeCompatJSSource), require('fs') where internal/nodefs
+// has no port of libuv's file system.
+func (r *Runtime) installFsPolyfillLocked() error {
+	if err := r.registerFuncLocked("__go_read_file", func(args []any) (any, error) {
+		if len(args) < 1 {
+			return nil, fmt.Errorf("readFileSync: path required")
+		}
+		path, _ := args[0].(string)
+		if err := r.perms.CheckRead(path); err != nil {
+			return nil, err
+		}
+		return goReadFile(args)
+	}); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_write_file", func(args []any) (any, error) {
+		if len(args) < 2 {
+			return nil, fmt.Errorf("writeFileSync: path and data required")
+		}
+		path, _ := args[0].(string)
+		if err := r.perms.CheckWrite(path); err != nil {
+			return nil, err
+		}
+		return goWriteFile(args)
+	}); err != nil {
+		return err
+	}
+	// existsSync reports a path it may not read as missing, as it does
+	// every other failure.
+	if err := r.registerFuncLocked("__go_file_exists", func(args []any) (any, error) {
+		if r.checkPathArg(args, pathAccess{arg: 0, read: true}) != nil {
+			return false, nil
+		}
+		return goFileExists(args)
+	}); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_mkdir", r.withPathChecks(goMkdir, pathAccess{arg: 0, write: true})); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_mkdtemp", r.withPathChecks(goMkdtemp, pathAccess{arg: 0, write: true})); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_readdir", func(args []any) (any, error) {
+		if len(args) >= 1 {
+			if p, ok := args[0].(string); ok {
+				if err := r.perms.CheckRead(p); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return goReaddir(args)
+	}); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_realpath", func(args []any) (any, error) {
+		if len(args) >= 1 {
+			if p, ok := args[0].(string); ok {
+				if err := r.perms.CheckRead(p); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return goRealpath(args)
+	}); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_access", func(args []any) (any, error) {
+		if len(args) >= 1 {
+			if p, ok := args[0].(string); ok {
+				if err := r.perms.CheckRead(p); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return goAccess(args)
+	}); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_copy_file", func(args []any) (any, error) {
+		if len(args) >= 1 {
+			if p, ok := args[0].(string); ok {
+				if err := r.perms.CheckRead(p); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if len(args) >= 2 {
+			if p, ok := args[1].(string); ok {
+				if err := r.perms.CheckWrite(p); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return goCopyFile(args)
+	}); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_rm", func(args []any) (any, error) {
+		if len(args) >= 1 {
+			if p, ok := args[0].(string); ok {
+				if err := r.perms.CheckWrite(p); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return goRm(args)
+	}); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_append_file", func(args []any) (any, error) {
+		if len(args) >= 1 {
+			if p, ok := args[0].(string); ok {
+				if err := r.perms.CheckWrite(p); err != nil {
+					return nil, err
+				}
+			}
+		}
+		return goAppendFile(args)
+	}); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_chmod", r.withPathChecks(goChmod, pathAccess{arg: 0, write: true})); err != nil {
+		return err
+	}
+	// Renaming makes a file readable at its new path: it needs read access
+	// to the old path as well.
+	if err := r.registerFuncLocked("__go_rename", r.withPathChecks(goRename,
+		pathAccess{arg: 0, read: true, write: true}, pathAccess{arg: 1, write: true})); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_cp_sync", r.withPathChecks(goCpSync,
+		pathAccess{arg: 0, read: true}, pathAccess{arg: 1, write: true})); err != nil {
+		return err
+	}
+	// A symbolic link opens its target to whoever may use the link, so
+	// making one needs read and write access to the target too.
+	if err := r.registerFuncLocked("__go_symlink", func(args []any) (any, error) {
+		if err := r.checkPathArg(args, pathAccess{arg: 1, write: true}); err != nil {
+			return nil, err
+		}
+		if len(args) >= 2 {
+			target, _ := args[0].(string)
+			link, _ := args[1].(string)
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(link), target)
+			}
+			if err := r.checkPathArg([]any{target}, pathAccess{arg: 0, read: true, write: true}); err != nil {
+				return nil, err
+			}
+		}
+		return goSymlink(args)
+	}); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_readlink", r.withPathChecks(goReadlink, pathAccess{arg: 0, read: true})); err != nil {
+		return err
+	}
+	return nil
+}
+
 func goReadFile(args []any) (any, error) {
 	if len(args) < 1 {
 		return nil, fmt.Errorf("readFileSync: path required")

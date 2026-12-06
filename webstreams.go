@@ -4900,6 +4900,8 @@ var exports = {};
         readAllBytes: ReadAllBytes,
         createBytesStream: CreateBytesStream,
         isLocked: (stream) => IsReadableStreamLocked(stream),
+        // https://streams.spec.whatwg.org/#readable-stream-cancel
+        cancel: (stream, reason) => ReadableStreamCancel(stream, reason),
         isDisturbed: (stream) => stream._disturbed === true,
         // https://streams.spec.whatwg.org/#readablestream-tee
         tee: (stream, cloneForBranch2) => ReadableStreamTee(stream, cloneForBranch2),

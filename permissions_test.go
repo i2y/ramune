@@ -304,7 +304,10 @@ func TestSandboxCoversEveryFileAPI(t *testing.T) {
 		await denied('child_process.spawn', function() { require('child_process').spawn('echo', ['hi']); });
 		var code = await fs.promises.readFile(secret).then(function() { return 'read'; }, function(e) { return e.code; });
 		if (code !== 'ERR_ACCESS_DENIED') results.push('error code: ' + code);
-		if (fs.existsSync(secret)) results.push('existsSync reports a file it may not read');
+		// existsSync throws for a path it may not read, as Node's permission
+		// model has it.
+		var existsCode = (function() { try { fs.existsSync(secret); return 'no error'; } catch (e) { return e.code; } })();
+		if (existsCode !== 'ERR_ACCESS_DENIED') results.push('existsSync of a file it may not read: ' + existsCode);
 		if (!fs.existsSync(allowedDir + '/allowed.txt')) results.push('existsSync misses an allowed file');
 		if (await fs.promises.readFile(allowedDir + '/allowed.txt', 'utf8') !== 'ok') results.push('allowed read failed');
 		if (Object.keys(process.env).length !== 0) results.push('process.env lists variables');

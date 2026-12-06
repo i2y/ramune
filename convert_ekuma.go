@@ -49,6 +49,16 @@ func (r *Runtime) goToJS(v any) (ekuma.Value, error) {
 		return r.jsonParseToJS(val)
 	case []any:
 		return r.jsonParseToJS(val)
+	case jsArray:
+		elems := make([]any, len(val))
+		for i, item := range val {
+			jv, err := r.goToJS(item)
+			if err != nil {
+				return ekuma.Undefined, fmt.Errorf("ramune: array item %d: %w", i, err)
+			}
+			elems[i] = jv
+		}
+		return r.vm.ValueOf(elems), nil
 	default:
 		rv := reflect.ValueOf(v)
 		origVal := rv
