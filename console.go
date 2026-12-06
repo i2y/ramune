@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/i2y/ramune/internal/nodeconst"
 )
 
 // installConsole registers the Console Standard namespace backed by the
@@ -27,6 +29,21 @@ func (r *Runtime) installConsole() error {
 	}
 	if err := r.registerFuncLocked("__go_console_now", func(args []any) (any, error) {
 		return monotonicMilliseconds(), nil
+	}); err != nil {
+		return err
+	}
+	// The platform's constants of Node's os, fs and uv bindings, by part
+	// (internal/nodeconst), which the shim captures.
+	if err := r.registerFuncLocked("__go_node_constants", func(args []any) (any, error) {
+		var part string
+		if len(args) > 0 {
+			part, _ = args[0].(string)
+		}
+		text, ok := nodeconst.JSON(part)
+		if !ok {
+			return nil, fmt.Errorf("no Node constants %q", part)
+		}
+		return text, nil
 	}); err != nil {
 		return err
 	}

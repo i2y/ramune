@@ -442,6 +442,9 @@ func nodeCompatJSSource() string {
 	var objectDefineProperty = Object.defineProperty;
 	var objectSetPrototypeOf = Object.setPrototypeOf;
 	var objectHasOwn = Object.hasOwn;
+	var objectFreeze = Object.freeze;
+	var objectAssign = Object.assign;
+	var numberIsSafeInteger = Number.isSafeInteger;
 	var stringIndexOf = uncurryThis(String.prototype.indexOf);
 	var stringSlice = uncurryThis(String.prototype.slice);
 	var stringReplace = uncurryThis(String.prototype.replace);
@@ -746,24 +749,11 @@ func nodeCompatJSSource() string {
 			__go_cp_sync(String(src), String(dest));
 		}
 	};
-	// fs.constants mirrors os.constants.fs (same numeric flags).
-	fs.constants = {
-		O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2,
-		O_CREAT: 0x200, O_EXCL: 0x800, O_NOCTTY: 0x20000,
-		O_TRUNC: 0x400, O_APPEND: 0x8, O_DIRECTORY: 0x100000,
-		O_NOFOLLOW: 0x100, O_SYNC: 0x80, O_DSYNC: 0x400000,
-		O_SYMLINK: 0x200000, O_NONBLOCK: 4,
-		S_IFMT: 0xf000, S_IFREG: 0x8000, S_IFDIR: 0x4000,
-		S_IFCHR: 0x2000, S_IFBLK: 0x6000, S_IFIFO: 0x1000,
-		S_IFLNK: 0xa000, S_IFSOCK: 0xc000,
-		S_IRWXU: 0o700, S_IRUSR: 0o400, S_IWUSR: 0o200, S_IXUSR: 0o100,
-		S_IRWXG: 0o70,  S_IRGRP: 0o40,  S_IWGRP: 0o20,  S_IXGRP: 0o10,
-		S_IRWXO: 0o7,   S_IROTH: 0o4,   S_IWOTH: 0o2,   S_IXOTH: 0o1,
-		F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1,
-		UV_FS_COPYFILE_EXCL: 1, COPYFILE_EXCL: 1,
-		UV_FS_COPYFILE_FICLONE: 2, COPYFILE_FICLONE: 2,
-		UV_FS_COPYFILE_FICLONE_FORCE: 4, COPYFILE_FICLONE_FORCE: 4
-	};
+	// fs.constants is Node's internalBinding('constants').fs, a read-only
+	// property (lib/fs.js).
+	objectDefineProperty(fs, 'constants', {
+		__proto__: null, configurable: false, enumerable: true, writable: false, value: ramuneUtilBridge.nodeFsConstants()
+	});
 	// Async callback versions — wrap sync operations in setTimeout(cb, 0).
 	fs.readFile = function(path, opts, cb) {
 		if (typeof opts === 'function') { cb = opts; opts = undefined; }
@@ -795,6 +785,7 @@ func nodeCompatJSSource() string {
 	};
 	// fs.promises — Promise wrappers around sync implementations.
 	fs.promises = {
+		constants: fs.constants,
 		readFile: function(p, opts) { try { return Promise.resolve(fs.readFileSync(p, opts)); } catch(e) { return Promise.reject(e); } },
 		writeFile: function(p, data) { try { fs.writeFileSync(p, data); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
 		access: function(p) { try { fs.accessSync(p); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
@@ -1538,66 +1529,28 @@ func nodeCompatJSSource() string {
 		}
 	};
 
-	// --- os ---
-	var osModule = {
-		platform: function() { return _platform; },
-		arch: function() { return p.arch; },
-		homedir: function() { return __go_getenv('HOME'); },
-		// tmpdir() is Node's: TMPDIR, TMP or TEMP, or /tmp, without a
-		// trailing slash; on Windows TEMP, TMP or the system's temp, without
-		// a trailing backslash unless it is a drive's root.
-		tmpdir: function() {
-			var dir;
-			if (_platform === 'win32') {
-				dir = __go_getenv('TEMP') || __go_getenv('TMP') || (__go_getenv('SystemRoot') || __go_getenv('windir')) + '\\temp';
-				if (dir.length > 1 && dir[dir.length - 1] === '\\' && dir[dir.length - 2] !== ':') dir = stringSlice(dir, 0, -1);
-				return dir;
-			}
-			dir = __go_getenv('TMPDIR') || __go_getenv('TMP') || __go_getenv('TEMP') || '/tmp';
-			if (dir.length > 1 && dir[dir.length - 1] === '/') dir = stringSlice(dir, 0, -1);
-			return dir;
-		},
-		hostname: function() { return __go_os_hostname(); },
-		type: function() { return _platform === 'darwin' ? 'Darwin' : 'Linux'; },
-		release: function() { return ''; },
-		cpus: function() {
-			var n = typeof __go_os_num_cpus === 'function' ? __go_os_num_cpus() : 4;
-			var arr = [];
-			for (var i = 0; i < n; i++) arr.push({model: 'CPU', speed: 2400});
-			return arr;
-		},
-		totalmem: function() { return 8 * 1024 * 1024 * 1024; },
-		freemem: function() { return 4 * 1024 * 1024 * 1024; },
-		userInfo: function() { return JSON.parse(__go_os_userinfo()); },
-		networkInterfaces: function() { return {}; },
-		endianness: function() { return 'LE'; },
-		EOL: '\n',
-		constants: {
-			signals: __SIGNALS__,
-			errno: {},
-			priority: { PRIORITY_LOW: 19, PRIORITY_BELOW_NORMAL: 10, PRIORITY_NORMAL: 0, PRIORITY_ABOVE_NORMAL: -7, PRIORITY_HIGH: -14, PRIORITY_HIGHEST: -20 },
-			fs: {
-				O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2,
-				O_CREAT: 0x200, O_EXCL: 0x800, O_NOCTTY: 0x20000,
-				O_TRUNC: 0x400, O_APPEND: 0x8, O_DIRECTORY: 0x100000,
-				O_NOFOLLOW: 0x100, O_SYNC: 0x80, O_DSYNC: 0x400000,
-				O_SYMLINK: 0x200000, O_NONBLOCK: 4,
-				S_IFMT: 0xf000, S_IFREG: 0x8000, S_IFDIR: 0x4000,
-				S_IFCHR: 0x2000, S_IFBLK: 0x6000, S_IFIFO: 0x1000,
-				S_IFLNK: 0xa000, S_IFSOCK: 0xc000,
-				S_IRWXU: 0o700, S_IRUSR: 0o400, S_IWUSR: 0o200, S_IXUSR: 0o100,
-				S_IRWXG: 0o70,  S_IRGRP: 0o40,  S_IWGRP: 0o20,  S_IXGRP: 0o10,
-				S_IRWXO: 0o7,   S_IROTH: 0o4,   S_IWOTH: 0o2,   S_IXOTH: 0o1,
-				F_OK: 0, R_OK: 4, W_OK: 2, X_OK: 1,
-				UV_FS_COPYFILE_EXCL: 1, COPYFILE_EXCL: 1,
-				UV_FS_COPYFILE_FICLONE: 2, COPYFILE_FICLONE: 2,
-				UV_FS_COPYFILE_FICLONE_FORCE: 4, COPYFILE_FICLONE_FORCE: 4
-			}
-		}
-	};
-
 	// --- util ---
+	// lib/util.js's check of the err of getSystemErrorName and
+	// getSystemErrorMessage.
+	function validateSystemError(err) {
+		nodeModule('internal/validators').validateNumber(err, 'err');
+		if (err >= 0 || !numberIsSafeInteger(err)) {
+			throw new (nodeModule('internal/errors').codes.ERR_OUT_OF_RANGE)('err', 'a negative integer', err);
+		}
+	}
 	var util = {
+		// lib/util.js's, over internalBinding('uv').
+		getSystemErrorMap: function getSystemErrorMap() {
+			return nodeModule('internal/util').getSystemErrorMap();
+		},
+		getSystemErrorName: function getSystemErrorName(err) {
+			validateSystemError(err);
+			return nodeModule('internal/util').getSystemErrorName(err);
+		},
+		getSystemErrorMessage: function getSystemErrorMessage(err) {
+			validateSystemError(err);
+			return nodeModule('internal/util').getSystemErrorMessage(err);
+		},
 		inherits: function(ctor, superCtor) {
 			ctor.prototype = Object.create(superCtor.prototype);
 			ctor.prototype.constructor = ctor;
@@ -2182,7 +2135,6 @@ func nodeCompatJSSource() string {
 		'fs': fs,
 		'child_process': child_process,
 		'url': url,
-		'os': osModule,
 		'util': util,
 		'crypto': crypto,
 		'process': globalThis.process,
@@ -2313,6 +2265,67 @@ func nodeCompatJSSource() string {
 			return assertFn;
 		})()
 	};
+	// --- os ---
+	// Built on first require. Its constants are Node's: os.constants is
+	// internalBinding('constants').os, whose signals lib/os.js freezes.
+	defineBuiltinModule('os', function() {
+		var osModule = {
+			platform: function() { return _platform; },
+			arch: function() { return p.arch; },
+			homedir: function() { return __go_getenv('HOME'); },
+			// tmpdir() is Node's: TMPDIR, TMP or TEMP, or /tmp, without a
+			// trailing slash; on Windows TEMP, TMP or the system's temp, without
+			// a trailing backslash unless it is a drive's root.
+			tmpdir: function() {
+				var dir;
+				if (_platform === 'win32') {
+					dir = __go_getenv('TEMP') || __go_getenv('TMP') || (__go_getenv('SystemRoot') || __go_getenv('windir')) + '\\temp';
+					if (dir.length > 1 && dir[dir.length - 1] === '\\' && dir[dir.length - 2] !== ':') dir = stringSlice(dir, 0, -1);
+					return dir;
+				}
+				dir = __go_getenv('TMPDIR') || __go_getenv('TMP') || __go_getenv('TEMP') || '/tmp';
+				if (dir.length > 1 && dir[dir.length - 1] === '/') dir = stringSlice(dir, 0, -1);
+				return dir;
+			},
+			hostname: function() { return __go_os_hostname(); },
+			type: function() { return _platform === 'darwin' ? 'Darwin' : 'Linux'; },
+			release: function() { return ''; },
+			cpus: function() {
+				var n = typeof __go_os_num_cpus === 'function' ? __go_os_num_cpus() : 4;
+				var arr = [];
+				for (var i = 0; i < n; i++) arr.push({model: 'CPU', speed: 2400});
+				return arr;
+			},
+			totalmem: function() { return 8 * 1024 * 1024 * 1024; },
+			freemem: function() { return 4 * 1024 * 1024 * 1024; },
+			userInfo: function() { return JSON.parse(__go_os_userinfo()); },
+			networkInterfaces: function() { return {}; },
+			endianness: function() { return 'LE'; }
+		};
+		var constants = ramuneUtilBridge.nodeConstants().os;
+		objectFreeze(constants.signals);
+		objectDefineProperty(osModule, 'constants', {
+			__proto__: null, configurable: false, enumerable: true, writable: false, value: constants
+		});
+		objectDefineProperty(osModule, 'EOL', {
+			__proto__: null, configurable: true, enumerable: true, writable: false, value: _platform === 'win32' ? '\r\n' : '\n'
+		});
+		objectDefineProperty(osModule, 'devNull', {
+			__proto__: null, configurable: true, enumerable: true, writable: false, value: _platform === 'win32' ? '\\\\.\\nul' : '/dev/null'
+		});
+		return osModule;
+	});
+
+	// The constants module (lib/constants.js): os.constants' dlopen, errno,
+	// priority and signals, and fs.constants, frozen. Node also copies
+	// crypto.constants, OpenSSL's, which the runtime does not have.
+	defineBuiltinModule('constants', function() {
+		var constants = ramuneUtilBridge.nodeConstants();
+		var exports = {};
+		objectAssign(exports, constants.os.dlopen, constants.os.errno, constants.os.priority, constants.os.signals, constants.fs);
+		return objectFreeze(exports);
+	});
+
 	defineBuiltinModule('net', function() {
 		return {
 			Socket: function() { this._events = {}; this.connect = function() { return this; }; this.write = function() { return true; }; this.end = function() {}; this.destroy = function() {}; this.on = function(e,f) { return this; }; },
@@ -4379,7 +4392,6 @@ func nodeCompatJSSource() string {
 	src = strings.Replace(src, "__PLATFORM__", guessPlatform(), 1)
 	src = strings.Replace(src, "__ARCH__", guessArch(), 1)
 	src = strings.Replace(src, "__USER_AGENT__", userAgent, 1)
-	src = strings.Replace(src, "__SIGNALS__", signalConstants(), 1)
 	src = strings.ReplaceAll(src, "__IMPORT_BINDING__", importcall.Binding)
 	return src
 }

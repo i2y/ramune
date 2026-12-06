@@ -1097,7 +1097,7 @@ Linux does not need JIT setup.
 | Module | Coverage | | Module | Coverage |
 |--------|----------|-|--------|----------|
 | path | 100% | | zlib | 90% (Node's own lib/zlib.js over a Go translation of zlib 1.4; Brotli without custom dictionaries; no zstd, no ZIP API) |
-| fs | 90% (async + sync + watch) | | os | 85% |
+| fs | 90% (async + sync + watch) | | os | 85% (os.constants as Node's, from Node's and libuv's sources for each platform; the constants module) |
 | child_process | 80% | | events | 95% (Node's own lib/events.js) |
 | crypto | 85% (+ crypto.subtle) | | url | 80% |
 | stream | 95% (Node's own lib/stream.js and internal streams) | | Buffer | 99% (Node's own lib/buffer.js and string_decoder) |
@@ -1107,7 +1107,7 @@ Linux does not need JIT setup.
 | worker_threads | 90% (Node's Worker and MessagePort API, structured clone, SharedArrayBuffer, Atomics.waitAsync; terminate() stops busy workers; no resource limits) | | querystring | 80% |
 | vm | 70% | | perf_hooks | basic |
 | timers | 95% (Timeout and Immediate objects: ref/unref, hasRef, refresh, close, Symbol.dispose) | | timers/promises | 95% (setTimeout, setImmediate, setInterval async iterator, scheduler, AbortSignal) |
-| util | 90% (Node inspect port, types, promisify with util.promisify.custom, format, debuglog) | | process | 90% (stdin, signals, exit, exitCode, beforeExit and exit events, uncaughtException, unhandledRejection, env, tty, monotonic hrtime and hrtime.bigint; nextTick runs as a microtask) |
+| util | 90% (Node inspect port, types, promisify with util.promisify.custom, format, debuglog, getSystemErrorName/Message/Map) | | process | 90% (stdin, signals, exit, exitCode, beforeExit and exit events, uncaughtException, unhandledRejection, env, tty, monotonic hrtime and hrtime.bigint; nextTick runs as a microtask) |
 | dgram | 70% (UDP) | | async_hooks | basic (AsyncLocalStorage) |
 | tty | 70% (isatty, WriteStream) | | module | createRequire, isBuiltin, require.main and Node's module objects; require and import() resolve as Node's loaders do (exports, imports, conditions, patterns, symbolic links); file-based require with ESM-to-CJS; import() names a CommonJS module's exports as Node's lexer (merve, translated to Go) finds them |
 

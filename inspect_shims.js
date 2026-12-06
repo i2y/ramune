@@ -16,12 +16,14 @@ var inspectPromiseHook = globalObject.__go_inspect_promise;
 var loadNodeInspectGo = globalObject.__go_load_node_inspect;
 var compileNodeModuleGo = globalObject.__go_compile_node_module;
 var nodeNativesGo = globalObject.__go_node_natives;
+var nodeConstantsGo = globalObject.__go_node_constants;
 var consolePlatform = globalObject.__go_console_platform;
 delete globalObject.__go_console_backend;
 delete globalObject.__go_inspect_promise;
 delete globalObject.__go_load_node_inspect;
 delete globalObject.__go_compile_node_module;
 delete globalObject.__go_node_natives;
+delete globalObject.__go_node_constants;
 delete globalObject.__go_console_platform;
 
 var objectGetOwnPropertyDescriptors = Object.getOwnPropertyDescriptors;
@@ -30,6 +32,7 @@ var objectSetPrototypeOf = Object.setPrototypeOf;
 var objectFreeze = Object.freeze;
 var objectCreate = Object.create;
 var objectGetOwnPropertyNames = Object.getOwnPropertyNames;
+var jsonParse = JSON.parse;
 var reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
 var reflectOwnKeys = Reflect.ownKeys;
 var reflectGetPrototypeOf = Reflect.getPrototypeOf;
@@ -591,6 +594,7 @@ function ensureNodeLoader() {
 			console: startupConsole,
 			isBlob: startupIsBlob,
 			zlibNatives: startupZlibNatives,
+			nodeConstants: nodeConstants,
 			queueTask: startupQueueTask,
 			transferMarks: startupTransferMarks,
 			webGlobals: startupWebGlobals,
@@ -703,6 +707,44 @@ function whenNodeModuleLoads(id, hook) {
 }
 function provideNodeModule(id, load) {
 	nodePublicModules[id] = load;
+}
+// The platform's constants of Node's internalBinding('constants') and
+// internalBinding('uv'), from internal/nodeconst's tables.
+// nodeFsConstants() is fs.constants, which the runtime's fs defines as it is
+// installed; nodeConstants() makes the rest on first use: os (os.constants),
+// fs, and uv, libuv's errors as [code, name, message].
+// node_constants.cc's objects have a null prototype and a read-only, not
+// deletable property for each constant (NODE_DEFINE_CONSTANT).
+function constantsObject(list) {
+	var object = objectCreate(null);
+	for (var i = 0; i < list.length; i++) {
+		objectDefineProperty(object, list[i][0], {
+			__proto__: null, value: list[i][1], writable: false, enumerable: true, configurable: false,
+		});
+	}
+	return object;
+}
+var nodeFsConstantsMade;
+function nodeFsConstants() {
+	if (nodeFsConstantsMade === undefined) nodeFsConstantsMade = constantsObject(jsonParse(nodeConstantsGo('fs')));
+	return nodeFsConstantsMade;
+}
+var nodeConstantsMade;
+function nodeConstants() {
+	if (nodeConstantsMade !== undefined) return nodeConstantsMade;
+	var tables = jsonParse(nodeConstantsGo('os'));
+	var os = constantsObject(tables.os);
+	os.dlopen = constantsObject(tables.dlopen);
+	os.errno = constantsObject(tables.errno);
+	os.signals = constantsObject(tables.signals);
+	os.priority = constantsObject(tables.priority);
+	var uv = jsonParse(nodeConstantsGo('uv'));
+	for (var i = 0; i < uv.length; i++) objectFreeze(uv[i]);
+	nodeConstantsMade = objectCreate(null);
+	nodeConstantsMade.os = os;
+	nodeConstantsMade.fs = nodeFsConstants();
+	nodeConstantsMade.uv = objectFreeze(uv);
+	return nodeConstantsMade;
 }
 function captureStartupGlobals() {
 	delete utilBridge.captureStartupGlobals;
@@ -873,6 +915,8 @@ utilBridge = {
 	markModuleNamespace: markModuleNamespace,
 	whenNodeModuleLoads: whenNodeModuleLoads,
 	provideNodeModule: provideNodeModule,
+	nodeFsConstants: nodeFsConstants,
+	nodeConstants: nodeConstants,
 	primordialKeys: function primordialKeys() { ensureNodeLoader(); var keys = reflectOwnKeys(nodePrimordials); var out = []; for (var i = 0; i < keys.length; i++) if (typeof keys[i] === 'string') out[out.length] = keys[i]; return out; },
 };
 objectDefineProperty(globalObject, '__ramuneUtil', {

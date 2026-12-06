@@ -577,19 +577,31 @@ function buildModuleSupport() {
 	};
 
 	var messagingBinding = { __proto__: null, DOMException: state.domException };
-	var constantsBinding = {
-		__proto__: null,
-		os: { __proto__: null, signals: { __proto__: null } },
+	// internalBinding('constants'), made on first use: os and fs are the
+	// objects of os.constants and fs.constants (nodeConstants in
+	// inspect_shims.js); crypto has none of OpenSSL's, which the runtime does
+	// not use.
+	var constantsBinding;
+	function getConstantsBinding() {
+		if (constantsBinding !== undefined) return constantsBinding;
+		var shared = state.nodeConstants();
+		constantsBinding = {
+			__proto__: null,
+			os: shared.os,
+			fs: shared.fs,
+			crypto: { __proto__: null },
+		};
+		// zlib's constants are its binding's (DefineZlibConstants).
+		P.ObjectDefineProperty(constantsBinding, 'zlib', {
+			__proto__: null,
+			get: function zlib() { return requireInternal('binding:zlib').constants; },
+			enumerable: true,
+			configurable: false,
+		});
 		// The formats of GetFormatOfExtensionlessFile (src/node_constants.h).
-		internal: { __proto__: null, EXTENSIONLESS_FORMAT_JAVASCRIPT: 0, EXTENSIONLESS_FORMAT_WASM: 1 },
-	};
-	// zlib's constants are its binding's (DefineZlibConstants).
-	P.ObjectDefineProperty(constantsBinding, 'zlib', {
-		__proto__: null,
-		get: function zlib() { return requireInternal('binding:zlib').constants; },
-		enumerable: true,
-		configurable: false,
-	});
+		constantsBinding.internal = { __proto__: null, EXTENSIONLESS_FORMAT_JAVASCRIPT: 0, EXTENSIONLESS_FORMAT_WASM: 1 };
+		return constantsBinding;
+	}
 	var configBinding = { __proto__: null, hasIntl: false };
 
 	var nodeNatives;
@@ -622,6 +634,9 @@ function buildModuleSupport() {
 		// The Go natives of nodebinding/zlib.js, and the task queue where the
 		// completions of its asynchronous writes run.
 		zlib: state.zlibNatives,
+		// The platform's constants and libuv's errors (nodeConstants in
+		// inspect_shims.js), for binding:uv.
+		nodeConstants: state.nodeConstants,
 		queueTask: state.queueTask,
 		// The marks of markAsUntransferable(), which the runtime's structured
 		// serialization keeps and checks: mark(object) and isMarked(object).
@@ -641,16 +656,16 @@ function buildModuleSupport() {
 		string_decoder: 'binding:string_decoder',
 		icu: 'binding:icu',
 		zlib: 'binding:zlib',
+		uv: 'binding:uv',
 	};
 	function internalBinding(name) {
 		if (bindingModules[name] !== undefined) return requireInternal(bindingModules[name]);
 		if (name === 'util') return utilBinding;
 		if (name === 'types') return types;
-		if (name === 'constants') return constantsBinding;
+		if (name === 'constants') return getConstantsBinding();
 		if (name === 'config') return configBinding;
 		if (name === 'ramune') return ramuneBinding;
 		if (name === 'messaging') return messagingBinding;
-		if (name === 'uv') return { __proto__: null, errmap: new P.Map() };
 		if (name === 'trace_events') return traceEventsBinding;
 		if (name === 'async_context_frame') return asyncContextFrameBinding;
 		if (name === 'url') return urlBinding;
@@ -1000,6 +1015,7 @@ function buildModuleSupport() {
 		'binding:string_decoder': true,
 		'binding:icu': true,
 		'binding:zlib': true,
+		'binding:uv': true,
 	};
 	var shims = {
 		__proto__: null,

@@ -491,7 +491,7 @@ Enabled via `ramune.NodeCompat()`:
 | crypto | 85% | randomBytes, randomUUID, createHash, createHmac, scryptSync, pbkdf2Sync, createCipheriv, createDecipheriv, randomInt, timingSafeEqual, createSign/Verify, generateKeyPairSync, crypto.subtle |
 | stream | 95% | Node's own lib/stream.js and internal streams: Readable, Writable, Duplex, Transform, PassThrough (class extends supported), pipe, async iterators, backpressure, cork/uncork, objectMode, pipeline, finished, compose, Readable.from |
 | zlib | 90% | Node's own lib/zlib.js over a Go translation of zlib 1.4 (the same bytes as zlib 1.4): streams, callbacks and *Sync for gzip, deflate, deflateRaw and unzip, Brotli (no custom dictionaries), crc32; no zstd, no ZIP API |
-| os | 85% | platform, arch, hostname, type, cpus, totalmem, freemem, userInfo |
+| os | 85% | platform, arch, hostname, type, cpus, totalmem, freemem, userInfo, tmpdir, EOL, devNull; os.constants as Node's (errno, signals, priority and dlopen of the platform, generated from Node's and libuv's sources) and the constants module |
 | events | 95% | Node's own lib/events.js: EventEmitter, events.once, events.on, getEventListeners, setMaxListeners, captureRejections, errorMonitor |
 | http/https | 80% | http.request, http.get, http.createServer with streaming response (Go net/http backend) |
 | http2 | 75% | connect, createServer, createSecureServer, trailers, multiplexing, h2c |
@@ -499,7 +499,7 @@ Enabled via `ramune.NodeCompat()`:
 | Buffer | 99% | Node's own lib/buffer.js and string_decoder |
 | url | 80% | parse, format, resolve, fileURLToPath |
 | assert | 80% | ok, strictEqual, deepStrictEqual, throws, doesNotThrow |
-| util | 80% | types, promisify (with util.promisify.custom), callbackify, format, inspect, debuglog |
+| util | 80% | types, promisify (with util.promisify.custom), callbackify, format, inspect, debuglog, getSystemErrorName, getSystemErrorMessage, getSystemErrorMap |
 | worker_threads | 90% | Node's Worker and MessagePort API: Worker (eval, file, ES module and TypeScript), parentPort, workerData, MessageChannel, BroadcastChannel, receiveMessageOnPort, environment data, structured clone with transfers, SharedArrayBuffer, Atomics.waitAsync, terminate() of busy workers; no resource limits |
 | vm | 70% | createContext, runInContext, runInNewContext, Script |
 | readline | 70% | async iterator support |
