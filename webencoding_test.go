@@ -461,3 +461,579 @@ func TestWebEncodingStreamingMatchesWholeInput(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// TestWebEncodingUTF8DifferentialDecode compares the JavaScript UTF-8 fast
+// path with the stateless Go decoder, call by call, while both decoders thread
+// exactly the same packed streaming state through split sequences, byte order
+// marks, errors, fatal resets and ignoreBOM.
+func TestWebEncodingUTF8DifferentialDecode(t *testing.T) {
+	r := newEncodingRuntime(t, ramune.NodeCompat())
+	defer r.Close()
+	if r.Engine() == "ekuma" {
+		t.Skip("Ekuma decodes UTF-8 in Go, the reference itself")
+	}
+	got := mustEvalString(t, r, `(function() {
+		var boundary = [0x00,0x7f,0x80,0x8f,0x90,0x9f,0xa0,0xbf,0xc0,0xc1,0xc2,0xdf,0xe0,0xe1,0xec,0xed,0xee,0xef,0xf0,0xf1,0xf3,0xf4,0xf5,0xff,0xbb];
+		var seed = 1;
+		function random(n) {
+			seed = (seed * 1103515245 + 12345) % 2147483648;
+			return seed % n;
+		}
+		function bytes(list) {
+			var out = new Uint8Array(list.length);
+			for (var i = 0; i < list.length; i++) out[i] = list[i];
+			return out;
+		}
+		var inputs = [
+			[],
+			[0xef], [0xef,0xbb], [0xef,0xbb,0xbf], [0xef,0xbb,0xbf,0x41], [0x41,0xef,0xbb,0xbf],
+			[0xef,0xbb,0xbf,0xef,0xbb,0xbf,0x41], [0xef,0x41], [0xef,0xbb,0x41],
+			[0xc2], [0xc2,0x80], [0xc2,0xbf], [0xdf,0xbf],
+			[0xe0], [0xe0,0xa0], [0xe0,0xa0,0x80], [0xe0,0x80,0x80], [0xe0,0x9f,0xbf],
+			[0xe1,0x80,0x80], [0xec,0xbf,0xbf], [0xed,0x80,0x80], [0xed,0x9f,0xbf], [0xed,0xa0,0x80], [0xed,0xbf,0xbf],
+			[0xee,0x80,0x80], [0xef,0xbf,0xbd],
+			[0xf0], [0xf0,0x90], [0xf0,0x90,0x80], [0xf0,0x90,0x80,0x80], [0xf0,0x8f,0xbf,0xbf],
+			[0xf1,0x80,0x80,0x80], [0xf3,0xbf,0xbf,0xbf], [0xf4,0x80,0x80,0x80], [0xf4,0x8f,0xbf,0xbf], [0xf4,0x90,0x80,0x80],
+			[0xf5], [0xf5,0x80,0x80,0x80], [0xff], [0x80], [0xbf], [0xc0,0x80], [0xc1,0xbf],
+			[0xe2,0x82,0x41], [0xe2,0x41,0x82], [0xf0,0x9f,0x41], [0xf0,0x9f,0x92,0x41],
+			[0x41,0xf0,0x9f,0x92,0xa9,0x42], [0xf0,0x9f,0x92], [0xf0,0x9f]
+		];
+		for (var ri = 0; ri < 36; ri++) {
+			var len = random(13), list = [];
+			for (var j = 0; j < len; j++) list.push(boundary[random(boundary.length)]);
+			inputs.push(list);
+		}
+		var longInputs = [];
+		for (var li = 0; li < 16; li++) {
+			var longLen = 20 + random(90), longList = [];
+			for (var lj = 0; lj < longLen; lj++) longList.push(boundary[random(boundary.length)]);
+			longInputs.push(longList);
+		}
+
+		var empty = new Uint8Array(0);
+		function makeReference(fatal, ignoreBOM) {
+			return { state: 0, fatal: fatal, ignoreBOM: ignoreBOM };
+		}
+		function referenceDecode(ref, input, stream) {
+			var stateIn = ref.state;
+			if (ref.ignoreBOM && stateIn % 16 < 8) stateIn += 8;
+			var packed = __go_webenc_decode('utf-8', input === undefined ? empty : input, !stream, stateIn, ref.fatal);
+			var errored = packed.charCodeAt(0) === 49;
+			var newState = parseInt(packed.slice(1, 9), 16);
+			if (!stream) ref.state = 0;
+			else ref.state = newState;
+			if (errored && ref.fatal) throw new TypeError('The encoded data was not valid');
+			return packed.slice(9);
+		}
+		function hex(input) {
+			var parts = [];
+			for (var i = 0; i < input.length; i++) parts.push(input[i].toString(16));
+			return parts.join(' ');
+		}
+		function units(s) {
+			if (s === null) return '<throw>';
+			var parts = [];
+			for (var i = 0; i < s.length && i < 30; i++) parts.push(s.charCodeAt(i).toString(16));
+			return parts.join(' ');
+		}
+
+		var sequences = 0, calls = 0, mismatches = 0, samples = [];
+		function compareCall(decoder, ref, input, stream, context) {
+			calls++;
+			var actualText = null, expectedText = null, actualThrew = false, expectedThrew = false;
+			try {
+				if (input === undefined) actualText = decoder.decode();
+				else actualText = decoder.decode(input, stream ? { stream: true } : undefined);
+			} catch (actualError) {
+				actualThrew = true;
+			}
+			try {
+				expectedText = referenceDecode(ref, input, stream);
+			} catch (expectedError) {
+				expectedThrew = true;
+			}
+			if (actualThrew !== expectedThrew || (!actualThrew && actualText !== expectedText)) {
+				mismatches++;
+				if (samples.length < 8) {
+					samples.push(context + ' input[' + (input === undefined ? 'flush' : hex(input)) + '] stream=' + stream +
+						': actual ' + (actualThrew ? 'throw' : units(actualText)) + ', reference ' + (expectedThrew ? 'throw' : units(expectedText)));
+				}
+				return false;
+			}
+			return true;
+		}
+		function runChunks(list, chunks, fatal, ignoreBOM, context) {
+			sequences++;
+			var decoder = new TextDecoder('utf-8', { fatal: fatal, ignoreBOM: ignoreBOM });
+			var ref = makeReference(fatal, ignoreBOM);
+			for (var i = 0; i < chunks.length; i++) compareCall(decoder, ref, chunks[i], true, context + ' chunk ' + i);
+			compareCall(decoder, ref, undefined, false, context + ' final');
+		}
+		function runWhole(list, fatal, ignoreBOM, context) {
+			sequences++;
+			var input = bytes(list);
+			var decoder = new TextDecoder('utf-8', { fatal: fatal, ignoreBOM: ignoreBOM });
+			var ref = makeReference(fatal, ignoreBOM);
+			compareCall(decoder, ref, input, false, context + ' whole');
+		}
+		function runOptions(list, callback) {
+			for (var fatal of [false, true]) {
+				for (var ignoreBOM of [false, true]) callback(fatal, ignoreBOM);
+			}
+		}
+
+		for (var ii = 0; ii < inputs.length; ii++) {
+			(function(list, index) {
+				var input = bytes(list);
+				runOptions(list, function(fatal, ignoreBOM) {
+					var context = 'input ' + index + ' fatal=' + fatal + ' ignoreBOM=' + ignoreBOM;
+					runWhole(list, fatal, ignoreBOM, context);
+					for (var cut = 0; cut <= input.length; cut++) {
+						runChunks(list, [input.subarray(0, cut), input.subarray(cut)], fatal, ignoreBOM, context + ' split ' + cut);
+					}
+				});
+			})(inputs[ii], ii);
+		}
+		for (var wi = 0; wi < longInputs.length; wi++) {
+			(function(list, index) {
+				var input = bytes(list);
+				runOptions(list, function(fatal, ignoreBOM) {
+					var chunks = [], pos = 0;
+					while (pos < input.length) {
+						var step = 1 + random(9);
+						chunks.push(input.subarray(pos, Math.min(input.length, pos + step)));
+						pos += step;
+					}
+					runChunks(list, chunks, fatal, ignoreBOM, 'long input ' + index + ' fatal=' + fatal + ' ignoreBOM=' + ignoreBOM);
+				});
+			})(longInputs[wi], wi);
+		}
+		// Long ASCII runs, which the decoder copies with the built-in set, and
+		// inputs past the 8192 code units of its scratch, with sequences across
+		// that boundary, whole and in chunks.
+		function repeat(list, n) {
+			var out = [];
+			for (var k = 0; k < n; k++) for (var m = 0; m < list.length; m++) out.push(list[m]);
+			return out;
+		}
+		var ascii = function(n) { return repeat([0x61], n); };
+		var bigInputs = [
+			ascii(63).concat([0xe2,0x82,0xac]), ascii(64).concat([0xe2,0x82,0xac]), ascii(65).concat([0xc3]),
+			[0xc3,0xa9].concat(ascii(200), [0xf0,0x9f,0x92,0xa9], ascii(100)),
+			ascii(8191).concat([0xf0,0x9f,0x92,0xa9], ascii(10)), ascii(8190).concat([0xf0,0x9f,0x92,0xa9]),
+			ascii(8192).concat([0xe2,0x82]), ascii(8191).concat([0xff], ascii(3)), ascii(20000),
+			[0xef,0xbb,0xbf].concat(ascii(9000)), repeat([0x61,0xc3,0xa9,0xe2,0x82,0xac,0xf0,0x9f,0x92,0xa9], 3000),
+			repeat([0x61,0xed,0xa0,0x80,0x62,0xf4,0x90,0x80,0x80], 2500)
+		];
+		for (var bi = 0; bi < bigInputs.length; bi++) {
+			(function(list, index) {
+				var input = bytes(list);
+				runOptions(list, function(fatal, ignoreBOM) {
+					var context = 'big input ' + index + ' fatal=' + fatal + ' ignoreBOM=' + ignoreBOM;
+					runWhole(list, fatal, ignoreBOM, context);
+					var chunks = [], pos = 0;
+					while (pos < input.length) {
+						var step = 1 + random(3000);
+						chunks.push(input.subarray(pos, Math.min(input.length, pos + step)));
+						pos += step;
+					}
+					runChunks(list, chunks, fatal, ignoreBOM, context + ' chunked');
+				});
+			})(bigInputs[bi], bi);
+		}
+		return mismatches === 0 ? 'ok sequences=' + sequences + ' calls=' + calls : mismatches + ' mismatches in ' + calls + ' calls\n' + samples.join('\n');
+	})()`)
+	if !strings.HasPrefix(got, "ok ") {
+		t.Fatal(got)
+	}
+	t.Log(got)
+}
+
+// TestWebEncodingUTF8DifferentialEncode compares encode and encodeInto with
+// the Go encoder. The reference performs its own USVString conversion so lone
+// surrogates exercise both the JavaScript conversion and the byte encoder.
+func TestWebEncodingUTF8DifferentialEncode(t *testing.T) {
+	r := newEncodingRuntime(t, ramune.NodeCompat())
+	defer r.Close()
+	got := mustEvalString(t, r, `(function() {
+		var seed = 7;
+		function random(n) {
+			seed = (seed * 1103515245 + 12345) % 2147483648;
+			return seed % n;
+		}
+		function usv(value) {
+			var s = String(value), out = null;
+			for (var i = 0; i < s.length; i++) {
+				var c = s.charCodeAt(i);
+				if (c >= 0xd800 && c <= 0xdbff) {
+					if (i + 1 < s.length) {
+						var d = s.charCodeAt(i + 1);
+						if (d >= 0xdc00 && d <= 0xdfff) {
+							if (out !== null) out += s[i] + s[i + 1];
+							i++;
+							continue;
+						}
+					}
+					if (out === null) out = s.slice(0, i);
+					out += '\ufffd';
+					continue;
+				}
+				if (c >= 0xdc00 && c <= 0xdfff) {
+					if (out === null) out = s.slice(0, i);
+					out += '\ufffd';
+					continue;
+				}
+				if (out !== null) out += s[i];
+			}
+			return out === null ? s : out;
+		}
+		function sameBytes(a, b) {
+			if (a.length !== b.length) return false;
+			for (var i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+			return true;
+		}
+		function byteList(a) {
+			var out = [];
+			for (var i = 0; i < a.length && i < 40; i++) out.push(a[i].toString(16));
+			return out.join(' ');
+		}
+		function unitList(s) {
+			var out = [];
+			for (var i = 0; i < s.length && i < 40; i++) out.push(s.charCodeAt(i).toString(16));
+			return out.join(' ');
+		}
+		function referenceEncodeInto(text, destination) {
+			var packed = __go_webenc_encodeinto(usv(text), destination.length);
+			var read = ((packed[0] << 24) | (packed[1] << 16) | (packed[2] << 8) | packed[3]) >>> 0;
+			var written = ((packed[4] << 24) | (packed[5] << 16) | (packed[6] << 8) | packed[7]) >>> 0;
+			if (written > 0) destination.set(new Uint8Array(packed.buffer, 8, written));
+			return { read: read, written: written };
+		}
+
+		var strings = [
+			'', 'A', 'abcdefg', 'abcdefgh', '\u00e9', '\u20ac', '\u3042', '\u{1f499}',
+			'\ud800', '\udc00', 'A\ud800', '\ud800A', 'A\udc00', '\udc00A',
+			'\ud800\ud800\udc00', '\ud800A\udc00', 'abcdef\ud800', 'abcde\ud800f',
+			'A\u00e9\u3042\u{1f499}', '\u{1f499}A', 'A\u{1f499}', '\u{1f499}\u{1f499}\u{1f499}'
+		];
+		for (var si = 0; si < 42; si++) {
+			var target = random(25), text = '';
+			while (text.length < target) {
+				var kind = random(12);
+				if (kind < 4) text += String.fromCharCode(0x20 + random(0x5f));
+				else if (kind < 6) text += String.fromCharCode(0x80 + random(0x780));
+				else if (kind < 8) text += String.fromCharCode(0x800 + random(0xf000));
+				else if (kind < 10 && text.length + 1 < target) text += String.fromCharCode(0xd800 + random(0x400), 0xdc00 + random(0x400));
+				else text += random(2) ? String.fromCharCode(0xd800 + random(0x400)) : String.fromCharCode(0xdc00 + random(0x400));
+			}
+			strings.push(text);
+		}
+		var mixedUnit = 'a\u00e9\u3042\u{1f499}';
+		var largeMixed = mixedUnit;
+		while (largeMixed.length < 1100) largeMixed += mixedUnit;
+		var largeASCII = 'abcdefghijklmnopqrstuvwxyz';
+		while (largeASCII.length < 1100) largeASCII += largeASCII;
+		strings.push(largeASCII.slice(0, 1024), largeMixed.slice(0, 1024));
+		// Past the encoder's scratch of 3 * 8192 bytes, and non-ASCII only at
+		// the end, after the ASCII prefix the encoder writes first.
+		var huge = largeASCII;
+		while (huge.length < 9000) huge += largeASCII;
+		strings.push(huge + '\u20ac', huge + '\ud800', largeMixed + largeMixed + largeMixed + largeMixed + largeMixed + largeMixed + largeMixed + largeMixed);
+		// Three bytes per code unit, the most there is: 8192 code units fill
+		// the scratch exactly, more need a larger one.
+		strings.push('\u3042'.repeat(8192), '\u3042'.repeat(8193), '\u3042'.repeat(9000), 'a' + '\u3042'.repeat(12000) + '\udc00');
+
+		var encoder = new TextEncoder();
+		var encodeCases = 0, intoCases = 0, mismatches = 0, samples = [];
+		function mismatch(context, detail) {
+			mismatches++;
+			if (samples.length < 8) samples.push(context + ': ' + detail);
+		}
+		for (var ti = 0; ti < strings.length; ti++) {
+			var text = strings[ti];
+			encodeCases++;
+			var expected = __go_webenc_encode(usv(text));
+			var actual = encoder.encode(text);
+			if (!sameBytes(actual, expected)) {
+				mismatch('encode string ' + ti + ' units[' + unitList(text) + ']', 'actual [' + byteList(actual) + '] reference [' + byteList(expected) + ']');
+			}
+			if (actual.buffer.byteLength !== actual.length) {
+				mismatch('encode string ' + ti, 'result buffer byteLength ' + actual.buffer.byteLength + ' != length ' + actual.length);
+			}
+			if (expected.buffer.byteLength !== expected.length) {
+				mismatch('encode string ' + ti, 'Go reference buffer byteLength ' + expected.buffer.byteLength + ' != length ' + expected.length);
+			}
+
+			var exhaustive = expected.length <= 80;
+			var firstCap = 0, lastCap = exhaustive ? expected.length + 3 : -1;
+			var caps = [];
+			if (exhaustive) {
+				for (var cap = firstCap; cap <= lastCap; cap++) caps.push(cap);
+			} else {
+				caps = [0, 1, 2, 3, 4, 7, 8, expected.length - 1, expected.length, expected.length + 3];
+			}
+			for (var ci = 0; ci < caps.length; ci++) {
+				var capacity = caps[ci];
+				if (capacity < 0) continue;
+				intoCases++;
+				var actualDest = new Uint8Array(capacity);
+				var expectedDest = new Uint8Array(capacity);
+				for (var di = 0; di < capacity; di++) {
+					actualDest[di] = 0xee;
+					expectedDest[di] = 0xee;
+				}
+				var actualResult = encoder.encodeInto(text, actualDest);
+				var expectedResult = referenceEncodeInto(text, expectedDest);
+				if (actualResult.read !== expectedResult.read || actualResult.written !== expectedResult.written || !sameBytes(actualDest, expectedDest)) {
+					mismatch('encodeInto string ' + ti + ' capacity ' + capacity + ' units[' + unitList(text) + ']',
+						'actual read/write ' + actualResult.read + '/' + actualResult.written + ' bytes[' + byteList(actualDest) + '] reference ' +
+						expectedResult.read + '/' + expectedResult.written + ' bytes[' + byteList(expectedDest) + ']');
+				}
+			}
+		}
+		return mismatches === 0 ? 'ok encodeCases=' + encodeCases + ' encodeIntoCases=' + intoCases : mismatches + ' mismatches\n' + samples.join('\n');
+	})()`)
+	if !strings.HasPrefix(got, "ok ") {
+		t.Fatal(got)
+	}
+	t.Log(got)
+}
+
+// TestWebEncodingIntrinsicRobustness replaces the built-ins TextDecoder and
+// TextEncoder use, and the accessors their fast paths read through, with
+// functions that throw; every result must stay the same.
+func TestWebEncodingIntrinsicRobustness(t *testing.T) {
+	r := newEncodingRuntime(t, ramune.NodeCompat())
+	defer r.Close()
+	got := mustEvalString(t, r, `(function() {
+		var defineProperty = Object.defineProperty, getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+		var source = 'A\u00e9\u{1f600}';
+		var long = 'x'.repeat(100) + source + 'y'.repeat(9000) + source;
+		var encoder = new TextEncoder();
+		var sourceBytes = encoder.encode(source), longBytes = encoder.encode(long);
+		var sourceBuffer = sourceBytes.slice().buffer, sourceView = new DataView(sourceBytes.slice().buffer);
+		var chunks = [sourceBytes.subarray(0, 1), sourceBytes.subarray(1, 2), sourceBytes.subarray(2, 4), sourceBytes.subarray(4, 5), sourceBytes.subarray(5)];
+		var invalidBytes = new Uint8Array([0x41, 0xff]), legacyBytes = new Uint8Array([0x80, 0x41]);
+		var destinations = [[new Uint8Array(7), new Uint8Array(150)], [new Uint8Array(7), new Uint8Array(150)]];
+
+		// Results go into an object under string keys: once Array.prototype
+		// has an index setter, the test cannot fill arrays either.
+		function run(destination) {
+			var res = {}, n = 0;
+			function put(v) { res['k' + (n++)] = v; }
+			put(new TextDecoder('\tUTF-8 ').encoding);
+			put(new TextDecoder('Latin1').encoding);
+			var decoder = new TextDecoder();
+			put(decoder.decode(sourceBytes));
+			put(decoder.decode(sourceBuffer));
+			put(decoder.decode(sourceView));
+			put(decoder.decode(longBytes));
+			var streaming = new TextDecoder(), text = '';
+			for (var i = 0; i < 5; i++) text += streaming.decode(chunks[i], { stream: true });
+			put(text + streaming.decode());
+			try {
+				new TextDecoder('utf-8', { fatal: true }).decode(invalidBytes);
+				put('no error');
+			} catch (error) {
+				put(error instanceof TypeError);
+			}
+			put(new TextDecoder('windows-1252').decode(legacyBytes));
+			put(encoder.encode(source));
+			put(encoder.encode('\ud800'));
+			put(encoder.encode(long));
+			put(encoder.encode(''));
+			put(encoder.encodeInto(source, destination[0]));
+			put(encoder.encodeInto(long, destination[1]));
+			res.count = n;
+			return res;
+		}
+		function serialize(res, destination) {
+			var parts = [];
+			for (var i = 0; i < res.count; i++) {
+				var v = res['k' + i];
+				parts.push(v instanceof Uint8Array ? 'bytes ' + Array.from(v).join(',') + ' buffer ' + v.buffer.byteLength : JSON.stringify(v));
+			}
+			parts.push(Array.from(destination[0]).join(','), Array.from(destination[1]).join(','));
+			return parts.join('\n');
+		}
+
+		var before = serialize(run(destinations[0]), destinations[0]);
+
+		var saved = [];
+		function patch(object, name, descriptor) {
+			saved.push([object, name, getOwnPropertyDescriptor(object, name)]);
+			descriptor.configurable = true;
+			defineProperty(object, name, descriptor);
+		}
+		var thrower = function() { throw new Error('replaced built-in was used'); };
+		var typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+		var accessors = [
+			[typedArrayPrototype, ['length', 'buffer', 'byteOffset', 'byteLength', Symbol.toStringTag]],
+			[Uint8Array.prototype, ['length']], [Uint16Array.prototype, ['length']],
+			[DataView.prototype, ['buffer', 'byteOffset', 'byteLength']], [ArrayBuffer.prototype, ['byteLength']],
+			[Array.prototype, ['0', '1', '2', '3']]
+		];
+		var values = [
+			[String.prototype, ['charCodeAt', 'isWellFormed', 'toWellFormed', 'slice']], [String, ['fromCharCode']],
+			[Function.prototype, ['apply', 'call', 'bind']], [Object.prototype, ['__lookupGetter__']],
+			[typedArrayPrototype, ['set', 'subarray']], [ArrayBuffer, ['isView']],
+			[globalThis, ['String', 'parseInt', 'Uint8Array', 'Uint16Array']]
+		];
+		for (var a = 0; a < accessors.length; a++) {
+			for (var an = 0; an < accessors[a][1].length; an++) patch(accessors[a][0], accessors[a][1][an], { get: thrower, set: thrower });
+		}
+		for (var v = 0; v < values.length; v++) {
+			for (var vn = 0; vn < values[v][1].length; vn++) patch(values[v][0], values[v][1][vn], { value: thrower, writable: true });
+		}
+		var patched, failure = null;
+		try {
+			patched = run(destinations[1]);
+		} catch (error) {
+			failure = error;
+		}
+		for (var si = saved.length - 1; si >= 0; si--) {
+			if (saved[si][2]) defineProperty(saved[si][0], saved[si][1], saved[si][2]);
+			else delete saved[si][0][saved[si][1]];
+		}
+		if (failure !== null) return 'threw with replaced built-ins: ' + failure;
+		var after = serialize(patched, destinations[1]);
+		if (after !== before) return 'results changed:\n' + before + '\n---\n' + after;
+		if (patched.k2 !== source || patched.k3 !== source || patched.k4 !== source || patched.k5 !== long ||
+			patched.k6 !== source || patched.k7 !== true || patched.k8 !== '\u20acA') {
+			return 'wrong results: ' + after;
+		}
+		return 'ok';
+	})()`)
+	if got != "ok" {
+		t.Fatal(got)
+	}
+}
+
+// TestWebEncodingTypedArrayLengthReplaced replaces the length accessor of one
+// typed array prototype at a time, as a script can: the decoder reads
+// lengths through prototypes only while they are the built-in accessor.
+func TestWebEncodingTypedArrayLengthReplaced(t *testing.T) {
+	r := newEncodingRuntime(t, ramune.NodeCompat())
+	defer r.Close()
+	got := mustEvalString(t, r, `(function() {
+		var source = 'x'.repeat(100) + 'A\u00e9\u{1f600}' + 'y'.repeat(9000) + 'z'.repeat(10);
+		var bytes = new TextEncoder().encode(source);
+		var prototypes = [['Uint8Array', Uint8Array.prototype], ['Uint16Array', Uint16Array.prototype],
+			['%TypedArray%', Object.getPrototypeOf(Uint8Array.prototype)]];
+		for (var i = 0; i < prototypes.length; i++) {
+			var prototype = prototypes[i][1], saved = Object.getOwnPropertyDescriptor(prototype, 'length');
+			Object.defineProperty(prototype, 'length', { get: function() { return 1; }, configurable: true });
+			var text, streamed = '';
+			try {
+				text = new TextDecoder().decode(bytes);
+				var decoder = new TextDecoder();
+				for (var at = 0; at < bytes.byteLength; at += 4000) streamed += decoder.decode(bytes.subarray(at, at + 4000), { stream: true });
+				streamed += decoder.decode();
+			} finally {
+				if (saved) Object.defineProperty(prototype, 'length', saved);
+				else delete prototype.length;
+			}
+			if (text !== source || streamed !== source) return prototypes[i][0] + '.prototype.length replaced: wrong text';
+		}
+		return 'ok';
+	})()`)
+	if got != "ok" {
+		t.Fatal(got)
+	}
+}
+
+func TestWebEncodingUTF8LabelResolutionStaysInJS(t *testing.T) {
+	r := newEncodingRuntime(t, ramune.NodeCompat())
+	defer r.Close()
+
+	// The six UTF-8 labels are trimmed and ASCII-lowercased. U+212A is not
+	// ASCII-lowercase folding: it must not become k and turn the Kelvin sign
+	// into the "ksc5601" label.
+	mustEvalTrue(t, r, `(function() {
+		var labels = ['unicode-1-1-utf-8', 'unicode11utf8', 'unicode20utf8', 'utf-8', 'utf8', 'x-unicode20utf8'];
+		for (var i = 0; i < labels.length; i++) {
+			if (new TextDecoder('\t\n\f\r ' + labels[i].toUpperCase() + '\t\n\f\r ').encoding !== 'utf-8') return false;
+		}
+		var invalidLabels = ['\u212aSC5601', 'utf -8', 'utf8\u0000', '\u00a0utf-8', 'utf-8\u000b'];
+		for (var j = 0; j < invalidLabels.length; j++) {
+			try {
+				new TextDecoder(invalidLabels[j]);
+				return false;
+			} catch (invalid) {
+				if (!(invalid instanceof RangeError)) return false;
+			}
+		}
+		return true;
+	})()`)
+
+	// No label, and the usual spellings, resolve without the Go resolver. With
+	// the JavaScript UTF-8 path (JavaScriptCore) every UTF-8 label does;
+	// Ekuma resolves the others in Go, which is faster there.
+	labels := `['utf-8', 'utf8']`
+	if r.Engine() != "ekuma" {
+		labels = `['utf-8', 'utf8', '  UTF8\n', '\tUnicode-1-1-UTF-8 ', 'x-unicode20utf8']`
+	}
+	mustEvalTrue(t, r, `(function() {
+		var labels = `+labels+`;
+		var original = __go_webenc_label;
+		var called = false;
+		__go_webenc_label = function() {
+			called = true;
+			throw new Error('Go label resolver called');
+		};
+		try {
+			if (new TextDecoder().encoding !== 'utf-8') return false;
+			for (var i = 0; i < labels.length; i++) {
+				if (new TextDecoder(labels[i]).encoding !== 'utf-8') return false;
+			}
+			if (called) return false;
+			try {
+				new TextDecoder('shift_jis');
+			} catch (expected) {
+				if (expected.message !== 'Go label resolver called') return false;
+			}
+			return called;
+		} finally {
+			__go_webenc_label = original;
+		}
+	})()`)
+}
+
+func TestWebEncodingUTF8BufferSourceForms(t *testing.T) {
+	r := newEncodingRuntime(t, ramune.NodeCompat())
+	defer r.Close()
+	mustEvalTrue(t, r, `(function() {
+		var expected = 'A\u00e9\u{1f600}';
+		var bytes = [0x41,0xc3,0xa9,0xf0,0x9f,0x98,0x80];
+		var backing = new ArrayBuffer(bytes.length + 5);
+		var all = new Uint8Array(backing);
+		for (var i = 0; i < bytes.length; i++) all[3 + i] = bytes[i];
+		var forms = [
+			new Uint8Array(backing, 3, bytes.length),
+			new DataView(backing, 3, bytes.length),
+			backing.slice(3, 3 + bytes.length)
+		];
+		for (var f = 0; f < forms.length; f++) {
+			if (new TextDecoder().decode(forms[f]) !== expected) return false;
+		}
+		// A wider typed array is decoded as the bytes it covers, not as its elements.
+		if (new TextDecoder().decode(new Uint16Array(backing, 2, 4)) !== '\u0000' + expected) return false;
+		var detached = new Uint8Array(bytes);
+		var decoder = new TextDecoder();
+		var text = decoder.decode(detached, {
+			get stream() {
+				detached.buffer.transfer(0);
+				return false;
+			}
+		});
+		if (text !== '') return false;
+		// Views a resizable buffer no longer covers have no bytes.
+		var resizable = new ArrayBuffer(8, { maxByteLength: 16 });
+		new Uint8Array(resizable).set([0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68]);
+		var tracking = new Uint8Array(resizable, 2), fixed = new Uint8Array(resizable, 4, 4), dataView = new DataView(resizable, 4, 4);
+		if (decoder.decode(tracking) !== 'cdefgh' || decoder.decode(fixed) !== 'efgh' || decoder.decode(dataView) !== 'efgh') return false;
+		resizable.resize(6);
+		return decoder.decode(tracking) === 'cdef' && decoder.decode(fixed) === '' && decoder.decode(dataView) === '' &&
+			decoder.decode(resizable) === 'abcdef';
+	})()`)
+}

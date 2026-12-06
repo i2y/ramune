@@ -10,19 +10,24 @@ import "sync"
 // Uint8Array. It checks the internal slots through the built-in accessors,
 // which it keeps when it is evaluated, before any polyfill: neither objects
 // that only look like buffers nor scripts that later replace the built-ins
-// change what Go receives.
+// change what Go receives. It tells the kinds apart without throwing, except
+// for a SharedArrayBuffer and for values that are none of them.
 const bufferSourceViewJS = `(function() {
 	'use strict';
 	var U8 = Uint8Array;
 	var call = Function.prototype.call.bind(Function.prototype.call);
+	var isView = ArrayBuffer.isView;
 	function getter(prototype, name) {
 		return Object.getOwnPropertyDescriptor(prototype, name).get;
 	}
 	var typedArray = Object.getPrototypeOf(Uint8Array.prototype);
-	var views = [
-		[getter(typedArray, 'buffer'), getter(typedArray, 'byteOffset'), getter(typedArray, 'byteLength')],
-		[getter(DataView.prototype, 'buffer'), getter(DataView.prototype, 'byteOffset'), getter(DataView.prototype, 'byteLength')]
-	];
+	var typedArrayName = getter(typedArray, Symbol.toStringTag);
+	var typedArrayBuffer = getter(typedArray, 'buffer');
+	var typedArrayByteOffset = getter(typedArray, 'byteOffset');
+	var typedArrayByteLength = getter(typedArray, 'byteLength');
+	var dataViewBuffer = getter(DataView.prototype, 'buffer');
+	var dataViewByteOffset = getter(DataView.prototype, 'byteOffset');
+	var dataViewByteLength = getter(DataView.prototype, 'byteLength');
 	var buffers = [getter(ArrayBuffer.prototype, 'byteLength')];
 	// Only a native SharedArrayBuffer has the accessor; the one NodeCompat
 	// emulates on JavaScriptCore has none.
@@ -30,30 +35,31 @@ const bufferSourceViewJS = `(function() {
 		Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength');
 	if (shared && shared.get) buffers.push(shared.get);
 	return function bufferSourceView(value) {
-		for (var i = 0; i < views.length; i++) {
-			var buffer, offset, length;
+		var offset, length;
+		// The toStringTag accessor returns undefined for anything but a typed
+		// array, and a typed array's accessors return 0 once its buffer was
+		// detached or no longer covers it.
+		if (call(typedArrayName, value) !== undefined) {
+			length = call(typedArrayByteLength, value);
+			return length === 0 ? new U8(0) : new U8(call(typedArrayBuffer, value), call(typedArrayByteOffset, value), length);
+		}
+		if (isView(value)) {
+			// A DataView, whose accessors throw instead.
 			try {
-				buffer = call(views[i][0], value);
-			} catch (notThisView) {
-				continue;
-			}
-			try {
-				offset = call(views[i][1], value);
-				length = call(views[i][2], value);
+				offset = call(dataViewByteOffset, value);
+				length = call(dataViewByteLength, value);
 			} catch (outOfBounds) {
-				// A DataView whose buffer was detached or shrank.
 				return new U8(0);
 			}
-			return length === 0 ? new U8(0) : new U8(buffer, offset, length);
+			return length === 0 ? new U8(0) : new U8(call(dataViewBuffer, value), offset, length);
 		}
-		for (var j = 0; j < buffers.length; j++) {
-			var byteLength;
+		for (var i = 0; i < buffers.length; i++) {
 			try {
-				byteLength = call(buffers[j], value);
+				length = call(buffers[i], value);
 			} catch (notThisBuffer) {
 				continue;
 			}
-			return byteLength === 0 ? new U8(0) : new U8(value, 0, byteLength);
+			return length === 0 ? new U8(0) : new U8(value, 0, length);
 		}
 		return undefined;
 	};

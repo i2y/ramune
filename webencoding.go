@@ -979,7 +979,11 @@ func (r *Runtime) installWebEncoding() error {
 	if err := r.registerFuncLocked("__go_webenc_encodeinto", goWebEncodingEncodeInto); err != nil {
 		return err
 	}
-	return r.execLocked(webEncodingJSSource())
+	// JavaScriptCore's JIT converts UTF-8 in less time than a call into Go
+	// that carries the bytes takes, at every size. Ekuma interprets the
+	// conversion loops but calls Go cheaply, and Go is faster there from
+	// about eight bytes up, so Go converts every encoding on Ekuma.
+	return r.execLocked(webEncodingJSSource(r.Engine() != "ekuma"))
 }
 
 func (r *Runtime) installWebEncodingStreams() error {
