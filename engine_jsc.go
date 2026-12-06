@@ -232,6 +232,7 @@ type Runtime struct {
 	webcryptoKeys      *webcryptoKeyCache  // parsed CryptoKey material, by material
 	gcConfig           GCConfig            // GC configuration
 	perms              *Permissions        // permission policy
+	packageConfigs     *packageConfigCache // the package.json files the module loaders read (nodemodules.go)
 	stdout             io.Writer           // console.log output
 	stderr             io.Writer           // console.error output
 	poolHandleFn       uintptr             // cached __poolHandleFast JSObjectRef (for RuntimePool)

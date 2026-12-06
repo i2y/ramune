@@ -45,6 +45,8 @@ var numberConstructor = Number;
 var stringConstructor = String;
 var setConstructor = Set;
 var encodeURIFunction = encodeURI;
+// The URI functions, which Node's primordials copy.
+var uriFunctions = [decodeURI, decodeURIComponent, encodeURI, encodeURIComponent];
 var symbolIterator = Symbol.iterator;
 var symbolToStringTag = Symbol.toStringTag;
 var symbolHasInstance = Symbol.hasInstance;
@@ -515,6 +517,7 @@ function makeLazyContext() {
 		stringConstructor: stringConstructor,
 		setConstructor: setConstructor,
 		encodeURIFunction: encodeURIFunction,
+		uriFunctions: uriFunctions,
 		symbolIterator: symbolIterator,
 		symbolFor: symbolFor,
 		namespaceCaptures: namespaceCaptures,
@@ -682,14 +685,15 @@ var startupWebGlobalNames = [
 	'TransformStream', 'TransformStreamDefaultController', 'WritableStream',
 	'WritableStreamDefaultWriter', 'WritableStreamDefaultController',
 	'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'TextEncoderStream',
-	'TextDecoderStream', 'CompressionStream', 'DecompressionStream',
+	'TextDecoderStream', 'CompressionStream', 'DecompressionStream', 'URL',
 ];
 var startupWebGlobals = objectCreate(null);
 var startupEventTargetStates;
 // The functions the install steps register to run after a Node module
-// first loads (whenNodeModuleLoads), and the modules the runtime implements
-// itself that Node's modules require by their public ids
-// (provideNodeModule), such as async_hooks.
+// first loads (whenNodeModuleLoads), and the modules, or parts of modules,
+// the runtime implements itself that Node's modules require
+// (provideNodeModule): public ones such as async_hooks, and internal ones
+// such as the package.json reader of the module loaders.
 var nodeModuleLoadHooks = objectCreate(null);
 var nodePublicModules = objectCreate(null);
 function whenNodeModuleLoads(id, hook) {

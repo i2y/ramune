@@ -1,0 +1,57 @@
+{
+  "36": {
+    "result": [
+      null,
+      null,
+      "none",
+      null,
+      "{[1]",
+      null
+    ],
+    "reason": "Node v26.14.0's simdjson 5.1.1 skips an object whose first token is not a key; simdjson 5.3.0, which the local Node links, rejects it"
+  },
+  "37": {
+    "result": [
+      null,
+      null,
+      "none",
+      null,
+      "{1",
+      null
+    ],
+    "reason": "Node v26.14.0's simdjson 5.1.1 skips an object whose first token is not a key; simdjson 5.3.0, which the local Node links, rejects it"
+  },
+  "83": {
+    "result": [
+      null,
+      null,
+      "none",
+      null,
+      null,
+      null
+    ],
+    "reason": "Node v26.14.0's simdjson 5.1.1 skips a string value that a colon follows as a key, with its colon; simdjson 5.3.0, which the local Node links, skips the string alone and rejects the colon"
+  },
+  "85": {
+    "result": [
+      null,
+      null,
+      "none",
+      null,
+      null,
+      null
+    ],
+    "reason": "Node v26.14.0's simdjson 5.1.1 skips a value that starts with a comma, a colon or a closing bracket; simdjson 5.3.0, which the local Node links, rejects it"
+  },
+  "517": {
+    "result": [
+      null,
+      null,
+      "none",
+      null,
+      null,
+      null
+    ],
+    "reason": "Node v26.14.0's simdjson 5.1.1 skips a value that starts with a comma, a colon or a closing bracket; simdjson 5.3.0, which the local Node links, rejects it"
+  }
+}

@@ -1,0 +1,142 @@
+{
+  "67": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "result": "<root>/exports-condition-node-addons/node_modules/pkg/default.js",
+        "warnings": []
+      }
+    },
+    "reason": "Ramune cannot load addons: its conditions are those of Node with --no-addons, without node-addons"
+  },
+  "195": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "result": {
+          "object": "[object Object]",
+          "props": {
+            "code": "MODULE_NOT_FOUND",
+            "message": "Cannot find module 'foo'\nRequire stack:\n- <root>/resolve-options-paths-entry-number-bare/app/probe.js",
+            "name": "Error",
+            "requireStack": [
+              "<root>/resolve-options-paths-entry-number-bare/app/probe.js"
+            ]
+          }
+        },
+        "warnings": []
+      }
+    },
+    "reason": "Ramune's path.resolve does not validate its arguments, so a paths entry that is not a string does not throw Node's ERR_INVALID_ARG_TYPE from path.resolve"
+  },
+  "196": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "result": {
+          "object": "[object Object]",
+          "props": {
+            "code": "MODULE_NOT_FOUND",
+            "message": "Cannot find module 'foo'\nRequire stack:\n- <root>/resolve-options-paths-entry-undefined-bare/app/probe.js",
+            "name": "Error",
+            "requireStack": [
+              "<root>/resolve-options-paths-entry-undefined-bare/app/probe.js"
+            ]
+          }
+        },
+        "warnings": []
+      }
+    },
+    "reason": "Ramune's path.resolve does not validate its arguments, so a paths entry that is not a string does not throw Node's ERR_INVALID_ARG_TYPE from path.resolve"
+  },
+  "223": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "result": "node_modules/pkg/default.mjs",
+        "warnings": []
+      }
+    },
+    "reason": "Ramune cannot load addons: its conditions are those of Node with --no-addons, without node-addons"
+  },
+  "239": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "result": "node_modules/pkg/index.mjs",
+        "warnings": []
+      }
+    },
+    "reason": "import() of a package without exports or main also finds an index that only Ramune loads (index.mjs), as require does; Node's legacy main resolution takes index.js, index.json or index.node"
+  },
+  "245": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "result": "app/x.mjs",
+        "warnings": []
+      }
+    },
+    "reason": "import() of a path without its extension also tries extensions, as require and Ramune's static imports do; Node takes only the file the URL names"
+  },
+  "246": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "result": "<root>/import-relative-no-extension-js-hint/app/x.js",
+        "warnings": []
+      }
+    },
+    "reason": "import() of a path without its extension also tries extensions, as require and Ramune's static imports do; Node takes only the file the URL names"
+  },
+  "247": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "result": "app/dir/index.mjs",
+        "warnings": []
+      }
+    },
+    "reason": "import() of a directory also tries its index, as require and Ramune's static imports do; Node rejects directory imports"
+  },
+  "248": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "result": "<root>/import-relative-directory-index-js-hint/app/dir/index.js",
+        "warnings": []
+      }
+    },
+    "reason": "import() of a directory also tries its index, as require and Ramune's static imports do; Node rejects directory imports"
+  },
+  "252": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "result": "<root>/import-absolute-no-extension-hint/target.js",
+        "warnings": []
+      }
+    },
+    "reason": "import() of a path without its extension also tries extensions, as require and Ramune's static imports do; Node takes only the file the URL names"
+  },
+  "253": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "result": "<root>/import-absolute-directory-hint/target/index.js",
+        "warnings": []
+      }
+    },
+    "reason": "import() of a directory also tries its index, as require and Ramune's static imports do; Node rejects directory imports"
+  },
+  "265": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "result": "<root>/import-bare-subpath-no-exports-no-extension/node_modules/pkg/sub/file.js",
+        "warnings": []
+      }
+    },
+    "reason": "import() of a subpath of a package without exports also tries extensions, as require does; Node takes only the file the URL names"
+  }
+}

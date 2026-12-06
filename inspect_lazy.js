@@ -25,6 +25,7 @@ var numberConstructor = ctx.numberConstructor;
 var stringConstructor = ctx.stringConstructor;
 var setConstructor = ctx.setConstructor;
 var encodeURIFunction = ctx.encodeURIFunction;
+var uriFunctions = ctx.uriFunctions;
 var symbolIterator = ctx.symbolIterator;
 var symbolFor = ctx.symbolFor;
 var namespaceCaptures = ctx.namespaceCaptures;
@@ -229,6 +230,8 @@ function buildPrimordials() {
 	}
 
 	result.globalThis = globalObject;
+	// Node's primordials copy the URI functions under their own names.
+	for (var ui = 0; ui < uriFunctions.length; ui++) result[uriFunctions[ui].name] = uriFunctions[ui];
 
 	for (var ni = 0; ni < namespaceNames.length; ni++) {
 		copyPropsRenamed(namespaceCaptures[namespaceNames[ni]], result, namespaceNames[ni]);
@@ -574,7 +577,12 @@ function buildModuleSupport() {
 	};
 
 	var messagingBinding = { __proto__: null, DOMException: state.domException };
-	var constantsBinding = { __proto__: null, os: { __proto__: null, signals: { __proto__: null } } };
+	var constantsBinding = {
+		__proto__: null,
+		os: { __proto__: null, signals: { __proto__: null } },
+		// The formats of GetFormatOfExtensionlessFile (src/node_constants.h).
+		internal: { __proto__: null, EXTENSIONLESS_FORMAT_JAVASCRIPT: 0, EXTENSIONLESS_FORMAT_WASM: 1 },
+	};
 	// zlib's constants are its binding's (DefineZlibConstants).
 	P.ObjectDefineProperty(constantsBinding, 'zlib', {
 		__proto__: null,
@@ -645,6 +653,8 @@ function buildModuleSupport() {
 		if (name === 'uv') return { __proto__: null, errmap: new P.Map() };
 		if (name === 'trace_events') return traceEventsBinding;
 		if (name === 'async_context_frame') return asyncContextFrameBinding;
+		if (name === 'url') return urlBinding;
+		if (name === 'contextify') return contextifyBinding;
 		throw new ErrorCtor('Unknown internal binding: ' + name);
 	}
 
@@ -653,16 +663,110 @@ function buildModuleSupport() {
 		encoded = encoded.replace(/%/g, '%25').replace(/\?/g, '%3F').replace(/#/g, '%23').replace(/\n/g, '%0A').replace(/\r/g, '%0D').replace(/\t/g, '%09');
 		return encoded;
 	}
+	// The parts of the shim of the internal module id that the runtime
+	// implements, which it provides under that id (provideNodeModule in
+	// nodecompat.go), or undefined.
+	var runtimeParts = { __proto__: null };
+	function runtimePart(id) {
+		if (runtimeParts[id] === undefined) {
+			var load = state.publicModules[id];
+			if (load === undefined) return undefined;
+			runtimeParts[id] = load();
+		}
+		return runtimeParts[id];
+	}
+	// Node's internal/url, over the URL class of the web platform, as it was
+	// at startup, and Node's pathToFileURL and fileURLToPath, which the
+	// runtime implements (nodecompat.go).
 	var internalURL = {
 		__proto__: null,
-		pathToFileURL: function pathToFileURL(path) {
+		get URL() { return web.URL; },
+		URLParse: function URLParse(input, base) { return web.URL.parse(input, base); },
+		// Node's isURL: whether self is a URL object (and not a legacy
+		// url.parse() result, which has auth and path).
+		isURL: function isURL(self) {
+			return Boolean(self?.href && self.protocol && self.auth === undefined && self.path === undefined);
+		},
+		pathToFileURL: function pathToFileURL(path, options) {
+			var parts = runtimePart('internal/url');
+			if (parts !== undefined) return parts.pathToFileURL(path, options);
 			var resolved = stringConstructor(path);
 			if (resolved[0] !== '/') resolved = '/' + resolved;
 			return { href: 'file://' + encodeFilePath(resolved) };
 		},
+		fileURLToPath: function fileURLToPath(path, options) {
+			var parts = runtimePart('internal/url');
+			if (parts === undefined) throw new ErrorCtor('fileURLToPath needs the runtime\'s internal/url');
+			return parts.fileURLToPath(path, options);
+		},
 		isURLInstance: function isURLInstance(value) {
 			var urlConstructor = globalObject.URL;
 			return typeof urlConstructor === 'function' && value instanceof urlConstructor;
+		},
+	};
+	// internalBinding('url'), for what its JavaScript users read of it.
+	var urlBinding = {
+		__proto__: null,
+		canParse: function canParse(input, base) {
+			return base === undefined ? web.URL.canParse(input) : web.URL.canParse(input, base);
+		},
+	};
+	// internalBinding('contextify'), which get_format destructures:
+	// containsModuleSyntax, which it calls only for the source of a module,
+	// is not there, as Ramune's module resolution never gives it a source.
+	var contextifyBinding = { __proto__: null };
+
+	// The module formats and conditions of Node's module resolution.
+	// Ramune cannot load addons, so its conditions are Node's with
+	// --no-addons, without node-addons; require(esm) is on, as by default
+	// (module-sync). Node keeps the CommonJS ones (getCjsConditions) in
+	// internal/modules/helpers, which the runtime provides (nodecompat.go),
+	// and which takes them from here.
+	var defaultConditions = P.ObjectFreeze(['node', 'import', 'module-sync']);
+	var defaultConditionsSet;
+	var cjsConditionsArray = P.ObjectFreeze(['require', 'node', 'module-sync']);
+	var cjsConditions;
+	var esmUtilsModule = {
+		__proto__: null,
+		getDefaultConditions: function getDefaultConditions() { return defaultConditions; },
+		// Node's getConditionsSet (lib/internal/modules/esm/utils.js).
+		getConditionsSet: function getConditionsSet(conditions) {
+			if (conditions !== undefined && conditions !== defaultConditions) {
+				if (!P.ArrayIsArray(conditions)) {
+					var ERR_INVALID_ARG_VALUE = requireInternal('internal/errors').codes.ERR_INVALID_ARG_VALUE;
+					throw new ERR_INVALID_ARG_VALUE('conditions', conditions, 'expected an array');
+				}
+				return new P.SafeSet(conditions);
+			}
+			if (defaultConditionsSet === undefined) defaultConditionsSet = new P.SafeSet(defaultConditions);
+			return defaultConditionsSet;
+		},
+		getCjsConditions: function getCjsConditions() {
+			if (cjsConditions === undefined) cjsConditions = new P.SafeSet(cjsConditionsArray);
+			return cjsConditions;
+		},
+		getCjsConditionsArray: function getCjsConditionsArray() { return cjsConditionsArray; },
+	};
+	// Ramune has no package maps (--experimental-package-map).
+	var packageMapModule = {
+		__proto__: null,
+		hasPackageMap: function hasPackageMap() { return false; },
+		packageMapResolve: function packageMapResolve() { return undefined; },
+	};
+	// The part of Node's internal/fs/utils that get_format uses.
+	var fsUtilsModule = {
+		__proto__: null,
+		// getValidatedPath: the path of a file URL or a path, which must be
+		// a string without null bytes.
+		getValidatedPath: function getValidatedPath(fileURLOrPath, propName) {
+			if (propName === undefined) propName = 'path';
+			var path = internalURL.isURL(fileURLOrPath) ? internalURL.fileURLToPath(fileURLOrPath) : fileURLOrPath;
+			var codes = requireInternal('internal/errors').codes;
+			if (typeof path !== 'string') throw new codes.ERR_INVALID_ARG_TYPE(propName, ['string', 'Buffer', 'URL'], path);
+			if (P.StringPrototypeIncludes(path, '\u0000')) {
+				throw new codes.ERR_INVALID_ARG_VALUE(propName, path, 'must be a string, Uint8Array, or URL without null bytes');
+			}
+			return path;
 		},
 	};
 	var realmModule = {
@@ -673,6 +777,13 @@ function buildModuleSupport() {
 			exists: function exists(id) {
 				return id === 'util' || (embedded[id] === true && P.StringPrototypeStartsWith(id, 'binding:') === false);
 			},
+			// Whether require takes the builtin module id without the node:
+			// scheme, as the runtime knows its builtin modules
+			// (nodecompat.go).
+			canBeRequiredWithoutScheme: function canBeRequiredWithoutScheme(id) {
+				var parts = runtimePart('internal/bootstrap/realm');
+				return parts !== undefined && parts.canBeRequiredWithoutScheme(id);
+			},
 		},
 	};
 	// The values Node's options take when no flag sets them, for the options
@@ -682,6 +793,13 @@ function buildModuleSupport() {
 		__proto__: null,
 		'--async-context-frame': false,
 		'--diagnostic-dir': '',
+		'--experimental-addon-modules': true,
+		'--experimental-detect-module': true,
+		'--experimental-import-text': false,
+		'--input-type': '',
+		'--preserve-symlinks': false,
+		'--preserve-symlinks-main': false,
+		'--strip-types': true,
 		'--experimental-print-required-tla': false,
 		'--experimental-stream-iter': false,
 		'--no-deprecation': false,
@@ -850,6 +968,8 @@ function buildModuleSupport() {
 		'internal/trace_events': true,
 		'internal/async_context_frame': true,
 		'internal/util/debuglog': true,
+		'internal/modules/esm/resolve': true,
+		'internal/modules/esm/get_format': true,
 		'events': true,
 		'internal/events/abort_listener': true,
 		'internal/events/symbols': true,
@@ -898,6 +1018,9 @@ function buildModuleSupport() {
 		'internal/process/task_queues': taskQueuesModule,
 		'internal/async_hooks': internalAsyncHooksModule,
 		'stream/web': streamWebModule,
+		'internal/modules/esm/utils': esmUtilsModule,
+		'internal/modules/package_map': packageMapModule,
+		'internal/fs/utils': fsUtilsModule,
 	};
 	// The shims built when first required.
 	var shimFactories = {
@@ -942,6 +1065,8 @@ function buildModuleSupport() {
 		// Node calls initializeDebugEnv with NODE_DEBUG at startup; the env
 		// of the runtime's process reads the process's environment.
 		'internal/util/debuglog': function(exports) { exports.initializeDebugEnv(state.process.env.NODE_DEBUG); },
+		// Node's pre-execution adds the extensions of its flags.
+		'internal/modules/esm/get_format': function(exports) { exports.initializeExtensionFormatMap(); },
 	};
 	function runLoadHooks(id, exports) {
 		var step = bootstrapSteps[id];

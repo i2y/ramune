@@ -83,6 +83,7 @@ type Runtime struct {
 	webcryptoKeys      *webcryptoKeyCache // parsed CryptoKey material, by material
 	gcConfig           GCConfig
 	perms              *Permissions
+	packageConfigs     *packageConfigCache // the package.json files the module loaders read (nodemodules.go)
 	stdout             io.Writer
 	stderr             io.Writer
 
