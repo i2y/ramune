@@ -1096,20 +1096,20 @@ Linux does not need JIT setup.
 
 | Module | Coverage | | Module | Coverage |
 |--------|----------|-|--------|----------|
-| path | 100% | | zlib | 75% (gzip, deflate, brotli) |
+| path | 100% | | zlib | 90% (Node's own lib/zlib.js over a Go translation of zlib 1.4; Brotli without custom dictionaries; no zstd, no ZIP API) |
 | fs | 90% (async + sync + watch) | | os | 85% |
-| child_process | 80% | | events | 85% |
+| child_process | 80% | | events | 95% (Node's own lib/events.js) |
 | crypto | 85% (+ crypto.subtle) | | url | 80% |
-| stream | 85% (class extends, asyncIterator, backpressure, cork/uncork) | | Buffer | 99% (Node's own lib/buffer.js and string_decoder) |
+| stream | 95% (Node's own lib/stream.js and internal streams) | | Buffer | 99% (Node's own lib/buffer.js and string_decoder) |
 | http/https | 80% (createServer with streaming response) | | assert | 80% |
 | http2 | 75% (connect, createServer, trailers, multiplexing) | | dns | basic |
 | net/tls | 70% (+ net.createServer) | | readline | 70% |
-| worker_threads | 80% (+ SharedArrayBuffer, Atomics.waitAsync) | | querystring | 80% |
+| worker_threads | 90% (Node's Worker and MessagePort API, structured clone, SharedArrayBuffer, Atomics.waitAsync; terminate() stops busy workers; no resource limits) | | querystring | 80% |
 | vm | 70% | | perf_hooks | basic |
 | timers | 95% (Timeout and Immediate objects: ref/unref, hasRef, refresh, close, Symbol.dispose) | | timers/promises | 95% (setTimeout, setImmediate, setInterval async iterator, scheduler, AbortSignal) |
-| util | 90% (Node inspect port, types, promisify with util.promisify.custom, format, debuglog) | | process | 85% (stdin, signals, exit, env, tty, monotonic hrtime and hrtime.bigint) |
+| util | 90% (Node inspect port, types, promisify with util.promisify.custom, format, debuglog) | | process | 90% (stdin, signals, exit, exitCode, beforeExit and exit events, uncaughtException, unhandledRejection, env, tty, monotonic hrtime and hrtime.bigint; nextTick runs as a microtask) |
 | dgram | 70% (UDP) | | async_hooks | basic (AsyncLocalStorage) |
-| tty | 70% (isatty, WriteStream) | | module | createRequire, file-based require with ESM-to-CJS |
+| tty | 70% (isatty, WriteStream) | | module | createRequire, require.main and Node's module objects, file-based require with ESM-to-CJS |
 
 ### Stream Classes
 

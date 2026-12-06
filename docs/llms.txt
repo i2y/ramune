@@ -6,7 +6,7 @@
 
 Two backends, same API:
 - **JSC** (default): Apple JavaScriptCore via purego. JIT, macOS/Linux.
-- **Ekuma** (`-tags ekuma`): [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in pure Go that implements nearly all of ES2026 (no `Intl`, no `WebAssembly`). No cgo and no shared library, so it builds for every Go target, Windows included. About 5× faster than goja on CPU and JSON benchmarks; scales 3.11× to 6 workers. Honors `ResourceLimits.MaxExecutionTime` (no memory limits).
+- **Ekuma** (`-tags ekuma`): [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in pure Go that implements nearly all of ES2026 (no `Intl`; `WebAssembly` runs on wazero's interpreter). No cgo and no shared library, so it builds for every Go target, Windows included. About 5× faster than goja on CPU and JSON benchmarks; scales 3.11× to 6 workers. Honors `ResourceLimits.MaxExecutionTime` (no memory limits).
 
 ## Getting Started
 
@@ -29,6 +29,7 @@ Two backends, same API:
 - `ramune run --workers N` — multi-worker HTTP serving with parallel JSC VMs
 - `ramune serve <entry.ts>` — Cloudflare-Workers-style ES-module handler (`export default { fetch(request, env, ctx), scheduled(event, env, ctx) }`). Reads optional `ramune.toml`, supports `--workers N` (round-robin across independent runtimes), `--sqlite <path>` (default `.ramune/data.db`) for env.DB / env.KV, `--sandbox` + `--allow-*`. Works with Hono directly.
 - `ramune run --env-file` — .env file auto-loading (like Bun/Deno)
+- `ramune run --location <url>` / `ramune.WithLocation(url)`: the runtime's URL, which `globalThis.location` reports, relative `fetch()` URLs resolve against, and whose origin is the runtime's (like Deno)
 - `ramune run <script>` — package.json scripts runner
 - package.json entry point, dependency resolution, and `exports` field support
 - Watch mode (`-w` flag) via fsnotify
@@ -93,7 +94,7 @@ Two backends, same API:
 - [Web Streams (webstreams.go)](https://github.com/i2y/ramune/blob/main/webstreams.go): ReadableStream, WritableStream, TransformStream with pipeTo/pipeThrough/tee/async iterator
 - [Web Crypto (webcrypto.go)](https://github.com/i2y/ramune/blob/main/webcrypto.go): crypto.subtle — digest, sign/verify, encrypt/decrypt, importKey/exportKey, deriveBits/deriveKey, getRandomValues, randomUUID
 - Blob, File, FormData, Headers, Request, Response (with ReadableStream body)
-- performance.now/mark/measure, structuredClone, AbortController, TextEncoder/TextDecoder, URL/URLSearchParams, navigator, WebSocket (server-side)
+- EventTarget/Event, AbortController/AbortSignal, MessageChannel, BroadcastChannel, structuredClone, FileReader, URL.createObjectURL (blob: URLs), performance (mark, measure, PerformanceObserver), TextEncoder/TextDecoder, URL/URLSearchParams/URLPattern, CompressionStream, navigator, WebSocket (server-side)
 
 ## Terminal UI (Ramune.tui)
 
@@ -112,7 +113,7 @@ Two backends, same API:
 
 ## Node.js Compatibility
 
-- [NodeCompat (nodecompat.go)](https://github.com/i2y/ramune/blob/main/nodecompat.go): fs (90%, async + sync + watch), path (100%), crypto (85% + crypto.subtle), child_process (80%), stream (85%, class extends, asyncIterator, backpressure, cork/uncork), zlib (75%, gzip/deflate/brotli), os (85%), events (85%), http/https (80%), http2 (75%, trailers, multiplexing), net/tls (70%, incl. net.createServer), Buffer (90%), url (80%), assert (80%), util (80%, types/promisify/format/debuglog), readline (70%), dns (basic), worker_threads (80%, SharedArrayBuffer, Atomics.waitAsync), vm (70%), querystring (80%), timers/promises (70%), perf_hooks (basic), process (85%, signals/exit/env/tty), tty (70%, isatty/WriteStream), dgram (70%, UDP), async_hooks (basic AsyncLocalStorage), module (createRequire, file-based require with ESM-to-CJS)
+- [NodeCompat (nodecompat.go)](https://github.com/i2y/ramune/blob/main/nodecompat.go): fs (90%, async + sync + watch), path (100%), crypto (85% + crypto.subtle), child_process (80%), stream (85%, class extends, asyncIterator, backpressure, cork/uncork), zlib (75%, gzip/deflate/brotli), os (85%), events (85%), http/https (80%), http2 (75%, trailers, multiplexing), net/tls (70%, incl. net.createServer), Buffer (90%), url (80%), assert (80%), util (80%, types/promisify/format/debuglog), readline (70%), dns (basic), worker_threads (80%, SharedArrayBuffer, Atomics.waitAsync), vm (70%), querystring (80%), timers (95%, Timeout/Immediate objects, monotonic clock), timers/promises (95%, setInterval async iterator, scheduler), perf_hooks (basic), process (85%, signals/exit/env/tty, monotonic hrtime), tty (70%, isatty/WriteStream), dgram (70%, UDP), async_hooks (basic AsyncLocalStorage), module (createRequire, file-based require with ESM-to-CJS)
 - [npm Bundling (bundle.go)](https://github.com/i2y/ramune/blob/main/bundle.go): Dependencies() fetches from npm registry and bundles via esbuild (no npm/bun CLI required). Subpath imports supported (e.g., "react-dom/server"). PreloadJS() injects polyfills before bundles
 - [Package Registry (internal/registry/)](https://github.com/i2y/ramune/blob/main/internal/registry/): npm registry client, semver resolution, lockfile (ramune.lock)
 - [VM Module (vm_jsc.go)](https://github.com/i2y/ramune/blob/main/vm_jsc.go): vm.createContext, runInContext, runInNewContext, Script — isolated JSC contexts
