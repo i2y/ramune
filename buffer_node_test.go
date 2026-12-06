@@ -11,21 +11,22 @@ import (
 	"testing"
 )
 
-func readBufferTestdata(t *testing.T, name string) []byte {
+func readTestdata(t *testing.T, dir, name string) []byte {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join("testdata", "buffer", name))
+	b, err := os.ReadFile(filepath.Join("testdata", dir, name))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return b
 }
 
-func runBufferCorpus(t *testing.T, corpus, nodeJSON, pinnedJSON string) {
+// runNodeCorpus runs the cases in testdata/<dir>/<corpus> with the harness
+// testdata/buffer/run.js and compares each result with Node's, which
+// `node run.js <corpus>` wrote to <nodeJSON>, or with the result <pinnedJSON>
+// gives, with its reason, for a case where Ramune differs.
+func runNodeCorpus(t *testing.T, dir, corpus, nodeJSON, pinnedJSON string) {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("corpus spawns printf/cat and writes temporary files")
-	}
-	casesPath, err := filepath.Abs(filepath.Join("testdata", "buffer", corpus))
+	casesPath, err := filepath.Abs(filepath.Join("testdata", dir, corpus))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,10 +36,12 @@ func runBufferCorpus(t *testing.T, corpus, nodeJSON, pinnedJSON string) {
 		t.Skipf("runtime unavailable: %v", err)
 	}
 	defer r.Close()
-	if err := r.Exec("process.argv[2] = " + strconv.Quote(casesPath) + ";"); err != nil {
+	// The harness exits once its output is written, which inside a test
+	// would end the test binary.
+	if err := r.Exec("process.exit = function() {}; process.argv[2] = " + strconv.Quote(casesPath) + ";"); err != nil {
 		t.Fatalf("set corpus path: %v", err)
 	}
-	if err := r.Exec(string(readBufferTestdata(t, "run.js"))); err != nil {
+	if err := r.Exec(string(readTestdata(t, "buffer", "run.js"))); err != nil {
 		t.Fatalf("run harness: %v", err)
 	}
 	if err := r.RunEventLoop(); err != nil {
@@ -49,7 +52,7 @@ func runBufferCorpus(t *testing.T, corpus, nodeJSON, pinnedJSON string) {
 		t.Fatalf("harness output is not JSON: %v\n%s", err, stdout.String())
 	}
 	var want []any
-	if err := json.Unmarshal(readBufferTestdata(t, nodeJSON), &want); err != nil {
+	if err := json.Unmarshal(readTestdata(t, dir, nodeJSON), &want); err != nil {
 		t.Fatalf("node fixture: %v", err)
 	}
 	type pinnedResult struct {
@@ -57,7 +60,7 @@ func runBufferCorpus(t *testing.T, corpus, nodeJSON, pinnedJSON string) {
 		Reason string `json:"reason"`
 	}
 	pinned := map[string]pinnedResult{}
-	if err := json.Unmarshal(readBufferTestdata(t, pinnedJSON), &pinned); err != nil {
+	if err := json.Unmarshal(readTestdata(t, dir, pinnedJSON), &pinned); err != nil {
 		t.Fatalf("pinned fixture: %v", err)
 	}
 	if len(got) != len(want) {
@@ -82,9 +85,12 @@ func runBufferCorpus(t *testing.T, corpus, nodeJSON, pinnedJSON string) {
 }
 
 func TestBufferNodeCorpus1(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("corpus spawns printf/cat and writes temporary files")
+	}
 	if testBackendEkuma {
-		runBufferCorpus(t, "cases1.js", "node1.json", "pinned_ekuma1.json")
+		runNodeCorpus(t, "buffer", "cases1.js", "node1.json", "pinned_ekuma1.json")
 	} else {
-		runBufferCorpus(t, "cases1.js", "node1.json", "pinned_jsc1.json")
+		runNodeCorpus(t, "buffer", "cases1.js", "node1.json", "pinned_jsc1.json")
 	}
 }

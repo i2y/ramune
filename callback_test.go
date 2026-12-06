@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -890,6 +891,8 @@ func TestQuerystring(t *testing.T) {
 	}
 }
 
+// TestStreamReadable checks that a Readable without an encoding turns pushed
+// strings into Buffers, as Node's does.
 func TestStreamReadable(t *testing.T) {
 	r := sharedNodeCompat(t)
 
@@ -898,7 +901,7 @@ func TestStreamReadable(t *testing.T) {
 			var stream = require('stream');
 			var chunks = [];
 			var rs = new stream.Readable({ read: function() {} });
-			rs.on('data', function(chunk) { chunks.push(chunk); });
+			rs.on('data', function(chunk) { chunks.push((Buffer.isBuffer(chunk) ? 'buf:' : 'str:') + chunk); });
 			rs.on('end', function() { chunks.push('END'); resolve(JSON.stringify(chunks)); });
 			rs.push('hello ');
 			rs.push('world');
@@ -910,60 +913,74 @@ func TestStreamReadable(t *testing.T) {
 	}
 	defer v.Close()
 	s, _ := v.GoString()
-	if s != `["hello ","world","END"]` {
+	if s != `["buf:hello ","buf:world","END"]` {
 		t.Fatalf("got %s", s)
 	}
 }
 
+// TestStreamPipe checks that piped data reaches the Writable after the
+// script's synchronous part, as Buffers (decodeStrings), as in Node.
 func TestStreamPipe(t *testing.T) {
 	r := sharedNodeCompat(t)
 
-	v, err := r.Eval(`
-		var stream = require('stream');
-		var output = [];
-		var rs = new stream.Readable({ read: function() {} });
-		var ws = new stream.Writable({
-			write: function(chunk, enc, cb) {
-				output.push(chunk.toUpperCase());
-				cb();
-			}
-		});
-		rs.pipe(ws);
-		rs.push('hello');
-		rs.push(' world');
-		rs.push(null);
-		JSON.stringify(output);
+	v, err := r.EvalAsync(`
+		new Promise(function(resolve) {
+			var stream = require('stream');
+			var output = [];
+			var rs = new stream.Readable({ read: function() {} });
+			var ws = new stream.Writable({
+				write: function(chunk, enc, cb) {
+					output.push((Buffer.isBuffer(chunk) ? 'buf:' : 'str:') + String(chunk).toUpperCase());
+					cb();
+				}
+			});
+			ws.on('finish', function() { resolve(JSON.stringify({ sync: syncCount, output: output })); });
+			rs.pipe(ws);
+			rs.push('hello');
+			rs.push(' world');
+			rs.push(null);
+			var syncCount = output.length;
+		})
 	`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close()
 	s, _ := v.GoString()
-	if s != `["HELLO"," WORLD"]` {
+	if s != `{"sync":0,"output":["buf:HELLO","buf: WORLD"]}` {
 		t.Fatalf("got %s", s)
 	}
 }
 
+// TestStreamTransform checks that a Transform gets Buffers (so a chunk has
+// no toUpperCase) and that its readable side gives Buffers, as in Node.
 func TestStreamTransform(t *testing.T) {
 	r := sharedNodeCompat(t)
 
-	v, err := r.Eval(`
-		var stream = require('stream');
-		var result = [];
-		var upper = new stream.Transform({
-			transform: function(chunk, enc, cb) { cb(null, chunk.toUpperCase()); }
-		});
-		upper.on('data', function(d) { result.push(d); });
-		upper.write('hello');
-		upper.write('world');
-		JSON.stringify(result);
+	v, err := r.EvalAsync(`
+		new Promise(function(resolve) {
+			var stream = require('stream');
+			var result = [];
+			var upper = new stream.Transform({
+				transform: function(chunk, enc, cb) { cb(null, String(chunk).toUpperCase()); }
+			});
+			var thrown;
+			try {
+				new stream.Transform({ transform: function(chunk, enc, cb) { cb(null, chunk.toUpperCase()); } }).write('x');
+			} catch (e) { thrown = e instanceof TypeError; }
+			upper.on('data', function(d) { result.push((Buffer.isBuffer(d) ? 'buf:' : 'str:') + d); });
+			upper.on('end', function() { resolve(JSON.stringify({ result: result, stringChunkThrows: thrown })); });
+			upper.write('hello');
+			upper.write('world');
+			upper.end();
+		})
 	`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close()
 	s, _ := v.GoString()
-	if s != `["HELLO","WORLD"]` {
+	if s != `{"result":["buf:HELLO","buf:WORLD"],"stringChunkThrows":true}` {
 		t.Fatalf("got %s", s)
 	}
 }
@@ -971,51 +988,60 @@ func TestStreamTransform(t *testing.T) {
 func TestStreamPipeline(t *testing.T) {
 	r := sharedNodeCompat(t)
 
-	v, err := r.Eval(`
-		var stream = require('stream');
-		var result = [];
-		var src = new stream.Readable({ read: function() {} });
-		var upper = new stream.Transform({
-			transform: function(chunk, enc, cb) { cb(null, chunk.toUpperCase()); }
-		});
-		var dst = new stream.Writable({
-			write: function(chunk, enc, cb) { result.push(chunk); cb(); }
-		});
-		stream.pipeline(src, upper, dst, function(err) {});
-		src.push('hello');
-		src.push('world');
-		src.push(null);
-		JSON.stringify(result);
+	v, err := r.EvalAsync(`
+		new Promise(function(resolve) {
+			var stream = require('stream');
+			var result = [];
+			var src = new stream.Readable({ read: function() {} });
+			var upper = new stream.Transform({
+				transform: function(chunk, enc, cb) { cb(null, String(chunk).toUpperCase()); }
+			});
+			var dst = new stream.Writable({
+				write: function(chunk, enc, cb) { result.push(String(chunk)); cb(); }
+			});
+			stream.pipeline(src, upper, dst, function(err) {
+				resolve(JSON.stringify({ err: err === undefined ? 'undefined' : String(err), result: result }));
+			});
+			src.push('hello');
+			src.push('world');
+			src.push(null);
+		})
 	`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close()
 	s, _ := v.GoString()
-	if s != `["HELLO","WORLD"]` {
+	if s != `{"err":"undefined","result":["HELLO","WORLD"]}` {
 		t.Fatalf("got %s", s)
 	}
 }
 
+// TestStreamFinished checks that finished calls back after the Writable
+// finishes, which is not within end(), as in Node.
 func TestStreamFinished(t *testing.T) {
 	r := sharedNodeCompat(t)
 
-	v, err := r.Eval(`
-		var stream = require('stream');
-		var called = false;
-		var w = new stream.Writable({
-			write: function(chunk, enc, cb) { cb(); }
-		});
-		stream.finished(w, function() { called = true; });
-		w.end('done');
-		String(called);
+	v, err := r.EvalAsync(`
+		new Promise(function(resolve) {
+			var stream = require('stream');
+			var w = new stream.Writable({
+				write: function(chunk, enc, cb) { cb(); }
+			});
+			var sync = true;
+			stream.finished(w, function(err) {
+				resolve(JSON.stringify({ err: err === undefined ? 'undefined' : String(err), sync: sync }));
+			});
+			w.end('done');
+			sync = false;
+		})
 	`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close()
 	s, _ := v.GoString()
-	if s != "true" {
+	if s != `{"err":"undefined","sync":false}` {
 		t.Fatalf("got %s", s)
 	}
 }
@@ -1023,13 +1049,14 @@ func TestStreamFinished(t *testing.T) {
 func TestStreamReadableFrom(t *testing.T) {
 	r := sharedNodeCompat(t)
 
-	v, err := r.Eval(`
-		var stream = require('stream');
-		var result = [];
-		var src = stream.Readable.from(['a', 'b', 'c']);
-		src.on('data', function(d) { result.push(d); });
-		src.on('end', function() {});
-		JSON.stringify(result);
+	v, err := r.EvalAsync(`
+		new Promise(function(resolve) {
+			var stream = require('stream');
+			var result = [];
+			var src = stream.Readable.from(['a', 'b', 'c']);
+			src.on('data', function(d) { result.push(d); });
+			src.on('end', function() { resolve(JSON.stringify(result)); });
+		})
 	`)
 	if err != nil {
 		t.Fatal(err)
@@ -1044,18 +1071,20 @@ func TestStreamReadableFrom(t *testing.T) {
 func TestStreamTransformFlush(t *testing.T) {
 	r := sharedNodeCompat(t)
 
-	v, err := r.Eval(`
-		var stream = require('stream');
-		var result = [];
-		var t = new stream.Transform({
-			transform: function(chunk, enc, cb) { this._acc = (this._acc || '') + chunk; cb(); },
-			flush: function(cb) { cb(null, this._acc.toUpperCase()); }
-		});
-		t.on('data', function(d) { result.push(d); });
-		t.write('hello');
-		t.write('world');
-		t.end();
-		JSON.stringify(result);
+	v, err := r.EvalAsync(`
+		new Promise(function(resolve) {
+			var stream = require('stream');
+			var result = [];
+			var t = new stream.Transform({
+				transform: function(chunk, enc, cb) { this._acc = (this._acc || '') + chunk; cb(); },
+				flush: function(cb) { cb(null, this._acc.toUpperCase()); }
+			});
+			t.on('data', function(d) { result.push(String(d)); });
+			t.on('end', function() { resolve(JSON.stringify(result)); });
+			t.write('hello');
+			t.write('world');
+			t.end();
+		})
 	`)
 	if err != nil {
 		t.Fatal(err)
@@ -1067,31 +1096,35 @@ func TestStreamTransformFlush(t *testing.T) {
 	}
 }
 
+// TestStreamClassExtends checks a class that extends stream.Transform.
 func TestStreamClassExtends(t *testing.T) {
 	r := sharedNodeCompat(t)
 
-	// Test: class MyTransform extends stream.Transform works
-	v, err := r.Eval(`
-		var stream = require('stream');
-		class Upper extends stream.Transform {
-			_transform(chunk, encoding, cb) {
-				this.push(String(chunk).toUpperCase());
-				cb();
+	v, err := r.EvalAsync(`
+		new Promise(function(resolve) {
+			var stream = require('stream');
+			class Upper extends stream.Transform {
+				_transform(chunk, encoding, cb) {
+					this.push(String(chunk).toUpperCase());
+					cb();
+				}
 			}
-		}
-		var result = [];
-		var upper = new Upper();
-		upper.on('data', function(d) { result.push(d); });
-		upper.write('hello');
-		upper.write('world');
-		upper.end();
-		JSON.stringify({
-			data: result,
-			isTransform: upper instanceof stream.Transform,
-			isDuplex: upper instanceof stream.Duplex,
-			isReadable: upper instanceof stream.Readable,
-			isEventEmitter: upper instanceof (require('events').EventEmitter)
-		});
+			var result = [];
+			var upper = new Upper();
+			upper.on('data', function(d) { result.push(String(d)); });
+			upper.on('end', function() {
+				resolve(JSON.stringify({
+					data: result,
+					isTransform: upper instanceof stream.Transform,
+					isDuplex: upper instanceof stream.Duplex,
+					isReadable: upper instanceof stream.Readable,
+					isEventEmitter: upper instanceof (require('events').EventEmitter)
+				}));
+			});
+			upper.write('hello');
+			upper.write('world');
+			upper.end();
+		})
 	`)
 	if err != nil {
 		t.Fatal(err)
@@ -1188,6 +1221,9 @@ func TestStreamCorkUncork(t *testing.T) {
 	}
 }
 
+// TestStreamUnshift checks read() and unshift() in paused mode: read() gives
+// the first buffered chunk, and an unshifted chunk comes back before the rest,
+// as in Node.
 func TestStreamUnshift(t *testing.T) {
 	r := sharedNodeCompat(t)
 
@@ -1199,15 +1235,15 @@ func TestStreamUnshift(t *testing.T) {
 		var chunk = rs.read();
 		rs.unshift('re-' + chunk);
 		var result = rs.read();
-		result;
+		JSON.stringify([String(chunk), String(result), String(rs.read())]);
 	`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close()
 	s, _ := v.GoString()
-	if s != "re-firstsecond" {
-		t.Fatalf("got %q", s)
+	if s != `["first","re-first","second"]` {
+		t.Fatalf("got %s", s)
 	}
 }
 
@@ -1234,6 +1270,8 @@ func TestIncomingMessageIsReadable(t *testing.T) {
 	}
 }
 
+// TestHttpRequest checks http.get: the callback runs after get() returns and
+// the body comes as 'data' events, as in Node.
 func TestHttpRequest(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1243,22 +1281,52 @@ func TestHttpRequest(t *testing.T) {
 
 	r := sharedNodeCompat(t)
 
-	v, err := r.Eval(fmt.Sprintf(`
-		var http = require('http');
-		var body = '';
-		var statusCode = 0;
-		http.get('%s', function(res) {
-			statusCode = res.statusCode;
-			res.on('data', function(chunk) { body += chunk; });
-		});
-		JSON.stringify({statusCode: statusCode, body: body});
+	v, err := r.EvalAsync(fmt.Sprintf(`
+		new Promise(function(resolve, reject) {
+			var http = require('http');
+			var sync = true;
+			http.get('%s', function(res) {
+				var body = '';
+				res.on('data', function(chunk) { body += chunk; });
+				res.on('end', function() { resolve(JSON.stringify({ statusCode: res.statusCode, body: body, sync: sync })); });
+			}).on('error', reject);
+			sync = false;
+		})
 	`, srv.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close()
 	s, _ := v.GoString()
-	if s != `{"statusCode":200,"body":"{\"ok\":true}"}` {
+	if s != `{"statusCode":200,"body":"{\"ok\":true}","sync":false}` {
+		t.Fatalf("got %s", s)
+	}
+}
+
+// TestHttpRequestError checks that a failed request emits 'error' after
+// get() returns, so a listener added then sees it, as in Node.
+func TestHttpRequestError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	url := srv.URL
+	srv.Close()
+
+	r := sharedNodeCompat(t)
+
+	v, err := r.EvalAsync(fmt.Sprintf(`
+		new Promise(function(resolve) {
+			var events = [];
+			var req = require('http').get('%s', function() { events.push('response'); });
+			req.on('finish', function() { events.push('finish'); });
+			req.on('error', function(e) { events.push('error ' + (e instanceof Error)); resolve(JSON.stringify(events)); });
+			events.push('returned');
+		})
+	`, url))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	s, _ := v.GoString()
+	if s != `["returned","error true"]` {
 		t.Fatalf("got %s", s)
 	}
 }
@@ -1273,31 +1341,35 @@ func TestHttpPost(t *testing.T) {
 	r := sharedNodeCompat(t)
 
 	// Parse the URL to get hostname and port for the options object.
-	v, err := r.Eval(fmt.Sprintf(`
-		var http = require('http');
-		var url = require('url');
-		var parsed = url.parse('%s');
-		var body = '';
-		var req = http.request({
-			hostname: parsed.hostname,
-			port: parsed.port,
-			path: '/',
-			method: 'POST',
-			headers: {'Content-Type': 'text/plain'}
-		}, function(res) {
-			res.on('data', function(chunk) { body += chunk; });
-		});
-		req.write('hello');
-		req.end();
-		body;
+	v, err := r.EvalAsync(fmt.Sprintf(`
+		new Promise(function(resolve, reject) {
+			var http = require('http');
+			var parsed = new URL('%s');
+			var events = [];
+			var req = http.request({
+				hostname: parsed.hostname,
+				port: parsed.port,
+				path: '/',
+				method: 'POST',
+				headers: {'Content-Type': 'text/plain'}
+			}, function(res) {
+				events.push('response');
+				var body = '';
+				res.on('data', function(chunk) { body += chunk; });
+				res.on('end', function() { events.push(body); resolve(JSON.stringify(events)); });
+			});
+			req.on('error', reject);
+			req.write('hello');
+			req.end(function() { events.push('finish'); });
+		})
 	`, srv.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close()
 	s, _ := v.GoString()
-	if s != "got:hello" {
-		t.Fatalf("got %q, want %q", s, "got:hello")
+	if s != `["finish","response","got:hello"]` {
+		t.Fatalf("got %s", s)
 	}
 }
 
@@ -1710,28 +1782,35 @@ func TestAssertModule(t *testing.T) {
 	}
 }
 
+// TestFsCreateReadStream checks that the file's bytes come as Buffers after
+// createReadStream returns, as in Node.
 func TestFsCreateReadStream(t *testing.T) {
 	r := sharedNodeCompat(t)
 
-	v, err := r.Eval(`
-		var fs = require('fs');
-		var os = require('os');
-		var tmpFile = os.tmpdir() + '/ramune_test_stream.txt';
-		fs.writeFileSync(tmpFile, 'stream test data');
-		var chunks = [];
-		var rs = fs.createReadStream(tmpFile);
-		rs.on('data', function(chunk) { chunks.push(chunk); });
-		var result = chunks.join('');
-		fs.rmSync(tmpFile);
-		result;
-	`)
+	tmpFile := filepath.Join(t.TempDir(), "stream.txt")
+	v, err := r.EvalAsync(fmt.Sprintf(`
+		new Promise(function(resolve, reject) {
+			var fs = require('fs');
+			var tmpFile = %q;
+			fs.writeFileSync(tmpFile, 'stream test data');
+			var chunks = [];
+			var sync = true;
+			var rs = fs.createReadStream(tmpFile);
+			rs.on('data', function(chunk) { chunks.push(chunk); });
+			rs.on('error', reject);
+			rs.on('end', function() {
+				resolve(JSON.stringify({ data: chunks.join(''), buffers: chunks.every(Buffer.isBuffer), sync: sync }));
+			});
+			sync = false;
+		})
+	`, tmpFile))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close()
 	s, _ := v.GoString()
-	if s != "stream test data" {
-		t.Fatalf("got %q", s)
+	if s != `{"data":"stream test data","buffers":true,"sync":false}` {
+		t.Fatalf("got %s", s)
 	}
 }
 

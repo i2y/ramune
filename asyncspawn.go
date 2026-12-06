@@ -407,12 +407,15 @@ func asyncSpawnJSSource() string {
 	var takeBytePayload = globalThis.__ramuneUtil.bytePayloadTake;
 	// Override spawn to use async process management.
 	var cp = globalThis.require('child_process');
-	var EventEmitter = globalThis.require('events').EventEmitter;
+	// Node's events module loads on first use, not when the runtime starts.
+	function newEventEmitter() {
+		return new (requireNode('events'))();
+	}
 
 	// A child's stdout or stderr emits Buffers, or strings after
 	// setEncoding, a character split between chunks waiting for the rest.
 	function childOutput() {
-		var out = new EventEmitter();
+		var out = newEventEmitter();
 		out._decoder = null;
 		out.setEncoding = function(encoding) {
 			out._decoder = new (requireNode('string_decoder').StringDecoder)(encoding);
@@ -453,7 +456,7 @@ func asyncSpawnJSSource() string {
 			return origSpawn(cmd, args, opts);
 		}
 
-		var child = new EventEmitter();
+		var child = newEventEmitter();
 		child.pid = pid;
 		child.killed = false;
 		child.exitCode = null;
@@ -468,7 +471,7 @@ func asyncSpawnJSSource() string {
 
 		child.stderr = childOutput();
 
-		child.stdin = new EventEmitter();
+		child.stdin = newEventEmitter();
 		child.stdin.writable = true;
 		child.stdin.write = function(data) {
 			try { var B = requireNode('buffer').Buffer; __go_async_spawn_write(pid, typeof data === 'string' ? B.from(data) : data); } catch(e) {}

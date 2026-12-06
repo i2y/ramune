@@ -182,6 +182,9 @@ if (intrinsicCaptures.Set !== undefined) {
 	iteratorCaptures.SetIteratorPrototype = captureIteratorPrototype(prototypeData('Set', symbolIterator), new intrinsicCaptures.Set.original());
 }
 iteratorCaptures.StringIteratorPrototype = captureIteratorPrototype(prototypeData('String', symbolIterator), '');
+// %AsyncIteratorPrototype%, which Node's primordials have as
+// AsyncIteratorPrototype (lib/internal/per_context/primordials.js).
+var asyncIteratorPrototype = reflectGetPrototypeOf(reflectGetPrototypeOf(async function* () {}).prototype);
 
 function lazyUncurry(fn) {
 	var cached;
@@ -515,6 +518,9 @@ function makeLazyContext() {
 		promiseCapture: promiseCapture,
 		typedArrayCapture: typedArrayCapture,
 		iteratorCaptures: iteratorCaptures,
+		asyncIteratorPrototype: asyncIteratorPrototype,
+		symbolDispose: startupSymbolDispose,
+		symbolAsyncDispose: startupSymbolAsyncDispose,
 		StringPrototypeToUpperCase: StringPrototypeToUpperCase,
 		StringPrototypeSlice: StringPrototypeSlice,
 		ArrayIsArray: ArrayIsArray,
@@ -574,6 +580,11 @@ function ensureNodeLoader() {
 			atob: startupAtob,
 			btoa: startupBtoa,
 			console: startupConsole,
+			isBlob: startupIsBlob,
+			webGlobals: startupWebGlobals,
+			eventTargetStates: startupEventTargetStates,
+			loadHooks: nodeModuleLoadHooks,
+			publicModules: nodePublicModules,
 			loader: undefined,
 		};
 		objectDefineProperty(globalObject, '__ramuneInspectState', {
@@ -634,9 +645,58 @@ var startupProcess;
 var startupProcessVersions;
 var startupProcessPlatform;
 var startupConsole;
+var startupIsBlob;
+// Symbol.dispose and Symbol.asyncDispose as the install steps leave them:
+// the Node.js compatibility layer defines them where the engine does not.
+var startupSymbolDispose;
+var startupSymbolAsyncDispose;
+// The web platform's globals that Ramune's versions of Node's internal
+// modules export (internal/abort_controller, internal/encoding,
+// internal/event_target, internal/process/task_queues and stream/web).
+var startupWebGlobalNames = [
+	'AbortController', 'AbortSignal', 'Event', 'EventTarget', 'queueMicrotask',
+	'TextEncoder', 'TextDecoder',
+	'ReadableStream', 'ReadableStreamDefaultReader', 'ReadableStreamBYOBReader',
+	'ReadableStreamBYOBRequest', 'ReadableByteStreamController', 'ReadableStreamDefaultController',
+	'TransformStream', 'TransformStreamDefaultController', 'WritableStream',
+	'WritableStreamDefaultWriter', 'WritableStreamDefaultController',
+	'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'TextEncoderStream',
+	'TextDecoderStream', 'CompressionStream', 'DecompressionStream',
+];
+var startupWebGlobals = objectCreate(null);
+var startupEventTargetStates;
+// The functions the install steps register to run after a Node module
+// first loads (whenNodeModuleLoads), and the modules the runtime implements
+// itself that Node's modules require by their public ids
+// (provideNodeModule), such as async_hooks.
+var nodeModuleLoadHooks = objectCreate(null);
+var nodePublicModules = objectCreate(null);
+function whenNodeModuleLoads(id, hook) {
+	var hooks = nodeModuleLoadHooks[id];
+	if (hooks === undefined) hooks = nodeModuleLoadHooks[id] = [];
+	hooks[hooks.length] = hook;
+}
+function provideNodeModule(id, load) {
+	nodePublicModules[id] = load;
+}
 function captureStartupGlobals() {
 	delete utilBridge.captureStartupGlobals;
+	// What the install steps registered is final once user code may run.
+	delete utilBridge.whenNodeModuleLoads;
+	delete utilBridge.provideNodeModule;
 	objectFreeze(utilBridge);
+	for (var wi = 0; wi < startupWebGlobalNames.length; wi++) {
+		var webName = startupWebGlobalNames[wi];
+		var webValue = globalObject[webName];
+		if (typeof webValue === 'function') startupWebGlobals[webName] = webValue;
+	}
+	var symbolConstructor = globalObject.Symbol;
+	if (typeof symbolConstructor === 'function') {
+		if (typeof symbolConstructor.dispose === 'symbol') startupSymbolDispose = symbolConstructor.dispose;
+		if (typeof symbolConstructor.asyncDispose === 'symbol') startupSymbolAsyncDispose = symbolConstructor.asyncDispose;
+	}
+	var webEvents = globalObject.__webEvents;
+	if (webEvents !== null && typeof webEvents === 'object' && webEvents.eventTargetStates !== undefined) startupEventTargetStates = webEvents.eventTargetStates;
 	if (typeof globalObject.Uint8Array === 'function') startupUint8Array = globalObject.Uint8Array;
 	if (typeof globalObject.Blob === 'function') startupBlob = globalObject.Blob;
 	if (typeof globalObject.File === 'function') startupFile = globalObject.File;
@@ -645,6 +705,7 @@ function captureStartupGlobals() {
 	if (typeof globalObject.btoa === 'function') startupBtoa = globalObject.btoa;
 	if (globalObject.console !== null && typeof globalObject.console === 'object') startupConsole = globalObject.console;
 	var webInternal = globalObject.__ramuneWebInternal;
+	if (webInternal && typeof webInternal.isBlob === 'function') startupIsBlob = webInternal.isBlob;
 	if (webInternal && typeof webInternal.resolveBlobURL === 'function' && typeof webInternal.parseURL === 'function') {
 		var parseURL = webInternal.parseURL;
 		var resolveBlobURL = webInternal.resolveBlobURL;
@@ -676,6 +737,11 @@ function captureStartupGlobals() {
 		}
 		if (typeof processObject.platform === 'string') startupProcessPlatform = processObject.platform;
 	}
+}
+
+// process.nextTick for runtimes without the Node.js compatibility layer.
+function fallbackNextTick(callback, ...args) {
+	reflectApply(promiseThen, reflectApply(promiseResolve, promiseConstructor, []), [function() { reflectApply(callback, undefined, args); }]);
 }
 
 // The process object the Node modules see. Node passes its internals the
@@ -728,9 +794,12 @@ function makeNodeProcess() {
 			var emitWarning = real === undefined ? undefined : real.emitWarning;
 			return typeof emitWarning === 'function' ? emitWarning : function emitWarning() {};
 		},
-		nextTick: function nextTick(callback, ...args) {
-			if (real !== undefined && typeof real.nextTick === 'function') return reflectApply(real.nextTick, real, [callback, ...args]);
-			reflectApply(promiseThen, reflectApply(promiseResolve, promiseConstructor, []), [function() { reflectApply(callback, undefined, args); }]);
+		// The runtime's process.nextTick as it is when called, as Node's
+		// internals call their process's. The streams call it on every write
+		// and read, so the function itself is returned, not a wrapper.
+		get nextTick() {
+			var nextTick = real === undefined ? undefined : real.nextTick;
+			return typeof nextTick === 'function' ? nextTick : fallbackNextTick;
 		},
 		emit: function emit(...args) {
 			if (real !== undefined && typeof real.emit === 'function') return reflectApply(real.emit, real, args);
@@ -756,6 +825,8 @@ utilBridge = {
 	isNodeLoaded: nodeModuleIsLoaded,
 	isLoaderLoaded: function isLoaderLoaded() { return nodeLoaderReady; },
 	captureStartupGlobals: captureStartupGlobals,
+	whenNodeModuleLoads: whenNodeModuleLoads,
+	provideNodeModule: provideNodeModule,
 	primordialKeys: function primordialKeys() { ensureNodeLoader(); var keys = reflectOwnKeys(nodePrimordials); var out = []; for (var i = 0; i < keys.length; i++) if (typeof keys[i] === 'string') out[out.length] = keys[i]; return out; },
 };
 objectDefineProperty(globalObject, '__ramuneUtil', {

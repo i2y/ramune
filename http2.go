@@ -881,305 +881,308 @@ func (r *Runtime) installHTTP2() error {
 func http2JSSource() string {
 	return strings.TrimSpace(`
 (function() {
-	var requireNode = globalThis.__ramuneUtil.requireNode;
-	var takeBytePayload = globalThis.__ramuneUtil.bytePayloadTake;
-	var EventEmitter = globalThis.require('events').EventEmitter;
-	var stream = globalThis.require('stream');
+	var ramuneUtil = globalThis.__ramuneUtil;
+	var requireNode = ramuneUtil.requireNode;
+	var takeBytePayload = ramuneUtil.bytePayloadTake;
 
-	// The bytes of a chunk given to _write: a string is encoded as Writable
-	// says ('buffer' is what it passes with a Buffer).
-	function chunkBytes(chunk, encoding) {
-		if (typeof chunk !== 'string') return chunk;
-		var Buffer = requireNode('buffer').Buffer;
-		return Buffer.from(chunk, Buffer.isEncoding(encoding) ? encoding : 'utf8');
-	}
+	// http2 is built on its first require, when Node's events and stream
+	// modules load. Event delivery starts then too: no session exists
+	// before.
+	ramuneUtil.defineBuiltinModule('http2', function() {
+		var EventEmitter = requireNode('events');
+		var stream = requireNode('stream');
 
-	var __activeSessions = {};
+		// The bytes of a chunk given to _write: a string is encoded as Writable
+		// says ('buffer' is what it passes with a Buffer).
+		function chunkBytes(chunk, encoding) {
+			if (typeof chunk !== 'string') return chunk;
+			var Buffer = requireNode('buffer').Buffer;
+			return Buffer.from(chunk, Buffer.isEncoding(encoding) ? encoding : 'utf8');
+		}
 
-	// --- Http2Session ---
-	class Http2Session extends EventEmitter {
-		constructor(type, id) {
-			super();
-			this._type = type;
-			this._id = id;
-			this._closed = false;
-			this._streams = {};
-			this.alpnProtocol = 'h2';
-			this.encrypted = true;
-			this.socket = {};
-		}
-		get closed() { return this._closed; }
-		close(cb) {
-			if (this._closed) return;
-			this._closed = true;
-			delete __activeSessions[String(this._id)];
-			try { __go_h2_session_close(this._id); } catch(e) {}
-			this.emit('close');
-			if (typeof cb === 'function') cb();
-		}
-		destroy(err) {
-			this.close();
-			if (err) this.emit('error', err);
-		}
-		ping(cb) {
-			if (typeof cb === 'function') setImmediate(function() { cb(null, 0, Buffer.alloc(8)); });
-			return true;
-		}
-		settings(settings) {
-			this.localSettings = Object.assign(this.localSettings || {}, settings);
-		}
-		get remoteSettings() { return { headerTableSize: 4096, enablePush: false, maxConcurrentStreams: 100, initialWindowSize: 65535, maxFrameSize: 16384, maxHeaderListSize: 65535 }; }
-		get localSettings() { return this._localSettings || { headerTableSize: 4096, enablePush: false, maxConcurrentStreams: 100, initialWindowSize: 65535, maxFrameSize: 16384, maxHeaderListSize: 65535 }; }
-		set localSettings(v) { this._localSettings = v; }
-	}
+		var __activeSessions = {};
 
-	// --- ClientHttp2Session ---
-	class ClientHttp2Session extends Http2Session {
-		constructor(id) {
-			super('client', id);
-		}
-		request(headers, opts) {
-			headers = headers || {};
-			var headersJSON = JSON.stringify(headers);
-			var streamId = __go_h2_request(this._id, headersJSON);
-			var s = new ClientHttp2Stream(this._id, streamId, headers);
-			this._streams[String(streamId)] = s;
-			return s;
-		}
-	}
-
-	// --- ServerHttp2Session ---
-	class ServerHttp2Session extends Http2Session {
-		constructor(id) {
-			super('server', id);
-		}
-	}
-
-	// --- Http2Stream ---
-	class Http2Stream extends stream.Duplex {
-		constructor(sessId, streamId) {
-			super();
-			this._sessId = sessId;
-			this._streamId = streamId;
-			this._headers = null;
-			this._trailers = null;
-			this.sentHeaders = {};
-			this.sentTrailers = {};
-			this.rstCode = -1;
-			this.aborted = false;
-		}
-		_write(chunk, encoding, cb) {
-			cb();
-		}
-		close(code) {
-			this.rstCode = code || 0;
-			this.emit('close');
-		}
-	}
-
-	// --- ClientHttp2Stream ---
-	class ClientHttp2Stream extends Http2Stream {
-		constructor(sessId, streamId, sentHeaders) {
-			super(sessId, streamId);
-			this.sentHeaders = sentHeaders;
-		}
-		_write(chunk, encoding, cb) {
-			try {
-				__go_h2_stream_write(this._sessId, this._streamId, chunkBytes(chunk, encoding));
-			} catch(e) {
-				this.emit('error', e);
+		// --- Http2Session ---
+		class Http2Session extends EventEmitter {
+			constructor(type, id) {
+				super();
+				this._type = type;
+				this._id = id;
+				this._closed = false;
+				this._streams = {};
+				this.alpnProtocol = 'h2';
+				this.encrypted = true;
+				this.socket = {};
 			}
-			cb();
-		}
-		end(chunk, encoding, cb) {
-			if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
-			if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-			if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
-			try {
-				__go_h2_stream_end(this._sessId, this._streamId);
-			} catch(e) {}
-			this._finished = true;
-			this.emit('finish');
-			if (cb) cb();
-			return this;
-		}
-	}
-
-	// --- ServerHttp2Stream ---
-	class ServerHttp2Stream extends Http2Stream {
-		constructor(sessId, streamId, headers) {
-			super(sessId, streamId);
-			this._headers = headers;
-			this._responded = false;
-		}
-		respond(headers, opts) {
-			if (this._responded) return;
-			this._responded = true;
-			this.sentHeaders = headers || {};
-			var headersJSON = JSON.stringify(this.sentHeaders);
-			__go_h2_respond(this._sessId, this._streamId, headersJSON);
-		}
-		_write(chunk, encoding, cb) {
-			try {
-				__go_h2_server_write(this._sessId, this._streamId, chunkBytes(chunk, encoding));
-			} catch(e) {
-				this.emit('error', e);
+			get closed() { return this._closed; }
+			close(cb) {
+				if (this._closed) return;
+				this._closed = true;
+				delete __activeSessions[String(this._id)];
+				try { __go_h2_session_close(this._id); } catch(e) {}
+				this.emit('close');
+				if (typeof cb === 'function') cb();
 			}
-			cb();
+			destroy(err) {
+				this.close();
+				if (err) this.emit('error', err);
+			}
+			ping(cb) {
+				if (typeof cb === 'function') setImmediate(function() { cb(null, 0, Buffer.alloc(8)); });
+				return true;
+			}
+			settings(settings) {
+				this.localSettings = Object.assign(this.localSettings || {}, settings);
+			}
+			get remoteSettings() { return { headerTableSize: 4096, enablePush: false, maxConcurrentStreams: 100, initialWindowSize: 65535, maxFrameSize: 16384, maxHeaderListSize: 65535 }; }
+			get localSettings() { return this._localSettings || { headerTableSize: 4096, enablePush: false, maxConcurrentStreams: 100, initialWindowSize: 65535, maxFrameSize: 16384, maxHeaderListSize: 65535 }; }
+			set localSettings(v) { this._localSettings = v; }
 		}
-		end(chunk, encoding, cb) {
-			if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
-			if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-			if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
-			try {
+
+		// --- ClientHttp2Session ---
+		class ClientHttp2Session extends Http2Session {
+			constructor(id) {
+				super('client', id);
+			}
+			request(headers, opts) {
+				headers = headers || {};
+				var headersJSON = JSON.stringify(headers);
+				var streamId = __go_h2_request(this._id, headersJSON);
+				var s = new ClientHttp2Stream(this._id, streamId, headers);
+				this._streams[String(streamId)] = s;
+				return s;
+			}
+		}
+
+		// --- ServerHttp2Session ---
+		class ServerHttp2Session extends Http2Session {
+			constructor(id) {
+				super('server', id);
+			}
+		}
+
+		// --- Http2Stream ---
+		// A Duplex: the event delivery pushes the peer's DATA frames to the
+		// readable side as they arrive, and the writable side sends DATA
+		// frames and, from _final, END_STREAM.
+		class Http2Stream extends stream.Duplex {
+			constructor(sessId, streamId) {
+				super();
+				this._sessId = sessId;
+				this._streamId = streamId;
+				this._headers = null;
+				this._trailers = null;
+				this.sentHeaders = {};
+				this.sentTrailers = {};
+				this.rstCode = -1;
+				this.aborted = false;
+			}
+			// DATA frames are pushed as they arrive: there is nothing to read
+			// on demand.
+			_read() {}
+			_write(chunk, encoding, cb) {
+				cb();
+			}
+			// Ends the stream at once, as Node's does once its RST_STREAM is
+			// sent. No RST_STREAM reaches the peer: the Go side has no call
+			// for one.
+			close(code, callback) {
+				if (this.destroyed) return;
+				this.rstCode = code || 0;
+				if (typeof callback === 'function') this.once('close', callback);
+				this.destroy();
+			}
+		}
+
+		// --- ClientHttp2Stream ---
+		class ClientHttp2Stream extends Http2Stream {
+			constructor(sessId, streamId, sentHeaders) {
+				super(sessId, streamId);
+				this.sentHeaders = sentHeaders;
+			}
+			_write(chunk, encoding, cb) {
+				try {
+					__go_h2_stream_write(this._sessId, this._streamId, chunkBytes(chunk, encoding));
+				} catch(e) {
+					cb(e);
+					return;
+				}
+				cb();
+			}
+			// A stream whose session has gone has nothing left to end, as
+			// Node's shutdownWritable without a handle.
+			_final(cb) {
+				try {
+					__go_h2_stream_end(this._sessId, this._streamId);
+				} catch(e) {}
+				cb();
+			}
+		}
+
+		// --- ServerHttp2Stream ---
+		class ServerHttp2Stream extends Http2Stream {
+			constructor(sessId, streamId, headers) {
+				super(sessId, streamId);
+				this._headers = headers;
+				this._responded = false;
+			}
+			respond(headers, opts) {
+				if (this._responded) return;
+				this._responded = true;
+				this.sentHeaders = headers || {};
+				var headersJSON = JSON.stringify(this.sentHeaders);
+				__go_h2_respond(this._sessId, this._streamId, headersJSON);
+			}
+			_write(chunk, encoding, cb) {
+				try {
+					__go_h2_server_write(this._sessId, this._streamId, chunkBytes(chunk, encoding));
+				} catch(e) {
+					cb(e);
+					return;
+				}
+				cb();
+			}
+			_final(cb) {
 				__go_h2_server_end(this._sessId, this._streamId);
-			} catch(e) {}
-			this._finished = true;
-			this.emit('finish');
-			if (cb) cb();
-			return this;
+				cb();
+			}
+			sendTrailers(trailers) {
+				this.sentTrailers = trailers;
+				var headersJSON = JSON.stringify(trailers);
+				try { __go_h2_send_trailers(this._sessId, this._streamId, headersJSON); } catch(e) {}
+			}
 		}
-		sendTrailers(trailers) {
-			this.sentTrailers = trailers;
-			var headersJSON = JSON.stringify(trailers);
-			try { __go_h2_send_trailers(this._sessId, this._streamId, headersJSON); } catch(e) {}
-		}
-	}
 
-	// --- Event delivery ---
-	globalThis.__http2DeliverEvents = function(deliveries) {
-		for (var i = 0; i < deliveries.length; i++) {
-			var d = deliveries[i];
-			var sess = __activeSessions[String(d.sessionId)];
-			if (!sess) continue;
+		// --- Event delivery ---
+		globalThis.__http2DeliverEvents = function(deliveries) {
+			for (var i = 0; i < deliveries.length; i++) {
+				var d = deliveries[i];
+				var sess = __activeSessions[String(d.sessionId)];
+				if (!sess) continue;
 
-			// Session-level events.
-			if (d.events) {
-				for (var j = 0; j < d.events.length; j++) {
-					var ev = d.events[j];
-					if (ev.kind === 'connect') {
-						sess.emit('connect', sess, {});
-					} else if (ev.kind === 'error') {
-						sess.emit('error', new Error(ev.data));
-					} else if (ev.kind === 'stream') {
-						var streamId = parseInt(ev.data, 10);
-						var st = new ServerHttp2Stream(sess._id, streamId, ev.headers);
-						sess._streams[String(streamId)] = st;
-						sess.emit('stream', st, ev.headers);
-					} else if (ev.kind === 'close') {
-						sess._closed = true;
-						sess.emit('close');
+				// Session-level events.
+				if (d.events) {
+					for (var j = 0; j < d.events.length; j++) {
+						var ev = d.events[j];
+						if (ev.kind === 'connect') {
+							sess.emit('connect', sess, {});
+						} else if (ev.kind === 'error') {
+							sess.emit('error', new Error(ev.data));
+						} else if (ev.kind === 'stream') {
+							var streamId = parseInt(ev.data, 10);
+							var st = new ServerHttp2Stream(sess._id, streamId, ev.headers);
+							sess._streams[String(streamId)] = st;
+							sess.emit('stream', st, ev.headers);
+						} else if (ev.kind === 'close') {
+							sess._closed = true;
+							sess.emit('close');
+						}
 					}
 				}
-			}
 
-			// Stream-level events.
-			if (d.streamEvents) {
-				for (var k = 0; k < d.streamEvents.length; k++) {
-					var se = d.streamEvents[k];
-					var st = sess._streams[String(se.streamId)];
-					if (!st) continue;
+				// Stream-level events.
+				if (d.streamEvents) {
+					for (var k = 0; k < d.streamEvents.length; k++) {
+						var se = d.streamEvents[k];
+						var st = sess._streams[String(se.streamId)];
+						if (!st) continue;
 
-					for (var l = 0; l < se.events.length; l++) {
-						var sev = se.events[l];
-						if (sev.kind === 'response') {
-							st._headers = sev.headers;
-							st.emit('response', sev.headers, 0);
-						} else if (sev.kind === 'data') {
-							var u8 = takeBytePayload(sev.payloadId); var B = requireNode('buffer').Buffer; st.push(B.from(u8.buffer, u8.byteOffset, u8.byteLength));
-						} else if (sev.kind === 'trailers') {
-							st._trailers = sev.headers;
-							st.emit('trailers', sev.headers);
-						} else if (sev.kind === 'end') {
-							st.push(null);
-						} else if (sev.kind === 'error') {
-							st.emit('error', new Error(sev.data));
-						} else if (sev.kind === 'close') {
-							st.emit('close');
+						for (var l = 0; l < se.events.length; l++) {
+							var sev = se.events[l];
+							if (sev.kind === 'response') {
+								st._headers = sev.headers;
+								st.emit('response', sev.headers, 0);
+							} else if (sev.kind === 'data') {
+								var u8 = takeBytePayload(sev.payloadId); var B = requireNode('buffer').Buffer; st.push(B.from(u8.buffer, u8.byteOffset, u8.byteLength));
+							} else if (sev.kind === 'trailers') {
+								st._trailers = sev.headers;
+								st.emit('trailers', sev.headers);
+							} else if (sev.kind === 'end') {
+								st.push(null);
+							} else if (sev.kind === 'error') {
+								st.destroy(new Error(sev.data));
+							}
 						}
 					}
 				}
 			}
-		}
-	};
-
-	function _createServerSession(goFn, opts, handler) {
-		if (typeof opts === 'function') { handler = opts; opts = {}; }
-		opts = opts || {};
-		var result = JSON.parse(goFn(JSON.stringify(opts)));
-		var session = new ServerHttp2Session(result.sessionId);
-		session._port = result.port;
-		__activeSessions[String(result.sessionId)] = session;
-		if (typeof handler === 'function') session.on('stream', handler);
-		session.listen = function(port, host, cb) {
-			if (typeof host === 'function') { cb = host; host = undefined; }
-			if (typeof cb === 'function') cb();
-			return session;
 		};
-		session.address = function() { return { port: session._port, family: 'IPv4', address: opts.host || '0.0.0.0' }; };
-		session.close = function(cb) { Http2Session.prototype.close.call(session, cb); };
-		return session;
-	}
 
-	var http2Module = {
-		connect: function(authority, opts, cb) {
-			if (typeof opts === 'function') { cb = opts; opts = undefined; }
-			var optsJSON = opts ? JSON.stringify(opts) : '';
-			var sessionId = __go_h2_connect(authority, optsJSON);
-			var session = new ClientHttp2Session(sessionId);
-			__activeSessions[String(sessionId)] = session;
-			if (typeof cb === 'function') session.once('connect', cb);
+		function _createServerSession(goFn, opts, handler) {
+			if (typeof opts === 'function') { handler = opts; opts = {}; }
+			opts = opts || {};
+			var result = JSON.parse(goFn(JSON.stringify(opts)));
+			var session = new ServerHttp2Session(result.sessionId);
+			session._port = result.port;
+			__activeSessions[String(result.sessionId)] = session;
+			if (typeof handler === 'function') session.on('stream', handler);
+			session.listen = function(port, host, cb) {
+				if (typeof host === 'function') { cb = host; host = undefined; }
+				if (typeof cb === 'function') cb();
+				return session;
+			};
+			session.address = function() { return { port: session._port, family: 'IPv4', address: opts.host || '0.0.0.0' }; };
+			session.close = function(cb) { Http2Session.prototype.close.call(session, cb); };
 			return session;
-		},
-		createServer: function(opts, handler) {
-			return _createServerSession(__go_h2_create_server, opts, handler);
-		},
-		createSecureServer: function(opts, handler) {
-			return _createServerSession(__go_h2_create_secure_server, opts, handler);
-		},
-		constants: {
-			NGHTTP2_SESSION_SERVER: 0,
-			NGHTTP2_SESSION_CLIENT: 1,
-			NGHTTP2_NO_ERROR: 0,
-			NGHTTP2_PROTOCOL_ERROR: 1,
-			NGHTTP2_INTERNAL_ERROR: 2,
-			NGHTTP2_FLOW_CONTROL_ERROR: 3,
-			NGHTTP2_SETTINGS_TIMEOUT: 4,
-			NGHTTP2_STREAM_CLOSED: 5,
-			NGHTTP2_FRAME_SIZE_ERROR: 6,
-			NGHTTP2_REFUSED_STREAM: 7,
-			NGHTTP2_CANCEL: 8,
-			NGHTTP2_COMPRESSION_ERROR: 9,
-			NGHTTP2_CONNECT_ERROR: 10,
-			NGHTTP2_ENHANCE_YOUR_CALM: 11,
-			NGHTTP2_INADEQUATE_SECURITY: 12,
-			NGHTTP2_HTTP_1_1_REQUIRED: 13,
-			HTTP2_HEADER_STATUS: ':status',
-			HTTP2_HEADER_METHOD: ':method',
-			HTTP2_HEADER_AUTHORITY: ':authority',
-			HTTP2_HEADER_SCHEME: ':scheme',
-			HTTP2_HEADER_PATH: ':path',
-			HTTP2_HEADER_CONTENT_TYPE: 'content-type',
-			HTTP2_HEADER_CONTENT_LENGTH: 'content-length',
-			HTTP2_HEADER_ACCEPT_ENCODING: 'accept-encoding',
-			HTTP2_HEADER_CONTENT_ENCODING: 'content-encoding',
-			HTTP2_METHOD_GET: 'GET',
-			HTTP2_METHOD_POST: 'POST',
-			HTTP_STATUS_OK: 200,
-			HTTP_STATUS_NO_CONTENT: 204,
-			HTTP_STATUS_NOT_FOUND: 404,
-			HTTP_STATUS_INTERNAL_SERVER_ERROR: 500
-		},
-		sensitiveHeaders: Symbol('http2.sensitiveHeaders'),
-		getDefaultSettings: function() {
-			return { headerTableSize: 4096, enablePush: false, maxConcurrentStreams: 100, initialWindowSize: 65535, maxFrameSize: 16384, maxHeaderListSize: 65535 };
 		}
-	};
 
-	// Register module.
-	if (typeof globalThis.require !== 'undefined' && globalThis.require._modules) {
-		globalThis.require._modules['http2'] = http2Module;
-	}
+		var http2Module = {
+			connect: function(authority, opts, cb) {
+				if (typeof opts === 'function') { cb = opts; opts = undefined; }
+				var optsJSON = opts ? JSON.stringify(opts) : '';
+				var sessionId = __go_h2_connect(authority, optsJSON);
+				var session = new ClientHttp2Session(sessionId);
+				__activeSessions[String(sessionId)] = session;
+				if (typeof cb === 'function') session.once('connect', cb);
+				return session;
+			},
+			createServer: function(opts, handler) {
+				return _createServerSession(__go_h2_create_server, opts, handler);
+			},
+			createSecureServer: function(opts, handler) {
+				return _createServerSession(__go_h2_create_secure_server, opts, handler);
+			},
+			constants: {
+				NGHTTP2_SESSION_SERVER: 0,
+				NGHTTP2_SESSION_CLIENT: 1,
+				NGHTTP2_NO_ERROR: 0,
+				NGHTTP2_PROTOCOL_ERROR: 1,
+				NGHTTP2_INTERNAL_ERROR: 2,
+				NGHTTP2_FLOW_CONTROL_ERROR: 3,
+				NGHTTP2_SETTINGS_TIMEOUT: 4,
+				NGHTTP2_STREAM_CLOSED: 5,
+				NGHTTP2_FRAME_SIZE_ERROR: 6,
+				NGHTTP2_REFUSED_STREAM: 7,
+				NGHTTP2_CANCEL: 8,
+				NGHTTP2_COMPRESSION_ERROR: 9,
+				NGHTTP2_CONNECT_ERROR: 10,
+				NGHTTP2_ENHANCE_YOUR_CALM: 11,
+				NGHTTP2_INADEQUATE_SECURITY: 12,
+				NGHTTP2_HTTP_1_1_REQUIRED: 13,
+				HTTP2_HEADER_STATUS: ':status',
+				HTTP2_HEADER_METHOD: ':method',
+				HTTP2_HEADER_AUTHORITY: ':authority',
+				HTTP2_HEADER_SCHEME: ':scheme',
+				HTTP2_HEADER_PATH: ':path',
+				HTTP2_HEADER_CONTENT_TYPE: 'content-type',
+				HTTP2_HEADER_CONTENT_LENGTH: 'content-length',
+				HTTP2_HEADER_ACCEPT_ENCODING: 'accept-encoding',
+				HTTP2_HEADER_CONTENT_ENCODING: 'content-encoding',
+				HTTP2_METHOD_GET: 'GET',
+				HTTP2_METHOD_POST: 'POST',
+				HTTP_STATUS_OK: 200,
+				HTTP_STATUS_NO_CONTENT: 204,
+				HTTP_STATUS_NOT_FOUND: 404,
+				HTTP_STATUS_INTERNAL_SERVER_ERROR: 500
+			},
+			sensitiveHeaders: Symbol('http2.sensitiveHeaders'),
+			getDefaultSettings: function() {
+				return { headerTableSize: 4096, enablePush: false, maxConcurrentStreams: 100, initialWindowSize: 65535, maxFrameSize: 16384, maxHeaderListSize: 65535 };
+			}
+		};
+
+		return http2Module;
+	});
 })();
 `)
 }

@@ -297,34 +297,47 @@ func (wm *workerManager) processEvents(r *Runtime) {
 func workerThreadsJSSource() string {
 	return strings.TrimSpace(`
 (function() {
-	var EventEmitter = globalThis.require('events').EventEmitter;
+	var ramuneUtil = globalThis.__ramuneUtil;
 
-	class Worker extends EventEmitter {
-		constructor(filename, opts) {
-			super();
-			var self = this;
-			opts = opts || {};
-			var workerDataJSON = opts.workerData !== undefined ? JSON.stringify(opts.workerData) : 'null';
+	// worker_threads is built on its first require, when Node's events
+	// module loads.
+	ramuneUtil.defineBuiltinModule('worker_threads', function() {
+		var EventEmitter = ramuneUtil.requireNode('events');
 
-			try {
-				self.threadId = __go_worker_create(filename, workerDataJSON);
-			} catch(e) {
-				setImmediate(function() { self.emit('error', e); });
-				return;
+		class Worker extends EventEmitter {
+			constructor(filename, opts) {
+				super();
+				var self = this;
+				opts = opts || {};
+				var workerDataJSON = opts.workerData !== undefined ? JSON.stringify(opts.workerData) : 'null';
+
+				try {
+					self.threadId = __go_worker_create(filename, workerDataJSON);
+				} catch(e) {
+					setImmediate(function() { self.emit('error', e); });
+					return;
+				}
+
+				// Register in worker registry for event delivery by Go.
+				__activeWorkers[String(self.threadId)] = self;
 			}
+			postMessage(msg) {
+				__go_worker_post(this.threadId, JSON.stringify(msg, __sabReplacer));
+			}
+			terminate() {
+				delete __activeWorkers[String(this.threadId)];
+				__go_worker_terminate(this.threadId);
+				this.emit('exit', 0);
+			}
+		}
 
-			// Register in worker registry for event delivery by Go.
-			__activeWorkers[String(self.threadId)] = self;
-		}
-		postMessage(msg) {
-			__go_worker_post(this.threadId, JSON.stringify(msg, __sabReplacer));
-		}
-		terminate() {
-			delete __activeWorkers[String(this.threadId)];
-			__go_worker_terminate(this.threadId);
-			this.emit('exit', 0);
-		}
-	}
+		return {
+			Worker: Worker,
+			isMainThread: globalThis.isMainThread !== false,
+			parentPort: globalThis.parentPort || null,
+			workerData: globalThis.workerData || null
+		};
+	});
 
 	// Structured clone helpers for SharedArrayBuffer transfer via JSON.
 	function __sabReplacer(key, value) {
@@ -368,26 +381,6 @@ func workerThreadsJSSource() string {
 			}
 		}
 	};
-
-	var workerThreads = {
-		Worker: Worker,
-		isMainThread: globalThis.isMainThread !== false,
-		parentPort: globalThis.parentPort || null,
-		workerData: globalThis.workerData || null
-	};
-
-	// Register module.
-	var _modules = globalThis.require._modules || {};
-	_modules['worker_threads'] = workerThreads;
-	if (!globalThis.require._modules) {
-		var origReq = globalThis.require;
-		globalThis.require = function(mod) {
-			if (mod === 'worker_threads' || mod === 'node:worker_threads') return workerThreads;
-			return origReq(mod);
-		};
-		globalThis.require.resolve = origReq.resolve;
-		globalThis.require._modules = _modules;
-	}
 })();
 `)
 }

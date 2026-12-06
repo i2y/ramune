@@ -360,123 +360,130 @@ func (r *Runtime) installAsyncNet() error {
 func asyncNetJSSource() string {
 	return strings.TrimSpace(`
 (function() {
-	var requireNode = globalThis.__ramuneUtil.requireNode;
-	var takeBytePayload = globalThis.__ramuneUtil.bytePayloadTake;
-	var EventEmitter = globalThis.require('events').EventEmitter;
-	var netModule = globalThis.require('net');
+	var ramuneUtil = globalThis.__ramuneUtil;
+	var requireNode = ramuneUtil.requireNode;
+	var takeBytePayload = ramuneUtil.bytePayloadTake;
 
-	class Socket extends EventEmitter {
-		constructor(opts) {
-			super();
-			this._id = null;
-			this._connected = false;
-			this._destroyed = false;
-			this._decoder = null;
-			this.readable = true;
-			this.writable = true;
-			this.remoteAddress = '';
-			this.remotePort = 0;
-		}
-		connect(portOrOpts, host, cb) {
-			var port, useTLS = false;
-			if (typeof portOrOpts === 'object') {
-				port = portOrOpts.port;
-				host = portOrOpts.host || 'localhost';
-				useTLS = !!portOrOpts.tls;
-				if (typeof host === 'function') { cb = host; host = 'localhost'; }
-			} else {
-				port = portOrOpts;
-				host = host || 'localhost';
+	// net and tls are built on their first require, when Node's events
+	// module loads.
+	ramuneUtil.extendBuiltinModule('net', function(netModule) {
+		var EventEmitter = requireNode('events');
+
+		class Socket extends EventEmitter {
+			constructor(opts) {
+				super();
+				this._id = null;
+				this._connected = false;
+				this._destroyed = false;
+				this._decoder = null;
+				this.readable = true;
+				this.writable = true;
+				this.remoteAddress = '';
+				this.remotePort = 0;
 			}
-			if (typeof cb === 'function') this.once('connect', cb);
+			connect(portOrOpts, host, cb) {
+				var port, useTLS = false;
+				if (typeof portOrOpts === 'object') {
+					port = portOrOpts.port;
+					host = portOrOpts.host || 'localhost';
+					useTLS = !!portOrOpts.tls;
+					if (typeof host === 'function') { cb = host; host = 'localhost'; }
+				} else {
+					port = portOrOpts;
+					host = host || 'localhost';
+				}
+				if (typeof cb === 'function') this.once('connect', cb);
 
-			this.remoteAddress = host;
-			this.remotePort = port;
+				this.remoteAddress = host;
+				this.remotePort = port;
 
-			var self = this;
-			try {
-				self._id = __go_net_connect(host, port, useTLS);
-			} catch(e) {
-				setImmediate(function() { self.emit('error', e); });
+				var self = this;
+				try {
+					self._id = __go_net_connect(host, port, useTLS);
+				} catch(e) {
+					setImmediate(function() { self.emit('error', e); });
+					return self;
+				}
+
+				// Register in socket registry for event delivery by Go.
+				__activeSockets[String(self._id)] = self;
+
 				return self;
 			}
-
-			// Register in socket registry for event delivery by Go.
-			__activeSockets[String(self._id)] = self;
-
-			return self;
-		}
-		write(data, encoding, cb) {
-			if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-			if (this._id != null) {
-				try {
-					var out = typeof data === 'string' ? requireNode('buffer').Buffer.from(data, encoding || 'utf8') : data;
-					__go_net_write(this._id, out);
+			write(data, encoding, cb) {
+				if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+				if (this._id != null) {
+					try {
+						var out = typeof data === 'string' ? requireNode('buffer').Buffer.from(data, encoding || 'utf8') : data;
+						__go_net_write(this._id, out);
+					}
+					catch(e) { this.emit('error', e); }
 				}
-				catch(e) { this.emit('error', e); }
+				if (cb) cb();
+				return true;
 			}
-			if (cb) cb();
-			return true;
-		}
-		end(data, encoding, cb) {
-			if (typeof data === 'function') { cb = data; data = undefined; }
-			if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-			if (this._id != null) {
-				try {
-					var out = typeof data === 'string' ? requireNode('buffer').Buffer.from(data, encoding || 'utf8') : data;
-					__go_net_end(this._id, out);
+			end(data, encoding, cb) {
+				if (typeof data === 'function') { cb = data; data = undefined; }
+				if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+				if (this._id != null) {
+					try {
+						var out = typeof data === 'string' ? requireNode('buffer').Buffer.from(data, encoding || 'utf8') : data;
+						__go_net_end(this._id, out);
+					}
+					catch(e) {}
 				}
-				catch(e) {}
+				if (cb) cb();
+				return this;
 			}
-			if (cb) cb();
-			return this;
-		}
-		destroy(err) {
-			this._destroyed = true;
-			if (this._id != null) {
-				try { __go_net_destroy(this._id); } catch(e) {}
+			destroy(err) {
+				this._destroyed = true;
+				if (this._id != null) {
+					try { __go_net_destroy(this._id); } catch(e) {}
+				}
+				if (err) this.emit('error', err);
+				this.emit('close');
+				return this;
 			}
-			if (err) this.emit('error', err);
-			this.emit('close');
-			return this;
+			setEncoding(encoding) {
+				this._decoder = new (requireNode('string_decoder').StringDecoder)(encoding);
+				return this;
+			}
+			setNoDelay() { return this; }
+			setKeepAlive() { return this; }
+			setTimeout(ms, cb) {
+				if (cb) this.once('timeout', cb);
+				return this;
+			}
+			ref() { return this; }
+			unref() { return this; }
+			pipe(dest) {
+				this.on('data', function(d) { dest.write(d); });
+				this.on('end', function() { dest.end(); });
+				return dest;
+			}
 		}
-		setEncoding(encoding) {
-			this._decoder = new (requireNode('string_decoder').StringDecoder)(encoding);
-			return this;
-		}
-		setNoDelay() { return this; }
-		setKeepAlive() { return this; }
-		setTimeout(ms, cb) {
-			if (cb) this.once('timeout', cb);
-			return this;
-		}
-		ref() { return this; }
-		unref() { return this; }
-		pipe(dest) {
-			this.on('data', function(d) { dest.write(d); });
-			this.on('end', function() { dest.end(); });
-			return dest;
-		}
-	}
 
-	// Override net module.
-	netModule.Socket = Socket;
-	netModule.createConnection = function(portOrOpts, host, cb) {
-		var sock = new Socket();
-		return sock.connect(portOrOpts, host, cb);
-	};
-	netModule.connect = netModule.createConnection;
+		// Override net module.
+		netModule.Socket = Socket;
+		netModule.createConnection = function(portOrOpts, host, cb) {
+			var sock = new Socket();
+			return sock.connect(portOrOpts, host, cb);
+		};
+		netModule.connect = netModule.createConnection;
+	});
 
 	// TLS module uses same Socket with tls flag.
-	var tlsModule = globalThis.require('tls');
-	tlsModule.connect = function(opts, cb) {
-		if (typeof opts === 'number') opts = {port: opts, host: 'localhost'};
-		opts.tls = true;
-		var sock = new Socket();
-		sock.once('connect', function() { sock.emit('secureConnect'); });
-		if (cb) sock.once('secureConnect', cb);
-		return sock.connect(opts);
-	};
+	ramuneUtil.extendBuiltinModule('tls', function(tlsModule) {
+		var netModule = ramuneUtil.loadBuiltinModule('net');
+		tlsModule.connect = function(opts, cb) {
+			if (typeof opts === 'number') opts = {port: opts, host: 'localhost'};
+			opts.tls = true;
+			var sock = new netModule.Socket();
+			sock.once('connect', function() { sock.emit('secureConnect'); });
+			if (cb) sock.once('secureConnect', cb);
+			return sock.connect(opts);
+		};
+	});
 
 	// Registry of active sockets for event delivery by Go.
 	// Exposed on globalThis so TCP server can register accepted connections.

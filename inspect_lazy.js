@@ -258,6 +258,12 @@ function buildPrimordials() {
 		copyPrototype(iteratorCapture.own, result, iteratorName);
 	}
 
+	// Node's primordials have these whatever the engine has: the runtime's
+	// Symbol.dispose and Symbol.asyncDispose, and %AsyncIteratorPrototype%.
+	if (result.SymbolDispose === undefined && ctx.symbolDispose !== undefined) result.SymbolDispose = ctx.symbolDispose;
+	if (result.SymbolAsyncDispose === undefined && ctx.symbolAsyncDispose !== undefined) result.SymbolAsyncDispose = ctx.symbolAsyncDispose;
+	result.AsyncIteratorPrototype = ctx.asyncIteratorPrototype;
+
 	function createSafeIterator(factory, next) {
 		class SafeIterator {
 			constructor(iterable) {
@@ -622,6 +628,8 @@ function buildModuleSupport() {
 		if (name === 'ramune') return ramuneBinding;
 		if (name === 'messaging') return messagingBinding;
 		if (name === 'uv') return { __proto__: null, errmap: new P.Map() };
+		if (name === 'trace_events') return traceEventsBinding;
+		if (name === 'async_context_frame') return asyncContextFrameBinding;
 		throw new ErrorCtor('Unknown internal binding: ' + name);
 	}
 
@@ -644,14 +652,33 @@ function buildModuleSupport() {
 	};
 	var realmModule = {
 		__proto__: null,
-		BuiltinModule: { __proto__: null, exists: function exists(id) { return id === 'buffer' || id === 'string_decoder' || id === 'util/types' || id === 'util'; } },
+		// The ids of the modules Node builds in, of those the runtime has.
+		BuiltinModule: {
+			__proto__: null,
+			exists: function exists(id) {
+				return id === 'util' || (embedded[id] === true && P.StringPrototypeStartsWith(id, 'binding:') === false);
+			},
+		},
+	};
+	// The values Node's options take when no flag sets them, for the options
+	// the modules read. Ramune has no async context frames (its
+	// AsyncLocalStorage does not use them) and no --experimental-stream-iter.
+	var optionDefaults = {
+		__proto__: null,
+		'--async-context-frame': false,
+		'--diagnostic-dir': '',
+		'--experimental-print-required-tla': false,
+		'--experimental-stream-iter': false,
+		'--no-deprecation': false,
+		'--pending-deprecation': false,
+		'--redirect-warnings': '',
+		'--zero-fill-buffers': false,
 	};
 	var optionsModule = {
 		__proto__: null,
 		getOptionValue: function getOptionValue(name) {
-			if (name === '--pending-deprecation' || name === '--no-deprecation' || name === '--zero-fill-buffers') return false;
 			if (name === '--disable-warning') return [];
-			return '';
+			return optionDefaults[name];
 		},
 	};
 	var startupSnapshotModule = {
@@ -665,8 +692,125 @@ function buildModuleSupport() {
 		__proto__: null,
 		Blob: state.webBlob,
 		resolveObjectURL: state.webResolveObjectURL,
+		isBlob: function isBlob(object) { return state.isBlob !== undefined && state.isBlob(object); },
 	};
 	var fileModule = { __proto__: null, File: state.webFile };
+
+	// The web platform's classes and functions as they were at startup, in
+	// place of Node's own implementations of them.
+	var web = state.webGlobals;
+	var abortControllerModule = { __proto__: null, AbortController: web.AbortController, AbortSignal: web.AbortSignal };
+	var encodingModule = { __proto__: null, TextEncoder: web.TextEncoder, TextDecoder: web.TextDecoder };
+	var taskQueuesModule = { __proto__: null, queueMicrotask: web.queueMicrotask };
+	// Ramune installs no async hooks.
+	var internalAsyncHooksModule = { __proto__: null, enabledHooksExist: function enabledHooksExist() { return false; } };
+	var streamWebModule = {
+		__proto__: null,
+		ReadableStream: web.ReadableStream,
+		ReadableStreamDefaultReader: web.ReadableStreamDefaultReader,
+		ReadableStreamBYOBReader: web.ReadableStreamBYOBReader,
+		ReadableStreamBYOBRequest: web.ReadableStreamBYOBRequest,
+		ReadableByteStreamController: web.ReadableByteStreamController,
+		ReadableStreamDefaultController: web.ReadableStreamDefaultController,
+		TransformStream: web.TransformStream,
+		TransformStreamDefaultController: web.TransformStreamDefaultController,
+		WritableStream: web.WritableStream,
+		WritableStreamDefaultWriter: web.WritableStreamDefaultWriter,
+		WritableStreamDefaultController: web.WritableStreamDefaultController,
+		ByteLengthQueuingStrategy: web.ByteLengthQueuingStrategy,
+		CountQueuingStrategy: web.CountQueuingStrategy,
+		TextEncoderStream: web.TextEncoderStream,
+		TextDecoderStream: web.TextDecoderStream,
+		CompressionStream: web.CompressionStream,
+		DecompressionStream: web.DecompressionStream,
+	};
+
+	// internal/event_target over the web platform's EventTarget. Node's
+	// modules use its brand check, the options flags kWeakHandler and
+	// kResistStopPropagation (which Ramune's EventTarget does not honor: a
+	// listener is held strongly, and stopImmediatePropagation() skips it),
+	// and, to list an EventTarget's listeners in getEventListeners() and
+	// listenerCount(), the kEvents view: a map from type to Node's list of
+	// listener records ({ size, next } heads, { listener, next } records).
+	function eventTargetModule() {
+		var targetStates = state.eventTargetStates;
+		var kEvents = P.Symbol('kEvents');
+		var eventTargetPrototype = web.EventTarget !== undefined ? web.EventTarget.prototype : undefined;
+		function isEventTarget(object) {
+			return targetStates !== undefined && object !== null && (typeof object === 'object' || typeof object === 'function') && P.WeakMapPrototypeHas(targetStates, object);
+		}
+		// Node's EventTarget lists an event handler attribute (onabort) as
+		// the function makeEventHandler wraps it in, whose handler property
+		// is the attribute's value.
+		function eventHandlerWrapper(entry) {
+			var wrapper = entry.nodeEventHandler;
+			if (wrapper === undefined) {
+				wrapper = function eventHandler() {
+					if (typeof wrapper.handler !== 'function') return;
+					return P.ReflectApply(wrapper.handler, this, arguments);
+				};
+				entry.nodeEventHandler = wrapper;
+			}
+			wrapper.handler = entry.callback;
+			return wrapper;
+		}
+		function listenerList(entries) {
+			var head = { __proto__: null, size: 0, next: undefined };
+			var tail = head;
+			for (var i = 0; i < entries.length; i++) {
+				var entry = entries[i];
+				if (entry.removed) continue;
+				var listener = entry.eventHandler ? eventHandlerWrapper(entry) : entry.callback;
+				tail = tail.next = { __proto__: null, listener: listener, next: undefined };
+				head.size++;
+			}
+			return head.size === 0 ? undefined : head;
+		}
+		if (eventTargetPrototype !== undefined && targetStates !== undefined) {
+			P.ObjectDefineProperty(eventTargetPrototype, kEvents, {
+				__proto__: null,
+				configurable: true,
+				enumerable: false,
+				get: function() {
+					var targetState = isEventTarget(this) ? P.WeakMapPrototypeGet(targetStates, this) : undefined;
+					if (targetState === undefined) return undefined;
+					return {
+						__proto__: null,
+						get: function get(type) {
+							var entries = P.MapPrototypeGet(targetState.listeners, type);
+							return entries === undefined ? undefined : listenerList(entries);
+						},
+					};
+				},
+			});
+		}
+		return {
+			__proto__: null,
+			isEventTarget: isEventTarget,
+			kEvents: kEvents,
+			kWeakHandler: P.Symbol('kWeak'),
+			kResistStopPropagation: P.Symbol('kResistStopPropagation'),
+			Event: web.Event,
+			EventTarget: web.EventTarget,
+			kTarget: P.Symbol('kTarget'),
+			kIsBeingDispatched: P.Symbol('kIsBeingDispatched'),
+			kTrustEvent: P.Symbol('kTrustEvent'),
+		};
+	}
+
+	var traceEventsBinding = {
+		__proto__: null,
+		getCategoryEnabledBuffer: function getCategoryEnabledBuffer() { return undefined; },
+		isTraceCategoryEnabled: function isTraceCategoryEnabled() { return false; },
+		trace: function trace() {},
+		usePerfetto: false,
+	};
+	// Read only when --async-context-frame is on, which it is not.
+	var asyncContextFrameBinding = {
+		__proto__: null,
+		getContinuationPreservedEmbedderData: function getContinuationPreservedEmbedderData() { return undefined; },
+		setContinuationPreservedEmbedderData: function setContinuationPreservedEmbedderData() {},
+	};
 
 	var embedded = {
 		__proto__: null,
@@ -681,6 +825,34 @@ function buildModuleSupport() {
 		'internal/util/colors': true,
 		'internal/assert': true,
 		'internal/process/warning': true,
+		'internal/constants': true,
+		'internal/fixed_queue': true,
+		'internal/trace_events': true,
+		'internal/async_context_frame': true,
+		'internal/util/debuglog': true,
+		'events': true,
+		'internal/events/abort_listener': true,
+		'internal/events/symbols': true,
+		'stream': true,
+		'stream/promises': true,
+		'stream/consumers': true,
+		'internal/streams/add-abort-signal': true,
+		'internal/streams/compose': true,
+		'internal/streams/destroy': true,
+		'internal/streams/duplex': true,
+		'internal/streams/duplexify': true,
+		'internal/streams/duplexpair': true,
+		'internal/streams/end-of-stream': true,
+		'internal/streams/from': true,
+		'internal/streams/legacy': true,
+		'internal/streams/operators': true,
+		'internal/streams/passthrough': true,
+		'internal/streams/pipeline': true,
+		'internal/streams/readable': true,
+		'internal/streams/state': true,
+		'internal/streams/transform': true,
+		'internal/streams/utils': true,
+		'internal/streams/writable': true,
 		'util/types': true,
 		'binding:string_bytes': true,
 		'binding:buffer': true,
@@ -699,7 +871,63 @@ function buildModuleSupport() {
 		// The global console as it was before user code ran, the object
 		// Node's internal/console/global exports.
 		'internal/console/global': state.console,
+		'internal/abort_controller': abortControllerModule,
+		'internal/encoding': encodingModule,
+		'internal/process/task_queues': taskQueuesModule,
+		'internal/async_hooks': internalAsyncHooksModule,
+		'stream/web': streamWebModule,
 	};
+	// The shims built when first required.
+	var shimFactories = {
+		__proto__: null,
+		'internal/event_target': eventTargetModule,
+	};
+	// Node's EventTarget keeps its maximum number of listeners per event
+	// type in properties named by symbols of the events module, whose
+	// getMaxListeners and setMaxListeners use them. Ramune's EventTarget
+	// keeps the maximum in its state.
+	function defineListenerLimitProperties(EventEmitter) {
+		var targetStates = state.eventTargetStates;
+		var eventTargetPrototype = web.EventTarget !== undefined ? web.EventTarget.prototype : undefined;
+		if (eventTargetPrototype === undefined || targetStates === undefined) return;
+		function define(key, field) {
+			P.ObjectDefineProperty(eventTargetPrototype, key, {
+				__proto__: null,
+				configurable: true,
+				enumerable: false,
+				get: function() {
+					var targetState = P.WeakMapPrototypeGet(targetStates, this);
+					return targetState === undefined ? undefined : targetState[field];
+				},
+				set: function(value) {
+					var targetState = P.WeakMapPrototypeGet(targetStates, this);
+					if (targetState !== undefined) {
+						targetState[field] = value;
+						return;
+					}
+					P.ObjectDefineProperty(this, key, { __proto__: null, value: value, writable: true, enumerable: true, configurable: true });
+				},
+			});
+		}
+		define(EventEmitter.kMaxEventTargetListeners, 'maxListeners');
+		define(EventEmitter.kMaxEventTargetListenersWarned, 'maxListenersWarned');
+	}
+
+	// What a module needs once it has loaded, as Node's bootstrap does it.
+	var bootstrapSteps = {
+		__proto__: null,
+		'events': defineListenerLimitProperties,
+		// Node calls initializeDebugEnv with NODE_DEBUG at startup; the env
+		// of the runtime's process reads the process's environment.
+		'internal/util/debuglog': function(exports) { exports.initializeDebugEnv(state.process.env.NODE_DEBUG); },
+	};
+	function runLoadHooks(id, exports) {
+		var step = bootstrapSteps[id];
+		if (step !== undefined) step(exports);
+		var hooks = state.loadHooks[id];
+		if (hooks === undefined) return;
+		for (var i = 0; i < hooks.length; i++) hooks[i](exports);
+	}
 	function normalizeId(id) { return typeof id === 'string' && id.indexOf('node:') === 0 ? id.slice(5) : id; }
 	function requireInternal(id) {
 		id = normalizeId(id);
@@ -711,15 +939,19 @@ function buildModuleSupport() {
 			var wrapper = state.compileNodeModule(id);
 			try {
 				reflectApply(wrapper, moduleObject.exports, [moduleObject.exports, requireInternal, moduleObject, state.process, internalBinding, primordials]);
+				runLoadHooks(id, moduleObject.exports);
 			} catch (e) {
 				delete state.modules[id];
 				throw e;
 			}
 			return moduleObject.exports;
 		}
-		if (shims[id] !== undefined && P.ReflectGetOwnPropertyDescriptor(shims, id) !== undefined) {
-			P.ObjectDefineProperty(state.modules, id, { __proto__: null, value: { exports: shims[id] }, writable: true, enumerable: false, configurable: true });
-			return shims[id];
+		var shim = shims[id];
+		if (shim === undefined && shimFactories[id] !== undefined) shim = shimFactories[id]();
+		if (shim === undefined && state.publicModules[id] !== undefined) shim = state.publicModules[id]();
+		if (shim !== undefined) {
+			P.ObjectDefineProperty(state.modules, id, { __proto__: null, value: { exports: shim }, writable: true, enumerable: false, configurable: true });
+			return shim;
 		}
 		throw new ErrorCtor('Unknown internal module: ' + id);
 	}

@@ -272,58 +272,74 @@ func (r *Runtime) installTCPServer() error {
 func tcpServerJSSource() string {
 	return strings.TrimSpace(`
 (function() {
-	var EventEmitter = globalThis.require('events').EventEmitter;
-	var netModule = globalThis.require('net');
-
+	var ramuneUtil = globalThis.__ramuneUtil;
 	var __activeServers = {};
+	var netModule;
+	var Server;
 
-	class Server extends EventEmitter {
-		constructor(connectionListener) {
-			super();
-			this._id = null;
-			this._port = 0;
-			this._host = '0.0.0.0';
-			this._listening = false;
-			if (typeof connectionListener === 'function') {
-				this.on('connection', connectionListener);
-			}
-		}
-		listen(port, host, cb) {
-			if (typeof port === 'object') {
-				var opts = port;
-				port = opts.port || 0;
-				host = opts.host || '0.0.0.0';
-				cb = host;
-			}
-			if (typeof host === 'function') { cb = host; host = '0.0.0.0'; }
-			host = host || '0.0.0.0';
-			if (typeof cb === 'function') this.once('listening', cb);
+	// net and tls are built on their first require, when Node's events
+	// module loads.
+	ramuneUtil.extendBuiltinModule('net', function(net) {
+		netModule = net;
+		var EventEmitter = ramuneUtil.requireNode('events');
 
-			var result = JSON.parse(__go_tcp_listen(host, port || 0));
-			this._id = result.serverId;
-			this._port = result.port;
-			this._host = host;
-			__activeServers[String(this._id)] = this;
-			return this;
-		}
-		close(cb) {
-			if (this._id != null) {
-				__go_tcp_server_close(this._id);
-				this._listening = false;
-				delete __activeServers[String(this._id)];
+		Server = class Server extends EventEmitter {
+			constructor(connectionListener) {
+				super();
 				this._id = null;
+				this._port = 0;
+				this._host = '0.0.0.0';
+				this._listening = false;
+				if (typeof connectionListener === 'function') {
+					this.on('connection', connectionListener);
+				}
 			}
-			if (typeof cb === 'function') this.once('close', cb);
-			var self = this;
-			setImmediate(function() { self.emit('close'); });
-			return this;
-		}
-		address() {
-			return { port: this._port, family: 'IPv4', address: this._host };
-		}
-		ref() { return this; }
-		unref() { return this; }
-	}
+			listen(port, host, cb) {
+				if (typeof port === 'object') {
+					var opts = port;
+					port = opts.port || 0;
+					host = opts.host || '0.0.0.0';
+					cb = host;
+				}
+				if (typeof host === 'function') { cb = host; host = '0.0.0.0'; }
+				host = host || '0.0.0.0';
+				if (typeof cb === 'function') this.once('listening', cb);
+
+				var result = JSON.parse(__go_tcp_listen(host, port || 0));
+				this._id = result.serverId;
+				this._port = result.port;
+				this._host = host;
+				__activeServers[String(this._id)] = this;
+				return this;
+			}
+			close(cb) {
+				if (this._id != null) {
+					__go_tcp_server_close(this._id);
+					this._listening = false;
+					delete __activeServers[String(this._id)];
+					this._id = null;
+				}
+				if (typeof cb === 'function') this.once('close', cb);
+				var self = this;
+				setImmediate(function() { self.emit('close'); });
+				return this;
+			}
+			address() {
+				return { port: this._port, family: 'IPv4', address: this._host };
+			}
+			ref() { return this; }
+			unref() { return this; }
+		};
+
+		netModule.createServer = function(opts, connectionListener) {
+			if (typeof opts === 'function') {
+				connectionListener = opts;
+				opts = {};
+			}
+			return new Server(connectionListener);
+		};
+		netModule.Server = Server;
+	});
 
 	globalThis.__tcpServerDeliverEvents = function(eventsMap) {
 		var ids = Object.keys(eventsMap);
@@ -356,46 +372,39 @@ func tcpServerJSSource() string {
 		}
 	};
 
-	netModule.createServer = function(opts, connectionListener) {
-		if (typeof opts === 'function') {
-			connectionListener = opts;
-			opts = {};
-		}
-		return new Server(connectionListener);
-	};
-	netModule.Server = Server;
-
 	// --- tls.createServer ---
-	var tlsModule = globalThis.require('tls');
+	ramuneUtil.extendBuiltinModule('tls', function(tlsModule) {
+		ramuneUtil.loadBuiltinModule('net');
 
-	class TLSServer extends Server {
-		constructor(opts, connectionListener) {
-			super(connectionListener);
-			this._cert = opts.cert || '';
-			this._key = opts.key || '';
-		}
-		listen(port, host, cb) {
-			if (typeof host === 'function') { cb = host; host = '0.0.0.0'; }
-			host = host || '0.0.0.0';
-			if (typeof cb === 'function') this.once('listening', cb);
+		class TLSServer extends Server {
+			constructor(opts, connectionListener) {
+				super(connectionListener);
+				this._cert = opts.cert || '';
+				this._key = opts.key || '';
+			}
+			listen(port, host, cb) {
+				if (typeof host === 'function') { cb = host; host = '0.0.0.0'; }
+				host = host || '0.0.0.0';
+				if (typeof cb === 'function') this.once('listening', cb);
 
-			var result = JSON.parse(__go_tls_listen(host, port || 0, this._cert, this._key));
-			this._id = result.serverId;
-			this._port = result.port;
-			this._host = host;
-			__activeServers[String(this._id)] = this;
-			return this;
+				var result = JSON.parse(__go_tls_listen(host, port || 0, this._cert, this._key));
+				this._id = result.serverId;
+				this._port = result.port;
+				this._host = host;
+				__activeServers[String(this._id)] = this;
+				return this;
+			}
 		}
-	}
 
-	tlsModule.createServer = function(opts, connectionListener) {
-		if (typeof opts === 'function') {
-			connectionListener = opts;
-			opts = {};
-		}
-		return new TLSServer(opts || {}, connectionListener);
-	};
-	tlsModule.Server = TLSServer;
+		tlsModule.createServer = function(opts, connectionListener) {
+			if (typeof opts === 'function') {
+				connectionListener = opts;
+				opts = {};
+			}
+			return new TLSServer(opts || {}, connectionListener);
+		};
+		tlsModule.Server = TLSServer;
+	});
 })();
 `)
 }

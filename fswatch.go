@@ -178,6 +178,7 @@ func (r *Runtime) installFSWatch() error {
 func fsWatchJSSource() string {
 	return `
 (function() {
+	var requireNode = globalThis.__ramuneUtil.requireNode;
 	var _watchCallbacks = {};
 
 	globalThis.__fsWatchDeliverEvents = function(eventsJSON) {
@@ -198,7 +199,7 @@ func fsWatchJSSource() string {
 		var id = __go_fs_watch(String(path));
 		if (listener) _watchCallbacks[id] = listener;
 
-		var watcher = new (require('events').EventEmitter || function(){})();
+		var watcher = new (requireNode('events'))();
 		watcher.close = function() {
 			__go_fs_watch_close(id);
 			delete _watchCallbacks[id];

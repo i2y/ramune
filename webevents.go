@@ -448,11 +448,30 @@ defineGlobal('CustomEvent', CustomEvent);
 
 var eventTargetStates = new WeakMap();
 
+// Node.js gives an EventTarget a maximum number of listeners for each event
+// type and warns once when a type gets more. The maximum starts as
+// events.defaultMaxListeners when the target is made, and an AbortSignal has
+// none (0). The Node.js compatibility layer sets these hooks; without them a
+// target has no maximum.
+var nodeListenerLimitHooks = null;
+
 function newEventTargetState() {
 	return {
 		listeners: new Map(),
-		eventHandlers: new Map()
+		eventHandlers: new Map(),
+		maxListeners: nodeListenerLimitHooks === null ? 0 : nodeListenerLimitHooks.defaultMaxListeners(),
+		maxListenersWarned: false
 	};
+}
+
+// Node.js's check after a listener is added; list holds the type's
+// listeners, the new one included.
+function checkListenerLimit(target, state, type, list) {
+	var max = state.maxListeners;
+	if (max > 0 && list.length > max && !state.maxListenersWarned && nodeListenerLimitHooks !== null) {
+		state.maxListenersWarned = true;
+		nodeListenerLimitHooks.limitExceeded(target, type, list.length, max);
+	}
 }
 
 function eventTargetStateOf(object) {
@@ -550,6 +569,7 @@ function addEventListenerImpl(target, type, callback, options) {
 		signalState.algorithms.add(entry.signalAlgorithm);
 	}
 	trackAbortListener(target, type, entry);
+	checkListenerLimit(target, state, type, list);
 }
 
 function removeEventListenerImpl(target, type, callback, options) {
@@ -774,6 +794,7 @@ function defineEventHandlerAttribute(prototype, type, propertyName) {
 		list.push(entry);
 		state.eventHandlers.set(type, entry);
 		trackAbortListener(this, type, entry);
+		checkListenerLimit(this, state, type, list);
 	});
 }
 
@@ -908,6 +929,7 @@ class AbortSignal extends EventTarget {
 	constructor(token) {
 		super();
 		if (token !== abortSignalToken) throw new TypeError('Illegal constructor');
+		eventTargetStates.get(this).maxListeners = 0;
 		abortSignalStates.set(this, newAbortSignalState(this));
 	}
 	get aborted() { return abortSignalStateOf(this).aborted; }
@@ -1244,6 +1266,7 @@ Object.defineProperty(globalThis, '__webEvents', {
 		defineEventHandlerAttribute: defineEventHandlerAttribute,
 		eventTargetStates: eventTargetStates,
 		newEventTargetState: newEventTargetState,
+		setNodeListenerLimitHooks: function(hooks) { nodeListenerLimitHooks = hooks; },
 		sequenceOf: sequenceOf,
 		webIDLString: webIDLString,
 		defineGlobal: defineGlobal,

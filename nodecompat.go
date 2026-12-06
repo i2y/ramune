@@ -418,9 +418,15 @@ func nodeCompatJSSource() string {
 	var functionBind = Function.prototype.bind;
 	var uncurryThis = reflectApply(functionBind, functionBind, [Function.prototype.call]);
 	var objectDefineProperty = Object.defineProperty;
+	var objectSetPrototypeOf = Object.setPrototypeOf;
+	var objectHasOwn = Object.hasOwn;
 	var stringIndexOf = uncurryThis(String.prototype.indexOf);
 	var stringSlice = uncurryThis(String.prototype.slice);
 	var ramuneUtilBridge = globalThis.__ramuneUtil;
+	// Node's own modules, which load on first use (inspect_lazy.js).
+	function nodeModule(id) { return ramuneUtilBridge.requireNode(id); }
+	function nodeEventEmitter() { return nodeModule('events'); }
+	function nodeStream() { return nodeModule('stream'); }
 	var bytePayloadTake = globalThis.__go_byte_payload_take;
 	var bytePayloadPut = globalThis.__go_byte_payload_put;
 	delete globalThis.__go_byte_payload_take;
@@ -491,7 +497,7 @@ func nodeCompatJSSource() string {
 	// A child's stdout or stderr emits Buffers, or strings after
 	// setEncoding, a character split between chunks waiting for the rest.
 	function childOutput() {
-		var out = new EventEmitter();
+		var out = new (nodeEventEmitter())();
 		out._decoder = null;
 		out.setEncoding = function(encoding) { out._decoder = newStringDecoder(encoding); return out; };
 		return out;
@@ -614,7 +620,7 @@ func nodeCompatJSSource() string {
 		// an encoding is given.
 		createReadStream: function(p, opts) {
 			if (typeof opts === 'string') opts = { encoding: opts };
-			var rs = new (_modules['stream'].Readable)({ read: function() {}, encoding: opts && opts.encoding });
+			var rs = new (nodeStream().Readable)({ read: function() {}, encoding: opts && opts.encoding });
 			var content;
 			try {
 				content = bufferFromUint8(__go_read_file(String(p)));
@@ -642,7 +648,7 @@ func nodeCompatJSSource() string {
 			} catch (e) {
 				openError = e;
 			}
-			var ws = new (_modules['stream'].Writable)({
+			var ws = new (nodeStream().Writable)({
 				write: function(chunk, encoding, cb) {
 					try {
 						__go_append_file(path, bytesForWrite(chunk, encoding));
@@ -654,10 +660,9 @@ func nodeCompatJSSource() string {
 				}
 			});
 			ws.path = p;
-			// Node opens the file asynchronously and reports a failure then;
-			// the stream closes after it finishes.
+			// Node opens the file asynchronously and reports a failure then.
+			// The stream closes after it finishes, as Writable does.
 			if (openError !== null) queueMicrotask(function() { ws.destroy(openError); });
-			ws.on('finish', function() { queueMicrotask(function() { ws.emit('close'); }); });
 			return ws;
 		},
 		renameSync: function(oldPath, newPath) {
@@ -798,7 +803,7 @@ func nodeCompatJSSource() string {
 				}
 			}
 
-			var child = new EventEmitter();
+			var child = new (nodeEventEmitter())();
 			child.pid = 1;
 			child.killed = false;
 			child.exitCode = null;
@@ -827,7 +832,7 @@ func nodeCompatJSSource() string {
 				});
 			}
 
-			child.stdin = new EventEmitter();
+			child.stdin = new (nodeEventEmitter())();
 			child.stdin.writable = true;
 			child.stdin.write = function(data) {
 				inputChunks.push(bytesForWrite(data));
@@ -860,8 +865,19 @@ func nodeCompatJSSource() string {
 
 	// --- process ---
 	var _platform = '__PLATFORM__';
-	globalThis.process = globalThis.process || {};
-	var p = globalThis.process;
+	// Node's process is an instance of a function named process, and
+	// EventEmitter.prototype is its prototype's prototype
+	// (lib/internal/bootstrap/node.js). Node's events module loads with the
+	// rest of Node's modules on first use; until then process's prototype's
+	// prototype holds the methods of startupEmitterMethods below.
+	var processConstructor = function process() {};
+	var processPrototype = processConstructor.prototype;
+	var p = globalThis.process !== null && typeof globalThis.process === 'object' ? globalThis.process : new processConstructor();
+	objectSetPrototypeOf(p, processPrototype);
+	globalThis.process = p;
+	objectDefineProperty(p, Symbol.toStringTag, {
+		__proto__: null, value: 'process', writable: true, enumerable: false, configurable: false
+	});
 	// Populate process.env from real environment so spread works.
 	var __envCache = JSON.parse(__go_environ());
 	p.env = new Proxy(__envCache, {
@@ -908,16 +924,6 @@ func nodeCompatJSSource() string {
 		p.emit('exit', p._exitCode);
 		if (typeof __go_process_exit === 'function') __go_process_exit(p._exitCode);
 	};
-	p.stdout = {
-		write: function(s) { __go_stdout_raw(s); return true; },
-		isTTY: __go_tty_isatty(1),
-		columns: (function() { try { return JSON.parse(__go_tty_getsize(1)).columns; } catch(e) { return 80; } })(),
-		rows: (function() { try { return JSON.parse(__go_tty_getsize(1)).rows; } catch(e) { return 24; } })()
-	};
-	p.stderr = {
-		write: function(s) { __go_stderr_raw(s); return true; },
-		isTTY: __go_tty_isatty(2)
-	};
 	// process.nextTick(callback[, ...args]) calls callback with args and
 	// an undefined this, as Node's does.
 	var queueMicrotaskFunction = queueMicrotask;
@@ -932,6 +938,9 @@ func nodeCompatJSSource() string {
 		for (var i = 1; i < count; i++) args[i - 1] = arguments[i];
 		queueMicrotaskFunction(function() { reflectApply(callback, undefined, args); });
 	};
+	// The modules built here keep using it if a script replaces it, as
+	// Node's internals do.
+	var processNextTick = p.nextTick;
 	// Node's lib/internal/process/warning.js, loaded on the first warning.
 	function processWarningModule() {
 		return ramuneUtilBridge.requireNode('internal/process/warning');
@@ -960,9 +969,106 @@ func nodeCompatJSSource() string {
 	};
 	p.memoryUsage = function() { return { rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }; };
 	p._exitCode = 0;
-	// EventEmitter methods are patched onto process after EventEmitter is defined (see below).
-	p.on = function() { return p; };
-	p.emit = function() { return false; };
+
+	// process's EventEmitter methods until Node's events module loads. They
+	// keep the listeners in EventEmitter's own fields (_events, _eventsCount,
+	// _maxListeners) as EventEmitter does, and do what its methods do where
+	// that takes no more than those fields: adding the first listener of a
+	// type to an emitter without 'newListener' listeners, and emitting an
+	// event other than an unheard 'error' to a single listener. Everything
+	// else (lists of listeners, whose bookkeeping is the module's own, and
+	// the other methods) loads the events module, which makes process the
+	// EventEmitter it is in Node, with the listeners added so far, and calls
+	// EventEmitter's method. A listener's rejected promise is not captured
+	// before then: EventEmitter.captureRejections needs the module.
+	var loadedEventEmitter;
+	function eventEmitterMethod(name, self, args) {
+		var EventEmitter = loadedEventEmitter !== undefined ? loadedEventEmitter : nodeEventEmitter();
+		return reflectApply(EventEmitter.prototype[name], self, args);
+	}
+	function startupListenerMethod(name) {
+		return function(type, listener) {
+			var events = this._events;
+			if (loadedEventEmitter === undefined && typeof listener === 'function' && events !== undefined &&
+				events.newListener === undefined && events[type] === undefined) {
+				events[type] = listener;
+				++this._eventsCount;
+				return this;
+			}
+			return eventEmitterMethod(name, this, arguments);
+		};
+	}
+	function startupDelegatingMethod(name) {
+		return function() { return eventEmitterMethod(name, this, arguments); };
+	}
+	var startupEmitterMethods = {
+		setMaxListeners: startupDelegatingMethod('setMaxListeners'),
+		getMaxListeners: startupDelegatingMethod('getMaxListeners'),
+		emit: function emit(type) {
+			var events = this._events;
+			var handler = events === undefined ? undefined : events[type];
+			if (loadedEventEmitter !== undefined || (handler !== undefined && typeof handler !== 'function') ||
+				(type === 'error' && handler === undefined)) {
+				return eventEmitterMethod('emit', this, arguments);
+			}
+			if (handler === undefined) return false;
+			var args = new Array(arguments.length - 1);
+			for (var i = 1; i < arguments.length; i++) args[i - 1] = arguments[i];
+			reflectApply(handler, this, args);
+			return true;
+		},
+		addListener: startupListenerMethod('addListener'),
+		on: startupListenerMethod('on'),
+		prependListener: startupListenerMethod('prependListener'),
+		once: startupDelegatingMethod('once'),
+		prependOnceListener: startupDelegatingMethod('prependOnceListener'),
+		removeListener: startupDelegatingMethod('removeListener'),
+		off: startupDelegatingMethod('off'),
+		removeAllListeners: startupDelegatingMethod('removeAllListeners'),
+		listeners: startupDelegatingMethod('listeners'),
+		rawListeners: startupDelegatingMethod('rawListeners'),
+		listenerCount: startupDelegatingMethod('listenerCount'),
+		eventNames: startupDelegatingMethod('eventNames')
+	};
+	objectSetPrototypeOf(processPrototype, startupEmitterMethods);
+	// The fields EventEmitter's constructor gives process.
+	p._events = { __proto__: null };
+	p._eventsCount = 0;
+	p._maxListeners = undefined;
+	// When the events module loads: as Node's bootstrap does, process's
+	// prototype's prototype becomes EventEmitter.prototype and EventEmitter
+	// initializes process, which keeps the listeners added until then.
+	ramuneUtilBridge.whenNodeModuleLoads('events', function(EventEmitter) {
+		loadedEventEmitter = EventEmitter;
+		objectSetPrototypeOf(processPrototype, EventEmitter.prototype);
+		var events = p._events;
+		var eventsCount = p._eventsCount;
+		p._events = undefined;
+		reflectApply(EventEmitter, p, []);
+		p._events = events;
+		p._eventsCount = eventsCount;
+	});
+
+	// Node's EventTarget warns when an event type gets more listeners than
+	// the target's maximum, which starts as events.defaultMaxListeners (10
+	// until the events module loads and can change it). The warning names
+	// the target as Node's EventTarget inspects itself at depth -1.
+	globalThis.__webEvents.setNodeListenerLimitHooks({
+		defaultMaxListeners: function() {
+			return loadedEventEmitter === undefined ? 10 : loadedEventEmitter.defaultMaxListeners;
+		},
+		limitExceeded: function(target, type, count, max) {
+			var warning = new Error('Possible EventTarget memory leak detected. ' + count + ' ' + type + ' listeners ' +
+				'added to ' + target.constructor.name + '. MaxListeners is ' + max + '. Use ' +
+				'events.setMaxListeners() to increase limit');
+			warning.name = 'MaxListenersExceededWarning';
+			warning.target = target;
+			warning.type = type;
+			warning.count = count;
+			p.emitWarning(warning);
+		}
+	});
+
 	Object.defineProperty(p, 'exitCode', {
 		get: function() { return p._exitCode; },
 		set: function(v) { p._exitCode = v; }
@@ -979,178 +1085,6 @@ func nodeCompatJSSource() string {
 		};
 	}
 
-	// --- events ---
-	class EventEmitter {
-		constructor() {
-			this._events = {};
-		}
-		on(event, fn) {
-			if (!this._events[event]) this._events[event] = [];
-			this._events[event].push(fn);
-			return this;
-		}
-		once(event, fn) {
-			var self = this;
-			function wrapper() {
-				fn.apply(this, arguments);
-				self.removeListener(event, wrapper);
-			}
-			return this.on(event, wrapper);
-		}
-		emit(event) {
-			var args = Array.prototype.slice.call(arguments, 1);
-			var fns = this._events[event] || [];
-			for (var i = 0; i < fns.length; i++) fns[i].apply(this, args);
-			return fns.length > 0;
-		}
-		removeListener(event, fn) {
-			var fns = this._events[event] || [];
-			this._events[event] = fns.filter(function(f) { return f !== fn; });
-			return this;
-		}
-		removeAllListeners(event) {
-			if (event) delete this._events[event];
-			else this._events = {};
-			return this;
-		}
-		listeners(event) {
-			return (this._events[event] || []).slice();
-		}
-		listenerCount(event) {
-			return (this._events[event] || []).length;
-		}
-		addListener(event, fn) { return this.on(event, fn); }
-		off(event, fn) { return this.removeListener(event, fn); }
-	}
-
-	function eventsOnce(emitter, event, options) {
-		var signal = options && options.signal !== undefined ? options.signal : undefined;
-		if (signal !== undefined && signal !== null && typeof signal.addEventListener !== 'function') {
-			throw new TypeError('The "options.signal" property must be an instance of AbortSignal');
-		}
-		return new Promise(function(resolve, reject) {
-			if (signal && signal.aborted) {
-				reject(signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError'));
-				return;
-			}
-			var settled = false;
-			function cleanup() {
-				emitter.removeListener(event, handler);
-				emitter.removeListener('error', errorHandler);
-				if (signal) signal.removeEventListener('abort', abortHandler);
-			}
-			function handler() {
-				if (settled) return;
-				settled = true;
-				var args = Array.prototype.slice.call(arguments);
-				cleanup();
-				resolve(args);
-			}
-			function errorHandler(err) {
-				if (settled || event === 'error') return;
-				settled = true;
-				cleanup();
-				reject(err);
-			}
-			function abortHandler() {
-				if (settled) return;
-				settled = true;
-				cleanup();
-				reject(signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError'));
-			}
-			emitter.once(event, handler);
-			if (event !== 'error') emitter.once('error', errorHandler);
-			if (signal) signal.addEventListener('abort', abortHandler, { once: true });
-		});
-	}
-
-	function eventsOn(emitter, event, options) {
-		var signal = options && options.signal !== undefined ? options.signal : undefined;
-		if (signal !== undefined && signal !== null && typeof signal.addEventListener !== 'function') {
-			throw new TypeError('The "options.signal" property must be an instance of AbortSignal');
-		}
-		var pending = [];
-		var waiters = [];
-		var finished = false;
-		var failure = null;
-		function pump() {
-			while (waiters.length > 0 && pending.length > 0) {
-				var w = waiters.shift();
-				w.resolve({ value: pending.shift(), done: false });
-			}
-			if (finished) {
-				while (waiters.length > 0) {
-					var w2 = waiters.shift();
-					if (failure) w2.reject(failure);
-					else w2.resolve({ value: undefined, done: true });
-				}
-			}
-		}
-		function listener() {
-			pending.push(Array.prototype.slice.call(arguments));
-			pump();
-		}
-		function finish(err) {
-			if (finished) return;
-			finished = true;
-			if (err !== undefined) failure = err;
-			emitter.removeListener(event, listener);
-			emitter.removeListener('error', errorListener);
-			if (signal) signal.removeEventListener('abort', abortListener);
-			pump();
-		}
-		function errorListener(err) { finish(err); }
-		function abortListener() {
-			finish(signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError'));
-		}
-		emitter.on(event, listener);
-		if (event !== 'error') emitter.on('error', errorListener);
-		if (signal) {
-			if (signal.aborted) abortListener();
-			else signal.addEventListener('abort', abortListener, { once: true });
-		}
-		var iterator = {
-			next: function() {
-				if (pending.length > 0) return Promise.resolve({ value: pending.shift(), done: false });
-				if (finished) {
-					if (failure) { var f = failure; failure = null; return Promise.reject(f); }
-					return Promise.resolve({ value: undefined, done: true });
-				}
-				var self = this;
-				return new Promise(function(resolve, reject) {
-					waiters.push({ resolve: resolve, reject: reject });
-				});
-			},
-			return: function() {
-				finish();
-				return Promise.resolve({ value: undefined, done: true });
-			}
-		};
-		iterator[Symbol.asyncIterator] = function() { return this; };
-		return iterator;
-	}
-
-	var events = {
-		EventEmitter: EventEmitter,
-		setMaxListeners: function() {},
-		getMaxListeners: function() { return 10; },
-		once: eventsOnce,
-		on: eventsOn
-	};
-
-	// Patch process to use EventEmitter (process is defined before EventEmitter).
-	p._events = {};
-	p.on = EventEmitter.prototype.on;
-	p.addListener = EventEmitter.prototype.addListener;
-	p.once = EventEmitter.prototype.once;
-	p.off = EventEmitter.prototype.off;
-	p.removeListener = EventEmitter.prototype.removeListener;
-	p.removeAllListeners = EventEmitter.prototype.removeAllListeners;
-	p.emit = EventEmitter.prototype.emit;
-	p.listeners = EventEmitter.prototype.listeners;
-	p.listenerCount = EventEmitter.prototype.listenerCount;
-	p.setMaxListeners = function() { return p; };
-	p.getMaxListeners = function() { return 10; };
 	// Node prints warnings to stderr unless NODE_NO_WARNINGS is 1 (or
 	// --no-warnings is given, a flag the runtime does not have).
 	if (p.env.NODE_NO_WARNINGS !== '1') {
@@ -1158,503 +1092,76 @@ func nodeCompatJSSource() string {
 			return processWarningModule().onWarning(warning);
 		});
 	}
-	p.stdin = new EventEmitter();
-	p.stdin.isTTY = __go_tty_isatty(0);
-	p.stdin.readable = true;
-	p.stdin.setEncoding = function() { return p.stdin; };
-	p.stdin.resume = function() { return p.stdin; };
-	p.stdin.pause = function() { return p.stdin; };
-	p.stdin.read = function() { return null; };
-	p.stdin.destroy = function() { return p.stdin; };
-	p.stdin.unref = function() { return p.stdin; };
-	p.stdin.ref = function() { return p.stdin; };
-	p.stdin.pipe = function(dest) {
-		p.stdin.on('data', function(chunk) { dest.write(chunk); });
-		p.stdin.on('end', function() { dest.end(); });
-		return dest;
-	};
 
-	function concatStreamChunks(chunks) {
-		var binary = false;
-		for (var i = 0; i < chunks.length; i++) {
-			if (typeof chunks[i] !== 'string') { binary = true; break; }
-		}
-		if (!binary) return chunks.join('');
-		var B = nodeBufferClass();
-		var list = [];
-		for (var j = 0; j < chunks.length; j++) {
-			var chunk = chunks[j];
-			if (typeof chunk === 'string') list.push(B.from(chunk));
-			else if (B.isBuffer(chunk)) list.push(chunk);
-			else if (ArrayBuffer.isView(chunk)) list.push(B.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
-			else list.push(B.from(String(chunk)));
-		}
-		return B.concat(list);
+	// process.stdin, process.stdout and process.stderr are made when first
+	// read, as Node's are (lib/internal/bootstrap/switches/is_main_thread.js),
+	// so Node's streams load only then. stdout and stderr write each chunk to
+	// the runtime's output at once, as Node's do for files and terminals.
+	// stdin is a Readable that produces no data: the runtime does not read
+	// its input.
+	function defineStdio(name, make) {
+		var stream;
+		objectDefineProperty(p, name, {
+			__proto__: null,
+			configurable: true,
+			enumerable: true,
+			get: function() {
+				if (stream === undefined) stream = make();
+				return stream;
+			}
+		});
 	}
-
-	// --- stream ---
-	class Readable extends EventEmitter {
-		constructor(opts) {
-			super();
-			this._buffer = [];
-			this._ended = false;
-			this._flowing = null;
-			this._readableEnded = false;
-			this.readable = true;
-			this.readableHighWaterMark = (opts && opts.highWaterMark) || 16384;
-			this.objectMode = !!(opts && opts.objectMode);
-			this._readableBytes = 0;
-			this._pipes = [];
-			this._destroyed = false;
-			this._decoder = null;
-			if (opts && opts.read) this._read = opts.read;
-			if (opts && opts.destroy) this._destroy = opts.destroy;
-			if (opts && opts.encoding) this.setEncoding(opts.encoding);
-		}
-		get readableFlowing() { return this._flowing; }
-		get readableEncoding() { return this._decoder === null ? null : this._decoder.encoding; }
-		get readableEnded() { return this._readableEnded; }
-		get readableLength() { return this._readableBytes; }
-		_read() {}
-		_scheduleEnd() {
-			if (this._endScheduled || this._readableEnded) return;
-			this._endScheduled = true;
+	// Node's stdio streams are never closed: destroy() ends the stream and
+	// leaves the file descriptor open (dummyDestroy in Node's
+	// is_main_thread.js).
+	function stdioDestroy(err, cb) {
+		cb(err);
+		this._undestroy();
+		if (!this._writableState.emitClose) {
 			var self = this;
-			// Node emits 'end' from process.nextTick (endReadableNT).
-			queueMicrotask(function() {
-				self._endScheduled = false;
-				if (!self._readableEnded && self._ended && self._buffer.length === 0) {
-					self._readableEnded = true;
-					self.emit('end');
-				}
-			});
-		}
-		push(chunk, encoding) {
-			if (chunk === null) {
-				if (this._decoder !== null && !this._ended) {
-					var rest = this._decoder.end();
-					if (rest.length !== 0) this._addChunk(rest);
-				}
-				this._ended = true;
-				if (this._buffer.length === 0) this._scheduleEnd();
-				return false;
-			}
-			if (this._decoder !== null && !this.objectMode) {
-				// As Node's readableAddChunk: bytes go through the decoder, and
-				// so does a string in another encoding than the decoder's.
-				if (typeof chunk !== 'string') {
-					chunk = this._decoder.write(chunk);
-				} else if ((encoding || 'utf8') !== this._decoder.encoding) {
-					chunk = this._decoder.write(nodeBufferClass().from(chunk, encoding || 'utf8'));
-				}
-				if (chunk.length === 0) return this._readableBytes < this.readableHighWaterMark;
-			}
-			this._addChunk(chunk);
-			return this._readableBytes < this.readableHighWaterMark;
-		}
-		_addChunk(chunk) {
-			if (this._flowing) {
-				this.emit('data', chunk);
-				return;
-			}
-			this._readableBytes += this.objectMode ? 1 : (typeof chunk === 'string' ? chunk.length : (chunk && chunk.length || 0));
-			var wasEmpty = this._buffer.length === 0;
-			this._buffer.push(chunk);
-			if (wasEmpty) this.emit('readable');
-		}
-		read(size) {
-			if (this._buffer.length === 0) {
-				if (this._ended) this._scheduleEnd();
-				return null;
-			}
-			if (size === undefined || size === null || size === 0) {
-				if (this.objectMode) {
-					var item = this._buffer.shift();
-					this._readableBytes--;
-					if (this._buffer.length === 0 && this._ended) this._scheduleEnd();
-					return item;
-				}
-				var all = concatStreamChunks(this._buffer);
-				this._buffer = [];
-				this._readableBytes = 0;
-				if (this._ended) this._scheduleEnd();
-				return all;
-			}
-			var result = '';
-			var parts = [];
-			var partLength = 0;
-			while (partLength < size && this._buffer.length > 0) {
-				var c = this._buffer.shift();
-				var clen = typeof c === 'string' ? c.length : (c && c.length || 0);
-				this._readableBytes -= clen;
-				parts.push(c);
-				partLength += clen;
-			}
-			if (parts.length === 0) return null;
-			result = concatStreamChunks(parts);
-			return result || null;
-		}
-		unshift(chunk) {
-			if (chunk !== null && chunk !== undefined) {
-				this._buffer.unshift(chunk);
-			}
-		}
-		pipe(dest, opts) {
-			var self = this;
-			function ondata(chunk) {
-				var ret = dest.write(chunk);
-				if (ret === false) self.pause();
-			}
-			function ondrain() { self.resume(); }
-			function onend() { if (!opts || opts.end !== false) dest.end(); }
-			function cleanup() {
-				self.removeListener('data', ondata);
-				self.removeListener('end', onend);
-				dest.removeListener('drain', ondrain);
-				dest.removeListener('close', cleanup);
-			}
-			self._pipes.push({ dest: dest, cleanup: cleanup });
-			self.on('data', ondata);
-			self.on('end', onend);
-			dest.on('drain', ondrain);
-			dest.on('close', cleanup);
-			self.resume();
-			dest.emit('pipe', self);
-			return dest;
-		}
-		unpipe(dest) {
-			var removed = [];
-			if (dest) {
-				this._pipes = this._pipes.filter(function(p) {
-					if (p.dest === dest) { removed.push(p); return false; }
-					return true;
-				});
-			} else {
-				removed = this._pipes;
-				this._pipes = [];
-			}
-			for (var i = 0; i < removed.length; i++) removed[i].cleanup();
-			return this;
-		}
-		resume() {
-			this._flowing = true;
-			while (this._buffer.length > 0) {
-				var c = this._buffer.shift();
-				this._readableBytes -= this.objectMode ? 1 : (typeof c === 'string' ? c.length : (c && c.length || 0));
-				this.emit('data', c);
-			}
-			if (this._ended) this._scheduleEnd();
-			this._read(0);
-			return this;
-		}
-		pause() {
-			this._flowing = false;
-			return this;
-		}
-		// Chunks are decoded from now on, and the buffered ones at once, as
-		// Node's Readable.prototype.setEncoding does.
-		setEncoding(encoding) {
-			var decoder = newStringDecoder(encoding);
-			this._decoder = decoder;
-			var content = '';
-			for (var i = 0; i < this._buffer.length; i++) content += decoder.write(this._buffer[i]);
-			this._buffer = content === '' ? [] : [content];
-			this._readableBytes = content.length;
-			return this;
-		}
-		destroy(err) {
-			if (this._destroyed) return this;
-			this._destroyed = true;
-			this._buffer = [];
-			this._readableBytes = 0;
-			this._ended = true;
-			var self = this;
-			if (this._destroy) {
-				this._destroy(err, function(e) {
-					if (e) self.emit('error', e);
-					self.emit('close');
-				});
-			} else {
-				if (err) this.emit('error', err);
-				this.emit('close');
-			}
-			return this;
-		}
-		on(event, fn) {
-			super.on(event, fn);
-			if (event === 'data' && this._flowing !== false) this.resume();
-			return this;
-		}
-		[Symbol.asyncIterator]() {
-			var self = this;
-			var ended = false;
-			var err = null;
-			var waiting = null;
-			function onError(e) { err = e; if (waiting) { waiting.reject(e); waiting = null; } }
-			function onEnd() { ended = true; if (waiting) { waiting.resolve({ value: undefined, done: true }); waiting = null; } }
-			self.on('error', onError);
-			self.on('end', onEnd);
-			function cleanup() {
-				self.removeListener('error', onError);
-				self.removeListener('end', onEnd);
-			}
-			return {
-				next: function() {
-					if (err) return Promise.reject(err);
-					var chunk = self.read();
-					if (chunk !== null) return Promise.resolve({ value: chunk, done: false });
-					if (ended || self._ended) { cleanup(); return Promise.resolve({ value: undefined, done: true }); }
-					return new Promise(function(resolve, reject) {
-						waiting = { resolve: resolve, reject: reject };
-						function onData(c) {
-							self.removeListener('data', onData);
-							if (waiting) { waiting = null; resolve({ value: c, done: false }); }
-						}
-						self.on('data', onData);
-					});
-				},
-				return: function() {
-					if (waiting) { waiting.resolve({ value: undefined, done: true }); waiting = null; }
-					cleanup();
-					self.destroy();
-					return Promise.resolve({ value: undefined, done: true });
-				}
-			};
-		}
-		static from(iter) {
-			var r = new Readable();
-			var started = false;
-			r._read = function() {
-				if (started) return;
-				started = true;
-				if (iter && typeof iter[Symbol.asyncIterator] === 'function') {
-					var ai = iter[Symbol.asyncIterator]();
-					(function next() {
-						ai.next().then(function(res) {
-							if (res.done) { r.push(null); } else { r.push(res.value); next(); }
-						}).catch(function(e) { r.destroy(); r.emit('error', e); });
-					})();
-				} else {
-					try {
-						var it = iter[Symbol.iterator] ? iter[Symbol.iterator]() : iter;
-						var res;
-						while (!(res = it.next()).done) r.push(res.value);
-						r.push(null);
-					} catch(e) { r.destroy(); r.emit('error', e); }
-				}
-			};
-			return r;
+			p.nextTick(function() { self.emit('close'); });
 		}
 	}
-
-	class Writable extends EventEmitter {
-		constructor(opts) {
-			super();
-			this._finished = false;
-			this._writing = false;
-			this._writableEnded = false;
-			this._destroyed = false;
-			this._corked = 0;
-			this._corkedChunks = [];
-			this.writable = true;
-			this.writableHighWaterMark = (opts && opts.highWaterMark) || 16384;
-			this.writableLength = 0;
-			if (opts && opts.write) this._write = opts.write;
-			if (opts && opts.writev) this._writev = opts.writev;
-			if (opts && opts.destroy) this._destroy = opts.destroy;
-			if (opts && opts.final) this._final = opts.final;
-			this.objectMode = !!(opts && opts.objectMode);
-		}
-		get writableEnded() { return this._writableEnded; }
-		get writableFinished() { return this._finished; }
-		_write(chunk, encoding, cb) { cb(); }
-		write(chunk, encoding, cb) {
-			if (typeof encoding === 'function') { cb = encoding; encoding = 'utf8'; }
-			if (this._corked > 0) {
-				this._corkedChunks.push({ chunk: chunk, encoding: encoding || 'utf8', cb: cb });
-				return false;
+	function makeStdioWriteStream(fd, write) {
+		var stream = new (nodeStream().Writable)({
+			decodeStrings: false,
+			write: function(chunk, encoding, cb) {
+				if (typeof chunk === 'string' && encoding !== 'utf8' && encoding !== 'utf-8') chunk = nodeBufferClass().from(chunk, encoding);
+				write(chunk);
+				cb();
 			}
-			var clen = this.objectMode ? 1 : (typeof chunk === 'string' ? chunk.length : (chunk && chunk.length || 0));
-			this.writableLength += clen;
-			var self = this;
-			this._writing = true;
-			this._write(chunk, encoding || 'utf8', function(err) {
-				self._writing = false;
-				self.writableLength -= clen;
-				if (err) self.emit('error', err);
-				else self.emit('drain');
-				if (cb) cb(err);
-			});
-			return this.writableLength < this.writableHighWaterMark;
+		});
+		stream.fd = fd;
+		stream._isStdio = true;
+		stream.destroySoon = stream.destroy;
+		stream._destroy = stdioDestroy;
+		if (__go_tty_isatty(fd)) {
+			var size;
+			try { size = JSON.parse(__go_tty_getsize(fd)); } catch (e) { size = { columns: 80, rows: 24 }; }
+			stream._type = 'tty';
+			stream.isTTY = true;
+			stream.columns = size.columns;
+			stream.rows = size.rows;
+			stream.getWindowSize = function() { return [this.columns, this.rows]; };
+		} else {
+			stream._type = 'fs';
 		}
-		cork() { this._corked++; }
-		uncork() {
-			this._corked--;
-			if (this._corked <= 0) {
-				this._corked = 0;
-				var chunks = this._corkedChunks;
-				this._corkedChunks = [];
-				for (var i = 0; i < chunks.length; i++) {
-					this.write(chunks[i].chunk, chunks[i].encoding, chunks[i].cb);
-				}
-			}
-		}
-		end(chunk, encoding, cb) {
-			if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
-			if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-			if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
-			this._writableEnded = true;
-			var self = this;
-			function doFinish() {
-				self._finished = true;
-				self.emit('prefinish');
-				self.emit('finish');
-				if (cb) cb();
-			}
-			if (this._final) {
-				this._final(function(err) { if (err) self.emit('error', err); doFinish(); });
-			} else {
-				doFinish();
-			}
-			return this;
-		}
-		destroy(err) {
-			if (this._destroyed) return this;
-			this._destroyed = true;
-			this._finished = true;
-			var self = this;
-			if (this._destroy) {
-				this._destroy(err, function(e) {
-					if (e) self.emit('error', e);
-					self.emit('close');
-				});
-			} else {
-				if (err) this.emit('error', err);
-				this.emit('close');
-			}
-			return this;
-		}
+		return stream;
 	}
-
-	class Duplex extends Readable {
-		constructor(opts) {
-			super(opts);
-			this._finished = false;
-			this._writing = false;
-			this._writableEnded = false;
-			this._corked = 0;
-			this._corkedChunks = [];
-			this.writable = true;
-			this.writableHighWaterMark = (opts && opts.highWaterMark) || 16384;
-			this.writableLength = 0;
-			this.allowHalfOpen = opts && opts.allowHalfOpen !== undefined ? opts.allowHalfOpen : true;
-			if (opts && opts.write) this._write = opts.write;
-			if (opts && opts.writev) this._writev = opts.writev;
-			if (opts && opts.final) this._final = opts.final;
+	defineStdio('stdout', function() { return makeStdioWriteStream(1, __go_stdout_raw); });
+	defineStdio('stderr', function() { return makeStdioWriteStream(2, __go_stderr_raw); });
+	defineStdio('stdin', function() {
+		var stream = new (nodeStream().Readable)({ read: function() {} });
+		stream.fd = 0;
+		if (__go_tty_isatty(0)) {
+			stream.isTTY = true;
+			stream.isRaw = false;
+			stream.setRawMode = function(mode) { this.isRaw = !!mode; return this; };
 		}
-	}
-	// Mixin Writable methods (ES6 class methods are non-enumerable, so use getOwnPropertyNames).
-	Object.getOwnPropertyNames(Writable.prototype).forEach(function(k) {
-		if (k !== 'constructor' && !Duplex.prototype.hasOwnProperty(k)) {
-			Object.defineProperty(Duplex.prototype, k, Object.getOwnPropertyDescriptor(Writable.prototype, k));
-		}
+		stream.ref = function() { return this; };
+		stream.unref = function() { return this; };
+		return stream;
 	});
-
-	class Transform extends Duplex {
-		constructor(opts) {
-			super(opts);
-			if (opts && opts.transform) this._transform = opts.transform;
-			if (opts && opts.flush) this._flush = opts.flush;
-		}
-		_transform(chunk, encoding, cb) { cb(null, chunk); }
-		_flush(cb) { cb(); }
-		_write(chunk, encoding, cb) {
-			var self = this;
-			this._transform(chunk, encoding, function(err, data) {
-				if (data !== undefined && data !== null) self.push(data);
-				cb(err);
-			});
-		}
-		end(chunk, encoding, cb) {
-			if (typeof chunk === 'function') { cb = chunk; chunk = undefined; }
-			if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-			if (chunk !== undefined && chunk !== null) this.write(chunk, encoding);
-			var self = this;
-			this._flush(function(err, data) {
-				if (data !== undefined && data !== null) self.push(data);
-				self.push(null);
-				self._finished = true;
-				self.emit('finish');
-				if (cb) cb(err);
-			});
-			return this;
-		}
-	}
-
-	class PassThrough extends Transform {
-		_transform(chunk, encoding, cb) { cb(null, chunk); }
-	}
-
-	function _streamFinished(s, cb) {
-		if (s._ended || s._finished) { cb(); return function() {}; }
-		var done = false;
-		function onceDone(err) {
-			if (done) return; done = true;
-			cb(err || null);
-		}
-		if (s.readable !== false) s.on('end', onceDone);
-		if (s.writable !== false) s.on('finish', onceDone);
-		s.on('error', onceDone);
-		s.on('close', function() { onceDone(s._ended || s._finished ? null : new Error('premature close')); });
-		return function() { done = true; };
-	}
-
-	function _streamPipeline() {
-		var streams = Array.prototype.slice.call(arguments);
-		var cb = typeof streams[streams.length - 1] === 'function' ? streams.pop() : null;
-		if (streams.length < 2) {
-			var err = new Error('pipeline requires at least 2 streams');
-			if (cb) { cb(err); return; }
-			return Promise.reject(err);
-		}
-		function destroyAll(e) {
-			for (var i = 0; i < streams.length; i++) {
-				if (streams[i].destroy) streams[i].destroy();
-			}
-		}
-		function run(resolve, reject) {
-			for (var i = 0; i < streams.length - 1; i++) {
-				streams[i].pipe(streams[i + 1]);
-			}
-			for (var i = 0; i < streams.length - 1; i++) {
-				(function(s) {
-					s.on('error', function(e) { destroyAll(e); if (resolve) { reject(e); resolve = null; } else if (cb) cb(e); });
-				})(streams[i]);
-			}
-			var last = streams[streams.length - 1];
-			_streamFinished(last, function(err) {
-				if (err) destroyAll(err);
-				if (resolve) { err ? reject(err) : resolve(); resolve = null; }
-				else if (cb) cb(err);
-			});
-		}
-		if (!cb) return new Promise(function(res, rej) { run(res, rej); });
-		run(null, null);
-	}
-
-	var stream = {
-		Readable: Readable,
-		Writable: Writable,
-		Duplex: Duplex,
-		Transform: Transform,
-		PassThrough: PassThrough,
-		Stream: EventEmitter,
-		pipeline: _streamPipeline,
-		finished: function(s, cb) {
-			if (!cb) return new Promise(function(res, rej) { _streamFinished(s, function(e) { e ? rej(e) : res(); }); });
-			return _streamFinished(s, cb);
-		}
-	};
 
 	// --- url (Node.js module) ---
 	var url = {
@@ -2254,222 +1761,82 @@ func nodeCompatJSSource() string {
 		createHook: function() { return { enable: function() {}, disable: function() {} }; },
 		executionAsyncResource: function() { return {}; }
 	};
+	// Node's events module requires async_hooks for EventEmitterAsyncResource.
+	ramuneUtilBridge.provideNodeModule('async_hooks', function() { return async_hooks; });
 
 	// --- Module registry ---
+	// _modules holds the builtin modules built so far. A module that is
+	// built on Node's events or streams, whose modules load with the rest of
+	// Node's on first use, is built on its first require instead:
+	// defineBuiltinModule registers how, and extendBuiltinModule what a later
+	// install step adds to it, which runs right after it is built.
+	var builtinFactories = { __proto__: null };
+	function defineBuiltinModule(name, build) {
+		builtinFactories[name] = { build: build, extenders: [], building: false };
+	}
+	function extendBuiltinModule(name, extend) {
+		if (objectHasOwn(_modules, name)) {
+			extend(_modules[name]);
+			return;
+		}
+		var factory = builtinFactories[name];
+		if (factory === undefined) throw new Error('extendBuiltinModule: no builtin module ' + name);
+		factory.extenders.push(extend);
+	}
+	// loadBuiltinModule returns the builtin module of that name, building it
+	// first if it is not built yet, or undefined if there is none.
+	function loadBuiltinModule(name) {
+		if (objectHasOwn(_modules, name)) return _modules[name];
+		var factory = builtinFactories[name];
+		if (factory === undefined) return undefined;
+		if (factory.building) throw new Error('builtin module ' + name + ' requires itself while it is built');
+		factory.building = true;
+		try {
+			var exports = factory.build();
+			// A module its extenders require is the one they extend.
+			_modules[name] = exports;
+			delete builtinFactories[name];
+			for (var i = 0; i < factory.extenders.length; i++) factory.extenders[i](exports);
+			return exports;
+		} finally {
+			factory.building = false;
+		}
+	}
+	function isBuiltinModule(name) {
+		return nodeLibModules[name] === true || objectHasOwn(_modules, name) || builtinFactories[name] !== undefined;
+	}
+	// The builtin modules that are Node's own (inspect_lazy.js).
+	var nodeLibModules = {
+		__proto__: null,
+		'buffer': true,
+		'string_decoder': true,
+		'util/types': true,
+		'events': true,
+		'stream': true,
+		'stream/promises': true,
+		'stream/consumers': true,
+		'stream/web': true
+	};
+	objectDefineProperty(ramuneUtilBridge, 'defineBuiltinModule', {
+		__proto__: null, value: defineBuiltinModule, writable: false, enumerable: false, configurable: false
+	});
+	objectDefineProperty(ramuneUtilBridge, 'extendBuiltinModule', {
+		__proto__: null, value: extendBuiltinModule, writable: false, enumerable: false, configurable: false
+	});
+	objectDefineProperty(ramuneUtilBridge, 'loadBuiltinModule', {
+		__proto__: null, value: loadBuiltinModule, writable: false, enumerable: false, configurable: false
+	});
+
 	var _modules = {
 		'async_hooks': async_hooks,
 		'path': path,
 		'fs': fs,
 		'child_process': child_process,
-		'events': events,
-		'stream': stream,
 		'url': url,
 		'os': osModule,
 		'util': util,
 		'crypto': crypto,
 		'process': globalThis.process,
-		'net': {
-			Socket: function() { this._events = {}; this.connect = function() { return this; }; this.write = function() { return true; }; this.end = function() {}; this.destroy = function() {}; this.on = function(e,f) { return this; }; },
-			createConnection: function() { return new (_modules['net'].Socket)(); },
-			createServer: function() { throw new Error('net.createServer is not supported in ramune'); }
-		},
-		'http': (function() {
-			class IncomingMessage extends Readable {
-				constructor(raw) {
-					super();
-					this.statusCode = raw.status;
-					this.statusMessage = raw.statusText || '';
-					this.headers = raw.headers || {};
-					this._bodyPayload = raw.bodyPayload || 0;
-					this.httpVersion = '1.1';
-					this.method = null;
-					this.url = '';
-					this.complete = false;
-				}
-				_deliver() {
-					var self = this;
-					var u8 = self._bodyPayload ? bytePayloadTake(self._bodyPayload) : new Uint8Array(0);
-					var buf = bufferFromUint8(u8);
-					for (var i = 0; i < buf.length; i += 4096) self.push(buf.subarray(i, Math.min(i + 4096, buf.length)));
-					self.push(null);
-					self.complete = true;
-				}
-				setTimeout(ms, cb) { if (cb) this.on('timeout', cb); return this; }
-			}
-
-			class ClientRequest extends EventEmitter {
-				constructor(opts, cb) {
-					super();
-					this._opts = opts;
-					this._chunks = [];
-					this._callback = cb;
-				}
-				write(data, encoding, cb) {
-					if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-					this._chunks.push(bytesForWrite(data, encoding));
-					if (cb) queueMicrotask(cb);
-					return true;
-				}
-				end(data, encoding, cb) {
-					if (typeof data === 'function') { cb = data; data = undefined; }
-					else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-					if (data !== undefined && data !== null) this._chunks.push(bytesForWrite(data, encoding));
-					if (cb) this.once('finish', cb);
-					this.emit('finish');
-					var o = this._opts;
-					var url = (o.protocol || 'http:') + '//' + (o.hostname || o.host || 'localhost') + (o.port ? ':' + o.port : '') + (o.path || o.pathname || '/');
-					var body = this._chunks.length ? nodeBufferClass().concat(this._chunks) : undefined;
-					var optsJSON = JSON.stringify({ method: o.method || 'GET', headers: o.headers || {} });
-					try {
-						var raw = JSON.parse(__go_http_request(url, optsJSON, body));
-						var res = new IncomingMessage(raw);
-						if (this._callback) this._callback(res);
-						this.emit('response', res);
-						res._deliver();
-					} catch(e) {
-						this.emit('error', e);
-					}
-					return this;
-				}
-				setTimeout(ms, cb) { if (cb) this.on('timeout', cb); return this; }
-				abort() {}
-				destroy() {}
-			}
-
-			var httpModule = {
-				request: function(urlOrOpts, optsOrCb, cb) {
-					var opts, callback;
-					if (typeof urlOrOpts === 'string') {
-						var parsed = JSON.parse(__go_url_parse(urlOrOpts));
-						opts = { protocol: parsed.protocol, hostname: parsed.hostname, port: parsed.port, path: parsed.pathname + (parsed.search || ''), headers: {} };
-						if (typeof optsOrCb === 'function') { callback = optsOrCb; }
-						else if (typeof optsOrCb === 'object') { for (var k in optsOrCb) opts[k] = optsOrCb[k]; callback = cb; }
-					} else {
-						opts = urlOrOpts || {};
-						callback = typeof optsOrCb === 'function' ? optsOrCb : cb;
-					}
-					return new ClientRequest(opts, callback);
-				},
-				get: function(urlOrOpts, optsOrCb, cb) {
-					var req = httpModule.request(urlOrOpts, optsOrCb, cb);
-					req.end();
-					return req;
-				},
-				createServer: function(handler) {
-					var server = {
-						_handler: handler, _bunServer: null,
-						listen: function(port, host, cb) {
-							if (typeof host === 'function') { cb = host; host = undefined; }
-							var self = this;
-							self._bunServer = Ramune.serve({
-								port: (port !== undefined && port !== null) ? port : 3000,
-								fetch: function(req) {
-									return new Promise(function(resolve) {
-										var url = new URL(req.url);
-										var nodeReq = new IncomingMessage({status: 0});
-										nodeReq.method = req.method;
-										nodeReq.url = url.pathname + (url.search || '');
-										nodeReq.httpVersion = '1.1';
-										nodeReq.headers = {};
-										nodeReq.rawHeaders = [];
-										if (req.headers && typeof req.headers.forEach === 'function') {
-											req.headers.forEach(function(v, k) { nodeReq.headers[k] = v; nodeReq.rawHeaders.push(k, v); });
-										}
-										nodeReq.socket = { remoteAddress: '127.0.0.1', remotePort: 0, localAddress: '0.0.0.0', localPort: 0 };
-										nodeReq.connection = nodeReq.socket;
-
-										var resStatus = 200, resHeaders = {}, resBodyChunks = [], streaming = false, streamCtrl = null;
-										var nodeRes = new EventEmitter();
-										nodeRes.statusCode = 200;
-										nodeRes.statusMessage = 'OK';
-										nodeRes.headersSent = false;
-										nodeRes.writableEnded = false;
-										nodeRes.writableFinished = false;
-										nodeRes.writeHead = function(s, msg, h) {
-											if (typeof msg === 'object') { h = msg; msg = undefined; }
-											resStatus = s; this.statusCode = s;
-											if (msg) this.statusMessage = msg;
-											if (h) for (var k in h) resHeaders[k] = h[k];
-											this.headersSent = true;
-											return this;
-										};
-										nodeRes.setHeader = function(k, v) { resHeaders[k] = v; return this; };
-										nodeRes.getHeader = function(k) { return resHeaders[k]; };
-										nodeRes.getHeaders = function() { var o = {}; for (var k in resHeaders) o[k] = resHeaders[k]; return o; };
-										nodeRes.hasHeader = function(k) { return k in resHeaders; };
-										nodeRes.removeHeader = function(k) { delete resHeaders[k]; };
-										nodeRes.cork = function() {};
-										nodeRes.uncork = function() {};
-										nodeRes.flushHeaders = function() { nodeRes.headersSent = true; };
-										nodeRes.write = function(c, encoding, cb) {
-											if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-											var chunk = bytesForWrite(c, encoding);
-											nodeRes.headersSent = true;
-											if (!streaming && typeof ReadableStream !== 'undefined') {
-												streaming = true;
-												var rs = new ReadableStream({
-													start: function(ctrl) { streamCtrl = ctrl; ctrl.enqueue(chunk); }
-												});
-												resolve(new Response(rs, { status: resStatus, headers: resHeaders }));
-											} else if (streamCtrl) {
-												streamCtrl.enqueue(chunk);
-											} else {
-												resBodyChunks.push(chunk);
-											}
-											if (cb) queueMicrotask(cb);
-											return true;
-										};
-										nodeRes.end = function(d, encoding, cb) {
-											if (typeof d === 'function') { cb = d; d = undefined; }
-											else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
-											if (cb) nodeRes.once('finish', cb);
-											nodeRes.writableEnded = true;
-											if (streaming) {
-												if (d !== undefined && d !== null) streamCtrl.enqueue(bytesForWrite(d, encoding));
-												streamCtrl.close();
-											} else {
-												if (d !== undefined && d !== null) resBodyChunks.push(bytesForWrite(d, encoding));
-												nodeRes.headersSent = true;
-												var resBody = resBodyChunks.length ? nodeBufferClass().concat(resBodyChunks) : undefined;
-												resolve(new Response(resBody, { status: resStatus, headers: resHeaders }));
-											}
-											nodeRes.writableFinished = true;
-											nodeRes.emit('prefinish');
-											nodeRes.emit('finish');
-										};
-
-										self._handler(nodeReq, nodeRes);
-										// The body arrives after the handler has attached its
-										// listeners, as in Node.
-										req.arrayBuffer().then(function(body) {
-											if (body.byteLength !== 0) nodeReq.push(bufferFromUint8(new Uint8Array(body)));
-											nodeReq.push(null);
-										}, function(err) { nodeReq.destroy(err); });
-									});
-								}
-							});
-							self.address = function() { return { port: self._bunServer.port, address: '0.0.0.0' }; };
-							if (cb) setTimeout(cb, 0);
-							return self;
-						},
-						close: function(cb) { if (this._bunServer) this._bunServer.stop(); if (cb) setTimeout(cb, 0); },
-						closeAllConnections: function() {},
-						on: function(ev, fn) { if (ev === 'request' && typeof fn === 'function') this._handler = fn; return this; }
-					};
-					return server;
-				},
-				IncomingMessage: IncomingMessage,
-				ClientRequest: ClientRequest,
-				ServerResponse: EventEmitter,
-				STATUS_CODES: {'200':'OK','201':'Created','204':'No Content','301':'Moved','302':'Found','304':'Not Modified','400':'Bad Request','401':'Unauthorized','403':'Forbidden','404':'Not Found','500':'Internal Server Error'}
-			};
-			return httpModule;
-		})(),
-		'https': null, // set below
-		'tls': {
-			connect: function() { throw new Error('tls.connect: use installAsyncNet'); },
-			createServer: function() { throw new Error('tls.createServer: use installTCPServer'); }
-		},
 		'zlib': {
 			constants: {
 				Z_NO_FLUSH: 0, Z_PARTIAL_FLUSH: 1, Z_SYNC_FLUSH: 2, Z_FULL_FLUSH: 3,
@@ -2508,7 +1875,7 @@ func nodeCompatJSSource() string {
 		'readline': {
 			createInterface: function(opts) {
 				var input = opts.input || opts;
-				var rl = new EventEmitter();
+				var rl = new (nodeEventEmitter())();
 				var lineQueue = [];
 				var waiters = [];
 				var closed = false;
@@ -2615,7 +1982,233 @@ func nodeCompatJSSource() string {
 			return assertFn;
 		})()
 	};
-	_modules['https'] = _modules['http']; // https uses same Go net/http (handles TLS)
+	defineBuiltinModule('net', function() {
+		return {
+			Socket: function() { this._events = {}; this.connect = function() { return this; }; this.write = function() { return true; }; this.end = function() {}; this.destroy = function() {}; this.on = function(e,f) { return this; }; },
+			createConnection: function() { return new (_modules['net'].Socket)(); },
+			createServer: function() { throw new Error('net.createServer is not supported in ramune'); }
+		};
+	});
+	defineBuiltinModule('http', function() {
+		var EventEmitter = nodeEventEmitter();
+		var Readable = nodeStream().Readable;
+		class IncomingMessage extends Readable {
+			constructor(raw) {
+				super();
+				this.statusCode = raw.status;
+				this.statusMessage = raw.statusText || '';
+				this.headers = raw.headers || {};
+				this._bodyPayload = raw.bodyPayload || 0;
+				this.httpVersion = '1.1';
+				this.method = null;
+				this.url = '';
+				this.complete = false;
+			}
+			_deliver() {
+				var self = this;
+				var u8 = self._bodyPayload ? bytePayloadTake(self._bodyPayload) : new Uint8Array(0);
+				var buf = bufferFromUint8(u8);
+				for (var i = 0; i < buf.length; i += 4096) self.push(buf.subarray(i, Math.min(i + 4096, buf.length)));
+				self.push(null);
+				self.complete = true;
+			}
+			// The body is pushed as it arrives, as Node's HTTP parser pushes
+			// it, so there is nothing to read on demand.
+			_read() {}
+			setTimeout(ms, cb) { if (cb) this.on('timeout', cb); return this; }
+		}
+
+		// The request goes out from end(), and the Go call returns once the
+		// response has arrived. The request's events come after end()
+		// returns, as in Node, so listeners added then (http.get calls end())
+		// see them.
+		class ClientRequest extends EventEmitter {
+			constructor(opts, cb) {
+				super();
+				this._opts = opts;
+				this._chunks = [];
+				if (typeof cb === 'function') this.once('response', cb);
+			}
+			write(data, encoding, cb) {
+				if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+				this._chunks.push(bytesForWrite(data, encoding));
+				if (cb) queueMicrotask(cb);
+				return true;
+			}
+			end(data, encoding, cb) {
+				if (typeof data === 'function') { cb = data; data = undefined; }
+				else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+				if (data !== undefined && data !== null) this._chunks.push(bytesForWrite(data, encoding));
+				if (cb) this.once('finish', cb);
+				var o = this._opts;
+				var url = (o.protocol || 'http:') + '//' + (o.hostname || o.host || 'localhost') + (o.port ? ':' + o.port : '') + (o.path || o.pathname || '/');
+				var body = this._chunks.length ? nodeBufferClass().concat(this._chunks) : undefined;
+				var optsJSON = JSON.stringify({ method: o.method || 'GET', headers: o.headers || {} });
+				var raw, error;
+				try {
+					raw = JSON.parse(__go_http_request(url, optsJSON, body));
+				} catch(e) {
+					// A Go function's error reaches JavaScript as its message
+					// on JSC; the request emits an Error, as Node's does.
+					error = e instanceof Error ? e : new Error(String(e));
+				}
+				processNextTick(emitRequestOutcome, this, raw, error);
+				return this;
+			}
+			setTimeout(ms, cb) { if (cb) this.on('timeout', cb); return this; }
+			abort() {}
+			destroy() {}
+		}
+		// A request that failed emits 'error' only; one that got its response
+		// emits 'finish' (it was sent), then 'response', then the body.
+		function emitRequestOutcome(req, raw, error) {
+			if (error !== undefined) {
+				req.emit('error', error);
+				return;
+			}
+			req.emit('finish');
+			var res = new IncomingMessage(raw);
+			req.emit('response', res);
+			res._deliver();
+		}
+
+		var httpModule = {
+			request: function(urlOrOpts, optsOrCb, cb) {
+				var opts, callback;
+				if (typeof urlOrOpts === 'string') {
+					var parsed = JSON.parse(__go_url_parse(urlOrOpts));
+					opts = { protocol: parsed.protocol, hostname: parsed.hostname, port: parsed.port, path: parsed.pathname + (parsed.search || ''), headers: {} };
+					if (typeof optsOrCb === 'function') { callback = optsOrCb; }
+					else if (typeof optsOrCb === 'object') { for (var k in optsOrCb) opts[k] = optsOrCb[k]; callback = cb; }
+				} else {
+					opts = urlOrOpts || {};
+					callback = typeof optsOrCb === 'function' ? optsOrCb : cb;
+				}
+				return new ClientRequest(opts, callback);
+			},
+			get: function(urlOrOpts, optsOrCb, cb) {
+				var req = httpModule.request(urlOrOpts, optsOrCb, cb);
+				req.end();
+				return req;
+			},
+			createServer: function(handler) {
+				var server = {
+					_handler: handler, _bunServer: null,
+					listen: function(port, host, cb) {
+						if (typeof host === 'function') { cb = host; host = undefined; }
+						var self = this;
+						self._bunServer = Ramune.serve({
+							port: (port !== undefined && port !== null) ? port : 3000,
+							fetch: function(req) {
+								return new Promise(function(resolve) {
+									var url = new URL(req.url);
+									var nodeReq = new IncomingMessage({status: 0});
+									nodeReq.method = req.method;
+									nodeReq.url = url.pathname + (url.search || '');
+									nodeReq.httpVersion = '1.1';
+									nodeReq.headers = {};
+									nodeReq.rawHeaders = [];
+									if (req.headers && typeof req.headers.forEach === 'function') {
+										req.headers.forEach(function(v, k) { nodeReq.headers[k] = v; nodeReq.rawHeaders.push(k, v); });
+									}
+									nodeReq.socket = { remoteAddress: '127.0.0.1', remotePort: 0, localAddress: '0.0.0.0', localPort: 0 };
+									nodeReq.connection = nodeReq.socket;
+
+									var resStatus = 200, resHeaders = {}, resBodyChunks = [], streaming = false, streamCtrl = null;
+									var nodeRes = new EventEmitter();
+									nodeRes.statusCode = 200;
+									nodeRes.statusMessage = 'OK';
+									nodeRes.headersSent = false;
+									nodeRes.writableEnded = false;
+									nodeRes.writableFinished = false;
+									nodeRes.writeHead = function(s, msg, h) {
+										if (typeof msg === 'object') { h = msg; msg = undefined; }
+										resStatus = s; this.statusCode = s;
+										if (msg) this.statusMessage = msg;
+										if (h) for (var k in h) resHeaders[k] = h[k];
+										this.headersSent = true;
+										return this;
+									};
+									nodeRes.setHeader = function(k, v) { resHeaders[k] = v; return this; };
+									nodeRes.getHeader = function(k) { return resHeaders[k]; };
+									nodeRes.getHeaders = function() { var o = {}; for (var k in resHeaders) o[k] = resHeaders[k]; return o; };
+									nodeRes.hasHeader = function(k) { return k in resHeaders; };
+									nodeRes.removeHeader = function(k) { delete resHeaders[k]; };
+									nodeRes.cork = function() {};
+									nodeRes.uncork = function() {};
+									nodeRes.flushHeaders = function() { nodeRes.headersSent = true; };
+									nodeRes.write = function(c, encoding, cb) {
+										if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+										var chunk = bytesForWrite(c, encoding);
+										nodeRes.headersSent = true;
+										if (!streaming && typeof ReadableStream !== 'undefined') {
+											streaming = true;
+											var rs = new ReadableStream({
+												start: function(ctrl) { streamCtrl = ctrl; ctrl.enqueue(chunk); }
+											});
+											resolve(new Response(rs, { status: resStatus, headers: resHeaders }));
+										} else if (streamCtrl) {
+											streamCtrl.enqueue(chunk);
+										} else {
+											resBodyChunks.push(chunk);
+										}
+										if (cb) queueMicrotask(cb);
+										return true;
+									};
+									nodeRes.end = function(d, encoding, cb) {
+										if (typeof d === 'function') { cb = d; d = undefined; }
+										else if (typeof encoding === 'function') { cb = encoding; encoding = undefined; }
+										if (cb) nodeRes.once('finish', cb);
+										nodeRes.writableEnded = true;
+										if (streaming) {
+											if (d !== undefined && d !== null) streamCtrl.enqueue(bytesForWrite(d, encoding));
+											streamCtrl.close();
+										} else {
+											if (d !== undefined && d !== null) resBodyChunks.push(bytesForWrite(d, encoding));
+											nodeRes.headersSent = true;
+											var resBody = resBodyChunks.length ? nodeBufferClass().concat(resBodyChunks) : undefined;
+											resolve(new Response(resBody, { status: resStatus, headers: resHeaders }));
+										}
+										nodeRes.writableFinished = true;
+										nodeRes.emit('prefinish');
+										nodeRes.emit('finish');
+									};
+
+									self._handler(nodeReq, nodeRes);
+									// The body arrives after the handler has attached its
+									// listeners, as in Node.
+									req.arrayBuffer().then(function(body) {
+										if (body.byteLength !== 0) nodeReq.push(bufferFromUint8(new Uint8Array(body)));
+										nodeReq.push(null);
+									}, function(err) { nodeReq.destroy(err); });
+								});
+							}
+						});
+						self.address = function() { return { port: self._bunServer.port, address: '0.0.0.0' }; };
+						if (cb) setTimeout(cb, 0);
+						return self;
+					},
+					close: function(cb) { if (this._bunServer) this._bunServer.stop(); if (cb) setTimeout(cb, 0); },
+					closeAllConnections: function() {},
+					on: function(ev, fn) { if (ev === 'request' && typeof fn === 'function') this._handler = fn; return this; }
+				};
+				return server;
+			},
+			IncomingMessage: IncomingMessage,
+			ClientRequest: ClientRequest,
+			ServerResponse: EventEmitter,
+			STATUS_CODES: {'200':'OK','201':'Created','204':'No Content','301':'Moved','302':'Found','304':'Not Modified','400':'Bad Request','401':'Unauthorized','403':'Forbidden','404':'Not Found','500':'Internal Server Error'}
+		};
+		return httpModule;
+	});
+	// https uses the same Go net/http client, which handles TLS.
+	defineBuiltinModule('https', function() { return loadBuiltinModule('http'); });
+	defineBuiltinModule('tls', function() {
+		return {
+			connect: function() { throw new Error('tls.connect: use installAsyncNet'); },
+			createServer: function() { throw new Error('tls.createServer: use installTCPServer'); }
+		};
+	});
 	_modules['timers'] = {
 		setTimeout: globalThis.setTimeout,
 		clearTimeout: globalThis.clearTimeout,
@@ -2645,15 +2238,14 @@ func nodeCompatJSSource() string {
 	function makeRequire(fromDir) {
 		var req = function(mod) {
 			var builtinName = mod;
-			if (!_modules[builtinName] && stringIndexOf(mod, 'node:') === 0) {
+			if (!isBuiltinModule(builtinName) && stringIndexOf(mod, 'node:') === 0) {
 				builtinName = stringSlice(mod, 5);
 			}
-			if (builtinName === 'buffer' || builtinName === 'string_decoder' || builtinName === 'util/types') {
-				return ramuneUtilBridge.requireNode(builtinName);
-			}
-			if (_modules[builtinName]) {
+			if (nodeLibModules[builtinName] === true) return ramuneUtilBridge.requireNode(builtinName);
+			var builtin = loadBuiltinModule(builtinName);
+			if (builtin) {
 				if (builtinName === 'util') ensureUtilInspect();
-				return _modules[builtinName];
+				return builtin;
 			}
 
 			// Dependencies() packages (globalThis)
@@ -2705,8 +2297,8 @@ func nodeCompatJSSource() string {
 		};
 
 		req.resolve = function(mod) {
-			if (_modules[mod]) return mod;
-			if (stringIndexOf(mod, 'node:') === 0 && _modules[stringSlice(mod, 5)]) return mod;
+			if (isBuiltinModule(mod)) return mod;
+			if (stringIndexOf(mod, 'node:') === 0 && isBuiltinModule(stringSlice(mod, 5))) return mod;
 			return __go_resolve_module(mod, fromDir || _getBaseDir());
 		};
 		req.resolve.paths = function() { return null; };
