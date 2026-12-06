@@ -81,8 +81,9 @@ func (r *Runtime) runTasksLocked() error {
 		return nil
 	}
 	for {
-		// A worker that is stopping runs no more tasks.
-		if r.workerSelf != nil && r.workerSelf.halted.Load() {
+		// A worker that is stopping, or a program that ended, runs no more
+		// tasks.
+		if (r.workerSelf != nil && r.workerSelf.halted.Load()) || r.programEnded() {
 			return nil
 		}
 		ran, err := r.runTaskLocked()

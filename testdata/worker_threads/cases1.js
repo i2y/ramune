@@ -351,6 +351,16 @@ async () => {
   return log.map((entry) => Array.isArray(entry) && entry[0] === 'message' ? ['message', [...entry[1]]] : entry);
 },
 
+// --- The worker's program: the main module, beforeExit and exit, exceptions ---
+() => run(file('main_module.js')),
+() => evalWorker('const wt = require("worker_threads"); wt.parentPort.postMessage([typeof require.main, process.mainModule === undefined, module.id, require("path").basename(module.filename), this === globalThis, __filename])'),
+() => evalWorker('process.on("uncaughtException", (e, o) => require("worker_threads").parentPort.postMessage([e.message, o])); setTimeout(() => { throw new Error("late"); }, 1);'),
+() => run('process.on("uncaughtException", () => { throw new Error("in handler"); }); setTimeout(() => { throw new Error("first"); }, 1);', { eval: true }, (w, log) => w.on('error', (e) => log.push(['error message', e.message]))),
+() => evalWorker('process.on("uncaughtException", (e, o) => require("worker_threads").parentPort.postMessage([e.name, e.code, o])); Promise.reject(42);'),
+() => evalWorker('process.on("unhandledRejection", (r, p) => require("worker_threads").parentPort.postMessage([r, p instanceof Promise])); Promise.reject(42);'),
+() => evalWorker('process.on("exit", () => { process.exitCode = 9; }); throw new Error("x");'),
+() => evalWorker('process.on("exit", (c) => require("worker_threads").parentPort.postMessage(["exit", c, process._exiting])); process.exitCode = "4";'),
+
 // --- Nested workers ---
 () => evalWorker('const { Worker, parentPort, threadId } = require("worker_threads"); const inner = new Worker("require(\\"worker_threads\\").parentPort.postMessage(require(\\"worker_threads\\").threadId)", { eval: true }); inner.on("message", (id) => parentPort.postMessage(id > threadId)); inner.on("exit", (c) => parentPort.postMessage("inner exit " + c));'),
 ];

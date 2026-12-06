@@ -1230,9 +1230,9 @@ defineEventHandlerAttribute(globalThis, 'rejectionhandled', 'onrejectionhandled'
 
 var reportDepth = 0;
 // The Node.js compatibility layer's handling of an exception or a rejection
-// that no listener canceled: uncaughtHook(error, fromPromise) reports
-// whether it handled it, in place of the report on the console. A worker's
-// ends the worker (worker.go).
+// that no listener canceled: uncaughtHook(error, fromPromise, promise)
+// reports whether it handled it, in place of the report on the console
+// (onUncaught in nodecompat.go).
 var uncaughtHook = null;
 
 function reportException(exception) {
@@ -1278,7 +1278,7 @@ function notifyUnhandledRejection(promise, reason) {
 			reason: reason,
 			cancelable: true
 		});
-		if ((yield* dispatchSteps(globalThis, event, true)) && (uncaughtHook === null || !uncaughtHook(reason, true)) &&
+		if ((yield* dispatchSteps(globalThis, event, true)) && (uncaughtHook === null || !uncaughtHook(reason, true, promise)) &&
 			typeof console !== 'undefined' && console.error) {
 			console.error('Uncaught (in promise)', reason);
 		}

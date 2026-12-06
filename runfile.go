@@ -1,6 +1,7 @@
 package ramune
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -42,9 +43,14 @@ type RunFileOptions struct {
 // will fail. WithFetch() is similarly recommended if the script does network
 // I/O.
 //
-// RunFile drives the event loop to completion before returning: it returns
-// once no work is left, which a server (Ramune.serve) never reaches until it
-// stops.
+// RunFile runs the file as Node.js runs a main script: a CommonJS file is
+// the main module (require.main), and RunFile drives the event loop to
+// completion, emitting process's beforeExit and exit events, before
+// returning: it returns once no work is left, which a server (Ramune.serve)
+// never reaches until it stops. An exception that nothing handled (no
+// process 'uncaughtException' listener, for one) is reported on the
+// Runtime's console and ends the run: RunFile returns it as a *JSError.
+// process.exitCode is the script's to read afterwards.
 //
 // Use this when embedding Ramune as a library and you need to run a TS
 // entrypoint that pulls in its own dependency graph (e.g. pyright-internal
@@ -68,45 +74,69 @@ func RunFile(rt *Runtime, path string, opts RunFileOptions) error {
 		return err
 	}
 
-	code, asyncEntry, err := compileRunFile(abs, source)
+	code, asyncEntry, esm, err := compileRunFile(abs, source)
 	if err != nil {
 		return err
 	}
-	if asyncEntry {
-		if _, err := rt.EvalAsync(code); err != nil {
-			return err
-		}
-	} else if err := rt.Exec(code); err != nil {
+	kind := "main"
+	if esm {
+		kind = "esm"
+	}
+	entry, shape := entrySource(code, asyncEntry)
+	_, uncaught, err := rt.runProgram(context.Background(), startProgramAs(kind, abs), abs, entry, shape)
+	if err != nil {
 		return err
 	}
-	return rt.RunEventLoop()
+	if uncaught != nil {
+		uncaught.Context = "RunFile"
+		return uncaught
+	}
+	return nil
 }
 
-// compileRunFile turns the source of the file at abs into the script that
-// runs it as `ramune run` does: TypeScript is transpiled, ESM bundled, and
-// the result wrapped in a function. asyncEntry reports whether the script's
-// value is the Promise of an async entry (top-level await).
-func compileRunFile(abs string, source []byte) (code string, asyncEntry bool, err error) {
+// compileRunFile turns the source of the file at abs into the code that
+// runs it as `ramune run` does: TypeScript is transpiled, and an ES module
+// (esm) bundled into CommonJS. asyncEntry reports whether the code has
+// top-level await.
+func compileRunFile(abs string, source []byte) (code string, asyncEntry, esm bool, err error) {
 	compiled := source
 	if isTypeScriptFile(abs) {
 		compiled, err = transformTypeScriptForRun(abs, compiled)
 		if err != nil {
-			return "", false, err
+			return "", false, false, err
 		}
 	}
 	if isESMSource(abs, string(compiled)) {
 		compiled, asyncEntry, err = bundleESMForRun(abs, compiled)
 		if err != nil {
-			return "", false, err
+			return "", false, false, err
 		}
-		return string(compiled), asyncEntry, nil
+		return string(compiled), asyncEntry, true, nil
 	}
-	if tsgotranspile.HasTopLevelAwait(string(source), abs) {
-		return "(async function(){\n" + string(compiled) + "\n})()", true, nil
+	return string(compiled), tsgotranspile.HasTopLevelAwait(string(source), abs), false, nil
+}
+
+// hashbangToComment turns the hashbang comment that begins code, if any,
+// into a line comment: code may then be part of a larger script.
+func hashbangToComment(code string) string {
+	if strings.HasPrefix(code, "#!") {
+		return "//" + code[2:]
 	}
-	// Already CJS-shaped (post-tsgo or hand-written) — wrap in an IIFE
-	// so top-level vars don't leak to the global scope.
-	return "(function(){\n" + string(compiled) + "\n})();\n", false, nil
+	return code
+}
+
+// entrySource returns the entry script that runs code, the compiled code
+// of a program's entry, and its shape (ramuneUtil.program.runEntry): a
+// function expression, whose call runs code and, when code has top-level
+// await (async), returns its Promise. The function keeps the code's
+// declarations out of the global scope, and its first line is the code's,
+// so line numbers stay the code's.
+func entrySource(code string, async bool) (entry, shape string) {
+	code = hashbangToComment(code)
+	if async {
+		return "(async function(){" + code + "\n})", entryAsync
+	}
+	return "(function(){" + code + "\n})", entryFunction
 }
 
 // setRunGlobals installs __filename / __dirname / process.argv on rt
@@ -178,7 +208,6 @@ func bundleESMForRun(filename string, code []byte) ([]byte, bool, error) {
 	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
 		out := string(result.OutputFiles[0].Contents)
 		out = strings.ReplaceAll(out, "import(", "__dynamicImport(")
-		out = "(function() {\n" + out + "\n})();\n"
 		return []byte(out), false, nil
 	}
 	buildErr := fmt.Errorf("ramune: bundleESM %s: %s", filename, esbuildErrorSummary(result.Errors))
@@ -194,7 +223,6 @@ func bundleESMForRun(filename string, code []byte) ([]byte, bool, error) {
 				return nil, false, fmt.Errorf("ramune: bundleESM %s: %w", filename, err)
 			}
 			converted = strings.ReplaceAll(converted, "import(", "__dynamicImport(")
-			converted = "(async function(){\n" + converted + "\n})()"
 			return []byte(converted), true, nil
 		}
 	}

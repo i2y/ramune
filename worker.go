@@ -4,11 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"math"
 	"os"
 	"sync"
 	"sync/atomic"
-	"time"
 )
 
 // worker_threads. Each Worker runs in a Runtime of its own, on a goroutine of
@@ -300,8 +298,8 @@ func (wm *workerManager) create(opts workerOptions, init *hubMessage) any {
 	hub.post(parentEnd, init)
 	hub.release(endpoint, wm.ports)
 
-	// The event loop of the worker runs until the worker stops.
-	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(math.MaxInt64/2))
+	// The worker's program runs until the worker stops.
+	ctx, cancel := context.WithCancel(context.Background())
 	self := &workerSelf{
 		threadID:  workerThreadIDs.Add(1),
 		endpoint:  endpoint,
@@ -358,8 +356,11 @@ func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerO
 	if !self.halted.Load() {
 		hub.postTo(self.parentEnd, &hubMessage{kind: "online"})
 	}
-	script, asyncEntry := opts.Code, false
+	// The worker's program: the script of its eval option, or the main
+	// module, its file.
+	kind, name, script, shape := "eval", "[worker eval]", opts.Code, entryScript
 	if !opts.Eval {
+		kind, name = "main", opts.Filename
 		if err := parent.perms.CheckRead(opts.Filename); err != nil {
 			fail(err.Error(), "")
 		} else if source, err := os.ReadFile(opts.Filename); err != nil {
@@ -368,31 +369,33 @@ func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerO
 			} else {
 				fail(err.Error(), "")
 			}
-		} else if script, asyncEntry, err = compileRunFile(opts.Filename, source); err != nil {
+		} else if compiled, asyncEntry, esm, err := compileRunFile(opts.Filename, source); err != nil {
 			fail(err.Error(), "")
-		}
-	}
-	if !self.halted.Load() {
-		// The worker's script reports its own exceptions.
-		if start, err := rt.Eval("globalThis.__ramuneWorker.start"); err == nil {
-			_, _ = start.Call(script, asyncEntry)
-			start.Close()
-		}
-	}
-	if !self.halted.Load() {
-		_ = rt.RunEventLoopWithContext(ctx)
-	}
-	if !self.halted.Load() {
-		// A worker whose event loop ended emits exit, and exits with
-		// process.exitCode.
-		if finish, err := rt.Eval("globalThis.__ramuneWorker.finish"); err == nil {
-			if v, err := finish.Call(); err == nil {
-				if f, err := v.Float64(); err == nil {
-					self.decideExitCode(int(f))
-				}
-				v.Close()
+		} else {
+			script, shape = entrySource(compiled, asyncEntry)
+			if esm {
+				kind = "esm"
 			}
-			finish.Close()
+		}
+	}
+	if !self.halted.Load() {
+		// The program reports its own exceptions; one that nothing handled
+		// stops the worker. A worker whose program ended exits with the
+		// program's exit code.
+		start := func(*Value) error {
+			start, err := rt.Eval("globalThis.__ramuneWorker.start")
+			if err != nil {
+				return err
+			}
+			defer start.Close()
+			v, err := start.Call(kind, name)
+			if err != nil {
+				return err
+			}
+			return v.Close()
+		}
+		if exitCode, _, err := rt.runProgram(ctx, start, name, script, shape); err == nil && !self.halted.Load() {
+			self.decideExitCode(exitCode)
 		}
 	}
 	self.mu.Lock()
@@ -430,7 +433,6 @@ const workerThreadsJSSource = `(function() {
 var ramuneUtil = globalThis.__ramuneUtil;
 var web = globalThis.__webEvents;
 var queueTask = globalThis.__eventLoop.queueTask;
-var indirectEval = globalThis.eval;
 var reflectApply = Reflect.apply;
 var objectDefineProperty = Object.defineProperty;
 var objectToString = Object.prototype.toString;
@@ -741,15 +743,11 @@ var startData = null;
 if (!isMainThread) {
 	parentEnd = selfInfo[3];
 
-	// An exception or a rejection that nothing handles ends the worker with
-	// exit code 1; its parent's Worker gets it as an error event.
-	var reportUncaught = function(error) {
-		if (selfNatives.halted()) return;
-		var process = globalThis.process;
-		try {
-			process.exitCode = 1;
-			process.emit('exit', 1);
-		} catch (_) {}
+	// An exception or a rejection that nothing handled ends the worker, as
+	// Node's workerOnGlobalUncaughtException does, once onUncaught
+	// (nodecompat.go) emitted exit: its parent's Worker gets it as an error
+	// event, and the worker exits with code.
+	var workerEnd = function(error, fromPromise, code) {
 		if (selfNatives.halted()) return;
 		try {
 			postTo(parentEnd, 'error', messaging.serialize(serializeError(error), []));
@@ -760,21 +758,16 @@ if (!isMainThread) {
 				buffers: []
 			});
 		}
-		selfNatives.exit(1);
+		selfNatives.exit(code);
 	};
-	web.setUncaughtHook(function(error) {
-		reportUncaught(error);
-		return true;
-	});
 
 	objectDefineProperty(globalThis, '__ramuneWorker', {
 		value: {
-			// start(script, asyncEntry) runs the worker's script, which
-			// worker.go compiled from its file or got as the eval option.
-			start: function(script, asyncEntry) {
-				// The worker's first message, which start takes once the
-				// Runtime is installed, gives argv, workerData and the
-				// environment data.
+			// start(kind, name) starts the worker's program (program.go),
+			// whose entry is name, of kind 'eval' or 'main'. The worker's
+			// first message, which start takes once the Runtime is
+			// installed, gives argv, workerData and the environment data.
+			start: function(kind, name) {
 				parentPort = messaging.adoptPort(selfInfo[1]);
 				var startItem = messaging.receiveNow(parentPort);
 				if (startItem !== undefined && !startItem.messageError) {
@@ -785,43 +778,15 @@ if (!isMainThread) {
 					});
 				}
 				var process = globalThis.process;
-				var argv = startData === null ? [] : startData.argv;
-				var path = builtinModule('path');
-				if (startData !== null && startData.eval) {
-					process.argv = [startData.argv0, '[worker eval]'].concat(argv);
-					globalThis.__filename = '[worker eval]';
-					globalThis.__dirname = '.';
-				} else if (startData !== null) {
-					process.argv = [startData.argv0, startData.filename].concat(argv);
-					globalThis.__filename = startData.filename;
-					globalThis.__dirname = path.dirname(startData.filename);
-					script += '\n//# sourceURL=' + startData.filename.replace(/[\r\n]/g, ' ');
+				if (startData !== null) {
+					process.argv = [startData.argv0, name].concat(startData.argv);
 				}
+				ramuneUtil.program.start(kind, name, { end: workerEnd, stopped: selfNatives.halted, worker: true });
+				// A first message that could not be deserialized is
+				// uncaught, before the script runs.
 				if (startItem !== undefined && startItem.messageError) {
-					reportUncaught(startItem.data);
-					return;
+					web.reportException(startItem.data);
 				}
-				try {
-					var result = indirectEval(script);
-					if (asyncEntry && result !== null && typeof result === 'object' && typeof result.then === 'function') {
-						result.then(undefined, reportUncaught);
-					}
-				} catch (error) {
-					reportUncaught(error);
-				}
-			},
-			// finish() emits exit once the worker's event loop ended, and
-			// returns the exit code.
-			finish: function() {
-				var process = globalThis.process;
-				var code = typeof process.exitCode === 'number' ? process.exitCode : 0;
-				try {
-					process.emit('exit', code);
-				} catch (error) {
-					reportUncaught(error);
-					return 1;
-				}
-				return typeof process.exitCode === 'number' ? process.exitCode : code;
 			}
 		},
 		writable: false, enumerable: false, configurable: false

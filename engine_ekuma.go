@@ -92,6 +92,9 @@ type Runtime struct {
 	onReadyFn   func()
 	onReadyDone bool
 
+	// The program running in this Runtime (program.go), or nil.
+	program atomic.Pointer[program]
+
 	closeOnce sync.Once
 	closed    atomic.Bool
 }
@@ -768,6 +771,22 @@ func (r *Runtime) evalLocked(code string) (*Value, error) {
 	result, err := r.evalScriptLocked(code, "Eval")
 	if err != nil {
 		return nil, err
+	}
+	return r.wrapValue(result), nil
+}
+
+// evalNamedLocked evaluates code as a script named name, which stack traces
+// show as its location, and returns its value.
+func (r *Runtime) evalNamedLocked(code, name string) (*Value, error) {
+	ctx, leave := r.entry()
+	defer leave()
+	s, err := r.vm.ParseScript(name, code)
+	if err != nil {
+		return nil, r.jsError("Eval", err)
+	}
+	result, err := s.Evaluate(ctx)
+	if err != nil {
+		return nil, r.jsError("Eval", err)
 	}
 	return r.wrapValue(result), nil
 }

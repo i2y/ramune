@@ -39,6 +39,7 @@ import (
 	"github.com/fsnotify/fsnotify"
 	"github.com/i2y/ramune"
 	"github.com/i2y/ramune/internal/registry"
+	"github.com/i2y/ramune/internal/runmain"
 	"github.com/i2y/ramune/internal/tsgo/core"
 	"github.com/i2y/ramune/tsgotranspile"
 	"github.com/i2y/ramune/tui"
@@ -484,12 +485,15 @@ func runCmd(args []string) {
 
 	// Transpile ESM if needed.
 	esm := isESM(filename, code)
+	async := false
 	if esm {
-		code, err = bundleESM(filename, code)
+		code, async, err = bundleESM(filename, code)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
+	} else {
+		async = tsgotranspile.HasTopLevelAwait(string(originalCode), filename)
 	}
 
 	// Multi-worker mode: use RuntimePool for parallel HTTP serving.
@@ -563,8 +567,15 @@ func runCmd(args []string) {
 		};
 		`
 
-		// Install interceptor, run user code, install pool handler.
-		setup := interceptor + "\n" + string(code) + "\n" + handler
+		// Install interceptor, run user code, install pool handler. An ES
+		// module's bundle runs in a function of its own.
+		script := string(code)
+		if esm && async {
+			script = "(async function(){\n" + script + "\n})()"
+		} else if esm {
+			script = "(function() {\n" + script + "\n})();\n"
+		}
+		setup := interceptor + "\n" + script + "\n" + handler
 		if err := pool.Broadcast(setup); err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
 			os.Exit(1)
@@ -587,48 +598,27 @@ func runCmd(args []string) {
 		}
 	}
 
-	// Single runtime execution.
+	// Single runtime execution: the program runs as Node.js runs a main
+	// script (process's beforeExit and exit events, process.exitCode, and
+	// an uncaught exception ending it with its exit code).
+	kind, name := runmain.Main, filename
 	if esm {
-		if filename != "-" {
+		kind = runmain.Module
+		if filename == "-" {
+			name = "[stdin]"
+		} else {
 			rt.Exec(fmt.Sprintf(`globalThis.import_meta_url = "file://%s";`, filename))
 		}
-		if _, err := rt.EvalAsync(strings.TrimRight(string(code), ";\n\r\t ")); err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			os.Exit(1)
-		}
-	} else if tsgotranspile.HasTopLevelAwait(string(originalCode), filename) {
-		wrapped := "(async function(){\n" + string(code) + "\n})()"
-		if _, err := rt.EvalAsync(wrapped); err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			os.Exit(1)
-		}
-	} else {
-		// Wrap the entry's CJS output in an IIFE so its top-level
-		// `let`/`const` declarations are function-scoped instead of
-		// landing in the realm's global lexical environment, where a
-		// later script declaring the same name would fail. Globals like
-		// `exports`, `require`, `module` remain visible via lexical
-		// lookup; the IIFE is just a scope barrier for the user code.
-		wrapped := "(function(){" + string(code) + "\n})();"
-		if err := rt.Exec(wrapped); err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			os.Exit(1)
-		}
+	} else if filename == "-" {
+		kind = runmain.Stdin
 	}
-
-	// Run event loop for any pending timers/async operations.
-	rt.RunEventLoop()
-
-	// Check process.exitCode.
-	if v, err := rt.Eval("typeof process !== 'undefined' && process.exitCode ? process.exitCode : 0"); err == nil {
-		if exitCode, err := v.Float64(); err == nil && exitCode != 0 {
-			v.Close()
-			if !watch {
-				os.Exit(int(exitCode))
-			}
-		} else {
-			v.Close()
-		}
+	exitCode, err := runmain.Run(rt, name, string(code), kind, async)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+	if exitCode != 0 && !watch {
+		os.Exit(exitCode)
 	}
 
 	if !watch {
@@ -1096,8 +1086,9 @@ func isESM(filename string, code []byte) bool {
 }
 
 // bundleESM uses esbuild Build API with bundling to resolve ESM imports.
-// Falls back to transformESM on failure (e.g., no node_modules).
-func bundleESM(filename string, code []byte) ([]byte, error) {
+// Falls back to transformESM on failure (e.g., no node_modules). It returns
+// CommonJS code, and whether that has top-level await.
+func bundleESM(filename string, code []byte) ([]byte, bool, error) {
 	absPath := filename
 	if filename == "-" || !filepath.IsAbs(filename) {
 		cwd, _ := os.Getwd()
@@ -1113,7 +1104,8 @@ func bundleESM(filename string, code []byte) ([]byte, error) {
 	if filename == "-" {
 		tmpDir, err := os.MkdirTemp("", "ramune-esm-*")
 		if err != nil {
-			return transformESM(filename, code)
+			out, err := transformESM(filename, code)
+			return out, true, err
 		}
 		defer os.RemoveAll(tmpDir)
 		entryPoint = filepath.Join(tmpDir, "stdin.mjs")
@@ -1139,8 +1131,7 @@ func bundleESM(filename string, code []byte) ([]byte, error) {
 
 		// Replace dynamic import() with __dynamicImport() polyfill.
 		out = strings.ReplaceAll(out, "import(", "__dynamicImport(")
-		out = "(function() {\n" + out + "\n})();\n"
-		return []byte(out), nil
+		return []byte(out), false, nil
 	}
 
 	buildOptions.Format = api.FormatESModule
@@ -1152,14 +1143,14 @@ func bundleESM(filename string, code []byte) ([]byte, error) {
 			converted, err := transpileBundledESM(out)
 			if err == nil {
 				converted = strings.ReplaceAll(converted, "import(", "__dynamicImport(")
-				converted = "(async function(){\n" + converted + "\n})()"
-				return []byte(converted), nil
+				return []byte(converted), true, nil
 			}
 		}
 	}
 
 	// Fall back to regex-based transform if neither bundle shape can run.
-	return transformESM(filename, code)
+	out, err := transformESM(filename, code)
+	return out, true, err
 }
 
 func transpileBundledESM(source string) (string, error) {
@@ -1224,8 +1215,8 @@ func transformESM(filename string, code []byte) ([]byte, error) {
 		// Remove export blocks: `export { X, Y };`
 		out = regexp.MustCompile(`(?m)^export\s*\{[^}]*\};?\s*$`).ReplaceAllString(out, "")
 
-		wrapped := "(async function() {\n" + out + "\n})();\n"
-		result.OutputFiles = []api.OutputFile{{Contents: []byte(wrapped)}}
+		// The code runs in an async function (top-level await).
+		result.OutputFiles = []api.OutputFile{{Contents: []byte(out)}}
 	}
 
 	if len(result.Errors) > 0 {
@@ -2150,12 +2141,17 @@ func execPkgCmd(args []string) {
 	rt.Exec(`if(typeof process!=='undefined')process.argv=` + jsArgs)
 	rt.Exec(fmt.Sprintf(`globalThis.__filename=%q;globalThis.__dirname=%q;`, binPath, filepath.Dir(binPath)))
 
-	// Execute.
-	if err := rt.Exec(string(code)); err != nil {
+	// Execute: the bin script is the main module.
+	exitCode, err := runmain.Run(rt, binPath, string(code), runmain.Main, false)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
-	rt.RunEventLoop()
+	if exitCode != 0 {
+		rt.Close()
+		os.RemoveAll(workDir)
+		os.Exit(exitCode)
+	}
 }
 
 // findPackageBin looks for the "bin" field in a package's package.json.

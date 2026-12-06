@@ -274,6 +274,16 @@ func (r *Runtime) installNodeCompat() error {
 	}); err != nil {
 		return err
 	}
+	// __go_program_end(code, message, stack) ends the program running in r
+	// after an exception nothing handled (program.go).
+	if err := r.registerFuncLocked("__go_program_end", func(args []any) (any, error) {
+		message, _ := goFuncArg(args, 1).(string)
+		stack, _ := goFuncArg(args, 2).(string)
+		r.endProgram(goFuncIntArg(args, 0), message, stack)
+		return nil, nil
+	}); err != nil {
+		return err
+	}
 	if err := r.registerFuncLocked("__go_os_num_cpus", func(args []any) (any, error) {
 		return float64(goruntime.NumCPU()), nil
 	}); err != nil {
@@ -407,6 +417,7 @@ func nodeCompatJSSource() string {
 	var objectHasOwn = Object.hasOwn;
 	var stringIndexOf = uncurryThis(String.prototype.indexOf);
 	var stringSlice = uncurryThis(String.prototype.slice);
+	var stringReplace = uncurryThis(String.prototype.replace);
 	var ramuneUtilBridge = globalThis.__ramuneUtil;
 	// Node's own modules, which load on first use (inspect_lazy.js).
 	function nodeModule(id) { return ramuneUtilBridge.requireNode(id); }
@@ -904,10 +915,20 @@ func nodeCompatJSSource() string {
 	p.versions = { node: '20.0.0' };
 	p.argv = [];
 	p.execArgv = [];
-	p.exit = function(code) {
-		if (code !== undefined && code !== null) p._exitCode = code;
-		p.emit('exit', p._exitCode);
-		if (typeof __go_process_exit === 'function') __go_process_exit(p._exitCode);
+	// process.exit and process.reallyExit are Node's
+	// (lib/internal/process/per_thread.js): exit emits 'exit' once, then
+	// reallyExit ends the process, or the worker in a worker thread.
+	p._exiting = false;
+	p.reallyExit = function reallyExit(code) {
+		__go_process_exit(code | 0);
+	};
+	p.exit = function exit(code) {
+		if (arguments.length !== 0) p.exitCode = code;
+		if (!p._exiting) {
+			p._exiting = true;
+			p.emit('exit', p.exitCode || 0);
+		}
+		p.reallyExit(p.exitCode || 0);
 	};
 	// process.nextTick(callback[, ...args]) calls callback with args and
 	// an undefined this, as Node's does.
@@ -953,7 +974,6 @@ func nodeCompatJSSource() string {
 		return BigInt(raw[0]) * BigInt(1000000000) + BigInt(raw[1]);
 	};
 	p.memoryUsage = function() { return { rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }; };
-	p._exitCode = 0;
 
 	// process's EventEmitter methods until Node's events module loads. They
 	// keep the listeners in EventEmitter's own fields (_events, _eventsCount,
@@ -1054,10 +1074,160 @@ func nodeCompatJSSource() string {
 		}
 	});
 
-	Object.defineProperty(p, 'exitCode', {
-		get: function() { return p._exitCode; },
-		set: function(v) { p._exitCode = v; }
+	// process.exitCode is Node's (lib/internal/bootstrap/node.js): an
+	// integer, a string of one, or undefined or null for none.
+	var exitCodeValue;
+	objectDefineProperty(p, 'exitCode', {
+		__proto__: null,
+		get: function() { return exitCodeValue; },
+		set: function(code) {
+			if (code !== null && code !== undefined) {
+				var value = code;
+				if (!(typeof code === 'string' && code !== '' && Number.isInteger((value = +code)))) {
+					ramuneUtilBridge.requireNode('internal/validators').validateInteger(value, 'code');
+				}
+			}
+			exitCodeValue = code;
+		},
+		enumerable: true,
+		configurable: false
 	});
+	// currentExitCode is Environment::exit_code: process.exitCode as a
+	// number, or byDefault when it is not set.
+	function currentExitCode(byDefault) {
+		return exitCodeValue === undefined || exitCodeValue === null ? byDefault : +exitCodeValue | 0;
+	}
+
+	// --- Exceptions nothing handled (lib/internal/process/execution.js and
+	// lib/internal/process/promises.js) ---
+	//
+	// An exception no listener of the web's error event canceled, and a
+	// rejection none of unhandledrejection canceled, reach onUncaught. As in
+	// Node, process's unhandledRejection listeners get a rejection first;
+	// then uncaughtExceptionMonitor and uncaughtException listeners get the
+	// exception, or the rejection (an UnhandledPromiseRejection error when
+	// its reason is not an error). If none handles it, a program (see
+	// ramuneUtil.program) ends: 'exit' is emitted with 1 and programEnd
+	// ends it. Anything else gets the web's report on the console.
+	var webEvents = globalThis.__webEvents;
+	var captureFunction = null;
+	var programEnd = null;
+	var programStopped = null;
+	var programInWorker = false;
+	var programEnded = false;
+	var objectHasOwnProperty = Object.prototype.hasOwnProperty;
+	var functionToString = Function.prototype.toString;
+
+	// isErrorLike is Node's: an object with an own stack property, as every
+	// error has in V8. An error whose stack its engine keeps elsewhere
+	// (Ekuma's is an accessor of Error.prototype) is error-like too.
+	var errorIsError = typeof Error.isError === 'function' ? Error.isError : null;
+	function isErrorLike(value) {
+		if (typeof value !== 'object' || value === null) return false;
+		return reflectApply(objectHasOwnProperty, value, ['stack']) || (errorIsError !== null && errorIsError(value));
+	}
+	// noSideEffectsToString, roughly V8's Object::NoSideEffectsToString.
+	function noSideEffectsToString(value) {
+		if (typeof value === 'symbol') return reflectApply(Symbol.prototype.toString, value, []);
+		if (typeof value === 'function') {
+			try { return reflectApply(functionToString, value, []); } catch (_) { return 'function'; }
+		}
+		if (typeof value !== 'object' || value === null) return '' + value;
+		var name = 'Object';
+		try {
+			var proto = Object.getPrototypeOf(value);
+			var constructorDescriptor = proto === null ? undefined : Object.getOwnPropertyDescriptor(proto, 'constructor');
+			var constructor = constructorDescriptor === undefined ? undefined : constructorDescriptor.value;
+			var nameDescriptor = typeof constructor === 'function' ? Object.getOwnPropertyDescriptor(constructor, 'name') : undefined;
+			if (nameDescriptor !== undefined && typeof nameDescriptor.value === 'string' && nameDescriptor.value !== '') name = nameDescriptor.value;
+		} catch (_) {}
+		return '#<' + name + '>';
+	}
+	function UnhandledPromiseRejection(reason) {
+		var error = new Error('This error originated either by throwing inside of an async function without a catch block, ' +
+			'or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "' +
+			noSideEffectsToString(reason) + '".');
+		error.code = 'ERR_UNHANDLED_REJECTION';
+		error.name = 'UnhandledPromiseRejection';
+		return error;
+	}
+
+	// endProgram ends the program after error, with code; nothing more is
+	// reported once it ended.
+	function endProgram(error, fromPromise, code) {
+		programEnded = true;
+		programEnd(error, fromPromise, code);
+		return true;
+	}
+	// uncaughtEnd ends the program after error, which nothing handled:
+	// unless process is exiting already, exit is emitted with 1, and the
+	// exit code is process.exitCode, which a listener of exit may change.
+	function uncaughtEnd(error, fromPromise) {
+		try {
+			if (!p._exiting) {
+				p._exiting = true;
+				p.exitCode = 1;
+				p.emit('exit', 1);
+			}
+		} catch (_) {}
+		return endProgram(error, fromPromise, currentExitCode(1));
+	}
+	// listenerThrew handles an exception thrown by a listener of
+	// unhandledRejection, uncaughtExceptionMonitor or uncaughtException. A
+	// program on the main thread ends with 7, without exit, as Node's
+	// process does when its handler of uncaught exceptions throws; in a
+	// worker, the exception is uncaught in place of the first, as in Node's
+	// workerOnGlobalUncaughtException. Anything else reports it.
+	function listenerThrew(thrown) {
+		if (programEnd === null) {
+			if (typeof console !== 'undefined' && console.error) console.error('Uncaught', thrown);
+			return true;
+		}
+		if (programInWorker) return uncaughtEnd(thrown, false);
+		return endProgram(thrown, false, 7);
+	}
+	function onUncaught(error, fromPromise, promise) {
+		if (programEnded || (programStopped !== null && programStopped())) return true;
+		var reported = error;
+		if (fromPromise) {
+			try {
+				if (p.emit('unhandledRejection', error, promise)) return true;
+			} catch (thrown) {
+				return listenerThrew(thrown);
+			}
+			if (!isErrorLike(error)) reported = UnhandledPromiseRejection(error);
+		}
+		var type = fromPromise ? 'unhandledRejection' : 'uncaughtException';
+		try {
+			p.emit('uncaughtExceptionMonitor', reported, type);
+			if (captureFunction !== null) {
+				captureFunction(reported);
+				return true;
+			}
+			if (p.emit('uncaughtException', reported, type)) return true;
+		} catch (thrown) {
+			return listenerThrew(thrown);
+		}
+		if (programEnd === null) return false;
+		return uncaughtEnd(reported, fromPromise);
+	}
+	webEvents.setUncaughtHook(onUncaught);
+
+	p.setUncaughtExceptionCaptureCallback = function setUncaughtExceptionCaptureCallback(fn) {
+		if (fn === null) {
+			captureFunction = null;
+			return;
+		}
+		ramuneUtilBridge.requireNode('internal/validators').validateFunction(fn, 'fn');
+		if (captureFunction !== null) {
+			var ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET = ramuneUtilBridge.requireNode('internal/errors').codes.ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET;
+			throw new ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET();
+		}
+		captureFunction = fn;
+	};
+	p.hasUncaughtExceptionCaptureCallback = function hasUncaughtExceptionCaptureCallback() {
+		return captureFunction !== null;
+	};
 
 	// --- navigator ---
 	if (typeof globalThis.navigator === 'undefined') {
@@ -2203,7 +2373,107 @@ func nodeCompatJSSource() string {
 	function _getBaseDir() {
 		return globalThis.__dirname || __go_cwd();
 	}
-	function makeRequire(fromDir) {
+
+	// --- CommonJS module objects (Node's lib/internal/modules/cjs/loader.js)
+	//
+	// A module object has Node's fields: id (its file name; '.' for the main
+	// module), path, exports, filename, loaded, children and paths. The main
+	// module, which require.main and process.mainModule give, is the entry
+	// of a program (see ramuneUtil.program); there is none otherwise.
+	var mainModule;
+	var moduleParents = new WeakMap();
+	var moduleRequires = new WeakMap();
+	function Module(id, parent) {
+		this.id = id;
+		this.path = path.dirname(id);
+		this.exports = {};
+		moduleParents.set(this, parent);
+		updateChildren(parent, this, false);
+		this.filename = null;
+		this.loaded = false;
+		this.children = [];
+	}
+	function updateChildren(parent, child, scan) {
+		var children = parent ? parent.children : undefined;
+		if (Array.isArray(children) && !(scan && children.indexOf(child) !== -1)) children.push(child);
+	}
+	function removeChild(parent, child) {
+		var children = parent ? parent.children : undefined;
+		var index = Array.isArray(children) ? children.indexOf(child) : -1;
+		if (index !== -1) children.splice(index, 1);
+	}
+	objectDefineProperty(Module.prototype, 'parent', {
+		__proto__: null,
+		get: function() { return moduleParents.get(this); },
+		set: function(value) { moduleParents.set(this, value); },
+		enumerable: false,
+		configurable: true
+	});
+	objectDefineProperty(Module.prototype, 'isPreloading', {
+		__proto__: null,
+		get: function() { return false; },
+		enumerable: false,
+		configurable: true
+	});
+	Module.prototype.require = function require(id) {
+		ramuneUtilBridge.requireNode('internal/validators').validateString(id, 'id');
+		if (id === '') {
+			var ERR_INVALID_ARG_VALUE = ramuneUtilBridge.requireNode('internal/errors').codes.ERR_INVALID_ARG_VALUE;
+			throw new ERR_INVALID_ARG_VALUE('id', id, 'must be a non-empty string');
+		}
+		return requireOf(this)(id);
+	};
+	// requireOf returns the require function of a module object.
+	function requireOf(module) {
+		var req = moduleRequires.get(module);
+		if (req === undefined) {
+			req = makeRequire(module.path, module);
+			moduleRequires.set(module, req);
+		}
+		return req;
+	}
+	// nodeModulePaths is Module._nodeModulePaths: the node_modules
+	// directories that require looks in from the directory from.
+	function nodeModulePaths(from) {
+		from = path.resolve(from);
+		var nodeModules = 'node_modules';
+		var length = nodeModules.length;
+		var paths = [];
+		var i, code, matched, last;
+		if (p.platform === 'win32') {
+			// The root of a drive, as 'D:\\'.
+			if (from.charCodeAt(from.length - 1) === 92 && from.charCodeAt(from.length - 2) === 58) return [from + 'node_modules'];
+			for (i = from.length - 1, matched = 0, last = from.length; i >= 0; --i) {
+				code = from.charCodeAt(i);
+				if (code === 92 || code === 47 || code === 58) {
+					if (matched !== length) paths.push(from.slice(0, last) + '\\node_modules');
+					last = i;
+					matched = 0;
+				} else if (matched !== -1) {
+					matched = nodeModules.charCodeAt(length - 1 - matched) === code ? matched + 1 : -1;
+				}
+			}
+			return paths;
+		}
+		if (from === '/') return ['/node_modules'];
+		for (i = from.length - 1, matched = 0, last = from.length; i >= 0; --i) {
+			code = from.charCodeAt(i);
+			if (code === 47) {
+				if (matched !== length) paths.push(from.slice(0, last) + '/node_modules');
+				last = i;
+				matched = 0;
+			} else if (matched !== -1) {
+				matched = nodeModules.charCodeAt(length - 1 - matched) === code ? matched + 1 : -1;
+			}
+		}
+		paths.push('/node_modules');
+		return paths;
+	}
+
+	// makeRequire returns a require function that resolves from fromDir
+	// (or the base directory when it is null), for the module object
+	// parentModule (or none).
+	function makeRequire(fromDir, parentModule) {
 		var req = function(mod) {
 			var builtinName = mod;
 			if (!isBuiltinModule(builtinName) && stringIndexOf(mod, 'node:') === 0) {
@@ -2233,17 +2503,28 @@ func nodeCompatJSSource() string {
 				throw new Error("Cannot find module '" + mod + "'\nRequire stack:\n- " + dir);
 			}
 
-			if (_cache[absPath]) return _cache[absPath].exports;
+			var cached = _cache[absPath];
+			if (cached) {
+				updateChildren(parentModule, cached, true);
+				return cached.exports;
+			}
 
 			// JSON files
 			if (absPath.slice(-5) === '.json') {
 				var jsonResult = JSON.parse(__go_load_module(absPath));
-				_cache[absPath] = { exports: jsonResult };
+				var jsonModule = new Module(absPath, parentModule);
+				jsonModule.filename = absPath;
+				jsonModule.paths = nodeModulePaths(path.dirname(absPath));
+				jsonModule.exports = jsonResult;
+				jsonModule.loaded = true;
+				_cache[absPath] = jsonModule;
 				return jsonResult;
 			}
 
 			// CJS module wrapper
-			var moduleObj = { exports: {} };
+			var moduleObj = new Module(absPath, parentModule);
+			moduleObj.filename = absPath;
+			moduleObj.paths = nodeModulePaths(path.dirname(absPath));
 			_cache[absPath] = moduleObj; // before eval for circular requires
 
 			var source = __go_load_module(absPath);
@@ -2256,11 +2537,24 @@ func nodeCompatJSSource() string {
 				}
 			}
 
-			var fn = new Function('exports', 'require', 'module', '__filename', '__dirname',
-				source + '\n//# sourceURL=' + absPath);
 			var modDir = absPath.substring(0, absPath.lastIndexOf('/'));
-			var childRequire = makeRequire(modDir);
-			fn.call(moduleObj.exports, moduleObj.exports, childRequire, moduleObj, absPath, modDir);
+			var childRequire = makeRequire(modDir, moduleObj);
+			moduleRequires.set(moduleObj, childRequire);
+			// A module that throws leaves the cache and its parent's
+			// children, as in Node.
+			var threw = true;
+			try {
+				var fn = new Function('exports', 'require', 'module', '__filename', '__dirname',
+					source + '\n//# sourceURL=' + absPath);
+				fn.call(moduleObj.exports, moduleObj.exports, childRequire, moduleObj, absPath, modDir);
+				threw = false;
+			} finally {
+				if (threw) {
+					if (_cache[absPath] === moduleObj) delete _cache[absPath];
+					removeChild(parentModule, moduleObj);
+				}
+			}
+			moduleObj.loaded = true;
 			return moduleObj.exports;
 		};
 
@@ -2272,6 +2566,7 @@ func nodeCompatJSSource() string {
 		req.resolve.paths = function() { return null; };
 		req._modules = _modules;
 		req.cache = _cache;
+		req.main = mainModule;
 		return req;
 	}
 	globalThis.require = makeRequire(null);
@@ -2306,6 +2601,185 @@ func nodeCompatJSSource() string {
 		createRequire: createRequire,
 		Module: { createRequire: createRequire }
 	};
+
+	// --- The program: what ramune run, RunFile and a worker thread run
+	// (program.go). ramuneUtil.program starts it and runs its entry, as
+	// Node's lib/internal/modules/run_main.js and evalScript do, and ends
+	// it, as SpinEventLoop in Node's src/api/embed_helpers.cc does:
+	// beforeExit each time the event loop has no work left, then exit.
+	var indirectEval = globalThis.eval;
+	var promiseThen = Promise.prototype.then;
+	var objectPrototypeToString = Object.prototype.toString;
+	var programEndNative = __go_program_end;
+	var entryName = '';
+	var entryKind = '';
+	var entryModule;
+	var entryPending = false;
+
+	// emitProcessEvent emits beforeExit or exit with the exit code, and
+	// reports whether process had listeners for it. What a listener
+	// throws is uncaught.
+	function emitProcessEvent(type) {
+		try {
+			return p.emit(type, currentExitCode(0));
+		} catch (error) {
+			webEvents.reportException(error);
+			return true;
+		}
+	}
+	function exceptionText(error) {
+		try { return '' + error; } catch (_) {}
+		try { return reflectApply(objectPrototypeToString, error, []); } catch (_) {}
+		return 'exception';
+	}
+	// defaultProgramEnd ends a program on the main thread: the exception is
+	// reported on the console, as the web's report does, and program.go
+	// ends the program with code.
+	function defaultProgramEnd(error, fromPromise, code) {
+		try {
+			if (typeof console !== 'undefined' && console.error) {
+				console.error(fromPromise ? 'Uncaught (in promise)' : 'Uncaught', error);
+			}
+		} catch (_) {}
+		var stack = '';
+		try {
+			if (error !== null && (typeof error === 'object' || typeof error === 'function') && typeof error.stack === 'string') {
+				stack = error.stack;
+			}
+		} catch (_) {}
+		programEndNative(code, exceptionText(error), stack);
+	}
+	// followEntry follows the Promise of an async entry. Its rejection is a
+	// rejection nothing handled; until it settles, exit reports it.
+	function followEntry(promise) {
+		entryPending = true;
+		reflectApply(promiseThen, promise, [function() {
+			entryPending = false;
+			if (entryKind === 'main') entryModule.loaded = true;
+		}, function(reason) {
+			entryPending = false;
+			webEvents.unhandledRejection(promise, reason);
+		}]);
+	}
+
+	objectDefineProperty(ramuneUtilBridge, 'program', {
+		__proto__: null,
+		value: {
+			// start(kind, name, options) starts a program whose entry is
+			// name. Kind 'main' makes the file name the main module; 'eval'
+			// gives the script name ('[stdin]', '[worker eval]') a module
+			// object but no main module, as Node's evalScript does; 'esm' is
+			// an ES module bundled into a script, which changes no module
+			// object. Each sets __filename and __dirname. options.end(error, fromPromise, code) ends the program
+			// after an exception nothing handled (by default, the program
+			// ends on the main thread); options.stopped() reports whether
+			// the program is stopping, and options.worker that it is a
+			// worker's.
+			start: function(kind, name, options) {
+				programEnd = options !== undefined && typeof options.end === 'function' ? options.end : defaultProgramEnd;
+				programStopped = options !== undefined && typeof options.stopped === 'function' ? options.stopped : null;
+				programInWorker = options !== undefined && options.worker === true;
+				programEnded = false;
+				entryName = name;
+				entryKind = kind;
+				var module;
+				var base;
+				if (kind === 'main') {
+					module = new Module(name, null);
+					module.filename = name;
+					module.paths = nodeModulePaths(module.path);
+					module.id = '.';
+					mainModule = module;
+					p.mainModule = module;
+					_cache[name] = module;
+					base = module.path;
+					globalThis.__filename = name;
+					globalThis.__dirname = base;
+				} else if (kind === 'eval') {
+					base = __go_cwd();
+					module = new Module(name);
+					module.filename = path.join(base, name);
+					module.paths = nodeModulePaths(base);
+					globalThis.__filename = name;
+					globalThis.__dirname = '.';
+				} else {
+					globalThis.__filename = name;
+					globalThis.__dirname = path.isAbsolute(name) ? path.dirname(name) : '.';
+					return;
+				}
+				entryModule = module;
+				var req = makeRequire(base, module);
+				moduleRequires.set(module, req);
+				globalThis.module = module;
+				globalThis.exports = module.exports;
+				globalThis.require = req;
+			},
+			// runEntry(entry, shape) runs the entry: a script for shape
+			// 'script'; for 'function' a function, or the source of a
+			// function expression, which is called, with module.exports as
+			// this for the main module; for 'async' one whose call returns
+			// the Promise of an entry with top-level await. What it throws
+			// is uncaught.
+			runEntry: function(entry, shape) {
+				var result = entry;
+				try {
+					if (typeof entry !== 'function') {
+						result = indirectEval(entry + '\n//# sourceURL=' + stringReplace(entryName, /[\r\n]/g, ' '));
+					}
+					if (shape !== 'script') {
+						result = reflectApply(result, entryKind === 'main' ? entryModule.exports : undefined, []);
+					}
+				} catch (error) {
+					webEvents.reportException(error);
+					return;
+				}
+				if (shape === 'async') {
+					followEntry(result);
+				} else if (entryKind === 'main') {
+					entryModule.loaded = true;
+				}
+			},
+			// beforeExit() emits beforeExit, once the event loop has no work
+			// left, and reports whether process had listeners for it.
+			beforeExit: function() {
+				if (programEnded) return false;
+				return emitProcessEvent('beforeExit');
+			},
+			// exit() emits exit, unless the program is exiting already, and
+			// returns the exit code. An entry with top-level await that has
+			// not settled makes it 13, unless process.exitCode is set, as in
+			// Node.
+			exit: function() {
+				if (!programEnded) {
+					if (entryPending && currentExitCode(undefined) === undefined) {
+						entryPending = false;
+						try {
+							if (typeof console !== 'undefined' && console.error) {
+								console.error('Warning: Detected unsettled top-level await at ' + entryName);
+							}
+						} catch (_) {}
+						p.exitCode = 13;
+					}
+					if (!p._exiting) {
+						p._exiting = true;
+						emitProcessEvent('exit');
+					}
+				}
+				return currentExitCode(0);
+			},
+			// finish() ends the program: later exceptions are reported as in
+			// any Runtime.
+			finish: function() {
+				programEnd = null;
+				programStopped = null;
+				programInWorker = false;
+				programEnded = false;
+			}
+		},
+		writable: false,
+		enumerable: false,
+		configurable: false
+	});
 })();
 `
 	src = strings.Replace(src, "__PLATFORM__", guessPlatform(), 1)

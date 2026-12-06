@@ -249,6 +249,9 @@ type Runtime struct {
 	onReadyFn   func()
 	onReadyDone bool
 
+	// The program running in this Runtime (program.go), or nil.
+	program atomic.Pointer[program]
+
 	closeOnce sync.Once
 	closed    atomic.Bool
 }
@@ -910,6 +913,16 @@ func (r *Runtime) evalScriptURLLocked(code, sourceURL, context string) (uintptr,
 		return 0, &JSError{Context: context, Message: "JavaScript exception occurred"}
 	}
 	return result, nil
+}
+
+// evalNamedLocked evaluates code as a script named name, which stack traces
+// show as its location, and returns its value.
+func (r *Runtime) evalNamedLocked(code, name string) (*Value, error) {
+	result, err := r.evalScriptURLLocked(code, name, "Eval")
+	if err != nil {
+		return nil, err
+	}
+	return r.newValue(result), nil
 }
 
 // evalLocked evaluates JS code with the mutex already held.
