@@ -1319,6 +1319,104 @@ func nodeCompatJSSource() string {
 	});
 
 	// --- url (Node.js module) ---
+
+	// filePathToURL and fileURLToFilePath are Node's pathToFileURL and
+	// fileURLToPath (lib/internal/url.js), for the platform's paths, with
+	// the escapes of node_url.cc's EncodePathChars.
+	var fileURLConstructor = URL;
+	var stringCharCodeAt = uncurryThis(String.prototype.charCodeAt);
+	var stringCodePointAt = uncurryThis(String.prototype.codePointAt);
+	var stringIncludes = uncurryThis(String.prototype.includes);
+	var stringStartsWith = uncurryThis(String.prototype.startsWith);
+	var stringReplaceAll = uncurryThis(String.prototype.replaceAll);
+	var decodeURIComponentFunction = decodeURIComponent;
+	var filePathEscapes = {
+		__proto__: null,
+		'\0': '%00', '\t': '%09', '\n': '%0A', '\r': '%0D', ' ': '%20', '"': '%22', '#': '%23', '%': '%25',
+		'?': '%3F', '[': '%5B', '\\': '%5C', ']': '%5D', '^': '%5E', '|': '%7C', '~': '%7E'
+	};
+	function urlErrors() { return nodeModule('internal/errors').codes; }
+	function encodeFilePath(filePath, windows) {
+		var encoded = 'file://';
+		for (var i = 0; i < filePath.length; i++) {
+			var c = filePath[i];
+			if (windows && c === '\\') {
+				encoded += '/';
+				continue;
+			}
+			var escape = filePathEscapes[c];
+			encoded += escape === undefined ? c : escape;
+		}
+		return encoded;
+	}
+	function filePathToURL(filePath) {
+		var windows = p.platform === 'win32';
+		var isUNC = windows && stringStartsWith(filePath, '\\\\');
+		var resolved = isUNC ? filePath : path.resolve(filePath);
+		if (isUNC || (windows && stringStartsWith(resolved, '\\\\'))) {
+			var isExtendedUNC = stringStartsWith(resolved, '\\\\?\\UNC\\');
+			var prefixLength = isExtendedUNC ? 8 : 2;
+			var hostnameEndIndex = stringIndexOf(resolved, '\\', prefixLength);
+			if (hostnameEndIndex === -1) throw new (urlErrors().ERR_INVALID_ARG_VALUE)('path', resolved, 'Missing UNC resource path');
+			if (hostnameEndIndex === 2) throw new (urlErrors().ERR_INVALID_ARG_VALUE)('path', resolved, 'Empty UNC servername');
+			var uncURL = new fileURLConstructor(encodeFilePath(stringSlice(resolved, hostnameEndIndex), true));
+			uncURL.hostname = stringSlice(resolved, prefixLength, hostnameEndIndex);
+			return uncURL;
+		}
+		// path.resolve strips trailing slashes, which the URL keeps.
+		var last = stringCharCodeAt(filePath, filePath.length - 1);
+		if ((last === 47 || (windows && last === 92)) && resolved[resolved.length - 1] !== path.sep) resolved += '/';
+		return new fileURLConstructor(encodeFilePath(resolved, windows));
+	}
+	function isURL(self) {
+		return Boolean(self != null && self.href && self.protocol && self.auth === undefined && self.path === undefined);
+	}
+	function fileURLToFilePath(value) {
+		var fileURL = value;
+		if (typeof value === 'string') {
+			fileURL = new fileURLConstructor(value);
+		} else if (!isURL(value)) {
+			throw new (urlErrors().ERR_INVALID_ARG_TYPE)('path', ['string', 'URL'], value);
+		}
+		if (fileURL.protocol !== 'file:') throw new (urlErrors().ERR_INVALID_URL_SCHEME)('file');
+		return p.platform === 'win32' ? pathFromURLWin32(fileURL) : pathFromURLPosix(fileURL);
+	}
+	function pathFromURLWin32(fileURL) {
+		var hostname = fileURL.hostname;
+		var pathname = fileURL.pathname;
+		for (var n = 0; n < pathname.length; n++) {
+			if (pathname[n] === '%') {
+				var third = stringCodePointAt(pathname, n + 2) | 0x20;
+				if ((pathname[n + 1] === '2' && third === 102) || (pathname[n + 1] === '5' && third === 99)) {
+					throw new (urlErrors().ERR_INVALID_FILE_URL_PATH)('must not include encoded \\ or / characters', fileURL);
+				}
+			}
+		}
+		pathname = stringReplaceAll(pathname, '/', '\\');
+		if (stringIncludes(pathname, '%')) pathname = decodeURIComponentFunction(pathname);
+		// A UNC path. (Node also decodes an IDN host from punycode, which
+		// Ramune does not have.)
+		if (hostname !== '') return '\\\\' + hostname + pathname;
+		var letter = stringCodePointAt(pathname, 1) | 0x20;
+		if (letter < 97 || letter > 122 || pathname[2] !== ':') {
+			throw new (urlErrors().ERR_INVALID_FILE_URL_PATH)('must be absolute', fileURL);
+		}
+		return stringSlice(pathname, 1);
+	}
+	function pathFromURLPosix(fileURL) {
+		if (fileURL.hostname !== '') throw new (urlErrors().ERR_INVALID_FILE_URL_HOST)(p.platform);
+		var pathname = fileURL.pathname;
+		for (var n = 0; n < pathname.length; n++) {
+			if (pathname[n] === '%') {
+				var third = stringCodePointAt(pathname, n + 2) | 0x20;
+				if (pathname[n + 1] === '2' && third === 102) {
+					throw new (urlErrors().ERR_INVALID_FILE_URL_PATH)('must not include encoded / characters', fileURL);
+				}
+			}
+		}
+		return stringIncludes(pathname, '%') ? decodeURIComponentFunction(pathname) : pathname;
+	}
+
 	var url = {
 		parse: function(s) {
 			try {
@@ -1347,14 +1445,11 @@ func nodeCompatJSSource() string {
 		},
 		URL: globalThis.URL,
 		URLSearchParams: globalThis.URLSearchParams,
-		fileURLToPath: function(u) {
-			if (u == null) return __go_cwd();
-			var s = typeof u === 'string' ? u : String(u);
-			if (s.indexOf('file://') === 0) return decodeURIComponent(s.slice(7));
-			return s;
+		fileURLToPath: function fileURLToPath(path) {
+			return fileURLToFilePath(path);
 		},
-		pathToFileURL: function(p) {
-			return 'file://' + encodeURI(p);
+		pathToFileURL: function pathToFileURL(filepath) {
+			return filePathToURL(filepath);
 		}
 	};
 
