@@ -1110,6 +1110,7 @@ Linux does not need JIT setup.
 | util | 90% (Node inspect port, types, promisify with util.promisify.custom, format, debuglog, getSystemErrorName/Message/Map) | | process | 90% (stdin, signals, exit, exitCode, beforeExit and exit events, uncaughtException, unhandledRejection, env, tty, monotonic hrtime and hrtime.bigint; nextTick runs as a microtask) |
 | dgram | 70% (UDP) | | async_hooks | basic (AsyncLocalStorage) |
 | tty | 70% (isatty, WriteStream) | | module | Node's Module class and CommonJS loader: require and import() load through Module._load, _resolveFilename, _extensions, wrap and _compile, which scripts can replace (as pirates, module-alias and require-in-the-middle do); builtinModules, createRequire, findPackageJSON, require.main; resolution as Node's loaders do it (exports, imports, conditions, patterns, symbolic links); ESM-to-CJS for require; import() names a CommonJS module's exports as Node's lexer (merve, translated to Go) finds them; no registerHooks or source map API |
+| diagnostics_channel | 95% (Node's own lib/diagnostics_channel.js; no native channels) | | punycode | 100% (Node's own lib/punycode.js) |
 
 ### Stream Classes
 

@@ -246,6 +246,7 @@ function buildPrimordials() {
 	}
 	if (promiseCapture !== undefined) {
 		result.Promise = promiseCapture.original;
+		result.PromisePrototype = promiseCapture.prototype.object;
 		copyPropsRenamedBound(promiseCapture.constructor, result, 'Promise');
 		copyPrototype(promiseCapture.prototype, result, 'PromisePrototype');
 	}
@@ -374,6 +375,12 @@ function buildPrimordials() {
 		result.SafeWeakRef = makeSafe(
 			intrinsicCaptures.WeakRef,
 			class SafeWeakRef extends intrinsicCaptures.WeakRef.original {},
+		);
+	}
+	if (intrinsicCaptures.FinalizationRegistry !== undefined) {
+		result.SafeFinalizationRegistry = makeSafe(
+			intrinsicCaptures.FinalizationRegistry,
+			class SafeFinalizationRegistry extends intrinsicCaptures.FinalizationRegistry.original {},
 		);
 	}
 
@@ -675,6 +682,15 @@ function buildModuleSupport() {
 	};
 
 	var messagingBinding = { __proto__: null, DOMException: state.domException };
+	// internalBinding('errors'). triggerUncaughtException reaches the runtime's
+	// uncaught-exception path; diagnostics_channel calls it only for an
+	// exception, never for a promise rejection.
+	var errorsBinding = {
+		__proto__: null,
+		triggerUncaughtException: function triggerUncaughtException(error, fromPromise) {
+			ramuneBinding.reportException(error);
+		},
+	};
 	// internalBinding('constants'), made on first use: os and fs are the
 	// objects of os.constants and fs.constants (nodeConstants in
 	// inspect_shims.js); crypto has none of OpenSSL's, which the runtime does
@@ -743,6 +759,8 @@ function buildModuleSupport() {
 		// The marks of markAsUntransferable(), which the runtime's structured
 		// serialization keeps and checks: mark(object) and isMarked(object).
 		transferMarks: state.transferMarks,
+		// The runtime's uncaught-exception path, captured before user code runs.
+		reportException: state.reportException,
 		// The engine's longest string, in code units: JavaScriptCore's
 		// String::MaxLength, or what the backend's natives report.
 		stringMaxLength: function() {
@@ -762,6 +780,7 @@ function buildModuleSupport() {
 		fs: 'binding:fs',
 		fs_dir: 'binding:fs_dir',
 		fs_event_wrap: 'binding:fs_event_wrap',
+		diagnostics_channel: 'binding:diagnostics_channel',
 	};
 	function internalBinding(name) {
 		if (bindingModules[name] !== undefined) return requireInternal(bindingModules[name]);
@@ -770,6 +789,7 @@ function buildModuleSupport() {
 		if (name === 'constants') return getConstantsBinding();
 		if (name === 'config') return configBinding;
 		if (name === 'ramune') return ramuneBinding;
+		if (name === 'errors') return errorsBinding;
 		if (name === 'messaging') return messagingBinding;
 		if (name === 'trace_events') return traceEventsBinding;
 		if (name === 'async_context_frame') return asyncContextFrameBinding;
@@ -1168,6 +1188,9 @@ function buildModuleSupport() {
 		'binding:fs_req': true,
 		'binding:fs_dir': true,
 		'binding:fs_event_wrap': true,
+		'binding:diagnostics_channel': true,
+		'diagnostics_channel': true,
+		'punycode': true,
 		'fs': true,
 		'fs/promises': true,
 		'path': true,

@@ -1904,6 +1904,35 @@ func nodeCompatJSSource() string {
 	AsyncLocalStorage.prototype.enterWith = function(store) {
 		this._store = store;
 	};
+	// withScope(store) enters store until the scope it returns is disposed,
+	// as Node's RunScope (lib/internal/async_local_storage/run_scope.js)
+	// does over getStore and enterWith.
+	class RunScope {
+		#storage;
+		#previousStore;
+		#disposed = false;
+
+		constructor(storage, store) {
+			this.#storage = storage;
+			this.#previousStore = storage.getStore();
+			storage.enterWith(store);
+		}
+
+		dispose() {
+			if (this.#disposed) {
+				return;
+			}
+			this.#disposed = true;
+			this.#storage.enterWith(this.#previousStore);
+		}
+
+		[Symbol.dispose]() {
+			this.dispose();
+		}
+	}
+	AsyncLocalStorage.prototype.withScope = function withScope(store) {
+		return new RunScope(this, store);
+	};
 	AsyncLocalStorage.prototype.disable = function() {
 		this._enabled = false;
 		this._store = undefined;
@@ -1995,7 +2024,9 @@ func nodeCompatJSSource() string {
 		'fs/promises': nodeFsPorted,
 		'path': true,
 		'path/posix': true,
-		'path/win32': true
+		'path/win32': true,
+		'diagnostics_channel': true,
+		'punycode': true
 	};
 	objectDefineProperty(ramuneUtilBridge, 'defineBuiltinModule', {
 		__proto__: null, value: defineBuiltinModule, writable: false, enumerable: false, configurable: false

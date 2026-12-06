@@ -603,6 +603,7 @@ function ensureNodeLoader() {
 			transferMarks: startupTransferMarks,
 			webGlobals: startupWebGlobals,
 			eventTargetStates: startupEventTargetStates,
+			reportException: startupReportException,
 			loadHooks: nodeModuleLoadHooks,
 			publicModules: nodePublicModules,
 			loader: undefined,
@@ -707,6 +708,9 @@ var startupWebGlobalNames = [
 ];
 var startupWebGlobals = objectCreate(null);
 var startupEventTargetStates;
+// The runtime's uncaught-exception path (webevents.go), captured before user
+// code runs for internalBinding('errors').
+var startupReportException;
 // The functions the install steps register to run after a Node module
 // first loads (whenNodeModuleLoads), and the modules, or parts of modules,
 // the runtime implements itself that Node's modules require
@@ -778,6 +782,7 @@ function captureStartupGlobals() {
 	}
 	var webEvents = globalObject.__webEvents;
 	if (webEvents !== null && typeof webEvents === 'object' && webEvents.eventTargetStates !== undefined) startupEventTargetStates = webEvents.eventTargetStates;
+	if (webEvents !== null && typeof webEvents === 'object' && typeof webEvents.reportException === 'function') startupReportException = webEvents.reportException;
 	if (typeof globalObject.Uint8Array === 'function') startupUint8Array = globalObject.Uint8Array;
 	if (typeof globalObject.Blob === 'function') startupBlob = globalObject.Blob;
 	if (typeof globalObject.File === 'function') startupFile = globalObject.File;
