@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	esbuild "github.com/evanw/esbuild/pkg/api"
+	"github.com/i2y/ramune/internal/importcall"
 	"github.com/i2y/ramune/internal/tsgo/core"
 	"github.com/i2y/ramune/tsgotranspile"
 )
@@ -97,11 +98,14 @@ func RunFile(rt *Runtime, path string, opts RunFileOptions) error {
 // compileRunFile turns the source of the file at abs into the code that
 // runs it as `ramune run` does: TypeScript is transpiled, and an ES module
 // (esm) bundled into CommonJS. asyncEntry reports whether the code has
-// top-level await.
+// top-level await. Its import() calls call the entry's import function
+// (internal/importcall).
 func compileRunFile(abs string, source []byte) (code string, asyncEntry, esm bool, err error) {
 	compiled := source
 	if isTypeScriptFile(abs) {
-		compiled, err = transformTypeScriptForRun(abs, compiled)
+		// Before tsgo, whose CommonJS emit would make import() calls
+		// require() calls.
+		compiled, err = transformTypeScriptForRun(abs, []byte(importcall.Rewrite(string(compiled), abs)))
 		if err != nil {
 			return "", false, false, err
 		}
@@ -113,7 +117,7 @@ func compileRunFile(abs string, source []byte) (code string, asyncEntry, esm boo
 		}
 		return string(compiled), asyncEntry, true, nil
 	}
-	return string(compiled), tsgotranspile.HasTopLevelAwait(string(source), abs), false, nil
+	return importcall.Rewrite(string(compiled), abs), tsgotranspile.HasTopLevelAwait(string(source), abs), false, nil
 }
 
 // hashbangToComment turns the hashbang comment that begins code, if any,
@@ -127,16 +131,18 @@ func hashbangToComment(code string) string {
 
 // entrySource returns the entry script that runs code, the compiled code
 // of a program's entry, and its shape (ramuneUtil.program.runEntry): a
-// function expression, whose call runs code and, when code has top-level
-// await (async), returns its Promise. The function keeps the code's
-// declarations out of the global scope, and its first line is the code's,
-// so line numbers stay the code's.
+// function expression of the entry's import function, which code's import()
+// calls call (internal/importcall), that returns the function that runs
+// code and, when code has top-level await (async), returns its Promise. The
+// functions keep the code's declarations out of the global scope, and the
+// first line is the code's, so line numbers stay the code's.
 func entrySource(code string, async bool) (entry, shape string) {
 	code = hashbangToComment(code)
+	function, shape := "function () {", entryFunction
 	if async {
-		return "(async function(){" + code + "\n})", entryAsync
+		function, shape = "async function () {", entryAsync
 	}
-	return "(function(){" + code + "\n})", entryFunction
+	return "(function (" + importcall.Binding + ") { return " + function + code + "\n}; })", shape
 }
 
 // setRunGlobals installs __filename / __dirname / process.argv on rt
@@ -206,8 +212,9 @@ func bundleESMForRun(filename string, code []byte) ([]byte, bool, error) {
 	}
 	result := esbuild.Build(buildOptions)
 	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
-		out := string(result.OutputFiles[0].Contents)
-		out = strings.ReplaceAll(out, "import(", "__dynamicImport(")
+		// esbuild bundles the import() calls of the files it bundles, and
+		// leaves those of other modules.
+		out := importcall.Rewrite(string(result.OutputFiles[0].Contents), "bundle.js")
 		return []byte(out), false, nil
 	}
 	buildErr := fmt.Errorf("ramune: bundleESM %s: %s", filename, esbuildErrorSummary(result.Errors))
@@ -218,11 +225,11 @@ func bundleESMForRun(filename string, code []byte) ([]byte, bool, error) {
 	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
 		out := string(result.OutputFiles[0].Contents)
 		if tsgotranspile.HasTopLevelAwait(out, "bundle.js") {
-			converted, err := transpileBundledESMForRun(out)
+			// Before tsgo, as for TypeScript.
+			converted, err := transpileBundledESMForRun(importcall.Rewrite(out, "bundle.js"))
 			if err != nil {
 				return nil, false, fmt.Errorf("ramune: bundleESM %s: %w", filename, err)
 			}
-			converted = strings.ReplaceAll(converted, "import(", "__dynamicImport(")
 			return []byte(converted), true, nil
 		}
 	}

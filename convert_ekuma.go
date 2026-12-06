@@ -25,6 +25,10 @@ func (r *Runtime) goToJS(v any) (ekuma.Value, error) {
 			return ekuma.Undefined, errors.New("ramune: the Value belongs to another Runtime")
 		}
 		return val.val, nil
+	case ownedValue:
+		converted, err := r.goToJS(val.Value)
+		val.Close()
+		return converted, err
 	case *JSFunc:
 		if val == nil || val.closed.Load() {
 			return ekuma.Null, nil

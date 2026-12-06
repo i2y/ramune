@@ -168,3 +168,30 @@ test("mock and spyOn", () => {
 		t.Fatalf("got %#v, want one passing test", results)
 	}
 }
+
+// A test file's import() calls load modules relative to the file.
+func TestRunTestFileDynamicImport(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sibling.js"), []byte("exports.value = 42;\n"), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	path := filepath.Join(dir, "dynamic.test.ts")
+	if err := os.WriteFile(path, []byte(`import { test, expect } from "bun:test";
+
+test("imports", async () => {
+	const ns: any = await import("./sibling.js");
+	expect(ns.value).toBe(42);
+	expect(ns.default.value).toBe(42);
+	expect(Object.keys(ns).join()).toBe("default,module.exports,value");
+});
+`), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	results, err := runTestFile(path, nil)
+	if err != nil {
+		t.Fatalf("runTestFile returned file error: %v", err)
+	}
+	if result := findTestResult(t, results, "imports"); !result.Pass {
+		t.Fatalf("imports result = %#v, want passing", result)
+	}
+}

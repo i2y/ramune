@@ -7,6 +7,8 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+
+	"github.com/i2y/ramune/internal/importcall"
 )
 
 // worker_threads. Each Worker runs in a Runtime of its own, on a goroutine of
@@ -358,7 +360,9 @@ func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerO
 	}
 	// The worker's program: the script of its eval option, or the main
 	// module, its file.
-	kind, name, script, shape := "eval", "[worker eval]", opts.Code, entryScript
+	// The import() calls of eval code call the program's import function
+	// (internal/importcall).
+	kind, name, script, shape := "eval", "[worker eval]", importcall.Rewrite(opts.Code, ""), entryScript
 	if !opts.Eval {
 		kind, name = "main", opts.Filename
 		if err := parent.perms.CheckRead(opts.Filename); err != nil {

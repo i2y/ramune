@@ -414,7 +414,13 @@ function isPromise(value) {
 }
 function isProxy(value) { return false; }
 function isExternal(value) { return false; }
-function isModuleNamespaceObject(value) { return false; }
+// The module namespace objects of Ramune's import() (nodecompat.go), which
+// marks each with markModuleNamespace.
+var moduleNamespaces = new WeakSet();
+var weakSetHas = uncurryThis(WeakSet.prototype.has);
+var weakSetAdd = uncurryThis(WeakSet.prototype.add);
+function isModuleNamespaceObject(value) { return weakSetHas(moduleNamespaces, value); }
+function markModuleNamespace(value) { weakSetAdd(moduleNamespaces, value); }
 function classGetterBrand(value, className, property) {
 	var klass = globalObject[className];
 	if (typeof klass !== 'function' || klass.prototype === undefined || klass.prototype === null) return false;
@@ -860,6 +866,7 @@ utilBridge = {
 	isNodeLoaded: nodeModuleIsLoaded,
 	isLoaderLoaded: function isLoaderLoaded() { return nodeLoaderReady; },
 	captureStartupGlobals: captureStartupGlobals,
+	markModuleNamespace: markModuleNamespace,
 	whenNodeModuleLoads: whenNodeModuleLoads,
 	provideNodeModule: provideNodeModule,
 	primordialKeys: function primordialKeys() { ensureNodeLoader(); var keys = reflectOwnKeys(nodePrimordials); var out = []; for (var i = 0; i < keys.length; i++) if (typeof keys[i] === 'string') out[out.length] = keys[i]; return out; },

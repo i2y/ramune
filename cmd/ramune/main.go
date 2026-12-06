@@ -38,6 +38,7 @@ import (
 	"github.com/evanw/esbuild/pkg/api"
 	"github.com/fsnotify/fsnotify"
 	"github.com/i2y/ramune"
+	"github.com/i2y/ramune/internal/importcall"
 	"github.com/i2y/ramune/internal/registry"
 	"github.com/i2y/ramune/internal/runmain"
 	"github.com/i2y/ramune/internal/tsgo/core"
@@ -474,9 +475,11 @@ func runCmd(args []string) {
 		execToolchain("check-single", []string{filename})
 	}
 
-	// Transpile TypeScript if needed.
+	// Transpile TypeScript if needed. Its import() calls call the program's
+	// import function (internal/importcall); they are rewritten before
+	// tsgo, whose CommonJS emit would make them require() calls.
 	if isTypeScript(filename) {
-		code, err = transformTypeScript(filename, code)
+		code, err = transformTypeScript(filename, []byte(importcall.Rewrite(string(code), filename)))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
@@ -493,6 +496,7 @@ func runCmd(args []string) {
 			os.Exit(1)
 		}
 	} else {
+		code = []byte(importcall.Rewrite(string(code), filename))
 		async = tsgotranspile.HasTopLevelAwait(string(originalCode), filename)
 	}
 
@@ -786,7 +790,9 @@ func replCmd(args []string) {
 		// land in the runtime's global scope (not wrapped in an exports
 		// IIFE). Broken/incomplete input leaves evalCode untouched so
 		// the multiline-continuation logic below can catch EOF errors.
-		evalCode := multiline
+		// import() calls call the global import function
+		// (internal/importcall), which resolves from the current directory.
+		evalCode := importcall.Rewrite(multiline, "repl.ts")
 		if r, err := tsgotranspile.Transpile(evalCode, tsgotranspile.Options{
 			FileName: "repl.ts",
 			Target:   tsgoTarget(),
@@ -1127,10 +1133,10 @@ func bundleESM(filename string, code []byte) ([]byte, bool, error) {
 	}
 	result := api.Build(buildOptions)
 	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
-		out := string(result.OutputFiles[0].Contents)
-
-		// Replace dynamic import() with __dynamicImport() polyfill.
-		out = strings.ReplaceAll(out, "import(", "__dynamicImport(")
+		// esbuild bundles the import() calls of the files it bundles, and
+		// leaves those of other modules, which call the program's import
+		// function (internal/importcall).
+		out := importcall.Rewrite(string(result.OutputFiles[0].Contents), "bundle.js")
 		return []byte(out), false, nil
 	}
 
@@ -1140,9 +1146,10 @@ func bundleESM(filename string, code []byte) ([]byte, bool, error) {
 	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
 		out := string(result.OutputFiles[0].Contents)
 		if tsgotranspile.HasTopLevelAwait(out, "bundle.js") {
-			converted, err := transpileBundledESM(out)
+			// Before tsgo, whose CommonJS emit would make import() calls
+			// require() calls.
+			converted, err := transpileBundledESM(importcall.Rewrite(out, "bundle.js"))
 			if err == nil {
-				converted = strings.ReplaceAll(converted, "import(", "__dynamicImport(")
 				return []byte(converted), true, nil
 			}
 		}
@@ -1215,8 +1222,9 @@ func transformESM(filename string, code []byte) ([]byte, error) {
 		// Remove export blocks: `export { X, Y };`
 		out = regexp.MustCompile(`(?m)^export\s*\{[^}]*\};?\s*$`).ReplaceAllString(out, "")
 
-		// The code runs in an async function (top-level await).
-		result.OutputFiles = []api.OutputFile{{Contents: []byte(out)}}
+		// The code runs in an async function (top-level await). Its import()
+		// calls call the program's import function (internal/importcall).
+		result.OutputFiles = []api.OutputFile{{Contents: []byte(importcall.Rewrite(out, "bundle.js"))}}
 	}
 
 	if len(result.Errors) > 0 {
@@ -1261,10 +1269,13 @@ func runTestFile(file string, packages packageList) ([]testResult, error) {
 	rt.Exec(fmt.Sprintf(`globalThis.__filename = %q; globalThis.__dirname = %q;`,
 		abs, filepath.Dir(abs)))
 
-	// Transpile TypeScript, and JavaScript that uses ESM syntax.
-	src := string(code)
+	// Transpile TypeScript, and JavaScript that uses ESM syntax. Its import()
+	// calls call the import function of the file (internal/importcall,
+	// __filename), rewritten before tsgo, whose CommonJS emit would make
+	// them require() calls.
+	src := importcall.Rewrite(string(code), file)
 	if isTypeScript(file) || isESM(file, code) {
-		transformed, err := transformTypeScript(file, code)
+		transformed, err := transformTypeScript(file, []byte(src))
 		if err != nil {
 			return nil, err
 		}
@@ -1800,7 +1811,9 @@ func evalCmd(args []string) {
 		os.Exit(1)
 	}
 
-	expr := strings.Join(args, " ")
+	// import() calls call the global import function (internal/importcall),
+	// which resolves from the current directory.
+	expr := importcall.Rewrite(strings.Join(args, " "), "eval.ts")
 
 	// Transpile TypeScript type annotations if present. Preserve module
 	// shape so a bare expression stays evaluable (no exports IIFE wrap).
@@ -1943,9 +1956,9 @@ globalThis.bench = function(name, fn, opts) {
 		abs, _ := filepath.Abs(file)
 		rt.Exec(fmt.Sprintf(`globalThis.__filename=%q;globalThis.__dirname=%q;`, abs, filepath.Dir(abs)))
 
-		src := string(code)
+		src := importcall.Rewrite(string(code), file)
 		if isTypeScript(file) {
-			transformed, err := transformTypeScript(file, code)
+			transformed, err := transformTypeScript(file, []byte(src))
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "  error: %v\n", err)
 				rt.Close()

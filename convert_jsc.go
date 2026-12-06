@@ -94,6 +94,15 @@ func (r *Runtime) goToJS(v any) (uintptr, error) {
 		}
 		runtime.KeepAlive(val)
 		return val.ptr, nil
+	case ownedValue:
+		if val.Value == nil || val.ptr == 0 {
+			return r.jsValueMakeNull(r.ctx), nil
+		}
+		// Close queues the unprotect, which runs at the next evaluation:
+		// JavaScript holds the value by then.
+		ptr := val.ptr
+		val.Close()
+		return ptr, nil
 	case *JSFunc:
 		if val == nil || val.ptr == 0 {
 			return r.jsValueMakeNull(r.ctx), nil

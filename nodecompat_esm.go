@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/i2y/ramune/internal/importcall"
 	"github.com/i2y/ramune/internal/tsgo/core"
 	"github.com/i2y/ramune/tsgotranspile"
 )
@@ -45,8 +46,9 @@ func isESMSource(filename, source string) bool {
 
 // transformSource runs tsgo's TS->JS emit on source. When commonJS is
 // true, ESM syntax is converted to CJS (module.exports / require); when
-// false, module shape is preserved. Dynamic import() is always rewritten
-// to Ramune's __dynamicImport polyfill in the CJS path.
+// false, module shape is preserved. tsgo's CommonJS emit makes import()
+// calls require() calls, so a caller that wants Node's import() rewrites
+// them first (internal/importcall).
 func transformSource(filename, source string, commonJS bool) (string, error) {
 	module := core.ModuleKindPreserve
 	feedName := filepath.Base(filename)
@@ -72,11 +74,7 @@ func transformSource(filename, source string, commonJS bool) (string, error) {
 	if e := tsgotranspile.FirstError(r.Diagnostics); e != nil {
 		return "", fmt.Errorf("transform %s: %w", filepath.Base(filename), e)
 	}
-	out := r.JS
-	if commonJS {
-		out = strings.ReplaceAll(out, "import(", "__dynamicImport(")
-	}
-	return out, nil
+	return r.JS, nil
 }
 
 func resolveFileModule(resolved string) (string, error) {
@@ -99,7 +97,14 @@ func resolveFileModule(resolved string) (string, error) {
 	return "", fmt.Errorf("Cannot find module '%s'", resolved)
 }
 
-func resolveNodeModule(mod, baseDir string) (string, error) {
+// The conditions of package.json "exports" that require and import() take,
+// in the order they are tried.
+var (
+	requireConditions = []string{"require", "default", "import"}
+	importConditions  = []string{"import", "node", "default"}
+)
+
+func resolveNodeModule(mod, baseDir string, conditions []string) (string, error) {
 	// Some packages (e.g., vscode-languageserver) require their own root with
 	// a trailing slash (`require('vscode-languageserver-protocol/')`). Node's
 	// resolver treats that the same as no slash; mirror that here.
@@ -109,7 +114,7 @@ func resolveNodeModule(mod, baseDir string) (string, error) {
 	for {
 		nmDir := filepath.Join(dir, "node_modules", pkgName)
 		if info, err := os.Stat(nmDir); err == nil && info.IsDir() {
-			if entry, err := resolvePackageEntry(nmDir, subpath); err == nil {
+			if entry, err := resolvePackageEntry(nmDir, subpath, conditions); err == nil {
 				return entry, nil
 			}
 		}
@@ -140,7 +145,7 @@ func splitModulePath(mod string) (string, string) {
 	return pkgName, subpath
 }
 
-func resolvePackageEntry(pkgDir, subpath string) (string, error) {
+func resolvePackageEntry(pkgDir, subpath string, conditions []string) (string, error) {
 	pkgJSON := filepath.Join(pkgDir, "package.json")
 	data, err := os.ReadFile(pkgJSON)
 	if err != nil {
@@ -156,7 +161,7 @@ func resolvePackageEntry(pkgDir, subpath string) (string, error) {
 	}
 
 	if pkg.Exports != nil {
-		if resolved := resolveExports(pkg.Exports, subpath); resolved != "" {
+		if resolved := resolveExports(pkg.Exports, subpath, conditions); resolved != "" {
 			full := filepath.Join(pkgDir, resolved)
 			if _, err := os.Stat(full); err == nil {
 				return filepath.Abs(full)
@@ -177,7 +182,7 @@ func resolvePackageEntry(pkgDir, subpath string) (string, error) {
 	return resolveFileModule(filepath.Join(pkgDir, subpath))
 }
 
-func resolveExports(exports any, subpath string) string {
+func resolveExports(exports any, subpath string, conditions []string) string {
 	switch v := exports.(type) {
 	case string:
 		if subpath == "." {
@@ -185,31 +190,31 @@ func resolveExports(exports any, subpath string) string {
 		}
 	case map[string]any:
 		if val, ok := v[subpath]; ok {
-			return resolveExportCondition(val)
+			return resolveExportCondition(val, conditions)
 		}
 		if subpath == "." {
 			if val, ok := v["."]; ok {
-				return resolveExportCondition(val)
+				return resolveExportCondition(val, conditions)
 			}
-			return resolveExportCondition(exports)
+			return resolveExportCondition(exports, conditions)
 		}
 	}
 	return ""
 }
 
-func resolveExportCondition(val any) string {
+func resolveExportCondition(val any, conditions []string) string {
 	switch v := val.(type) {
 	case string:
 		return v
 	case map[string]any:
-		for _, key := range []string{"require", "default", "import"} {
+		for _, key := range conditions {
 			if sub, ok := v[key]; ok {
-				return resolveExportCondition(sub)
+				return resolveExportCondition(sub, conditions)
 			}
 		}
 	case []any:
 		for _, item := range v {
-			if r := resolveExportCondition(item); r != "" {
+			if r := resolveExportCondition(item, conditions); r != "" {
 				return r
 			}
 		}
@@ -217,7 +222,11 @@ func resolveExportCondition(val any) string {
 	return ""
 }
 
-// goResolveModuleFunc returns a GoFunc that resolves a module specifier to an absolute path.
+// goResolveModuleFunc returns a GoFunc that resolves a module specifier to an
+// absolute path: __go_resolve_module(specifier, baseDir[, "import"]), whose
+// third argument picks the package.json "exports" conditions of import()
+// over those of require. It returns null when no module is found, and throws
+// when the permissions do not allow reading the module's file.
 func (r *Runtime) goResolveModuleFunc() GoFunc {
 	return func(args []any) (any, error) {
 		if len(args) < 2 {
@@ -225,20 +234,24 @@ func (r *Runtime) goResolveModuleFunc() GoFunc {
 		}
 		mod, _ := args[0].(string)
 		fromDir, _ := args[1].(string)
+		conditions := requireConditions
+		if len(args) > 2 && args[2] == "import" {
+			conditions = importConditions
+		}
 
 		var absPath string
 		var err error
-		if strings.HasPrefix(mod, "./") || strings.HasPrefix(mod, "../") || strings.HasPrefix(mod, "/") {
+		if strings.HasPrefix(mod, "./") || strings.HasPrefix(mod, "../") || strings.HasPrefix(mod, "/") || filepath.IsAbs(mod) {
 			base := mod
 			if !filepath.IsAbs(mod) {
 				base = filepath.Join(fromDir, mod)
 			}
 			absPath, err = resolveFileModule(base)
 		} else {
-			absPath, err = resolveNodeModule(mod, fromDir)
+			absPath, err = resolveNodeModule(mod, fromDir, conditions)
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil
 		}
 		if err := r.perms.CheckRead(absPath); err != nil {
 			return nil, err
@@ -247,7 +260,13 @@ func (r *Runtime) goResolveModuleFunc() GoFunc {
 	}
 }
 
-// goLoadModuleFunc returns a GoFunc that reads a file and applies TS/ESM transforms.
+// goLoadModuleFunc returns __go_load_module(path), which reads the file of a
+// module and compiles it for the module wrapper (nodecompat.go): TypeScript
+// loses its types and an ES module becomes CommonJS, and import() calls
+// become calls of the module's import function (internal/importcall). It
+// returns [code, format], where format is "json", "commonjs", "module" (an
+// ES module) or "module-async" (one with top-level await, which its
+// CommonJS keeps, for an async module wrapper).
 func (r *Runtime) goLoadModuleFunc() GoFunc {
 	return func(args []any) (any, error) {
 		if len(args) < 1 {
@@ -266,12 +285,22 @@ func (r *Runtime) goLoadModuleFunc() GoFunc {
 
 		ext := filepath.Ext(absPath)
 		if ext == ".json" {
-			return source, nil
+			return []any{source, "json"}, nil
 		}
 
 		isTS := ext == ".ts" || ext == ".tsx"
 		isESM := isESMSource(absPath, source)
+		format := "commonjs"
+		if isESM {
+			format = "module"
+			if tsgotranspile.HasTopLevelAwait(source, absPath) {
+				format = "module-async"
+			}
+		}
 
+		// import() calls are rewritten before tsgo, whose CommonJS emit would
+		// make them require() calls.
+		source = importcall.Rewrite(source, absPath)
 		// One tsgo pass covers both TS type-stripping and ESM->CJS conversion.
 		// require() is a CJS context, so any TS file loaded here must emit CJS
 		// regardless of whether the source happens to use ESM syntax.
@@ -282,6 +311,8 @@ func (r *Runtime) goLoadModuleFunc() GoFunc {
 			}
 		}
 
-		return source, nil
+		// The code is a function body in the module wrapper, where a
+		// hashbang is not valid syntax.
+		return []any{hashbangToComment(source), format}, nil
 	}
 }

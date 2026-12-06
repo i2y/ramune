@@ -202,16 +202,17 @@ func (r *Runtime) runProgram(ctx context.Context, start func(api *Value) error, 
 
 // runPlainProgram runs a program in a Runtime made without NodeCompat, which
 // has no process: the entry runs, then the event loop, until no work is
-// left, as in any Runtime.
+// left, as in any Runtime. It has no module loader either: its import()
+// calls reject.
 func (r *Runtime) runPlainProgram(ctx context.Context, entry, shape string) (int, *JSError, error) {
 	var err error
 	switch shape {
 	case entryScript:
 		err = r.Exec(entry)
 	case entryAsync:
-		_, err = r.EvalAsyncWithContext(ctx, entry+"()")
+		_, err = r.EvalAsyncWithContext(ctx, entry+"("+noImportFunction+")()")
 	default:
-		err = r.Exec(entry + "();")
+		err = r.Exec(entry + "(" + noImportFunction + ")();")
 	}
 	if err == nil {
 		err = r.runEventLoop(ctx, time.Time{})
@@ -221,6 +222,10 @@ func (r *Runtime) runPlainProgram(ctx context.Context, entry, shape string) (int
 	}
 	return 0, nil, nil
 }
+
+// noImportFunction is the import function of an entry in a Runtime made
+// without NodeCompat.
+const noImportFunction = `function () { return Promise.reject(new Error("import() needs a Runtime made with ramune.NodeCompat()")); }`
 
 // errProgramStopped is runProgram's error for a worker's program that ended
 // because the worker stopped.
