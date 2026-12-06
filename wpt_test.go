@@ -1,6 +1,7 @@
 package ramune_test
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -90,6 +91,12 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 	var mu sync.Mutex
 	var results []wptResult
 	var completionDone bool
+	// A browser is done with a page once its tests complete, whatever timers
+	// the page leaves running, where a server runtime's event loop would run
+	// an interval for ever: every run of the loop below ends when the
+	// harness completes.
+	pageCtx, pageDone := context.WithCancel(context.Background())
+	defer pageDone()
 
 	r.RegisterFunc("__wpt_result", func(args []any) (any, error) {
 		if len(args) < 3 {
@@ -111,6 +118,7 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 		mu.Lock()
 		completionDone = true
 		mu.Unlock()
+		pageDone()
 		return nil, nil
 	})
 	// __wpt_read serves the files of the WPT checkout, standing in for the
@@ -384,7 +392,7 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 	}
 
 	// Run event loop for async/promise tests.
-	_ = r.RunEventLoop()
+	_ = r.RunEventLoopWithContext(pageCtx)
 
 	// A browser keeps a test page alive while its tests run, so a timer
 	// that does not keep a server runtime's event loop alive, such as
@@ -411,7 +419,7 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 		if err := r.Exec(fmt.Sprintf("setTimeout(function() {}, %v)", delay)); err != nil {
 			break
 		}
-		_ = r.RunEventLoop()
+		_ = r.RunEventLoopWithContext(pageCtx)
 	}
 
 	// If completion callback never fired, call done() manually.
@@ -420,7 +428,7 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 	mu.Unlock()
 	if !done {
 		_ = r.Exec("if (typeof done === 'function') { try { done(); } catch(e) {} }")
-		_ = r.RunEventLoop()
+		_ = r.RunEventLoopWithContext(pageCtx)
 		mu.Lock()
 		done = completionDone
 		mu.Unlock()
@@ -436,7 +444,7 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 				else if (t.phase < t.phases.HAS_RESULT) t.timeout();
 			} catch (e) {}
 		});`)
-		_ = r.RunEventLoop()
+		_ = r.RunEventLoopWithContext(pageCtx)
 	}
 
 	return results
