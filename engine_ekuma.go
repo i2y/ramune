@@ -69,6 +69,7 @@ type Runtime struct {
 	http2Mgr           *http2Manager
 	waitAsyncCount     atomic.Int32
 	nativePromiseCount atomic.Int32 // pending Go *promise.Promise[T] -> JS Promise bridges
+	asyncCalls         atomic.Int64 // ids of the EvalAsync calls
 	sqliteMgr          *sqliteManager
 	streamMgr          *streamManager
 	compressionMgr     *compressionManager

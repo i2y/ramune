@@ -1,6 +1,7 @@
 package workers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -230,9 +231,16 @@ func (d *fetchDispatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer requestRegistry.Delete(reqID)
 
 	errCh := make(chan error, 1)
+	// The executor waits for the request's script until the script ends,
+	// waitUntil work included (bounded by WaitUntilTimeout in the script),
+	// or until the client goes away before the response is complete: then
+	// nobody waits for the response, and the script goes on without the
+	// executor.
+	ctx, cancel := context.WithCancel(context.Background())
 	d.executors.Add(1)
 	go func() {
 		defer d.executors.Done()
+		defer cancel()
 		defer func() {
 			if rec := recover(); rec != nil {
 				errCh <- fmt.Errorf("workers fetch panic: %v", rec)
@@ -240,7 +248,7 @@ func (d *fetchDispatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 		code := buildFetchCode(reqID, r, d.cacheKey, d.waitUntilMs)
-		_, err := d.rt.EvalAsync(code)
+		_, err := d.rt.EvalAsyncWithContext(ctx, code)
 		errCh <- err
 		// Ensure the HTTP handler always returns, even if the JS
 		// side forgot to detach (shouldn't happen, but be safe).
@@ -252,6 +260,10 @@ func (d *fetchDispatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Response has been written — the JS executor may still be
 		// draining ctx.waitUntil promises. Return control to Go
 		// so the HTTP handler can unblock the net/http pool.
+		return
+	case <-r.Context().Done():
+		// The client went away before the response was complete.
+		cancel()
 		return
 	case err := <-errCh:
 		if err == nil {

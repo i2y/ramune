@@ -42,9 +42,9 @@ type RunFileOptions struct {
 // will fail. WithFetch() is similarly recommended if the script does network
 // I/O.
 //
-// RunFile drives the event loop to completion before returning, so any
-// timeout from rt.RunEventLoop (30s default for non-server scripts) is
-// surfaced to the caller as the return value.
+// RunFile drives the event loop to completion before returning: it returns
+// once no work is left, which a server (Ramune.serve) never reaches until it
+// stops.
 //
 // Use this when embedding Ramune as a library and you need to run a TS
 // entrypoint that pulls in its own dependency graph (e.g. pyright-internal

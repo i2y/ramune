@@ -3,6 +3,7 @@ package ramune_test
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -283,5 +284,75 @@ func TestRunEventLoopWithContextClosedRuntime(t *testing.T) {
 	err := r.RunEventLoopWithContext(ctx)
 	if !errors.Is(err, ramune.ErrAlreadyClosed) {
 		t.Fatalf("expected ErrAlreadyClosed, got: %v", err)
+	}
+}
+
+// TestEvalAsyncConcurrentCalls checks that EvalAsync calls running at once on
+// one Runtime each get their own Promise's value, as the Workers dispatcher's
+// requests do.
+func TestEvalAsyncConcurrentCalls(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+
+	type result struct {
+		want, got string
+		err       error
+	}
+	results := make(chan result, 8)
+	for i := 0; i < 4; i++ {
+		for _, c := range []struct {
+			value string
+			delay int
+		}{{"slow", 80}, {"fast", 10}} {
+			go func(value string, delay int) {
+				v, err := r.EvalAsync(`new Promise(function(resolve) { setTimeout(function() { resolve('` + value + `'); }, ` + strconv.Itoa(delay) + `); })`)
+				res := result{want: value, err: err}
+				if err == nil {
+					res.got, _ = v.GoString()
+					v.Close()
+				}
+				results <- res
+			}(c.value, c.delay)
+		}
+	}
+	for i := 0; i < 8; i++ {
+		res := <-results
+		if res.err != nil {
+			t.Errorf("EvalAsync %s: %v", res.want, res.err)
+		} else if res.got != res.want {
+			t.Errorf("EvalAsync for %q got %q", res.want, res.got)
+		}
+	}
+}
+
+// TestEvalAsyncCodeEndingWithComment checks that the code may end with a line
+// comment.
+func TestEvalAsyncCodeEndingWithComment(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+
+	v, err := r.EvalAsync("Promise.resolve(5) // five")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if f, _ := v.Float64(); f != 5 {
+		t.Fatalf("got %v, want 5", f)
+	}
+}
+
+// TestEvalAsyncRejectionWithoutString checks that a rejection whose reason
+// cannot be converted to a string still ends EvalAsync with an error.
+func TestEvalAsyncRejectionWithoutString(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+
+	_, err := r.EvalAsync(`Promise.reject({ toString() { throw new Error('no string'); } })`)
+	var jsErr *ramune.JSError
+	if !errors.As(err, &jsErr) {
+		t.Fatalf("expected *JSError, got %T: %v", err, err)
+	}
+	if jsErr.Message != "[object Object]" {
+		t.Fatalf("message %q, want [object Object]", jsErr.Message)
 	}
 }

@@ -221,6 +221,7 @@ type Runtime struct {
 	http2Mgr           *http2Manager       // HTTP/2 session manager
 	waitAsyncCount     atomic.Int32        // pending Atomics.waitAsync operations
 	nativePromiseCount atomic.Int32        // pending Go *promise.Promise[T] -> JS Promise bridges
+	asyncCalls         atomic.Int64        // ids of the EvalAsync calls
 	sqliteMgr          *sqliteManager      // bun:sqlite database manager
 	streamMgr          *streamManager      // bidirectional stream bridge
 	compressionMgr     *compressionManager // CompressionStream / DecompressionStream contexts

@@ -2,6 +2,7 @@ package ramune
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -140,192 +141,42 @@ func (r *Runtime) tickManagers() {
 	}
 }
 
-// RunEventLoop processes the event loop until all pending operations complete.
-// For short-lived scripts (timers, promises), the default timeout is 30 seconds.
-// If an HTTP server (Ramune.serve) is active, the loop runs indefinitely.
+// RunEventLoop processes the event loop until no work is left: no timer,
+// task, I/O operation, server, worker or other source of events. It has no
+// timeout: a server (Ramune.serve) keeps it running until the server stops.
+// Use RunEventLoopFor or RunEventLoopWithContext to bound it.
 func (r *Runtime) RunEventLoop() error {
-	timeout := 30 * time.Second
-	if r.bunSrv != nil && r.bunSrv.hasActive() {
-		timeout = 365 * 24 * time.Hour
-	}
-	return r.RunEventLoopFor(timeout)
+	return r.runEventLoop(context.Background(), time.Time{})
 }
 
-// RunEventLoopFor processes the event loop until all timers complete
-// or the timeout is reached.
+// errEventLoopDeadline is runEventLoop's error once its deadline passes.
+var errEventLoopDeadline = errors.New("ramune: event loop deadline passed")
+
+// RunEventLoopFor processes the event loop until no work is left or the
+// timeout is reached.
 func (r *Runtime) RunEventLoopFor(timeout time.Duration) error {
-	if r.closed.Load() {
-		return ErrAlreadyClosed
+	err := r.runEventLoop(context.Background(), time.Now().Add(timeout))
+	if errors.Is(err, errEventLoopDeadline) {
+		return fmt.Errorf("ramune: event loop timeout after %v", timeout)
 	}
-	deadline := time.Now().Add(timeout)
-
-	for {
-		var pending bool
-		var delay time.Duration
-		var err error
-
-		r.dispatch(func() {
-			r.tickManagers()
-			if e := r.runTasksLocked(); e != nil {
-				err = e
-				return
-			}
-			pending = r.hasPendingLocked()
-			if pending {
-				delay = r.nextDelayLocked()
-				if delay < 0 {
-					delay = pendingPollDefault
-				}
-			}
-		})
-
-		if err != nil {
-			return err
-		}
-		if !pending {
-			r.fireOnReady()
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("ramune: event loop timeout after %v", timeout)
-		}
-
-		if delay > 0 {
-			remaining := time.Until(deadline)
-			if delay > remaining {
-				delay = remaining
-			}
-			timer := time.NewTimer(delay)
-			select {
-			case <-r.wakeCh:
-				timer.Stop()
-			case <-timer.C:
-			}
-		}
-	}
+	return err
 }
 
-// EvalAsync evaluates JavaScript code that may return a Promise,
-// runs the event loop until the Promise resolves, and returns the result.
-func (r *Runtime) EvalAsync(code string) (*Value, error) {
-	if r.closed.Load() {
-		return nil, ErrAlreadyClosed
-	}
-
-	// Set up promise resolution tracking and wrap in Promise.resolve
-	// so both sync values and Promises are handled uniformly.
-	setup := fmt.Sprintf(
-		`globalThis.__asyncDone=false;globalThis.__asyncResult=undefined;globalThis.__asyncError=undefined;`+
-			`Promise.resolve(%s).then(`+
-			`function(v){globalThis.__asyncResult=v;globalThis.__asyncDone=true;},`+
-			`function(e){globalThis.__asyncError=String(e);globalThis.__asyncDone=true;});`,
-		code)
-	if err := r.Exec(setup); err != nil {
-		return nil, err
-	}
-
-	return r.awaitAsyncResult(30 * time.Second)
-}
-
-// awaitAsyncResult polls the event loop until __asyncDone is true.
-func (r *Runtime) awaitAsyncResult(timeout time.Duration) (*Value, error) {
-	deadline := time.Now().Add(timeout)
-
-	for {
-		var done bool
-		var hasErr bool
-		var errMsg string
-		var result *Value
-		var evalErr error
-		var pending bool
-		var delay time.Duration
-		var needRecheck bool
-
-		r.dispatch(func() {
-			r.tickManagers()
-			done = r.evalBoolLocked("globalThis.__asyncDone")
-			if done {
-				hasErr = !r.evalIsUndefinedLocked("globalThis.__asyncError")
-				if hasErr {
-					errMsg = r.evalStringLocked("globalThis.__asyncError")
-				} else {
-					result, evalErr = r.evalLocked("globalThis.__asyncResult")
-				}
-				return
-			}
-
-			if e := r.runTasksLocked(); e != nil {
-				evalErr = e
-				return
-			}
-
-			done = r.evalBoolLocked("globalThis.__asyncDone")
-			if done {
-				needRecheck = true
-				return
-			}
-
-			pending = r.hasPendingLocked()
-			if pending {
-				delay = r.nextDelayLocked()
-				if delay < 0 {
-					delay = pendingPollDefault
-				}
-			}
-		})
-
-		if evalErr != nil {
-			return nil, evalErr
-		}
-		if done && !needRecheck {
-			if hasErr {
-				return nil, &JSError{Context: "EvalAsync", Message: errMsg}
-			}
-			return result, evalErr
-		}
-		if needRecheck {
-			continue
-		}
-		if !pending {
-			return nil, &JSError{Context: "EvalAsync", Message: "Promise did not resolve and no pending timers"}
-		}
-
-		if time.Now().After(deadline) {
-			return nil, &JSError{Context: "EvalAsync", Message: "timeout waiting for Promise"}
-		}
-
-		if delay > 0 {
-			remaining := time.Until(deadline)
-			if delay > remaining {
-				delay = remaining
-			}
-			timer := time.NewTimer(delay)
-			select {
-			case <-r.wakeCh:
-				timer.Stop()
-			case <-timer.C:
-			}
-		}
-	}
-}
-
-// RunEventLoopWithContext processes the event loop until all timers complete
-// or the context is cancelled/expired.
+// RunEventLoopWithContext processes the event loop until no work is left or
+// ctx is done, when it returns ctx.Err().
 func (r *Runtime) RunEventLoopWithContext(ctx context.Context) error {
+	return r.runEventLoop(ctx, time.Time{})
+}
+
+// runEventLoop processes the event loop until no work is left, ctx is done
+// or deadline passes; a zero deadline is none.
+func (r *Runtime) runEventLoop(ctx context.Context, deadline time.Time) error {
 	if r.closed.Load() {
 		return ErrAlreadyClosed
 	}
-
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		deadline = time.Now().Add(30 * time.Second)
-	}
-
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		var pending bool
@@ -354,164 +205,129 @@ func (r *Runtime) RunEventLoopWithContext(ctx context.Context) error {
 			r.fireOnReady()
 			return nil
 		}
-
-		if time.Now().After(deadline) {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return fmt.Errorf("ramune: event loop timeout")
-		}
-
-		if delay > 0 {
-			remaining := time.Until(deadline)
-			if delay > remaining {
-				delay = remaining
-			}
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-r.wakeCh:
-				timer.Stop()
-			case <-timer.C:
-			}
+		if err := r.waitForEvents(ctx, deadline, delay); err != nil {
+			return err
 		}
 	}
 }
 
-// EvalAsyncWithContext evaluates JavaScript code that may return a Promise,
-// runs the event loop until the Promise resolves or the context is
-// cancelled/expired, and returns the result.
-func (r *Runtime) EvalAsyncWithContext(ctx context.Context, code string) (*Value, error) {
-	if r.closed.Load() {
-		return nil, ErrAlreadyClosed
+// waitForEvents waits delay, until an event wakes the loop, ctx is done or
+// deadline passes (a zero deadline is none).
+func (r *Runtime) waitForEvents(ctx context.Context, deadline time.Time, delay time.Duration) error {
+	if !deadline.IsZero() {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return errEventLoopDeadline
+		}
+		if delay > remaining {
+			delay = remaining
+		}
 	}
-
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
-	default:
+		return ctx.Err()
+	case <-r.wakeCh:
+	case <-timer.C:
 	}
-
-	// Set up promise resolution tracking and wrap in Promise.resolve
-	// so both sync values and Promises are handled uniformly.
-	setup := fmt.Sprintf(
-		`globalThis.__asyncDone=false;globalThis.__asyncResult=undefined;globalThis.__asyncError=undefined;`+
-			`Promise.resolve(%s).then(`+
-			`function(v){globalThis.__asyncResult=v;globalThis.__asyncDone=true;},`+
-			`function(e){globalThis.__asyncError=String(e);globalThis.__asyncDone=true;});`,
-		code)
-	if err := r.Exec(setup); err != nil {
-		return nil, err
-	}
-
-	deadline, hasDeadline := ctx.Deadline()
-	if !hasDeadline {
-		deadline = time.Now().Add(30 * time.Second)
-	}
-	timeout := time.Until(deadline)
-
-	return r.awaitAsyncResultWithContext(ctx, timeout)
+	return nil
 }
 
-// awaitAsyncResultWithContext polls the event loop until __asyncDone is true
-// or the context is cancelled/expired.
-func (r *Runtime) awaitAsyncResultWithContext(ctx context.Context, timeout time.Duration) (*Value, error) {
-	deadline := time.Now().Add(timeout)
+// EvalAsync evaluates JavaScript code that may return a Promise, runs the
+// event loop until the Promise settles, and returns its value. It has no
+// timeout; it fails when nothing left in the event loop can settle the
+// Promise. Use EvalAsyncWithContext to bound it.
+func (r *Runtime) EvalAsync(code string) (*Value, error) {
+	return r.evalAsync(context.Background(), code, "EvalAsync")
+}
+
+// EvalAsyncWithContext is EvalAsync, which also stops once ctx is done and
+// then returns ctx.Err(). The script keeps running; only the wait stops.
+func (r *Runtime) EvalAsyncWithContext(ctx context.Context, code string) (*Value, error) {
+	return r.evalAsync(ctx, code, "EvalAsyncWithContext")
+}
+
+// evalAsync runs EvalAsync and EvalAsyncWithContext. Each call has its own
+// record in the event loop (__eventLoop.awaitAsync), so calls from several
+// goroutines at once each get their own Promise's result.
+func (r *Runtime) evalAsync(ctx context.Context, code, where string) (*Value, error) {
+	if r.closed.Load() {
+		return nil, ErrAlreadyClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	id := r.asyncCalls.Add(1)
+	// The newline ends a line comment the code may end with.
+	if err := r.Exec(fmt.Sprintf("__eventLoop.awaitAsync(%d, (%s\n));", id, code)); err != nil {
+		return nil, err
+	}
+	state := fmt.Sprintf("__eventLoop.asyncState(%d)", id)
+	take := fmt.Sprintf("__eventLoop.takeAsync(%d)", id)
+	takeReason := fmt.Sprintf("__eventLoop.takeAsyncReason(%d)", id)
+	settled := false
+	defer func() {
+		if !settled {
+			r.dispatch(func() { r.evalIsUndefinedLocked(take) })
+		}
+	}()
 
 	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 
-		var done bool
-		var hasErr bool
-		var errMsg string
 		var result *Value
+		var reason string
+		var outcome string
 		var evalErr error
 		var pending bool
 		var delay time.Duration
-		var needRecheck bool
 
 		r.dispatch(func() {
 			r.tickManagers()
-			done = r.evalBoolLocked("globalThis.__asyncDone")
-			if done {
-				hasErr = !r.evalIsUndefinedLocked("globalThis.__asyncError")
-				if hasErr {
-					errMsg = r.evalStringLocked("globalThis.__asyncError")
-				} else {
-					result, evalErr = r.evalLocked("globalThis.__asyncResult")
+			outcome = r.evalStringLocked(state)
+			if outcome == "pending" {
+				if e := r.runTasksLocked(); e != nil {
+					evalErr = e
+					return
 				}
-				return
+				outcome = r.evalStringLocked(state)
 			}
-
-			if e := r.runTasksLocked(); e != nil {
-				evalErr = e
-				return
-			}
-
-			done = r.evalBoolLocked("globalThis.__asyncDone")
-			if done {
-				needRecheck = true
-				return
-			}
-
-			pending = r.hasPendingLocked()
-			if pending {
-				delay = r.nextDelayLocked()
-				if delay < 0 {
-					delay = pendingPollDefault
+			switch outcome {
+			case "fulfilled":
+				result, evalErr = r.evalLocked(take)
+			case "rejected":
+				reason = r.evalStringLocked(takeReason)
+			default:
+				pending = r.hasPendingLocked()
+				if pending {
+					delay = r.nextDelayLocked()
+					if delay < 0 {
+						delay = pendingPollDefault
+					}
 				}
 			}
 		})
 
-		if evalErr != nil {
-			return nil, evalErr
-		}
-		if done && !needRecheck {
-			if hasErr {
-				return nil, &JSError{Context: "EvalAsyncWithContext", Message: errMsg}
-			}
+		switch {
+		case outcome == "fulfilled":
+			settled = true
 			return result, evalErr
+		case outcome == "rejected":
+			settled = true
+			return nil, &JSError{Context: where, Message: reason}
+		case evalErr != nil:
+			return nil, evalErr
+		case !pending:
+			return nil, &JSError{Context: where, Message: "Promise did not resolve and no pending timers"}
 		}
-		if needRecheck {
-			continue
-		}
-		if !pending {
-			return nil, &JSError{Context: "EvalAsyncWithContext", Message: "Promise did not resolve and no pending timers"}
-		}
-
-		if time.Now().After(deadline) {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			// deadline comes from ctx.Deadline() when ctx has one, and the
-			// context's own timer may fire a moment after ours, before
-			// ctx.Err() is set.
-			if d, ok := ctx.Deadline(); ok && !time.Now().Before(d) {
-				return nil, context.DeadlineExceeded
-			}
-			return nil, &JSError{Context: "EvalAsyncWithContext", Message: "timeout waiting for Promise"}
-		}
-
-		if delay > 0 {
-			remaining := time.Until(deadline)
-			if delay > remaining {
-				delay = remaining
-			}
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, ctx.Err()
-			case <-r.wakeCh:
-				timer.Stop()
-			case <-timer.C:
-			}
+		if err := r.waitForEvents(ctx, time.Time{}, delay); err != nil {
+			return nil, err
 		}
 	}
 }
@@ -867,8 +683,55 @@ func eventLoopJSSource() string {
 		return pausedSteps() !== null || __turnTasks !== null && __turnTimers === null && __turnIndex < __turnTasks.length;
 	}
 
+	// The Promises of the Go calls of EvalAsync: see awaitAsync.
+	var asyncRecords = Object.create(null);
+	var PromiseConstructor = Promise;
+	var promiseResolve = Promise.resolve;
+	var promiseThen = Promise.prototype.then;
+	var objectToString = Object.prototype.toString;
+	var StringConstructor = String;
+
+	function takeAsyncRecord(id) {
+		var record = asyncRecords[id];
+		delete asyncRecords[id];
+		return record;
+	}
+
 	globalThis.__eventLoop = {
 		runTask: runTask,
+		// awaitAsync(id, value) records how value, or the Promise it
+		// resolves to, settles, for the EvalAsync call with the id:
+		// asyncState(id) is "pending", "fulfilled" or "rejected"; takeAsync
+		// returns the value or the reason and forgets the record, and
+		// takeAsyncReason returns the reason as a string.
+		awaitAsync: function(id, value) {
+			var record = { state: 'pending', value: undefined };
+			asyncRecords[id] = record;
+			callFunction(promiseThen, callFunction(promiseResolve, PromiseConstructor, value), function(result) {
+				record.state = 'fulfilled';
+				record.value = result;
+			}, function(reason) {
+				record.state = 'rejected';
+				record.value = reason;
+			});
+		},
+		asyncState: function(id) {
+			var record = asyncRecords[id];
+			return record === undefined ? 'unknown' : record.state;
+		},
+		takeAsync: function(id) {
+			var record = takeAsyncRecord(id);
+			return record === undefined ? undefined : record.value;
+		},
+		takeAsyncReason: function(id) {
+			var record = takeAsyncRecord(id);
+			var reason = record === undefined ? undefined : record.value;
+			try {
+				return StringConstructor(reason);
+			} catch (_) {
+				return callFunction(objectToString, reason);
+			}
+		},
 		// tick runs a whole turn in one call, without the microtask
 		// checkpoints between its tasks that runTask's caller performs.
 		tick: function() {

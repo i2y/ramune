@@ -770,7 +770,9 @@ func compileCmd(args []string) {
 	var nativeFiles stringSliceFlag
 	fs.StringVar(&output, "o", "", "output binary name")
 	fs.BoolVar(&minify, "minify", false, "minify bundled JS")
-	fs.BoolVar(&httpMode, "http", false, "run event loop for HTTP server")
+	// --http once made the binary's event loop run without the 30 s
+	// timeout RunEventLoop had; the loop now runs as long as a server does.
+	fs.BoolVar(&httpMode, "http", false, "accepted for compatibility: the event loop runs as long as a server (Ramune.serve) does")
 	fs.BoolVar(&hybrid, "hybrid", false, "extract type-confirmed TS functions to native Go (JS runtime remains the fallback)")
 	fs.BoolVar(&hybridReport, "hybrid-report", false, "print the picker's extraction report to stderr (implies --hybrid)")
 	fs.Var(&nativeFiles, "native", "TypeScript file to transpile as native extension (repeatable)")
@@ -914,15 +916,6 @@ func compileCmd(args []string) {
 		os.Exit(1)
 	}
 
-	eventLoop := `rt.RunEventLoop()`
-	if httpMode {
-		eventLoop = `for { if err := rt.RunEventLoopFor(365 * 24 * time.Hour); err != nil { log.Fatal(err) } }`
-	}
-	timeImport := ""
-	if httpMode {
-		timeImport = `"time"`
-	}
-
 	if len(nativeFiles) == 1 {
 		nf := nativeFiles[0]
 		baseName := strings.TrimSuffix(filepath.Base(nf), filepath.Ext(nf))
@@ -993,7 +986,6 @@ func compileCmd(args []string) {
 import (
 	_ "embed"
 	"log"
-	%s
 
 	"github.com/i2y/ramune"
 	"github.com/i2y/ramune/tui"
@@ -1016,9 +1008,13 @@ func main() {
 	if err := rt.Exec(appJS); err != nil {
 		log.Fatal(err)
 	}
-	%s
+	// The event loop runs until no work is left; a server keeps it
+	// running until it stops.
+	if err := rt.RunEventLoop(); err != nil {
+		log.Fatal(err)
+	}
 }
-`, timeImport, nativeImports, runtimeOpts, eventLoop)
+`, nativeImports, runtimeOpts)
 
 	if err := os.WriteFile(filepath.Join(tmpDir, "main.go"), []byte(mainGo), 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)

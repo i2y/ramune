@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -415,5 +416,97 @@ export default {
 		if _, body := get(path); !bytes.Equal(body, want) {
 			t.Errorf("%s body = % x; want % x", path, body, want)
 		}
+	}
+}
+
+// TestRegisterConcurrentRequests checks that requests running at once on one
+// Runtime each get their own response.
+func TestRegisterConcurrentRequests(t *testing.T) {
+	rt := newTestRuntime(t)
+
+	const module = `
+export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+    const delay = Number(url.searchParams.get("delay"));
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    return new Response("reply " + url.searchParams.get("n"));
+  },
+};
+`
+	handler, err := workers.Register(rt, "concurrent.ts", module)
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	type reply struct {
+		n    int
+		body string
+		err  error
+	}
+	replies := make(chan reply, 8)
+	for n := 0; n < 8; n++ {
+		go func(n int) {
+			resp, err := http.Get(srv.URL + "/?n=" + strconv.Itoa(n) + "&delay=" + strconv.Itoa(10+(7-n)*15))
+			if err != nil {
+				replies <- reply{n: n, err: err}
+				return
+			}
+			body, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			replies <- reply{n: n, body: string(body), err: err}
+		}(n)
+	}
+	for i := 0; i < 8; i++ {
+		r := <-replies
+		if r.err != nil {
+			t.Errorf("request %d: %v", r.n, r.err)
+		} else if want := "reply " + strconv.Itoa(r.n); r.body != want {
+			t.Errorf("request %d got %q, want %q", r.n, r.body, want)
+		}
+	}
+}
+
+// TestRegisterClientGoneStopsWaiting checks that the handler of a request
+// whose response never comes returns once the client goes away.
+func TestRegisterClientGoneStopsWaiting(t *testing.T) {
+	rt := newTestRuntime(t)
+
+	const module = `
+export default {
+  fetch() {
+    // The interval keeps the event loop busy; the response never comes.
+    globalThis.__keepAlive = setInterval(() => {}, 20);
+    return new Promise(() => {});
+  },
+};
+`
+	handler, err := workers.Register(rt, "gone.ts", module)
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	returned := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r)
+		close(returned)
+	}))
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/", nil)
+	if resp, err := http.DefaultClient.Do(req); err == nil {
+		resp.Body.Close()
+		t.Fatal("the request got a response")
+	}
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler still waits 5 s after the client went away")
+	}
+	if _, err := rt.Eval("clearInterval(globalThis.__keepAlive)"); err != nil {
+		t.Fatal(err)
 	}
 }
