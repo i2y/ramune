@@ -212,6 +212,15 @@ async () => {
 () => evalWorker('setInterval(() => {}, 1000)', {}, (w, log) => {
   w.on('online', () => { w.terminate().then((code) => log.push(['terminated', code])); });
 }),
+() => evalWorker('require("worker_threads").parentPort.postMessage("spinning"); for (;;) {}', {}, (w, log) => {
+  w.on('message', () => { w.terminate().then((code) => log.push(['terminated', code])); });
+}),
+() => evalWorker('const { parentPort } = require("worker_threads"); parentPort.on("message", () => { let x = 0; for (;;) x = (x * 31 + 7) | 0; }); parentPort.postMessage("ready")', {}, (w, log) => {
+  w.on('message', () => { w.postMessage('spin'); setTimeout(() => w.terminate().then((code) => log.push(['terminated', code])), 50); });
+}),
+() => evalWorker('require("worker_threads").parentPort.postMessage("spinning"); (function f() { return Promise.resolve().then(f); })()', {}, (w, log) => {
+  w.on('message', () => { w.terminate().then((code) => log.push(['terminated', code])); });
+}),
 async () => {
   const w = new Worker('1', { eval: true });
   const code = await waitFor(w, 'exit');

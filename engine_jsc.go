@@ -188,6 +188,15 @@ type Runtime struct {
 
 	// --- Private API (optional, nil if unsupported) ---
 	jsGlobalContextSetUnhandledRejectionCallback func(uintptr, uintptr, *uintptr)
+	jsContextGetGroup                            func(uintptr) uintptr
+	jsContextGroupSetExecutionTimeLimit          func(uintptr, float64, uintptr, uintptr)
+
+	// interruptID is the Runtime's key in interruptibleRuntimes once its
+	// watchdog is set (interrupt_jsc.go), interruptGroup the context group
+	// the watchdog belongs to, and interrupted is set by interruptJS.
+	interruptID    uintptr
+	interruptGroup uintptr
+	interrupted    atomic.Bool
 
 	callbacks          []uintptr           // prevent GC of purego callbacks
 	jsonStringifyFn    uintptr             // cached JSON.stringify JSObjectRef
@@ -375,6 +384,7 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 	}
 	r.bindTypedArrayFunctions()
 	r.bindUnhandledRejectionCallback()
+	r.bindInterruptFunctions()
 
 	// Create JSC context. Platform-specific strategy:
 	// - macOS: JSContextGroupCreate + JSGlobalContextCreateInGroup to bypass
@@ -414,6 +424,11 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 		releaseCtx()
 		initErr <- fmt.Errorf("ramune: failed to set up byte conversion: %w", err)
 		return
+	}
+
+	// A worker's JavaScript stops when the worker is terminated.
+	if cfg.worker != nil {
+		r.enableInterruptLocked()
 	}
 
 	// Install event loop (always — provides working setTimeout/setInterval).
@@ -726,11 +741,6 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 	}
 }
 
-// interruptJS would stop the JavaScript running in r, for a worker that is
-// terminated. JavaScriptCore's public API has no way to, so a worker stops
-// once its running task returns.
-func (r *Runtime) interruptJS() {}
-
 // Close releases the JS global context and stops the dedicated JSC goroutine.
 func (r *Runtime) Close() error {
 	r.closeOnce.Do(func() {
@@ -818,6 +828,7 @@ func (r *Runtime) Close() error {
 			if r.bunSrv != nil {
 				r.bunSrv.releaseCachedRefs(r)
 			}
+			r.forgetInterruptLocked()
 			// Flush GC synchronously before releasing the context.
 			r.jsGarbageCollect(r.ctx)
 			r.jsGlobalContextRelease(r.ctx)
