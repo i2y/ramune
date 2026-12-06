@@ -819,10 +819,24 @@ func nodeCompatJSSource() string {
 		isTTY: __go_tty_isatty(2)
 	};
 	p.nextTick = function(fn) { queueMicrotask(fn); };
-	p.hrtime = function(prev) {
+	// hrtime reads the same monotonic clock as the event loop. The optional
+	// time argument is the tuple of a previous call and the result is the
+	// difference. https://nodejs.org/api/process.html#processhrtimetime
+	p.hrtime = function hrtime(time) {
+		if (time !== undefined && (!Array.isArray(time) || time.length !== 2 || typeof time[0] !== 'number' || typeof time[1] !== 'number')) {
+			throw new TypeError('The "time" argument must be an array of two numbers');
+		}
 		var raw = JSON.parse(__go_hrtime());
-		if (prev) { raw[0] -= prev[0]; raw[1] -= prev[1]; if (raw[1] < 0) { raw[0]--; raw[1] += 1e9; } }
+		if (time !== undefined) {
+			raw[0] -= time[0];
+			raw[1] -= time[1];
+			if (raw[1] < 0) { raw[0]--; raw[1] += 1e9; }
+		}
 		return raw;
+	};
+	p.hrtime.bigint = function hrtimeBigint() {
+		var raw = JSON.parse(__go_hrtime());
+		return BigInt(raw[0]) * BigInt(1000000000) + BigInt(raw[1]);
 	};
 	p.memoryUsage = function() { return { rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }; };
 	p._exitCode = 0;
@@ -1560,6 +1574,11 @@ func nodeCompatJSSource() string {
 			ctor.prototype.constructor = ctor;
 		},
 		promisify: function(fn) {
+			if (typeof fn !== 'function') throw new TypeError('The "fn" argument must be of type function');
+			// A function's custom promisified form is the form itself, as
+			// util.promisify specifies. https://nodejs.org/api/util.html#utilpromisifyoriginal
+			var custom = fn[util.promisify.custom];
+			if (typeof custom === 'function') return custom;
 			return function() {
 				var args = Array.prototype.slice.call(arguments);
 				return new Promise(function(resolve, reject) {
@@ -1628,6 +1647,7 @@ func nodeCompatJSSource() string {
 		TextDecoder: typeof TextDecoder !== 'undefined' ? TextDecoder : function() {},
 		TextEncoder: typeof TextEncoder !== 'undefined' ? TextEncoder : function() {}
 	};
+	util.promisify.custom = typeof Symbol.for === 'function' ? Symbol.for('nodejs.util.promisify.custom') : Symbol('nodejs.util.promisify.custom');
 
 	// --- Buffer ---
 	if (typeof globalThis.Buffer === 'undefined') {
@@ -2153,6 +2173,194 @@ func nodeCompatJSSource() string {
 	if (!Symbol.dispose) Symbol.dispose = Symbol('Symbol.dispose');
 	if (!Symbol.asyncDispose) Symbol.asyncDispose = Symbol('Symbol.asyncDispose');
 
+	// --- timers ---
+	// NodeCompat replaces the HTML timer handles with Node's Timeout and
+	// Immediate objects. The scheduling machinery remains the event loop's,
+	// including its task ordering and the HTML timer conversions the WPT
+	// surface depends on. https://nodejs.org/api/timers.html#timers
+	var __nodeTimers = globalThis.__eventLoop.installNodeTimers();
+	globalThis.setTimeout = __nodeTimers.setTimeout;
+	globalThis.setInterval = __nodeTimers.setInterval;
+	globalThis.clearTimeout = __nodeTimers.clearTimeout;
+	globalThis.clearInterval = __nodeTimers.clearInterval;
+	globalThis.setImmediate = __nodeTimers.setImmediate;
+	globalThis.clearImmediate = __nodeTimers.clearImmediate;
+
+	function invalidTimerArgType(message) {
+		var error = new TypeError(message);
+		error.code = 'ERR_INVALID_ARG_TYPE';
+		return error;
+	}
+	function validateTimerOptions(options) {
+		if (options === undefined) return {};
+		if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+			throw invalidTimerArgType('The "options" argument must be of type object');
+		}
+		var signal = options.signal;
+		if (signal !== undefined && (typeof AbortSignal !== 'function' || !(signal instanceof AbortSignal))) {
+			throw invalidTimerArgType('The "options.signal" property must be an instance of AbortSignal');
+		}
+		if (options.ref !== undefined && typeof options.ref !== 'boolean') {
+			throw invalidTimerArgType('The "options.ref" property must be of type boolean');
+		}
+		return options;
+	}
+	function timerPromiseDelay(delay) {
+		if (delay === undefined) return 1;
+		var n = Number(delay);
+		return n >= 1 && n <= 2147483647 ? n : 1;
+	}
+	// Node's timers/promises AbortError is an Error, not a DOMException. It is
+	// kept module-local so other Node modules can share it without adding a
+	// global. https://nodejs.org/api/timers.html#timers-promises-api
+	class NodeAbortError extends Error {
+		constructor(signal) {
+			super('The operation was aborted', { cause: signal && signal.reason });
+			this.name = 'AbortError';
+			this.code = 'ABORT_ERR';
+		}
+	}
+	function timerAbortError(signal) {
+		return new NodeAbortError(signal);
+	}
+
+	// https://nodejs.org/api/timers.html#timerspromisessettimeoutdelay-value-options
+	function timersPromisesSetTimeout(delay, value, options) {
+		return new Promise(function(resolve, reject) {
+			var ms = timerPromiseDelay(delay);
+			var opts = validateTimerOptions(options);
+			var signal = opts.signal;
+			if (signal && signal.aborted) {
+				reject(timerAbortError(signal));
+				return;
+			}
+			var settled = false;
+			var timer = null;
+			function cleanup() {
+				if (signal) signal.removeEventListener('abort', onAbort);
+			}
+			function onAbort() {
+				if (settled) return;
+				settled = true;
+				if (timer !== null) globalThis.clearTimeout(timer);
+				cleanup();
+				reject(timerAbortError(signal));
+			}
+			timer = globalThis.setTimeout(function() {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				resolve(value);
+			}, ms);
+			if (opts.ref === false) timer.unref();
+			if (signal) signal.addEventListener('abort', onAbort, { once: true });
+		});
+	}
+
+	// https://nodejs.org/api/timers.html#timerspromisessetimmediatevalue-options
+	function timersPromisesSetImmediate(value, options) {
+		return new Promise(function(resolve, reject) {
+			var opts = validateTimerOptions(options);
+			var signal = opts.signal;
+			if (signal && signal.aborted) {
+				reject(timerAbortError(signal));
+				return;
+			}
+			var settled = false;
+			var immediate = null;
+			function cleanup() {
+				if (signal) signal.removeEventListener('abort', onAbort);
+			}
+			function onAbort() {
+				if (settled) return;
+				settled = true;
+				if (immediate !== null) globalThis.clearImmediate(immediate);
+				cleanup();
+				reject(timerAbortError(signal));
+			}
+			immediate = globalThis.setImmediate(function() {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				resolve(value);
+			});
+			if (opts.ref === false) immediate.unref();
+			if (signal) signal.addEventListener('abort', onAbort, { once: true });
+		});
+	}
+
+	// Node's setInterval of timers/promises is an async generator over one
+	// interval, which starts with the generator's body and runs until the
+	// generator finishes. Ticks count until they are yielded, so a slow
+	// consumer gets those that accumulated without waiting; after an abort it
+	// still gets them, then the AbortError, and the generator is done.
+	// https://nodejs.org/api/timers.html#timerspromisessetintervaldelay-value-options
+	async function* timersPromisesSetInterval(delay, value, options) {
+		var opts = validateTimerOptions(options);
+		var signal = opts.signal;
+		if (signal && signal.aborted) throw timerAbortError(signal);
+		var ticks = 0;
+		var waiter = null;
+		var interval = globalThis.setInterval(function() {
+			ticks++;
+			if (waiter !== null) {
+				var current = waiter;
+				waiter = null;
+				current.resolve();
+			}
+		}, timerPromiseDelay(delay));
+		if (opts.ref === false) interval.unref();
+		function onAbort() {
+			globalThis.clearInterval(interval);
+			if (waiter !== null) {
+				var current = waiter;
+				waiter = null;
+				current.reject(timerAbortError(signal));
+			}
+		}
+		if (signal) signal.addEventListener('abort', onAbort, { once: true });
+		try {
+			while (!(signal && signal.aborted)) {
+				if (ticks === 0) {
+					await new Promise(function(resolve, reject) {
+						waiter = { resolve: resolve, reject: reject };
+					});
+				}
+				for (; ticks > 0; ticks--) yield value;
+			}
+			throw timerAbortError(signal);
+		} finally {
+			globalThis.clearInterval(interval);
+			if (signal) signal.removeEventListener('abort', onAbort);
+		}
+	}
+
+	function Scheduler() {}
+	function invalidSchedulerThis() {
+		var error = new TypeError('Expected this to be an instance of Scheduler');
+		error.code = 'ERR_INVALID_THIS';
+		return error;
+	}
+	Scheduler.prototype.wait = function wait(delay, options) {
+		if (!(this instanceof Scheduler)) throw invalidSchedulerThis();
+		return timersPromisesSetTimeout(delay, undefined, options);
+	};
+	Scheduler.prototype.yield = function yield_() {
+		if (!(this instanceof Scheduler)) throw invalidSchedulerThis();
+		return timersPromisesSetImmediate();
+	};
+	var timersPromisesScheduler = new Scheduler();
+	var timersPromises = {
+		setTimeout: timersPromisesSetTimeout,
+		setInterval: timersPromisesSetInterval,
+		setImmediate: timersPromisesSetImmediate,
+		scheduler: timersPromisesScheduler
+	};
+	// Node's custom promisified forms of the callback timers are the
+	// timers/promises functions themselves.
+	globalThis.setTimeout[util.promisify.custom] = timersPromisesSetTimeout;
+	globalThis.setImmediate[util.promisify.custom] = timersPromisesSetImmediate;
+
 	// --- async_hooks: AsyncLocalStorage ---
 	function AsyncLocalStorage() {
 		this._store = undefined;
@@ -2583,13 +2791,11 @@ func nodeCompatJSSource() string {
 		clearTimeout: globalThis.clearTimeout,
 		setInterval: globalThis.setInterval,
 		clearInterval: globalThis.clearInterval,
-		setImmediate: globalThis.setImmediate
+		setImmediate: globalThis.setImmediate,
+		clearImmediate: globalThis.clearImmediate,
+		promises: timersPromises
 	};
-	_modules['timers/promises'] = {
-		setTimeout: function(ms, value) { return new Promise(function(resolve) { globalThis.setTimeout(function() { resolve(value); }, ms); }); },
-		setInterval: function() { throw new Error('timers/promises.setInterval is not supported'); },
-		setImmediate: function(value) { return new Promise(function(resolve) { globalThis.setImmediate(function() { resolve(value); }); }); }
-	};
+	_modules['timers/promises'] = timersPromises;
 	// The web platform layer installs High Resolution Time, the performance
 	// timeline and user timing.
 	_modules['perf_hooks'] = {

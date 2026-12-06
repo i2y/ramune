@@ -499,14 +499,15 @@ Enabled via `ramune.NodeCompat()`:
 | Buffer | 90% | from, alloc, concat, readUInt8/16/32, writeUInt8/16/32, fill, toString(hex/base64/utf8), Buffer.compare, equals, slice, copy |
 | url | 80% | parse, format, resolve, fileURLToPath |
 | assert | 80% | ok, strictEqual, deepStrictEqual, throws, doesNotThrow |
-| util | 80% | types, promisify, callbackify, format, inspect, debuglog |
+| util | 80% | types, promisify (with util.promisify.custom), callbackify, format, inspect, debuglog |
 | worker_threads | 80% | Worker, parentPort, workerData, postMessage, SharedArrayBuffer, Atomics.waitAsync |
 | vm | 70% | createContext, runInContext, runInNewContext, Script |
 | readline | 70% | async iterator support |
 | querystring | 80% | escape, unescape, stringify, parse |
-| timers/promises | 70% | setTimeout, setImmediate as Promise |
+| timers | 95% | setTimeout/setInterval return Timeout objects (ref, unref, hasRef, refresh, close, Symbol.dispose), setImmediate returns Immediate objects; timers measure a monotonic clock |
+| timers/promises | 95% | setTimeout, setImmediate, setInterval (async iterator), scheduler.wait/yield, AbortSignal, ref: false |
 | perf_hooks | basic | performance.now, mark, measure |
-| process | 85% | env, cwd, platform, arch, hrtime, nextTick, exit, signals via EventEmitter, stdin/stdout/stderr with isTTY |
+| process | 85% | env, cwd, platform, arch, hrtime and hrtime.bigint (monotonic), nextTick, exit, signals via EventEmitter, stdin/stdout/stderr with isTTY |
 | tty | 70% | isatty, ReadStream, WriteStream with columns/rows |
 | dgram | 70% | UDP sockets |
 | async_hooks | basic | AsyncLocalStorage |

@@ -1742,7 +1742,9 @@ func TestProcessHrtime(t *testing.T) {
 		var results = [];
 		results.push(Array.isArray(t1));
 		results.push(t1.length === 2);
-		results.push(t1[0] > 0);
+		// Seconds and nanoseconds from an arbitrary time in the past: here the
+		// start of the process, as in Bun and Deno.
+		results.push(t1[0] >= 0 && t1[1] >= 0 && t1[1] < 1e9);
 		var t2 = process.hrtime(t1);
 		results.push(t2[0] >= 0);
 		JSON.stringify(results);

@@ -1096,10 +1096,10 @@ Linux does not need JIT setup.
 | net/tls | 70% (+ net.createServer) | | readline | 70% |
 | worker_threads | 80% (+ SharedArrayBuffer, Atomics.waitAsync) | | querystring | 80% |
 | vm | 70% | | perf_hooks | basic |
-| timers/promises | 70% | | process | 85% (stdin, signals, exit, env, tty) |
-| util | 80% (types, promisify, format, debuglog) | | tty | 70% (isatty, WriteStream) |
+| timers | 95% (Timeout and Immediate objects: ref/unref, hasRef, refresh, close, Symbol.dispose) | | timers/promises | 95% (setTimeout, setImmediate, setInterval async iterator, scheduler, AbortSignal) |
+| util | 80% (types, promisify with util.promisify.custom, format, debuglog) | | process | 85% (stdin, signals, exit, env, tty, monotonic hrtime and hrtime.bigint) |
 | dgram | 70% (UDP) | | async_hooks | basic (AsyncLocalStorage) |
-| module | createRequire, file-based require with ESM-to-CJS | | | |
+| tty | 70% (isatty, WriteStream) | | module | createRequire, file-based require with ESM-to-CJS |
 
 ### Stream Classes
 
@@ -1204,7 +1204,7 @@ Ramune's Web API implementations are validated against the [Web Platform Tests](
 make test-wpt   # run WPT conformance tests
 ```
 
-The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 53429 (88.3%): it also fails the tests that need `WebAssembly`, which it lacks, those of the `console` namespace object's shape, and the one that needs an immutable global prototype.
+The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 53428 (88.3%): it also fails the tests that need `WebAssembly`, which it lacks, those of the `console` namespace object's shape, and the one that needs an immutable global prototype.
 
 Most of the remaining failures fall into a few groups:
 
@@ -1213,6 +1213,7 @@ Most of the remaining failures fall into a few groups:
 - Forbidden request headers, which a server runtime does not restrict (most of fetch/api/headers), and the HTTP cache, which `fetch()` does not keep (most of fetch/api/request).
 - `XMLHttpRequest`, workers, and `SharedArrayBuffer` made from shared `WebAssembly.Memory`, which embedded JavaScriptCore does not support.
 - URLPattern features newer than the bundled urlpattern-polyfill.
+- Timer handles: with the Node.js APIs, `setTimeout` and `setInterval` return Node's `Timeout` objects rather than numbers, as in Node.js and Bun (one webidl subtest).
 
 | Category | Passed | Subtests | Pass rate |
 |----------|-------:|---------:|----------:|
@@ -1244,9 +1245,9 @@ Most of the remaining failures fall into a few groups:
 | xhr/formdata | 39 | 39 | 100% |
 | mimesniff/mime-types | 1294 | 1898 | 68.2% |
 | console | 51 | 51 | 100% |
-| webidl | 298 | 303 | 98.3% |
+| webidl | 297 | 303 | 98.0% |
 | WebCryptoAPI | 29989 | 35967 | 83.4% |
-| **Total** | **53462** | **60511** | **88.4%** |
+| **Total** | **53461** | **60511** | **88.3%** |
 
 WPT checkout is required (`test/wpt/`). See `make test-wpt` output for setup instructions.
 

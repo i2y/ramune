@@ -17,6 +17,11 @@ const pendingPollDefault = 10 * time.Millisecond
 // installEventLoop sets up the JavaScript event loop infrastructure.
 // Must be called on the dedicated JSC goroutine.
 func (r *Runtime) installEventLoop() error {
+	if err := r.registerFuncLocked("__go_eventloop_now", func([]any) (any, error) {
+		return monotonicMilliseconds(), nil
+	}); err != nil {
+		return err
+	}
 	return r.execLocked(eventLoopJSSource())
 }
 
@@ -59,7 +64,7 @@ func timerDelay(ms float64) time.Duration {
 	if ms >= float64(maxTimerWait/time.Millisecond) {
 		return maxTimerWait
 	}
-	return time.Duration(ms) * time.Millisecond
+	return time.Duration(ms * float64(time.Millisecond))
 }
 
 // runTasksLocked runs a turn of the event loop: the tasks queued before it
@@ -67,6 +72,13 @@ func timerDelay(ms float64) time.Duration {
 // own, and the engine runs the microtasks a task queued before that call
 // returns: HTML's event loop performs a microtask checkpoint after every task.
 func (r *Runtime) runTasksLocked() error {
+	// Unref'ed Node timers and immediates do not themselves start an event-loop
+	// turn. Once a turn is running, JavaScript's turnPending keeps it alive;
+	// active async managers also make hasPendingLocked true here, so work they
+	// keep the process alive for still runs.
+	if !r.hasPendingLocked() {
+		return nil
+	}
 	for {
 		ran, err := r.runTaskLocked()
 		if err != nil || !ran {
@@ -595,6 +607,10 @@ func eventLoopJSSource() string {
 	var __stepsStack = [];
 	var callFunction = Function.prototype.call.bind(Function.prototype.call);
 	var generatorNext = Object.getPrototypeOf(function* () {}).prototype.next;
+	// The event loop's clock is Go's monotonic clock, in milliseconds: a
+	// wall-clock change must not make timers fire early or late.
+	var monotonicNow = globalThis.__go_eventloop_now;
+	delete globalThis.__go_eventloop_now;
 
 	function report(exception) {
 		if (globalThis.__webEvents && globalThis.__webEvents.reportException) {
@@ -638,7 +654,7 @@ func eventLoopJSSource() string {
 	}
 	function setTimer(t, timeout, nesting) {
 		if (nesting > 5 && timeout < 4) timeout = 4;
-		t.fireAt = Date.now() + timeout;
+		t.fireAt = monotonicNow() + timeout;
 		t.delay = timeout;
 		t.nesting = nesting + 1;
 		__timers[t.id] = t;
@@ -650,7 +666,7 @@ func eventLoopJSSource() string {
 	// startSteps.
 	function schedule(fn, delay, keepAlive, steps) {
 		var id = __nextId++;
-		__timers[id] = { id: id, fn: fn, fireAt: Date.now() + delay, delay: delay, interval: false, keepAlive: keepAlive !== false, internal: true, nesting: 0, steps: !!steps };
+		__timers[id] = { id: id, fn: fn, fireAt: monotonicNow() + delay, delay: delay, interval: false, keepAlive: keepAlive !== false, internal: true, nesting: 0, steps: !!steps };
 		return id;
 	}
 
@@ -704,9 +720,58 @@ func eventLoopJSSource() string {
 	}
 
 	function clearTimer(id) {
+		if (id !== null && (typeof id === 'object' || typeof id === 'function') && id._timeoutRecord) id = id._timeoutRecord.id;
 		var key = +id | 0;
 		var t = __timers[key];
-		if (t && !t.internal) delete __timers[key];
+		if (t && !t.internal) {
+			t.cancelled = true;
+			delete __timers[key];
+		}
+	}
+
+	function createImmediate(fn, args) {
+		var record = {
+			id: __nextId++, fn: fn, args: args, immediate: true,
+			cancelled: false, active: true, keepAlive: true
+		};
+		__immediates.push(record);
+		return record;
+	}
+	function clearImmediateRecord(record) {
+		record.cancelled = true;
+		record.active = false;
+	}
+	function clearImmediateValue(value) {
+		if (value !== null && (typeof value === 'object' || typeof value === 'function') && value._immediateRecord) {
+			clearImmediateRecord(value._immediateRecord);
+			return;
+		}
+		var id = +value | 0;
+		for (var i = 0; i < __immediates.length; i++) {
+			if (__immediates[i].immediate && __immediates[i].id === id) {
+				clearImmediateRecord(__immediates[i]);
+				return;
+			}
+		}
+		if (__turnTasks !== null) {
+			for (var j = 0; j < __turnTasks.length; j++) {
+				if (__turnTasks[j] && __turnTasks[j].immediate && __turnTasks[j].id === id) {
+					clearImmediateRecord(__turnTasks[j]);
+					return;
+				}
+			}
+		}
+	}
+	// queuedWorkKeepsAlive reports whether the task queue itself keeps the
+	// event loop alive. Platform tasks always do; an immediate does only while
+	// it is active and ref'ed. https://nodejs.org/api/timers.html#immediateunref
+	function queuedWorkKeepsAlive() {
+		for (var i = 0; i < __immediates.length; i++) {
+			var task = __immediates[i];
+			if (!task.immediate) return true;
+			if (task.active && !task.cancelled && task.keepAlive) return true;
+		}
+		return false;
 	}
 
 	// runTask runs the next task of the event loop's turn, beginning a turn
@@ -734,6 +799,11 @@ func eventLoopJSSource() string {
 				__turnTasks[__turnIndex++] = null;
 				if (typeof task === 'function') {
 					try { task(); } catch (e) { report(e); }
+				} else if (task.immediate) {
+					task.active = false;
+					if (!task.cancelled) {
+						try { task.fn.apply(undefined, task.args); } catch (e) { report(e); }
+					}
 				} else {
 					startSteps(task.steps);
 				}
@@ -743,9 +813,13 @@ func eventLoopJSSource() string {
 			__turnIndex = 0;
 		}
 		while (__turnIndex < __turnTimers.length) {
-			var t = __turnTimers[__turnIndex++];
+			var snapshot = __turnTimers[__turnIndex++];
+			var t = snapshot.timer;
 			// A timer cleared by an earlier task of the turn does not run.
+			// Neither does a Node timer that task refreshed: the snapshot's
+			// version does not change when refresh moves the timer.
 			if (__timers[t.id] !== t) continue;
+			if ((t.refreshVersion || 0) !== snapshot.refreshVersion) continue;
 			runTimer(t);
 			return true;
 		}
@@ -757,14 +831,14 @@ func eventLoopJSSource() string {
 	// dueTimers lists the timers due now in the order HTML runs them: the
 	// earliest due first, and those due together in the order they were set.
 	function dueTimers() {
-		var now = Date.now();
+		var now = monotonicNow();
 		var due = [];
 		var ids = Object.keys(__timers);
 		for (var i = 0; i < ids.length; i++) {
 			var t = __timers[ids[i]];
-			if (now >= t.fireAt) due.push(t);
+			if (now >= t.fireAt) due.push({ timer: t, refreshVersion: t.refreshVersion || 0 });
 		}
-		due.sort(function(a, b) { return a.fireAt - b.fireAt || a.id - b.id; });
+		due.sort(function(a, b) { return a.timer.fireAt - b.timer.fireAt || a.timer.id - b.timer.id; });
 		return due;
 	}
 
@@ -775,6 +849,7 @@ func eventLoopJSSource() string {
 			return;
 		}
 		if (!t.interval) delete __timers[t.id];
+		var refreshVersion = t.refreshVersion || 0;
 		__timerNestingLevel = t.nesting;
 		try {
 			t.fn();
@@ -782,8 +857,9 @@ func eventLoopJSSource() string {
 			report(e);
 		} finally {
 			// An interval is set again once its callback has run, nested one
-			// deeper, unless the callback cleared it.
-			if (t.interval && __timers[t.id] === t) setTimer(t, t.delay, t.nesting);
+			// deeper, unless the callback cleared it. refresh() during the
+			// callback has already chosen the next run.
+			if (t.interval && __timers[t.id] === t && (t.refreshVersion || 0) === refreshVersion) setTimer(t, t.delay, t.nesting);
 			__timerNestingLevel = 0;
 		}
 	}
@@ -802,7 +878,7 @@ func eventLoopJSSource() string {
 			while (runTask()) {}
 		},
 		hasPending: function() {
-			if (__immediates.length > 0 || turnPending()) return true;
+			if (queuedWorkKeepsAlive() || turnPending()) return true;
 			var ids = Object.keys(__timers);
 			for (var i = 0; i < ids.length; i++) {
 				if (__timers[ids[i]].keepAlive) return true;
@@ -811,7 +887,7 @@ func eventLoopJSSource() string {
 		},
 		nextDelay: function() {
 			if (__immediates.length > 0 || turnPending()) return 0;
-			var now = Date.now();
+			var now = monotonicNow();
 			var min = Infinity;
 			var ids = Object.keys(__timers);
 			for (var i = 0; i < ids.length; i++) {
@@ -843,6 +919,131 @@ func eventLoopJSSource() string {
 		// queueTask for one.
 		scheduleSteps: function(stepsFunction, delay, keepAlive) {
 			return schedule(stepsFunction, toDelay(delay), keepAlive, true);
+		},
+		// installNodeTimers constructs the Timeout and Immediate objects of
+		// Node's timer API over this event loop's HTML-style task and timer
+		// ordering. NodeCompat installs its result over the globals; a web
+		// runtime never does, so its numeric timer handles are unchanged.
+		// https://nodejs.org/api/timers.html#class-timeout
+		// https://nodejs.org/api/timers.html#class-immediate
+		installNodeTimers: function() {
+			var disposeSymbol = Symbol.dispose;
+
+			function timeoutRecordOf(object) {
+				var record = object && object._timeoutRecord;
+				if (!record) throw new TypeError('Timeout method called on an incompatible object');
+				return record;
+			}
+			function immediateRecordOf(object) {
+				var record = object && object._immediateRecord;
+				if (!record) throw new TypeError('Immediate method called on an incompatible object');
+				return record;
+			}
+
+			function Timeout(record) { this._timeoutRecord = record; }
+			Timeout.prototype.ref = function ref() {
+				timeoutRecordOf(this).keepAlive = true;
+				return this;
+			};
+			Timeout.prototype.unref = function unref() {
+				timeoutRecordOf(this).keepAlive = false;
+				return this;
+			};
+			Timeout.prototype.hasRef = function hasRef() {
+				return !!timeoutRecordOf(this).keepAlive;
+			};
+			Timeout.prototype.close = function close() {
+				var record = timeoutRecordOf(this);
+				record.cancelled = true;
+				delete __timers[record.id];
+				return this;
+			};
+			Timeout.prototype.refresh = function refresh() {
+				var record = timeoutRecordOf(this);
+				// A cancelled timer stays cancelled; after its callback has
+				// run without cancellation, refresh reactivates it, as Node's
+				// timeout.refresh() specifies.
+				// https://nodejs.org/api/timers.html#timeoutrefresh
+				if (!record.cancelled) {
+					record.fireAt = monotonicNow() + record.refreshDelay;
+					record.nesting = 0;
+					record.refreshVersion = (record.refreshVersion || 0) + 1;
+					__timers[record.id] = record;
+				}
+				return this;
+			};
+			Timeout.prototype[Symbol.toPrimitive] = function() {
+				return timeoutRecordOf(this).id;
+			};
+			Timeout.prototype[disposeSymbol] = function() {
+				var record = timeoutRecordOf(this);
+				record.cancelled = true;
+				delete __timers[record.id];
+			};
+
+			function Immediate(record) { this._immediateRecord = record; }
+			Immediate.prototype.ref = function ref() {
+				immediateRecordOf(this).keepAlive = true;
+				return this;
+			};
+			Immediate.prototype.unref = function unref() {
+				immediateRecordOf(this).keepAlive = false;
+				return this;
+			};
+			Immediate.prototype.hasRef = function hasRef() {
+				var record = immediateRecordOf(this);
+				return !!(record.active && !record.cancelled && record.keepAlive);
+			};
+			Immediate.prototype[disposeSymbol] = function() {
+				clearImmediateRecord(immediateRecordOf(this));
+			};
+
+			// Node's timeout conversion is numeric, not Web IDL's modulo-2^32
+			// long conversion: zero, negative, NaN, infinite and overflowing
+			// values become one millisecond, while finite values in range keep
+			// their magnitude. https://nodejs.org/api/timers.html#settimeoutcallback-delay-args
+			function toNodeTimeout(timeout) {
+				if (timeout === undefined || timeout === null) return 1;
+				var n = Number(timeout);
+				if (isNaN(n) || n < 1 || n > 2147483647) return 1;
+				return n;
+			}
+			function createNodeTimer(handler, timeout, repeat, args) {
+				var timeoutValue = toNodeTimeout(timeout);
+				var record = {
+					id: __nextId++, fn: makeCallback(handler, args), interval: repeat,
+					keepAlive: true, internal: false, cancelled: false,
+					refreshDelay: timeoutValue, refreshVersion: 0
+				};
+				setTimer(record, timeoutValue, __timerNestingLevel);
+				return new Timeout(record);
+			}
+			function nodeSetTimeout(handler, timeout) {
+				if (arguments.length === 0) throw new TypeError("Failed to execute 'setTimeout': 1 argument required");
+				return createNodeTimer(handler, timeout, false, Array.prototype.slice.call(arguments, 2));
+			}
+			function nodeSetInterval(handler, timeout) {
+				if (arguments.length === 0) throw new TypeError("Failed to execute 'setInterval': 1 argument required");
+				return createNodeTimer(handler, timeout, true, Array.prototype.slice.call(arguments, 2));
+			}
+			// The entire immediate queue of a turn is a snapshot: an immediate
+			// queued by an immediate therefore runs on the next turn.
+			// https://nodejs.org/api/timers.html#setimmediatecallback-args
+			function nodeSetImmediate(fn) {
+				if (typeof fn !== 'function') throw new TypeError('The "callback" argument must be of type function');
+				return new Immediate(createImmediate(fn, Array.prototype.slice.call(arguments, 1)));
+			}
+
+			return {
+				setTimeout: nodeSetTimeout,
+				setInterval: nodeSetInterval,
+				clearTimeout: function clearTimeout(id) { clearTimer(id); },
+				clearInterval: function clearInterval(id) { clearTimer(id); },
+				setImmediate: nodeSetImmediate,
+				clearImmediate: function clearImmediate(immediate) { clearImmediateValue(immediate); },
+				Timeout: Timeout,
+				Immediate: Immediate
+			};
 		}
 	};
 
@@ -865,10 +1066,9 @@ func eventLoopJSSource() string {
 	globalThis.setImmediate = function setImmediate(fn) {
 		if (typeof fn !== 'function') return 0;
 		var args = Array.prototype.slice.call(arguments, 1);
-		__immediates.push(function() { fn.apply(undefined, args); });
-		return __nextId++;
+		return createImmediate(fn, args).id;
 	};
-	globalThis.clearImmediate = function() {};
+	globalThis.clearImmediate = function clearImmediate(id) { clearImmediateValue(id); };
 
 	if (typeof globalThis.queueMicrotask === 'undefined') {
 		globalThis.queueMicrotask = function(fn) {

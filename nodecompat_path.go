@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 )
 
 func goPathJoin(args []any) (any, error) {
@@ -122,7 +121,10 @@ func goCwd(args []any) (any, error) {
 }
 
 func goHrtime(args []any) (any, error) {
-	ns := time.Now().UnixNano()
+	// Node's high-resolution time is relative to an arbitrary epoch and is
+	// not subject to wall-clock drift. Go's monotonic clock has exactly those
+	// semantics. https://nodejs.org/api/process.html#processhrtimetime
+	ns := monotonicNanoseconds()
 	sec := ns / 1e9
 	nsec := ns % 1e9
 	result := fmt.Sprintf("[%d,%d]", sec, nsec)
