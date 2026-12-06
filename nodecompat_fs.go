@@ -1,12 +1,17 @@
 package ramune
 
 import (
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
 )
 
 func goReadFile(args []any) (any, error) {
@@ -60,6 +65,50 @@ func goMkdir(args []any) (any, error) {
 		return nil, fmt.Errorf("mkdirSync: path must be string")
 	}
 	return nil, os.MkdirAll(path, 0o755)
+}
+
+// goMkdtemp is fs.mkdtempSync(prefix): it creates a directory with mode
+// 0700 whose path is the template prefix + "XXXXXX", as libuv makes it,
+// with its X's random letters and digits, and returns the path. Like
+// mkdtemp(3) there, on macOS and the BSDs every X the template ends with is
+// random, so a prefix's own trailing X's are too; elsewhere the last six
+// are.
+func goMkdtemp(args []any) (any, error) {
+	template := goFuncStringArg(args, 0) + "XXXXXX"
+	stem := template[:len(template)-6]
+	switch runtime.GOOS {
+	case "darwin", "ios", "freebsd", "netbsd", "openbsd", "dragonfly":
+		stem = strings.TrimRight(template, "X")
+	}
+	for attempt := 0; attempt < 100; attempt++ {
+		path := stem + randomAlphanumeric(len(template)-len(stem))
+		err := os.Mkdir(path, 0o700)
+		if err == nil {
+			return path, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, &os.PathError{Op: "mkdtemp", Path: template, Err: errors.Unwrap(err)}
+		}
+	}
+	return nil, &os.PathError{Op: "mkdtemp", Path: template, Err: syscall.EEXIST}
+}
+
+// randomAlphanumeric returns n letters and digits, each equally likely.
+func randomAlphanumeric(n int) string {
+	const chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+	name := make([]byte, 0, n)
+	var random [16]byte
+	for len(name) < n {
+		rand.Read(random[:])
+		for _, b := range random {
+			// 248 is the largest multiple of 62 below 256: dropping the
+			// bytes from it up keeps the characters equally likely.
+			if b < 248 && len(name) < n {
+				name = append(name, chars[b%62])
+			}
+		}
+	}
+	return string(name)
 }
 
 func goReaddir(args []any) (any, error) {

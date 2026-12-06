@@ -8,9 +8,24 @@ import (
 	neturl "net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	goruntime "runtime"
 	"strings"
 )
+
+// goExecPathFunc returns process.execPath: __go_exec_path() is the
+// absolute path of the executable of the process, its symbolic links
+// resolved, as Node's is, or "" if the system does not tell it.
+func goExecPathFunc(args []any) (any, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", nil
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	return exe, nil
+}
 
 // goOsHostname returns the system hostname.
 func goOsHostname(args []any) (any, error) {

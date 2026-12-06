@@ -486,7 +486,7 @@ Enabled via `ramune.NodeCompat()`:
 | Module | Coverage | Key Functions |
 |--------|----------|---------------|
 | path | 100% | join, resolve, relative, normalize, isAbsolute, parse, format |
-| fs | 90% | readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, readdirSync, statSync, rmSync, copyFileSync, realpathSync, accessSync, chmodSync, symlinkSync, createReadStream, createWriteStream, fs.promises, fs.watch |
+| fs | 90% | readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, rmSync, copyFileSync, realpathSync, accessSync, chmodSync, symlinkSync, createReadStream, createWriteStream, fs.promises, fs.watch |
 | child_process | 80% | spawnSync, execSync, execFileSync, spawn (async goroutine I/O) |
 | crypto | 85% | randomBytes, randomUUID, createHash, createHmac, scryptSync, pbkdf2Sync, createCipheriv, createDecipheriv, randomInt, timingSafeEqual, createSign/Verify, generateKeyPairSync, crypto.subtle |
 | stream | 95% | Node's own lib/stream.js and internal streams: Readable, Writable, Duplex, Transform, PassThrough (class extends supported), pipe, async iterators, backpressure, cork/uncork, objectMode, pipeline, finished, compose, Readable.from |

@@ -11,6 +11,11 @@ func goFuncArg(args []any, i int) any {
 	return nil
 }
 
+func goFuncStringArg(args []any, i int) string {
+	s, _ := goFuncArg(args, i).(string)
+	return s
+}
+
 func goFuncIntArg(args []any, i int) int {
 	if f, ok := goFuncArg(args, i).(float64); ok {
 		return int(f)

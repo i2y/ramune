@@ -1,8 +1,11 @@
 package ramune_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -100,5 +103,93 @@ func TestFsPromisesWriteReadRoundTrip(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "round trip content") {
 		t.Fatalf("file content: %q", string(data))
+	}
+}
+
+// TestFsMkdtemp checks fs.mkdtempSync against Node's: the directory it
+// makes, its arguments and options, and the warning for a prefix that ends
+// with X, whose X's mkdtemp(3) of macOS takes for part of the template.
+func TestFsMkdtemp(t *testing.T) {
+	r := newNodeCompatOrSkip(t)
+	defer r.Close()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirJSON, _ := json.Marshal(dir)
+	v, err := r.EvalAsync(`(async function() {
+		var fs = require('fs'), path = require('path'), url = require('url');
+		var dir = ` + string(dirJSON) + `;
+		var warnings = [];
+		process.on('warning', function(w) { warnings.push(w.name + ': ' + w.message); });
+		function attempt(f) {
+			try { return f(); } catch (e) { return e.name + ' ' + e.code + ': ' + e.message.split(dir).join('<dir>'); }
+		}
+		var out = {};
+		out.plain = fs.mkdtempSync(dir + '/a-');
+		var bytes = fs.mkdtempSync(new Uint8Array(Buffer.from(dir + '/b-')), 'buffer');
+		out.buffer = Buffer.isBuffer(bytes) ? bytes.toString() : 'not a Buffer';
+		out.hex = Buffer.from(fs.mkdtempSync(dir + '/h-', { encoding: 'hex' }), 'hex').toString();
+		out.url = fs.mkdtempSync(url.pathToFileURL(dir + '/u-'));
+		out.x1 = fs.mkdtempSync(dir + '/x-X');
+		out.x2 = fs.mkdtempSync(dir + '/x-X');
+		out.nul = attempt(function() { return fs.mkdtempSync(dir + '/n\u0000'); });
+		out.nulBytes = attempt(function() { return fs.mkdtempSync(new Uint8Array([47, 0])); });
+		out.number = attempt(function() { return fs.mkdtempSync(5); });
+		out.encoding = attempt(function() { return fs.mkdtempSync(dir + '/e-', 'xyz'); });
+		out.options = attempt(function() { return fs.mkdtempSync(dir + '/o-', 5); });
+		out.callback = await new Promise(function(resolve) {
+			fs.mkdtemp(dir + '/c-', function(err, made) { resolve(err ? String(err) : made); });
+		});
+		out.promise = await fs.promises.mkdtemp(dir + '/p-');
+		await new Promise(function(resolve) { setImmediate(resolve); });
+		out.warnings = warnings;
+		return JSON.stringify(out);
+	})()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	text, err := v.GoString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		t.Fatal(err)
+	}
+	random := "[A-Za-z0-9]{6}"
+	xRandom := "X" + random
+	if runtime.GOOS == "darwin" {
+		xRandom = "[A-Za-z0-9]{7}"
+	}
+	for key, pattern := range map[string]string{
+		"plain": "a-" + random, "buffer": "b-" + random, "hex": "h-" + random, "url": "u-" + random,
+		"x1": "x-" + xRandom, "x2": "x-" + xRandom, "callback": "c-" + random, "promise": "p-" + random,
+	} {
+		made, _ := out[key].(string)
+		if !regexp.MustCompile(`^` + regexp.QuoteMeta(dir) + `/` + pattern + `$`).MatchString(made) {
+			t.Errorf("%s: made %q, want %s/%s", key, made, dir, pattern)
+			continue
+		}
+		info, err := os.Stat(made)
+		if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+			t.Errorf("%s: %q is not a directory with mode 0700 (%v)", key, made, err)
+		}
+	}
+	for key, want := range map[string]string{
+		"nul":      "TypeError ERR_INVALID_ARG_VALUE: The argument 'prefix' must be a string, Uint8Array, or URL without null bytes. Received '<dir>/n\\x00'",
+		"nulBytes": "TypeError ERR_INVALID_ARG_VALUE: The argument 'prefix' must be a string, Uint8Array, or URL without null bytes. Received Uint8Array(2) [ 47, 0 ]",
+		"number":   "TypeError ERR_INVALID_ARG_TYPE: The \"prefix\" argument must be of type string or an instance of Buffer or URL. Received type number (5)",
+		"encoding": "TypeError ERR_INVALID_ARG_VALUE: The argument 'encoding' is invalid encoding. Received 'xyz'",
+		"options":  "TypeError ERR_INVALID_ARG_TYPE: The \"options\" argument must be one of type string or object. Received type number (5)",
+	} {
+		if out[key] != want {
+			t.Errorf("%s: got %q, want %q", key, out[key], want)
+		}
+	}
+	warnings, _ := json.Marshal(out["warnings"])
+	if want := `["Warning: mkdtemp() and mkstemp() templates ending with X are not portable. For details see: https://nodejs.org/api/fs.html"]`; string(warnings) != want {
+		t.Errorf("warnings: got %s, want %s", warnings, want)
 	}
 }

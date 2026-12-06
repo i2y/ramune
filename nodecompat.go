@@ -92,6 +92,9 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.registerFuncLocked("__go_mkdir", r.withPathChecks(goMkdir, pathAccess{arg: 0, write: true})); err != nil {
 		return err
 	}
+	if err := r.registerFuncLocked("__go_mkdtemp", r.withPathChecks(goMkdtemp, pathAccess{arg: 0, write: true})); err != nil {
+		return err
+	}
 	// process.env lists only the variables scripts may read.
 	if err := r.registerFuncLocked("__go_environ", func(args []any) (any, error) {
 		return environJSON(func(name string) bool { return r.perms.CheckEnv(name) == nil }), nil
@@ -294,6 +297,9 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.registerFuncLocked("__go_pid", func(args []any) (any, error) {
 		return float64(os.Getpid()), nil
 	}); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_exec_path", goExecPathFunc); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_os_hostname", goOsHostname); err != nil {
@@ -525,6 +531,49 @@ func nodeCompatJSSource() string {
 	}
 
 	// --- fs ---
+	// fsEncodingOption returns the encoding of the options of an fs
+	// function, a string or an object with encoding, as Node's getOptions
+	// and assertEncoding check them.
+	function fsEncodingOption(options) {
+		if (options === undefined || options === null || typeof options === 'function') return undefined;
+		var encoding;
+		if (typeof options === 'string') {
+			encoding = options;
+		} else if (typeof options === 'object') {
+			encoding = options.encoding;
+		} else {
+			throw new (nodeModule('internal/errors').codes.ERR_INVALID_ARG_TYPE)('options', ['string', 'Object'], options);
+		}
+		if (encoding !== 'buffer' && encoding && !Buffer.isEncoding(encoding)) {
+			throw new (nodeModule('internal/errors').codes.ERR_INVALID_ARG_VALUE)('encoding', encoding, 'is invalid encoding');
+		}
+		return encoding;
+	}
+	// mkdtempPrefix returns the prefix of fs.mkdtemp, a path, the bytes of
+	// one or a file URL, as a path, after the checks of Node's
+	// getValidatedPath. Node warns, once, of a prefix that ends with X:
+	// mkdtemp(3) of macOS and the BSDs takes its X's for part of the
+	// template.
+	var mkdtempWarned = false;
+	function mkdtempPrefix(prefix) {
+		var codes = nodeModule('internal/errors').codes;
+		var prefixPath = isURL(prefix) ? fileURLToFilePath(prefix) : prefix;
+		var isString = typeof prefixPath === 'string';
+		if (!isString && !(prefixPath instanceof Uint8Array)) {
+			throw new codes.ERR_INVALID_ARG_TYPE('prefix', ['string', 'Buffer', 'URL'], prefixPath);
+		}
+		var hasNull = isString && stringIndexOf(prefixPath, '\u0000') !== -1;
+		for (var i = 0; !isString && !hasNull && i < prefixPath.length; i++) hasNull = prefixPath[i] === 0;
+		if (hasNull) {
+			throw new codes.ERR_INVALID_ARG_VALUE('prefix', prefixPath, 'must be a string, Uint8Array, or URL without null bytes');
+		}
+		var endsWithX = isString ? prefixPath[prefixPath.length - 1] === 'X' : prefixPath[prefixPath.length - 1] === 0x58;
+		if (endsWithX && !mkdtempWarned) {
+			mkdtempWarned = true;
+			p.emitWarning('mkdtemp() and mkstemp() templates ending with X are not portable. For details see: https://nodejs.org/api/fs.html');
+		}
+		return isString ? prefixPath : bufferFromUint8(prefixPath).toString();
+	}
 	var fs = {
 		readFileSync: function(p, opts) {
 			var bytes = __go_read_file(String(p));
@@ -546,6 +595,14 @@ func nodeCompatJSSource() string {
 		},
 		mkdirSync: function(p, opts) {
 			__go_mkdir(String(p));
+		},
+		// mkdtempSync(prefix, options) creates a directory whose name is
+		// prefix and six random characters, and returns its path.
+		mkdtempSync: function(prefix, opts) {
+			var encoding = fsEncodingOption(opts);
+			var created = __go_mkdtemp(mkdtempPrefix(prefix));
+			if (encoding === 'buffer') return Buffer.from(created);
+			return encoding ? Buffer.from(created).toString(encoding) : created;
 		},
 		readdirSync: function(p, opts) {
 			var withFileTypes = opts && opts.withFileTypes;
@@ -718,6 +775,11 @@ func nodeCompatJSSource() string {
 		try { fs.rmSync(path); if (cb) setTimeout(function() { cb(null); }, 0); }
 		catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
 	};
+	fs.mkdtemp = function(prefix, opts, cb) {
+		if (typeof opts === 'function') { cb = opts; opts = undefined; }
+		try { var created = fs.mkdtempSync(prefix, opts); if (cb) setTimeout(function() { cb(null, created); }, 0); }
+		catch(e) { if (cb) setTimeout(function() { cb(e); }, 0); }
+	};
 	// fs.promises — Promise wrappers around sync implementations.
 	fs.promises = {
 		readFile: function(p, opts) { try { return Promise.resolve(fs.readFileSync(p, opts)); } catch(e) { return Promise.reject(e); } },
@@ -726,6 +788,7 @@ func nodeCompatJSSource() string {
 		stat: function(p) { try { return Promise.resolve(fs.statSync(p)); } catch(e) { return Promise.reject(e); } },
 		readdir: function(p, opts) { try { return Promise.resolve(fs.readdirSync(p, opts)); } catch(e) { return Promise.reject(e); } },
 		mkdir: function(p, opts) { try { fs.mkdirSync(p, opts); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
+		mkdtemp: function(prefix, opts) { try { return Promise.resolve(fs.mkdtempSync(prefix, opts)); } catch(e) { return Promise.reject(e); } },
 		rm: function(p, opts) { try { fs.rmSync(p, opts); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
 		copyFile: function(src, dest) { try { fs.copyFileSync(src, dest); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
 		rename: function(o, n) { try { fs.renameSync(o, n); return Promise.resolve(); } catch(e) { return Promise.reject(e); } },
@@ -917,6 +980,7 @@ func nodeCompatJSSource() string {
 	});
 	p.cwd = function() { return __go_cwd(); };
 	p.pid = __go_pid();
+	p.execPath = __go_exec_path();
 	p.platform = _platform;
 	p.arch = '__ARCH__';
 	p.version = 'v20.0.0';
@@ -1466,7 +1530,20 @@ func nodeCompatJSSource() string {
 		platform: function() { return _platform; },
 		arch: function() { return p.arch; },
 		homedir: function() { return __go_getenv('HOME'); },
-		tmpdir: function() { return __go_getenv('TMPDIR') || '/tmp'; },
+		// tmpdir() is Node's: TMPDIR, TMP or TEMP, or /tmp, without a
+		// trailing slash; on Windows TEMP, TMP or the system's temp, without
+		// a trailing backslash unless it is a drive's root.
+		tmpdir: function() {
+			var dir;
+			if (_platform === 'win32') {
+				dir = __go_getenv('TEMP') || __go_getenv('TMP') || (__go_getenv('SystemRoot') || __go_getenv('windir')) + '\\temp';
+				if (dir.length > 1 && dir[dir.length - 1] === '\\' && dir[dir.length - 2] !== ':') dir = stringSlice(dir, 0, -1);
+				return dir;
+			}
+			dir = __go_getenv('TMPDIR') || __go_getenv('TMP') || __go_getenv('TEMP') || '/tmp';
+			if (dir.length > 1 && dir[dir.length - 1] === '/') dir = stringSlice(dir, 0, -1);
+			return dir;
+		},
 		hostname: function() { return __go_os_hostname(); },
 		type: function() { return _platform === 'darwin' ? 'Darwin' : 'Linux'; },
 		release: function() { return ''; },
