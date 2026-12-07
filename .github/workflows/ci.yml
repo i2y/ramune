@@ -104,3 +104,49 @@ jobs:
         run: make test-downstream
         env:
           CGO_ENABLED: ${{ runner.os == 'Linux' && '0' || '' }}
+
+  # Windows has no JavaScriptCore, so Ramune runs there on Ekuma only. The job
+  # does not fail the workflow: Node's fs is the earlier polyfill there
+  # (internal/nodefs has no Windows translation), and tests that assume POSIX
+  # paths or file systems still fail on it.
+  test-windows-ekuma:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash
+    env:
+      CGO_ENABLED: "0"
+
+    steps:
+      # The test fixtures compare bytes, so the checkout keeps LF line endings.
+      - name: Keep line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+
+      - name: Build ekuma
+        run: go build -tags ekuma -o ramune-ekuma.exe ./cmd/ramune
+
+      - name: Vet ekuma
+        run: go vet -tags ekuma -unsafeptr=false . ./cmd/ramune
+
+      - name: Test ekuma
+        run: go test -tags ekuma -count=1 -timeout 600s .
+
+      - name: Test ekuma CLI
+        if: ${{ !cancelled() }}
+        run: go test -tags ekuma -count=1 -timeout 120s ./cmd/ramune
+
+      - name: Smoke test CLI
+        if: ${{ !cancelled() }}
+        run: ./ramune-ekuma.exe eval "1+1"
