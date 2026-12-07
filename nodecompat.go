@@ -5442,7 +5442,9 @@ func nodeCompatJSSource() string {
 	// its attributes are valid for it.
 	function loadImport(referrer, specifier, attributes) {
 		var request = resolveImport(referrer, specifier);
-		var key = request.url + '\u0000' + (objectHasOwn(attributes, 'type') ? attributes.type : '');
+		// As Node's loadCache, whose key is the URL and the type, the
+		// implicit javascript for none.
+		var key = request.url + '\u0000' + (objectHasOwn(attributes, 'type') ? attributes.type : 'javascript');
 		var cached = mapGet(importCache, key);
 		if (cached !== undefined) return cached;
 		// As Node's defaultLoad, a data: URL's source and format come before
@@ -5467,9 +5469,10 @@ func nodeCompatJSSource() string {
 		for (var i = 0; i < keys.length; i++) {
 			if (keys[i] !== 'type') throw new codes.ERR_IMPORT_ATTRIBUTE_UNSUPPORTED(keys[i], attributes[keys[i]], url);
 		}
-		// Node ignores the type of a module whose format it does not know
-		// (formatTypeMap), which then fails (throwUnknownModuleFormat).
-		if (format === null) return;
+		// Node ignores the type of a module whose format its formatTypeMap
+		// lacks: one it does not know (null), which then fails
+		// (throwUnknownModuleFormat), and TypeScript's.
+		if (format === null || format === 'typescript') return;
 		var hasType = objectHasOwn(attributes, 'type');
 		if (format === 'json') {
 			if (attributes.type === 'json') return;
@@ -5589,13 +5592,23 @@ func nodeCompatJSSource() string {
 		return tryExtensions(path.resolve(packagePath, 'index'), moduleExtensions(), false) || undefined;
 	}
 	// fileRequest is the request for the module of the file absPath, whose
-	// URL has the query search and the fragment hash.
+	// URL has the query search and the fragment hash. Its format is as much
+	// of Node's as the validation of import attributes needs: json, a
+	// TypeScript format (Node's module-typescript and commonjs-typescript),
+	// or javascript.
 	function fileRequest(absPath, search, hash) {
+		var extension = path.extname(absPath);
+		var format = 'javascript';
+		if (extension === '.json') {
+			format = 'json';
+		} else if (extension === '.ts' || extension === '.mts' || extension === '.cts' || extension === '.tsx') {
+			format = 'typescript';
+		}
 		return {
 			kind: 'file',
 			path: absPath,
 			url: filePathToURL(absPath).href + search + hash,
-			format: path.extname(absPath) === '.json' ? 'json' : 'javascript'
+			format: format
 		};
 	}
 	// evaluateImport loads the module of request and returns its namespace,

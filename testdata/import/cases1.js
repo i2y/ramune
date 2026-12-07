@@ -257,4 +257,20 @@ module.exports = [
       return [e.name, e.code];
     }
   },
+  // Node's formatTypeMap has no TypeScript format, so the type attribute of a TypeScript
+  // module is ignored; other attributes fail, and so does a JavaScript module's type.
+  () => Promise.all([['./fixtures/attributes.mts?json', { type: 'json' }], ['./fixtures/attributes.mts?css', { type: 'css' }],
+    ['./fixtures/attributes.mts?javascript', { type: 'javascript' }], ['./fixtures/attributes.cts?json', { type: 'json' }],
+    ['./fixtures/attributes.mts?foo', { foo: 'bar' }], ['./fixtures/attributes.mjs?javascript', { type: 'javascript' }]]
+    .map(([specifier, attributes]) => import(specifier, { with: attributes }).then((ns) => ['fulfilled', ns.default], (e) => [e.name, e.code]))),
+  // The cache of the loader has an entry per URL and type, where no type is the type javascript.
+  async () => {
+    const out = [];
+    for (const attributes of [{ type: 'javascript' }, { foo: 'bar' }, {}, { type: 'json' }]) {
+      out.push(await import('./fixtures/attributes.mts?cached', { with: attributes }).then((ns) => ['fulfilled', ns.default], (e) => [e.name, e.code]));
+    }
+    out.push(await import('./fixtures/attributes.mjs?cached', { with: { type: 'javascript' } }).then(() => 'fulfilled', (e) => e.code));
+    out.push(await import('./fixtures/attributes.mjs?cached').then((ns) => ns.default, (e) => e.code));
+    return out;
+  },
 ];
