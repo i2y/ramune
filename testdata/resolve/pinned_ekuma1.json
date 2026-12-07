@@ -9,46 +9,6 @@
     },
     "reason": "Ramune cannot load addons: its conditions are those of Node with --no-addons, without node-addons"
   },
-  "195": {
-    "result": {
-      "object": "[object Object]",
-      "props": {
-        "result": {
-          "object": "[object Object]",
-          "props": {
-            "code": "MODULE_NOT_FOUND",
-            "message": "Cannot find module 'foo'\nRequire stack:\n- <root>/resolve-options-paths-entry-number-bare/app/probe.js",
-            "name": "Error",
-            "requireStack": [
-              "<root>/resolve-options-paths-entry-number-bare/app/probe.js"
-            ]
-          }
-        },
-        "warnings": []
-      }
-    },
-    "reason": "Ramune's path.resolve does not validate its arguments, so a paths entry that is not a string does not throw Node's ERR_INVALID_ARG_TYPE from path.resolve"
-  },
-  "196": {
-    "result": {
-      "object": "[object Object]",
-      "props": {
-        "result": {
-          "object": "[object Object]",
-          "props": {
-            "code": "MODULE_NOT_FOUND",
-            "message": "Cannot find module 'foo'\nRequire stack:\n- <root>/resolve-options-paths-entry-undefined-bare/app/probe.js",
-            "name": "Error",
-            "requireStack": [
-              "<root>/resolve-options-paths-entry-undefined-bare/app/probe.js"
-            ]
-          }
-        },
-        "warnings": []
-      }
-    },
-    "reason": "Ramune's path.resolve does not validate its arguments, so a paths entry that is not a string does not throw Node's ERR_INVALID_ARG_TYPE from path.resolve"
-  },
   "223": {
     "result": {
       "object": "[object Object]",

@@ -960,6 +960,39 @@ add('static-import-missing-package', async (dir) => {
   return imported(loadProbe(dir), './entry.mjs');
 });
 
+// Paths the loader resolves as Node's path module does: a main that is an absolute path or
+// leaves the package, mains and paths entries with dot segments or a trailing separator.
+add('loader-path-main-absolute', async (dir) => {
+  writeCJS(dir, 'target/main.js');
+  const probe = setupPackage(dir, 'pkg', { name: 'pkg', main: path.join(dir, 'target/main.js') });
+  return probe.require('pkg');
+});
+add('loader-path-main-outside-package', async (dir) => {
+  writeCJS(dir, 'shared/main.js');
+  const probe = setupPackage(dir, 'pkg', { name: 'pkg', main: '../../shared/main.js' });
+  return probe.require('pkg');
+});
+add('loader-path-main-dot-segments', async (dir) => {
+  const probe = setupPackage(dir, 'pkg', { name: 'pkg', main: './x/../lib/./main.js' }, { 'lib/main.js': CJS });
+  return probe.require('pkg');
+});
+add('loader-path-main-trailing-separator', async (dir) => {
+  const probe = setupPackage(dir, 'pkg', { name: 'pkg', main: 'lib/' }, { 'lib/index.js': CJS });
+  return probe.require('pkg');
+});
+add('loader-path-paths-entry-trailing-separator', async (dir) => {
+  writePackage(dir, 'pkg', { name: 'pkg' }, { 'index.js': CJS });
+  return loadProbe(dir).resolve('pkg', { paths: [path.join(dir, 'app') + path.sep] });
+});
+add('loader-path-paths-entry-dot-segments', async (dir) => {
+  writePackage(dir, 'pkg', { name: 'pkg' }, { 'index.js': CJS });
+  return loadProbe(dir).resolve('pkg', { paths: [path.join(dir, 'app') + '/x/../.'] });
+});
+add('loader-path-relative-request-paths-entry-trailing-separator', async (dir) => {
+  writeCJS(dir, 'lib/file.js');
+  return loadProbe(dir).resolve('./file', { paths: [path.join(dir, 'lib') + path.sep] });
+});
+
 // Remove the temporary root. Its absence after the run is part of the corpus contract.
 add('zz-cleanup', async () => {
   fs.rmSync(root, { recursive: true, force: true });

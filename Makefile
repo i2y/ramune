@@ -53,6 +53,7 @@ test: test-jsc
 	go test -count=1 -timeout 120s ./internal/zlib
 	go test -count=1 -timeout 120s ./internal/nodefs
 	go test -count=1 -timeout 120s ./internal/nodeos
+	go test -count=1 -timeout 120s ./internal/nodepath
 
 # The tests that run JavaScriptCore.
 test-jsc:

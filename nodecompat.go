@@ -70,26 +70,10 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.installProcessDirLocked(); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_path_join", goPathJoin); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_path_resolve", goPathResolve); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_path_dirname", goPathDirname); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_path_basename", goPathBasename); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_path_relative", goPathRelative); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_path_normalize", goPathNormalize); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_path_is_absolute", goPathIsAbsolute); err != nil {
-		return err
+	for name, fn := range pathNatives {
+		if err := r.registerFuncLocked(name, fn); err != nil {
+			return err
+		}
 	}
 	if err := r.registerFuncLocked("__go_spawn_process_sync", func(args []any) (any, error) {
 		if len(args) >= 1 {
@@ -291,6 +275,8 @@ func nodeCompatJSSource() string {
 	var stringReplace = uncurryThis(String.prototype.replace);
 	var stringToLowerCase = uncurryThis(String.prototype.toLowerCase);
 	var ramuneUtilBridge = globalThis.__ramuneUtil;
+	// process.platform (guessPlatform).
+	var _platform = '__PLATFORM__';
 	// Node's own modules, which load on first use (inspect_lazy.js).
 	function nodeModule(id) { return ramuneUtilBridge.requireNode(id); }
 	function nodeEventEmitter() { return nodeModule('events'); }
@@ -308,52 +294,90 @@ func nodeCompatJSSource() string {
 
 	// --- path ---
 	// The path functions of the runtime's own code (the module loaders
-	// below), over Go's path/filepath. require('path') is Node's lib/path.js.
-	// It uses no builtin a script can replace.
-	var pathEndsWith = uncurryThis(String.prototype.endsWith);
-	var pathLastIndexOf = uncurryThis(String.prototype.lastIndexOf);
-	var path = {
-		join: function() {
-			return reflectApply(__go_path_join, null, arguments);
-		},
-		resolve: function() {
-			return reflectApply(__go_path_resolve, null, arguments);
-		},
-		dirname: function(p) { return __go_path_dirname(p); },
-		basename: function(p, ext) {
-			var b = __go_path_basename(p);
-			if (ext && pathEndsWith(b, ext)) b = stringSlice(b, 0, -ext.length);
-			return b;
-		},
-		relative: function(from, to) { return __go_path_relative(from, to); },
-		normalize: function(p) { return __go_path_normalize(p); },
-		isAbsolute: function(p) { return __go_path_is_absolute(p); },
-		sep: '/',
-		delimiter: ':',
-		posix: null, // set below
-		win32: null,
-		extname: function(p) {
-			var base = __go_path_basename(p);
-			var i = pathLastIndexOf(base, '.');
-			if (i <= 0) return '';
-			return stringSlice(base, i);
-		},
-		parse: function(p) {
-			var dir = __go_path_dirname(p);
-			var base = __go_path_basename(p);
-			var ext = path.extname(p);
-			var name = ext ? stringSlice(base, 0, -ext.length) : base;
-			var root = stringSlice(p, 0, 1) === '/' ? '/' : '';
-			return { root: root, dir: dir, base: base, ext: ext, name: name };
-		},
-		format: function(obj) {
-			var dir = obj.dir || obj.root || '';
-			var base = obj.base || ((obj.name || '') + (obj.ext || ''));
-			if (dir && dir !== obj.root) return dir + '/' + base;
-			return dir + base;
+	// below): Node's path.posix, or path.win32 on Windows, as Node's loaders
+	// have them, in Go (internal/nodepath). require('path') is Node's
+	// lib/path.js. The functions validate their arguments as Node's do, so
+	// that only strings reach Go, and resolve reads the working directory
+	// where Node's does. They use no builtin a script can replace.
+	var pathResolveNative = globalThis.__go_path_resolve;
+	var pathResolveInNative = globalThis.__go_path_resolve_in;
+	var pathJoinNative = globalThis.__go_path_join;
+	var pathNormalizeNative = globalThis.__go_path_normalize;
+	var pathDirnameNative = globalThis.__go_path_dirname;
+	var pathBasenameNative = globalThis.__go_path_basename;
+	var pathExtnameNative = globalThis.__go_path_extname;
+	var pathIsAbsoluteNative = globalThis.__go_path_is_absolute;
+	delete globalThis.__go_path_resolve;
+	delete globalThis.__go_path_resolve_in;
+	delete globalThis.__go_path_join;
+	delete globalThis.__go_path_normalize;
+	delete globalThis.__go_path_dirname;
+	delete globalThis.__go_path_basename;
+	delete globalThis.__go_path_extname;
+	delete globalThis.__go_path_is_absolute;
+	var pathArraySlice = uncurryThis(Array.prototype.slice);
+	// validatePathString is Node's validateString, as the path functions
+	// call it.
+	function validatePathString(value, name) {
+		if (typeof value !== 'string') throw new (nodeModule('internal/errors').codes.ERR_INVALID_ARG_TYPE)(name, 'string', value);
+	}
+	// resolveDirectory is the working directory Node's path.resolve reads
+	// for device (__go_path_resolve): process.cwd(), or on Windows, for a
+	// drive that a path names without a root, the drive's directory in the
+	// environment, or the drive's root when that one is on another drive.
+	// A directory that is not a string (process.cwd replaced) becomes one.
+	function resolveDirectory(device) {
+		var dir;
+		if (device === '') {
+			dir = p.cwd();
+		} else {
+			dir = p.env['=' + device] || p.cwd();
+			if (dir === undefined || (stringToLowerCase(stringSlice(dir, 0, 2)) !== stringToLowerCase(device) && stringCharCodeAt(dir, 2) === 92)) dir = device + '\\';
 		}
+		return typeof dir === 'string' ? dir : reflectApply(stringConcatFunction, '', [dir]);
+	}
+	var path = {
+		// Node's resolve validates the arguments from the last one back to
+		// the one that makes the path absolute, where its loop stops. Go
+		// resolves the strings after the last argument that is not one; when
+		// the path needs more, that argument is Node's error.
+		resolve: function() {
+			var k = arguments.length - 1;
+			while (k >= 0 && typeof arguments[k] === 'string') k--;
+			var resolved = reflectApply(pathResolveNative, null, k < 0 ? arguments : pathArraySlice(arguments, k + 1));
+			if (typeof resolved === 'string') return resolved;
+			if (k >= 0) validatePathString(arguments[k], 'paths[' + k + ']');
+			var args = [resolveDirectory(resolved[0])];
+			for (var i = 0; i < arguments.length; i++) args[i + 1] = arguments[i];
+			return reflectApply(pathResolveInNative, null, args);
+		},
+		join: function() {
+			for (var i = 0; i < arguments.length; i++) validatePathString(arguments[i], 'path');
+			return reflectApply(pathJoinNative, null, arguments);
+		},
+		normalize: function(p) {
+			validatePathString(p, 'path');
+			return pathNormalizeNative(p);
+		},
+		dirname: function(p) {
+			validatePathString(p, 'path');
+			return pathDirnameNative(p);
+		},
+		basename: function(p) {
+			validatePathString(p, 'path');
+			return pathBasenameNative(p);
+		},
+		extname: function(p) {
+			validatePathString(p, 'path');
+			return pathExtnameNative(p);
+		},
+		isAbsolute: function(p) {
+			validatePathString(p, 'path');
+			return pathIsAbsoluteNative(p);
+		},
+		sep: _platform === 'win32' ? '\\' : '/',
+		delimiter: _platform === 'win32' ? ';' : ':'
 	};
-	path.posix = path;
 
 	function nodeBufferClass() {
 		return ramuneUtilBridge.requireNode('buffer').Buffer;
@@ -1090,7 +1114,6 @@ func nodeCompatJSSource() string {
 	}
 
 	// --- process ---
-	var _platform = '__PLATFORM__';
 	// Node's process is an instance of a function named process, and
 	// EventEmitter.prototype is its prototype's prototype
 	// (lib/internal/bootstrap/node.js). Node's events module loads with the
