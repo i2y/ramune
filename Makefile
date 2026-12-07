@@ -1,4 +1,4 @@
-.PHONY: all build build-cli build-toolchain build-ekuma fmt fmt-check vet test test-ekuma test-downstream test-wpt ci bench bench-go clean sync-tsgo sync-tsgo-pinned sync-rslint sync site tui-gifs
+.PHONY: all build build-cli build-toolchain build-ekuma fmt fmt-check vet test test-jsc test-ekuma test-downstream test-wpt ci bench bench-go clean sync-tsgo sync-tsgo-pinned sync-rslint sync site tui-gifs
 
 all: ci
 
@@ -37,17 +37,31 @@ vet:
 	go vet -unsafeptr=false $$(go list ./... | grep -v '/internal/tsgo/' | grep -v '/internal/rslint/')
 	go vet -tags ekuma -unsafeptr=false . ./cmd/ramune
 
-test:
-	go test -run "^TestDependencies" -count=1 -timeout 120s .
-	go test -run "^TestWebSocket" -count=1 -timeout 60s .
-	go test -run "^TestHTTPCreateServer" -count=1 -timeout 60s .
-	go test -run "^TestWorker" -count=1 -timeout 60s .
-	go test -run "^Test[^DWHP]|^TestPool|^TestPerm|^TestProcess" -count=1 -timeout 120s .
-	go test -run "^Test[DWHP]" -skip "^TestDependencies|^TestWebSocket|^TestHTTPCreateServer|^TestWorker|^TestPool|^TestPerm|^TestProcess|^TestWPT$$" -count=1 -timeout 120s .
-	go test -count=1 -timeout 120s ./cmd/ramune
+# On macOS a process gets JavaScriptCore's JIT only with the JIT entitlement
+# that the ramune command is signed with (entitlements.plist), and go test runs
+# its test binaries without it. TESTEXEC signs them first
+# (scripts/jitexec.sh), so that the tests run JavaScriptCore as the ramune
+# command does. `make test JIT=0` runs them as a Go program without the
+# entitlement runs it.
+JIT ?= 1
+ifeq ($(shell uname -s)-$(JIT),Darwin-1)
+TESTEXEC := -exec $(CURDIR)/scripts/jitexec.sh
+endif
+
+test: test-jsc
 	go test -count=1 -timeout 300s ./cmd/ramune-toolchain
 	go test -count=1 -timeout 120s ./internal/zlib
 	go test -count=1 -timeout 120s ./internal/nodefs
+
+# The tests that run JavaScriptCore.
+test-jsc:
+	go test $(TESTEXEC) -run "^TestDependencies" -count=1 -timeout 120s .
+	go test $(TESTEXEC) -run "^TestWebSocket" -count=1 -timeout 60s .
+	go test $(TESTEXEC) -run "^TestHTTPCreateServer" -count=1 -timeout 60s .
+	go test $(TESTEXEC) -run "^TestWorker" -count=1 -timeout 60s .
+	go test $(TESTEXEC) -run "^Test[^DWHP]|^TestPool|^TestPerm|^TestProcess" -count=1 -timeout 120s .
+	go test $(TESTEXEC) -run "^Test[DWHP]" -skip "^TestDependencies|^TestWebSocket|^TestHTTPCreateServer|^TestWorker|^TestPool|^TestPerm|^TestProcess|^TestWPT$$" -count=1 -timeout 120s .
+	go test $(TESTEXEC) -count=1 -timeout 120s ./cmd/ramune
 
 # The toolchain tests build the ramune binary with the same tags, so lint
 # configs are evaluated on Ekuma too.

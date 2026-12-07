@@ -74,9 +74,16 @@ jobs:
         env:
           CGO_ENABLED: "0"
 
+      # make test runs the macOS tests with JavaScriptCore's JIT, as the ramune
+      # command has it; a Go program without the JIT entitlement runs
+      # JavaScriptCore without it.
       - name: Test (macOS)
         if: runner.os == 'macOS'
         run: make test
+
+      - name: Test without the JIT (macOS)
+        if: runner.os == 'macOS'
+        run: make test-jsc JIT=0
 
       - name: Test ekuma (Linux)
         if: matrix.os == 'ubuntu-24.04'
