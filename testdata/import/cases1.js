@@ -273,4 +273,32 @@ module.exports = [
     out.push(await import('./fixtures/attributes.mjs?cached').then((ns) => ns.default, (e) => e.code));
     return out;
   },
+  // An ES module has a module per URL: a query or a fragment makes a module of its own, which
+  // evaluates once and whose import.meta.url keeps them; an empty query or fragment does not.
+  async () => {
+    const plain = await import('./fixtures/url_module.mjs');
+    const query = await import('./fixtures/url_module.mjs?a=1');
+    const fragment = await import('./fixtures/url_module.mjs#f');
+    const again = await import('./fixtures/url_module.mjs?a=1');
+    const empty = await import('./fixtures/url_module.mjs?#');
+    const both = await import('./fixtures/url_module.mjs?a=1#f');
+    return [plain === query, plain === fragment, query === again, plain === empty, query === both,
+      [plain, query, fragment, both].map((ns) => [ns.count, ns.url, ns.filenameHasSuffix]), globalThis.__urlModuleCount];
+  },
+  // A static import with a query takes the module of its URL, which import() shares.
+  async () => {
+    const importer = await import('./fixtures/url_importer.mjs');
+    const direct = await import('./fixtures/url_module.mjs?static');
+    return [importer.count, importer.url, direct.count, direct.url, globalThis.__urlModuleCount];
+  },
+  // A CommonJS module has one module per file, whatever the query.
+  async () => {
+    const a = await import('./fixtures/url_module.cjs?a');
+    const b = await import('./fixtures/url_module.cjs?b#c');
+    const c = await import('./fixtures/url_module.cjs');
+    return [a === b, a.default === b.default, a.default === c.default, a.default.count, globalThis.__urlCommonJSCount];
+  },
+  // A module with top-level await evaluates once per URL too.
+  () => Promise.all([import('./fixtures/url_tla.mjs?x'), import('./fixtures/url_tla.mjs?y'), import('./fixtures/url_tla.mjs?x')])
+    .then(([x, y, again]) => [x === again, x === y, x.count, y.count, x.url, y.url, globalThis.__urlAwaitCount]),
 ];

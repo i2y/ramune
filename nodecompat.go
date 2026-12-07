@@ -4392,8 +4392,9 @@ func nodeCompatJSSource() string {
 	// module's function: an async function for a module with top-level
 	// await. The module's import() calls (internal/importcall) call its
 	// import function, whose referrer is the file, and an ES module's
-	// import.meta is a call of its import.meta function.
-	function compileModuleFunction(code, filename, async) {
+	// import.meta is a call of its import.meta function, whose url is url
+	// or, when it is undefined, the file's.
+	function compileModuleFunction(code, filename, async, url) {
 		var body = 'return ' + (async ? 'async ' : '') + 'function (exports, require, module, __filename, __dirname) {' + code + '\n};';
 		var outer = compileFunctionNative('(function (__IMPORT_BINDING__, __IMPORT_META_BINDING__) { ' + body + ' })', filename);
 		if (typeof outer !== 'function') {
@@ -4403,7 +4404,7 @@ func nodeCompatJSSource() string {
 		} else {
 			mapSet(compiledScripts, filename, outer);
 		}
-		return outer(importFunction(filename), moduleImportMeta(filename));
+		return outer(importFunction(filename), moduleImportMeta(url !== undefined ? url : moduleURLOf(filename)));
 	}
 	// The scripts of the modules the loader compiled, by name, whose source
 	// lines internalBinding('errors') reads as V8 reads a script's
@@ -4749,31 +4750,45 @@ func nodeCompatJSSource() string {
 	// asynchronously, for import() and as the main module; require does
 	// not take it.
 	function moduleProtoCompile(content, filename, format) {
+		return evaluateModuleCode(this, compileModuleSource(content, filename, format, undefined), filename, undefined);
+	}
+	// compileModuleSource compiles content, the source of a module of the
+	// file filename, with __go_module_compile, and returns what it returns,
+	// [code, format], or throws the SyntaxError of a source that does not
+	// parse. url is the URL of an ES module that is not its file's
+	// (urlModule), or undefined.
+	function compileModuleSource(content, filename, format, url) {
 		var compiled = moduleCompileNative(content, filename, format);
-		if (compiled[1] === 'syntax-error') throw moduleSyntaxError(compiled, filename, content);
+		if (compiled[1] === 'syntax-error') throw moduleSyntaxError(compiled, filename, content, url);
+		return compiled;
+	}
+	// evaluateModuleCode runs compiled, the code of module whose file is
+	// filename (compileModuleSource), as Module.prototype._compile does,
+	// and returns what the module's function returns. url is as
+	// compileModuleSource's.
+	function evaluateModuleCode(module, compiled, filename, url) {
 		var code = compiled[0];
 		var outFormat = compiled[1];
-		weakMapSet(moduleFormats, this, outFormat);
-		var loadKind = weakMapGet(moduleLoadKinds, this);
+		weakMapSet(moduleFormats, module, outFormat);
+		var loadKind = weakMapGet(moduleLoadKinds, module);
 		var async = outFormat === 'module-async';
-		if (async && loadKind === undefined) throw requireAsyncModule(filename, weakMapGet(moduleLastParents, this));
+		if (async && loadKind === undefined) throw requireAsyncModule(filename, weakMapGet(moduleLastParents, module));
 		var esm = async || outFormat === 'module';
-		var compiledWrapper = esm ? compileModuleFunction(code, filename, async) : wrapSafe(filename, code);
+		var compiledWrapper = esm ? compileModuleFunction(code, filename, async, url) : wrapSafe(filename, code);
 		// import() finds the export names of a CommonJS module before it
 		// evaluates the module, as Node's createCJSModuleWrap does.
-		if (!esm && loadKind === 'import' && weakMapGet(pluginModules, this) !== true) cjsPreparseModuleExports(filename, true);
+		if (!esm && loadKind === 'import' && weakMapGet(pluginModules, module) !== true) cjsPreparseModuleExports(filename, true);
 		var dirname = path.dirname(filename);
-		var require = esm ? makeImportRequire(this) : makeRequireFunction(this);
-		var exports = this.exports;
+		var require = esm ? makeImportRequire(module) : makeRequireFunction(module);
+		var exports = module.exports;
 		var thisValue = exports;
-		var module = this;
 		if (requireDepth === 0) statCache = new resolutionMapConstructor();
-		this[kIsExecuting] = true;
+		module[kIsExecuting] = true;
 		var result;
 		try {
 			result = reflectApply(compiledWrapper, thisValue, [exports, require, module, filename, dirname]);
 		} finally {
-			this[kIsExecuting] = false;
+			module[kIsExecuting] = false;
 			if (requireDepth === 0) statCache = null;
 		}
 		if (!async) return result;
@@ -4786,11 +4801,12 @@ func nodeCompatJSSource() string {
 	// startColumn, endColumn, esm]. As Node does for a module's (its
 	// AppendExceptionLine), the error has the arrow that an uncaught one
 	// prints above itself (errorArrow), which names an ES module by its URL
-	// and a CommonJS one by its path.
+	// (url, when it is not its file's) and a CommonJS one by its path.
 	var syntaxErrorConstructor = SyntaxError;
-	function moduleSyntaxError(compiled, filename, content) {
+	function moduleSyntaxError(compiled, filename, content, url) {
 		var error = new syntaxErrorConstructor(compiled[0]);
-		var resourceName = compiled[5] === true ? moduleURLOf(filename) : filename;
+		var resourceName = filename;
+		if (compiled[5] === true) resourceName = url !== undefined ? url : moduleURLOf(filename);
 		setErrorArrow(error, resourceName, content, compiled[2], compiled[3], compiled[4]);
 		return error;
 	}
@@ -4832,7 +4848,8 @@ func nodeCompatJSSource() string {
 		}, function(reason) {
 			weakMapDelete(moduleEvaluations, module);
 			if (Module._cache[filename] === module) delete Module._cache[filename];
-			if (mapGet(dataModules, filename) === module) dataModulesDelete(dataModules, filename);
+			var url = module[kURL];
+			if (typeof url === 'string' && mapGet(urlModules, url) === module) urlModulesDelete(urlModules, url);
 			removeChild(weakMapGet(moduleLastParents, module), module);
 			if (isMain) webEvents.reportException(reason);
 		}]);
@@ -4878,6 +4895,15 @@ func nodeCompatJSSource() string {
 			module._compile(pluginResult.contents, filename, loader === 'ts' || loader === 'tsx' ? 'typescript' : undefined);
 			return;
 		}
+		var format = fileFormat(filename);
+		var loaded = loadSource(module, filename, format);
+		module._compile(loaded.source, filename, loaded.format);
+	};
+	// fileFormat returns the format of Node's loader for the file filename,
+	// which Module._extensions['.js'] loads: that of its extension, or of a
+	// .js, .ts or extensionless file the type of its package, or undefined
+	// where the source tells.
+	function fileFormat(filename) {
 		var format;
 		var typeFromPjson;
 		if (stringEndsWith(filename, '.cjs')) {
@@ -4904,9 +4930,8 @@ func nodeCompatJSSource() string {
 			typeFromPjson = typeFromPackageJSON(filename);
 			if (typeFromPjson === 'commonjs' || typeFromPjson === 'module') format = typeFromPjson;
 		}
-		var loaded = loadSource(module, filename, format);
-		module._compile(loaded.source, filename, loaded.format);
-	};
+		return format;
+	}
 	// Module._extensions['.json']: the module's exports are the file's JSON.
 	var extensionJSON = function(module, filename) {
 		var content = loadSource(module, filename, 'json').source;
@@ -4969,6 +4994,10 @@ func nodeCompatJSSource() string {
 			if (request.kind === 'builtin') return builtinModuleExports(request.id);
 			if (request.kind === 'dependency') return request.exports;
 			if (request.kind === 'data') return dataModuleExports(request);
+			if (request.suffix !== '') {
+				var moduleOfURL = urlModule(request);
+				if (moduleOfURL !== undefined) return urlModuleExports(moduleOfURL, request.url);
+			}
 			return wrapModuleLoad(request.path, module, false, kShouldSkipModuleHooks);
 		}
 		require.resolve = commonJSRequire.resolve;
@@ -5363,13 +5392,13 @@ func nodeCompatJSSource() string {
 		};
 	}
 	// moduleImportMeta returns the import.meta function of the ES module of
-	// the file filename, which the loader compiled: the module's
-	// import.meta object, whose main is false, as for every module but a
-	// program's entry.
-	function moduleImportMeta(filename) {
+	// the URL url, which the loader compiled: the module's import.meta
+	// object, whose main is false, as for every module but a program's
+	// entry.
+	function moduleImportMeta(url) {
 		var meta;
 		return function() {
-			if (meta === undefined) meta = createImportMeta(moduleURLOf(filename), false);
+			if (meta === undefined) meta = createImportMeta(url, false);
 			return meta;
 		};
 	}
@@ -5592,7 +5621,8 @@ func nodeCompatJSSource() string {
 		return tryExtensions(path.resolve(packagePath, 'index'), moduleExtensions(), false) || undefined;
 	}
 	// fileRequest is the request for the module of the file absPath, whose
-	// URL has the query search and the fragment hash. Its format is as much
+	// URL has the query search and the fragment hash (its suffix, which
+	// gives an ES module of its own: urlModule). Its format is as much
 	// of Node's as the validation of import attributes needs: json, a
 	// TypeScript format (Node's module-typescript and commonjs-typescript),
 	// or javascript.
@@ -5608,6 +5638,7 @@ func nodeCompatJSSource() string {
 			kind: 'file',
 			path: absPath,
 			url: filePathToURL(absPath).href + search + hash,
+			suffix: search + hash,
 			format: format
 		};
 	}
@@ -5624,6 +5655,11 @@ func nodeCompatJSSource() string {
 			// Node with --no-addons.
 			nodeModule('internal/util').emitExperimentalWarning('Importing addons');
 			throw dlopenDisabledError();
+		}
+		// The ES module of a URL with a query or a fragment is the URL's.
+		if (request.suffix !== '') {
+			var moduleOfURL = urlModule(request);
+			if (moduleOfURL !== undefined) return esModuleResult(moduleOfURL);
 		}
 		// As Node's createCJSModuleWrap and loadCJSModuleWithModuleLoad: the
 		// module is in the cache before it loads, and import() takes what
@@ -5692,11 +5728,12 @@ func nodeCompatJSSource() string {
 		request.source = result.body;
 		request.format = nodeModule('internal/modules/esm/get_format').defaultGetFormat(url, { __proto__: null, source: result.body });
 	}
-	// The modules of data: URLs, by URL: each URL has one, which, as no file
-	// has it, is not in require's cache. A module whose evaluation fails
+	// The modules whose identity is their URL, which are not in require's
+	// cache: those of data: URLs, and the ES modules of file: URLs with a
+	// query or a fragment (urlModule). A module whose evaluation fails
 	// leaves it, as a file's module leaves require's cache.
-	var dataModules = new Map();
-	var dataModulesDelete = uncurryThis(Map.prototype.delete);
+	var urlModules = new Map();
+	var urlModulesDelete = uncurryThis(Map.prototype.delete);
 	// dataModule returns the module of request, that of a data: URL with
 	// its source and format (loadDataURL), evaluating it the first time:
 	// translators.js's JSON and ES module translators, whose source is the
@@ -5706,7 +5743,7 @@ func nodeCompatJSSource() string {
 	// a format without a translator.
 	function dataModule(request) {
 		var url = request.url;
-		var module = mapGet(dataModules, url);
+		var module = mapGet(urlModules, url);
 		if (module !== undefined) return module;
 		var format = request.format;
 		if (format === 'wasm') throw new (importErrors().ERR_UNKNOWN_MODULE_FORMAT)(format, url);
@@ -5725,10 +5762,10 @@ func nodeCompatJSSource() string {
 				throw err;
 			}
 			module.loaded = true;
-			mapSet(dataModules, url, module);
+			mapSet(urlModules, url, module);
 			return module;
 		}
-		mapSet(dataModules, url, module);
+		mapSet(urlModules, url, module);
 		weakMapSet(moduleLoadKinds, module, 'import');
 		var threw = true;
 		try {
@@ -5736,7 +5773,7 @@ func nodeCompatJSSource() string {
 			threw = false;
 		} finally {
 			weakMapDelete(moduleLoadKinds, module);
-			if (threw) dataModulesDelete(dataModules, url);
+			if (threw) urlModulesDelete(urlModules, url);
 		}
 		if (weakMapGet(moduleEvaluations, module) === undefined) module.loaded = true;
 		return module;
@@ -5753,9 +5790,55 @@ func nodeCompatJSSource() string {
 	// of request, that of a data: URL, takes: its exports.
 	function dataModuleExports(request) {
 		loadDataURL(request);
-		var module = dataModule(request);
-		if (weakMapGet(moduleEvaluations, module) !== undefined) throw requireAsyncModule(request.url, undefined);
+		return urlModuleExports(dataModule(request), request.url);
+	}
+	// urlModuleExports is what an ES module's static import of module, a
+	// module of the URL url (urlModules), takes: its exports, which one
+	// with top-level await does not have while it evaluates.
+	function urlModuleExports(module, url) {
+		if (weakMapGet(moduleEvaluations, module) !== undefined) throw requireAsyncModule(url, undefined);
 		return module.exports;
+	}
+	// urlModule returns the module of request, that of a file whose URL
+	// has a query or a fragment, when the file is an ES module, evaluating
+	// it the first time. Node's loader has a module per URL, so the URL
+	// has a module of its own, not the file's in require's cache, whose
+	// import.meta.url keeps the query and the fragment. It returns
+	// undefined for a CommonJS module, which Node loads once per file
+	// (createCJSModuleWrap takes CJSModule._cache[filename]), and for a
+	// file a plugin of Ramune.plugin() loads: the file's module is theirs.
+	function urlModule(request) {
+		var url = request.url;
+		var module = mapGet(urlModules, url);
+		if (module !== undefined) return module;
+		var filename = request.path;
+		if (request.format === 'json' || stringEndsWith(filename, '.node')) return undefined;
+		var resolvePlugin = globalThis.__bunPluginResolve;
+		if (typeof resolvePlugin === 'function') {
+			var plugin = resolvePlugin(filename);
+			if (plugin && plugin.callback) return undefined;
+		}
+		var format = fileFormat(filename);
+		if (format === 'commonjs' || format === 'commonjs-typescript') return undefined;
+		module = new Module(filename, null);
+		module.filename = filename;
+		module.paths = Module._nodeModulePaths(module.path);
+		module[kURL] = url;
+		var loaded = loadSource(module, filename, format);
+		var compiled = compileModuleSource(loaded.source, filename, loaded.format, url);
+		if (compiled[1] !== 'module' && compiled[1] !== 'module-async') return undefined;
+		mapSet(urlModules, url, module);
+		weakMapSet(moduleLoadKinds, module, 'import');
+		var threw = true;
+		try {
+			evaluateModuleCode(module, compiled, filename, url);
+			threw = false;
+		} finally {
+			weakMapDelete(moduleLoadKinds, module);
+			if (threw) urlModulesDelete(urlModules, url);
+		}
+		if (weakMapGet(moduleEvaluations, module) === undefined) module.loaded = true;
+		return module;
 	}
 	// throwUnknownModuleFormat is Node's (lib/internal/modules/esm/load.js):
 	// the failure of a module of a format the loader does not know, which
