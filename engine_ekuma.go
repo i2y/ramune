@@ -402,6 +402,12 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 		initErr <- fmt.Errorf("ramune: failed to capture startup globals: %w", err)
 		return
 	}
+	if cfg.nodeCompat {
+		if err := r.installProcessStateSwitchLocked(); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to install process state switch: %w", err)
+			return
+		}
+	}
 
 	// Install user-provided modules.
 	for _, m := range cfg.modules {

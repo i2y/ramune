@@ -127,6 +127,9 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.installSignalsLocked(); err != nil {
 		return err
 	}
+	if err := r.installOSProcessLocked(); err != nil {
+		return err
+	}
 	if err := r.registerFuncLocked("__go_process_exit", func(args []any) (any, error) {
 		code := 0
 		if len(args) > 0 {
@@ -1434,6 +1437,240 @@ func nodeCompatJSSource() string {
 		return BigInt(raw[0]) * BigInt(1000000000) + BigInt(raw[1]);
 	};
 	p.memoryUsage = function() { return { rss: 0, heapTotal: 0, heapUsed: 0, external: 0, arrayBuffers: 0 }; };
+
+	// Node's per-thread process methods load on first use: per_thread.js
+	// needs util.inspect's format, and loading inspect at Runtime construction
+	// would defeat the lazy module graph. Each wrapper has the public function's
+	// name and delegates to Node's verbatim implementation once called.
+	var processPerThread;
+	var processRawMethods;
+	var processWrappedMethods;
+	function setupProcessMethods() {
+		if (processWrappedMethods !== undefined) return processWrappedMethods;
+		processPerThread = ramuneUtilBridge.requireNode('internal/process/per_thread');
+		processRawMethods = ramuneUtilBridge.requireNode('internal/ramune/process_methods_binding');
+		processWrappedMethods = processPerThread.wrapProcessMethods(processRawMethods);
+		return processWrappedMethods;
+	}
+	function processDelegate(name) {
+		return function() {
+			setupProcessMethods();
+			return reflectApply(processWrappedMethods[name], this, arguments);
+		};
+	}
+	function rawProcessDelegate(name) {
+		return function() {
+			setupProcessMethods();
+			return reflectApply(processRawMethods[name], this, arguments);
+		};
+	}
+	for (var processMethodNames = ['cpuUsage', 'threadCpuUsage', 'resourceUsage', 'memoryUsage', 'execve', 'loadEnvFile', '_rawDebug'], processMethodIndex = 0; processMethodIndex < processMethodNames.length; processMethodIndex++) {
+		(function(name) {
+			p[name] = processDelegate(name);
+			objectDefineProperty(p[name], 'name', { __proto__: null, value: name, configurable: true });
+		})(processMethodNames[processMethodIndex]);
+	}
+	p.memoryUsage.rss = rawProcessDelegate('rss');
+	p.uptime = rawProcessDelegate('uptime');
+	p.availableMemory = rawProcessDelegate('availableMemory');
+	p.constrainedMemory = rawProcessDelegate('constrainedMemory');
+	var processHrtime = function hrtime(time) {
+		setupProcessMethods();
+		p.hrtime = processPerThread.hrtime;
+		p.hrtime.bigint = processPerThread.hrtimeBigInt;
+		return processPerThread.hrtime(time);
+	};
+	processHrtime.bigint = function hrtimeBigInt() {
+		setupProcessMethods();
+		p.hrtime = processPerThread.hrtime;
+		p.hrtime.bigint = processPerThread.hrtimeBigInt;
+		return processPerThread.hrtimeBigInt();
+	};
+	p.hrtime = processHrtime;
+	p.ref = function ref(maybeRefable) {
+		setupProcessMethods();
+		return processPerThread.ref(maybeRefable);
+	};
+	p.unref = function unref(maybeRefable) {
+		setupProcessMethods();
+		return processPerThread.unref(maybeRefable);
+	};
+	// process.finalization is node's lazy accessor over
+	// internal/process/finalization.js.
+	var finalizationModule;
+	objectDefineProperty(p, 'finalization', {
+		__proto__: null,
+		get: function() {
+			if (finalizationModule === undefined) finalizationModule = ramuneUtilBridge.requireNode('internal/process/finalization').createFinalization();
+			return finalizationModule;
+		},
+		set: function(value) { finalizationModule = value; },
+		enumerable: true,
+		configurable: true
+	});
+	p.openStdin = function openStdin() {
+		p.stdin.resume();
+		return p.stdin;
+	};
+	// process.abort writes the JavaScript stack as node's abort does, then dies
+	// by SIGABRT with the signal's default action. A worker gets node's
+	// unavailable operation error.
+	if (__go_owns_process_state()) {
+		p.abort = function abort() {
+			try {
+				if (typeof __go_stderr_raw === 'function') __go_stderr_raw(String(new Error().stack || '') + '\n');
+			} catch (_) {}
+			setupProcessMethods();
+			processRawMethods.abort();
+		};
+	} else {
+		p.abort = function unavailableInWorkerAbort() {
+			throw new (nodeErrors().codes.ERR_WORKER_UNSUPPORTED_OPERATION)('process.abort()');
+		};
+		p.abort.disabled = true;
+	}
+	// node_binding.cc's DLOpen checks --no-addons, which Ramune always
+	// behaves as, before it looks at the arguments.
+	p.dlopen = function dlopen() {
+		var error = new Error('Cannot load native addon because loading addons is disabled.');
+		error.code = 'ERR_DLOPEN_DISABLED';
+		throw error;
+	};
+	p._debugEnd = function _debugEnd() {};
+	p._startProfilerIdleNotifier = function _startProfilerIdleNotifier() {};
+	p._stopProfilerIdleNotifier = function _stopProfilerIdleNotifier() {};
+	if (__go_owns_process_state()) {
+		p._debugProcess = function _debugProcess(pid) {
+			setupProcessMethods();
+			return processRawMethods._debugProcess.apply(this, arguments);
+		};
+	}
+	// ppid and title are process object's accessors (node_process_object.cc).
+	objectDefineProperty(p, 'ppid', {
+		__proto__: null,
+		get: function() { setupProcessMethods(); return processRawMethods.getppid(); },
+		enumerable: true,
+		configurable: true
+	});
+	objectDefineProperty(p, 'title', {
+		__proto__: null,
+		get: function() { setupProcessMethods(); return processRawMethods.getTitle(); },
+		set: __go_owns_process_state() ? function(value) { setupProcessMethods(); processRawMethods.setTitle(value); } : undefined,
+		enumerable: true,
+		configurable: true
+	});
+	// debugPort starts at node's inspector default. The runtime has no
+	// inspector, but the setter keeps the C++ setter's range check.
+	var debugPortValue = 9229;
+	objectDefineProperty(p, 'debugPort', {
+		__proto__: null,
+		get: function() { return debugPortValue; },
+		set: __go_owns_process_state() ? function(value) {
+			var port = value | 0;
+			if ((port !== 0 && port < 1024) || port > 65535) {
+				var error = new RangeError('process.debugPort must be 0 or in range 1024 to 65535');
+				error.code = 'ERR_OUT_OF_RANGE';
+				throw error;
+			}
+			debugPortValue = port;
+		} : undefined,
+		enumerable: true,
+		configurable: true
+	});
+	p.domain = null;
+	p._preload_modules = [];
+	p._linkedBinding = function _linkedBinding(name) {
+		var error = new Error('No such binding was linked: ' + name);
+		error.code = 'ERR_INVALID_MODULE';
+		throw error;
+	};
+	objectDefineProperty(p, 'argv0', {
+		__proto__: null,
+		enumerable: true,
+		configurable: false,
+		get: function() { setupProcessMethods(); return processRawMethods.argv0(); }
+	});
+	// features, release and config: node's keys and shapes, with Ramune's
+	// facts. tls is true because crypto/tls functionality in this runtime is
+	// implemented over Go's TLS stack; there is no OpenSSL or BoringSSL.
+	var processFeatures = {
+		inspector: false,
+		debug: false,
+		uv: true,
+		ipv6: true,
+		tls_alpn: true,
+		tls_sni: true,
+		tls_ocsp: false,
+		tls: true,
+		openssl_is_boringssl: false
+	};
+	// lib/internal/bootstrap/node.js makes these five getters. typescript's
+	// getter is installed by the TypeScript setup; Ramune's true value is
+	// 'transform'.
+	for (var featureGetters = { cached_builtins: false, require_module: true, dtls: false, quic: false, typescript: 'transform' }, featureGetterNames = Object.keys(featureGetters), featureGetterIndex = 0; featureGetterIndex < featureGetterNames.length; featureGetterIndex++) {
+		(function(name) {
+			objectDefineProperty(processFeatures, name, {
+				__proto__: null, get: function() { return featureGetters[name]; }, enumerable: true, configurable: true
+			});
+		})(featureGetterNames[featureGetterIndex]);
+	}
+	objectDefineProperty(p, 'features', {
+		__proto__: null, enumerable: true, writable: false, configurable: false, value: processFeatures
+	});
+	var processRelease = {
+		name: 'node',
+		sourceUrl: 'https://nodejs.org/download/release/v20.0.0/node-v20.0.0.tar.gz',
+		headersUrl: 'https://nodejs.org/download/release/v20.0.0/node-v20.0.0-headers.tar.gz'
+	};
+	for (var processReleaseNames = Object.keys(processRelease), processReleaseIndex = 0; processReleaseIndex < processReleaseNames.length; processReleaseIndex++) {
+		(function(name) {
+			objectDefineProperty(processRelease, name, {
+				__proto__: null, value: processRelease[name], writable: false, enumerable: true, configurable: true
+			});
+		})(processReleaseNames[processReleaseIndex]);
+	}
+	objectDefineProperty(p, 'release', {
+		__proto__: null, enumerable: true, writable: false, configurable: true, value: processRelease
+	});
+	function deepFreezeProcessConfig(object) {
+		if (object !== null && typeof object === 'object') {
+			for (var keys = Object.keys(object), i = 0; i < keys.length; i++) deepFreezeProcessConfig(object[keys[i]]);
+		}
+		return objectFreeze(object);
+	}
+	var processArchForConfig = p.arch;
+	var processConfig = deepFreezeProcessConfig({
+		variables: {
+			asan: 0,
+			host_arch: processArchForConfig,
+			target_arch: processArchForConfig,
+			is_debug: 0,
+			node_use_dtls: false,
+			node_use_quic: false,
+			v8_enable_i18n_support: typeof Intl === 'object' && Intl !== null ? 1 : 0
+		},
+		target_defaults: { default_configuration: 'Release' }
+	});
+	objectDefineProperty(p, 'config', {
+		__proto__: null, enumerable: true, configurable: true, value: processConfig
+	});
+	p.getBuiltinModule = function getBuiltinModule(id) {
+		if (typeof id !== 'string') ramuneUtilBridge.requireNode('internal/validators').validateString(id, 'id');
+		var normalized = normalizeRequirableId(id);
+		return normalized === undefined ? undefined : builtinModuleExports(normalized);
+	};
+	// POSIX credential getters. The setters and process-state operations are
+	// attached after startup capture by Node's bootstrap switch for this
+	// thread's kind (os_node.go).
+	if (_platform !== 'win32') {
+		function processCredentials() { return ramuneUtilBridge.requireNode('internal/ramune/credentials_binding'); }
+		for (var credentialNames = ['getuid', 'geteuid', 'getgid', 'getegid', 'getgroups'], credentialIndex = 0; credentialIndex < credentialNames.length; credentialIndex++) {
+			(function(name) {
+				p[name] = function() { return processCredentials()[name](); };
+				objectDefineProperty(p[name], 'name', { __proto__: null, value: name, configurable: true });
+			})(credentialNames[credentialIndex]);
+		}
+	}
 
 	// process's EventEmitter methods until Node's events module loads. They
 	// keep the listeners in EventEmitter's own fields (_events, _eventsCount,
@@ -2846,7 +3083,8 @@ func nodeCompatJSSource() string {
 		'querystring': true,
 		'url': true,
 		'assert': true,
-		'assert/strict': true
+		'assert/strict': true,
+		'os': true
 	};
 	objectDefineProperty(ramuneUtilBridge, 'defineBuiltinModule', {
 		__proto__: null, value: defineBuiltinModule, writable: false, enumerable: false, configurable: false
@@ -2898,62 +3136,6 @@ func nodeCompatJSSource() string {
 		return sys;
 	});
 	defineBuiltinModule('dns/promises', function() { return builtinModuleExports('dns').promises; });
-	// --- os ---
-	// Built on first require. Its constants are Node's: os.constants is
-	// internalBinding('constants').os, whose signals lib/os.js freezes.
-	defineBuiltinModule('os', function() {
-		var osModule = {
-			platform: function() { return _platform; },
-			arch: function() { return p.arch; },
-			// homedir() is uv_os_homedir: HOME (USERPROFILE on Windows) of
-			// the process's environment, or the user database's.
-			homedir: function() { return envNative('homedir'); },
-			// tmpdir() is Node's: the first of TMPDIR, TMP and TEMP that is
-			// not empty, without a trailing slash (credentials' getTempDir),
-			// or /tmp; on Windows TEMP, TMP or the system's temp, without a
-			// trailing backslash unless it is a drive's root.
-			tmpdir: function() {
-				var dir;
-				if (_platform === 'win32') {
-					var env = p.env;
-					dir = env.TEMP || env.TMP || (env.SystemRoot || env.windir) + '\\temp';
-					if (dir.length > 1 && dir[dir.length - 1] === '\\' && dir[dir.length - 2] !== ':') dir = stringSlice(dir, 0, -1);
-					return dir;
-				}
-				dir = safeGetenv('TMPDIR') || safeGetenv('TMP') || safeGetenv('TEMP');
-				if (!dir) return '/tmp';
-				if (dir.length > 1 && dir[dir.length - 1] === '/') dir = stringSlice(dir, 0, -1);
-				return dir;
-			},
-			hostname: function() { return __go_os_hostname(); },
-			type: function() { return _platform === 'darwin' ? 'Darwin' : 'Linux'; },
-			release: function() { return ''; },
-			cpus: function() {
-				var n = typeof __go_os_num_cpus === 'function' ? __go_os_num_cpus() : 4;
-				var arr = [];
-				for (var i = 0; i < n; i++) arr.push({model: 'CPU', speed: 2400});
-				return arr;
-			},
-			totalmem: function() { return 8 * 1024 * 1024 * 1024; },
-			freemem: function() { return 4 * 1024 * 1024 * 1024; },
-			userInfo: function() { return JSON.parse(__go_os_userinfo()); },
-			networkInterfaces: function() { return {}; },
-			endianness: function() { return 'LE'; }
-		};
-		var constants = ramuneUtilBridge.nodeConstants().os;
-		objectFreeze(constants.signals);
-		objectDefineProperty(osModule, 'constants', {
-			__proto__: null, configurable: false, enumerable: true, writable: false, value: constants
-		});
-		objectDefineProperty(osModule, 'EOL', {
-			__proto__: null, configurable: true, enumerable: true, writable: false, value: _platform === 'win32' ? '\r\n' : '\n'
-		});
-		objectDefineProperty(osModule, 'devNull', {
-			__proto__: null, configurable: true, enumerable: true, writable: false, value: _platform === 'win32' ? '\\\\.\\nul' : '/dev/null'
-		});
-		return osModule;
-	});
-
 	// The constants module (lib/constants.js): os.constants' dlopen, errno,
 	// priority and signals, and fs.constants, frozen. Node also copies
 	// crypto.constants, OpenSSL's, which the runtime does not have.

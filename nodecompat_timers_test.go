@@ -327,16 +327,19 @@ func TestNodeProcessHrtimeMonotonicBigintAndValidation(t *testing.T) {
 		var diff = process.hrtime(first);
 		var b2 = process.hrtime.bigint();
 		var invalid = [];
-		[{}, [1], [1, 'x'], 'time'].forEach(function(value) {
-			try { process.hrtime(value); invalid.push(false); } catch (e) { invalid.push(e instanceof TypeError); }
+		[{}, [1], 'time'].forEach(function(value) {
+			try { process.hrtime(value); invalid.push(false); } catch (e) {
+				invalid.push((Array.isArray(value) && value.length === 1) ? e instanceof RangeError : e instanceof TypeError);
+			}
 		});
+		var stringElement = process.hrtime([1, 'x']);
 		return JSON.stringify([
 			Array.isArray(first) && first.length === 2,
 			Number.isInteger(first[0]) && Number.isInteger(first[1]),
 			first[0] >= 0 && first[1] >= 0 && first[1] < 1e9,
 			diff[0] >= 0 && diff[1] >= 0 && diff[1] < 1e9,
 			typeof b1 === 'bigint' && b2 >= b1,
-			invalid.every(Boolean)
+			invalid.every(Boolean) && Number.isNaN(stringElement[1])
 		]);
 	})()`)
 	if got != "[true,true,true,true,true,true]" {

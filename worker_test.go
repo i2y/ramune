@@ -2,6 +2,7 @@ package ramune_test
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/i2y/ramune"
@@ -15,7 +16,7 @@ func TestWorkerBasic(t *testing.T) {
 	defer rt.Close()
 
 	// Write a worker script that doubles workerData and sends it back.
-	workerFile := "/tmp/ramune_test_worker_basic.js"
+	workerFile := filepath.Join(t.TempDir(), "worker_basic.js")
 	err = os.WriteFile(workerFile, []byte(`
 		var { parentPort, workerData } = require('worker_threads');
 		parentPort.postMessage(workerData * 2);
@@ -80,7 +81,7 @@ func TestWorkerPostMessage(t *testing.T) {
 	defer rt.Close()
 
 	// Write a worker script that echoes received messages back.
-	workerFile := "/tmp/ramune_test_worker_echo.js"
+	workerFile := filepath.Join(t.TempDir(), "worker_echo.js")
 	err = os.WriteFile(workerFile, []byte(`
 		var { parentPort } = require('worker_threads');
 		parentPort.on('message', function(msg) {

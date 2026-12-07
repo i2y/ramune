@@ -3,15 +3,18 @@ package ramune_test
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
 func TestBunFileReadWrite(t *testing.T) {
 	r := sharedNodeCompat(t)
+	file := filepath.Join(t.TempDir(), "ramune_bun_test.txt")
+	quoted := strconv.Quote(file)
 
 	v, err := r.Eval(`
-		Bun.write("/tmp/ramune_bun_test.txt", "bun compat test");
-		var f = Bun.file("/tmp/ramune_bun_test.txt");
+		Bun.write(` + quoted + `, "bun compat test");
+		var f = Bun.file(` + quoted + `);
 		var result = {
 			name: f.name,
 			exists: f.exists()
@@ -28,7 +31,7 @@ func TestBunFileReadWrite(t *testing.T) {
 		t.Fatalf("got %s", s)
 	}
 
-	r.Exec(`require('fs').rmSync('/tmp/ramune_bun_test.txt')`)
+	r.Exec(`require('fs').rmSync(` + quoted + `)`)
 }
 
 func TestBunVersion(t *testing.T) {
@@ -148,16 +151,16 @@ func TestBunMarkdown(t *testing.T) {
 func TestBunArchiveTarUntar(t *testing.T) {
 	r := sharedNodeCompat(t)
 
+	dir := t.TempDir()
+	outDir := t.TempDir()
 	v, err := r.Eval(`
 		(function() {
 			var fs = require('fs');
-			var dir = '/tmp/ramune_archive_test';
-			try { fs.mkdirSync(dir, { recursive: true }); } catch(e) {}
+			var dir = ` + strconv.Quote(dir) + `;
 			fs.writeFileSync(dir + '/a.txt', 'hello');
 			fs.writeFileSync(dir + '/b.txt', 'world');
 			var b64 = Bun.Archive.tar({ files: ['a.txt', 'b.txt'], cwd: dir, gzip: true });
-			var outDir = '/tmp/ramune_archive_out';
-			try { fs.mkdirSync(outDir, { recursive: true }); } catch(e) {}
+			var outDir = ` + strconv.Quote(outDir) + `;
 			var files = Bun.Archive.untar({ output: outDir, gzip: true }, b64);
 			var a = fs.readFileSync(outDir + '/a.txt', 'utf8');
 			var b = fs.readFileSync(outDir + '/b.txt', 'utf8');

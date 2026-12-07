@@ -986,6 +986,7 @@ function buildModuleSupport() {
 			ramuneBinding.reportException(error);
 		},
 		getErrorSourcePositions: getErrorSourcePositions,
+		exitCodes: { __proto__: null, kNoFailure: 0 },
 	};
 	// internalBinding('constants'), made on first use: os and fs are the
 	// objects of os.constants and fs.constants (nodeConstants in
@@ -1050,6 +1051,15 @@ function buildModuleSupport() {
 		loopTimers: state.loopTimers,
 		// The Go native of nodebinding/signal_wrap.js, signal(op, ...).
 		signal: state.signalNative,
+		// The Go natives of nodebinding/os.js, process_methods.js and credentials.js.
+		os: state.osNative,
+		processMethods: state.processMethodsNative,
+		ownsProcessState: state.processMethodsNative !== undefined && state.processMethodsNative('ownsProcessState'),
+		reallyExit: function reallyExit(code) { state.reallyExitNative(code); },
+		kill: function kill(pid, sig) { return state.signalNative('kill', pid, sig); },
+		cwd: function cwd() { return state.cwdNative(); },
+		chdir: function chdir(directory) { return state.chdirNative(directory); },
+		umask: function umask(mask) { return state.umaskNative(mask); },
 		// The WHATWG URL constructor at startup, for nodebinding/url.js, and
 		// the Go native of the url and encoding_binding bindings,
 		// nodeURL(op, ...) (goNodeURL in url_node.go).
@@ -1090,6 +1100,10 @@ function buildModuleSupport() {
 		diagnostics_channel: 'binding:diagnostics_channel',
 		url: 'binding:url',
 		encoding_binding: 'binding:encoding_binding',
+		os: 'binding:os',
+		credentials: 'binding:credentials',
+		process_methods: 'binding:process_methods',
+		dotenv: 'binding:dotenv',
 	};
 	function internalBinding(name) {
 		if (bindingModules[name] !== undefined) return requireInternal(bindingModules[name]);
@@ -1265,7 +1279,7 @@ function buildModuleSupport() {
 	};
 	var startupSnapshotModule = {
 		__proto__: null,
-		namespace: { __proto__: null, isBuildingSnapshot: function isBuildingSnapshot() { return false; }, addDeserializeCallback: function addDeserializeCallback() {} },
+		namespace: { __proto__: null, isBuildingSnapshot: function isBuildingSnapshot() { return false; }, addDeserializeCallback: function addDeserializeCallback() {}, addSerializeCallback: function addSerializeCallback() {} },
 	};
 	// Blob and File are the web platform's implementations, captured before
 	// user code ran, in place of Node's internal/blob and internal/file.
@@ -1605,6 +1619,16 @@ function buildModuleSupport() {
 		'binding:diagnostics_channel': true,
 		'binding:url': true,
 		'binding:encoding_binding': true,
+		'binding:os': true,
+		'binding:credentials': true,
+		'binding:process_methods': true,
+		'binding:dotenv': true,
+		'os': true,
+		'internal/process/per_thread': true,
+		'internal/process/worker_thread_only': true,
+		'internal/bootstrap/switches/does_own_process_state': true,
+		'internal/bootstrap/switches/does_not_own_process_state': true,
+		'internal/process/finalization': true,
 		'diagnostics_channel': true,
 		'punycode': true,
 		'fs': true,
@@ -1686,6 +1710,10 @@ function buildModuleSupport() {
 	var shimFactories = {
 		__proto__: null,
 		'internal/event_target': eventTargetModule,
+		'internal/ramune/process_methods_binding': function() { return internalBinding('process_methods'); },
+		'internal/ramune/credentials_binding': function() { return internalBinding('credentials'); },
+		'internal/worker': function() { const owns = state.processMethodsNative !== undefined && state.processMethodsNative('ownsProcessState'); return { __proto__: null, isMainThread: owns, ownsProcessState: owns }; },
+		'internal/bootstrap/switches/worker_thread_only': function() { return { ownsProcessState: state.processMethodsNative !== undefined && state.processMethodsNative('ownsProcessState') }; },
 	};
 	// Node's EventTarget keeps its maximum number of listeners per event
 	// type in properties named by symbols of the events module, whose
@@ -1745,7 +1773,13 @@ function buildModuleSupport() {
 			P.ObjectDefineProperty(state.modules, id, { __proto__: null, value: moduleObject, writable: true, enumerable: false, configurable: true });
 			var wrapper = state.compileNodeModule(id);
 			try {
-				reflectApply(wrapper, moduleObject.exports, [moduleObject.exports, requireInternal, moduleObject, state.process, internalBinding, primordials]);
+				// Bootstrap switches are process setup code, so unlike the other
+				// internal modules they receive the process object itself: their
+				// assignments are how Node attaches process.chdir, process.umask
+				// and the credential setters.
+				var moduleProcess = id === 'internal/bootstrap/switches/does_own_process_state' ||
+					id === 'internal/bootstrap/switches/does_not_own_process_state' ? state.realProcess : state.process;
+				reflectApply(wrapper, moduleObject.exports, [moduleObject.exports, requireInternal, moduleObject, moduleProcess, internalBinding, primordials]);
 				runLoadHooks(id, moduleObject.exports);
 			} catch (e) {
 				delete state.modules[id];

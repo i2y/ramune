@@ -121,10 +121,12 @@ func TestAllPermissionsDefault(t *testing.T) {
 	}
 	defer rt.Close()
 
+	file := filepath.Join(t.TempDir(), "ramune_perm_all.txt")
+	quoted := strconv.Quote(file)
 	v, err := rt.Eval(`
-		require('fs').writeFileSync('/tmp/ramune_perm_all.txt', 'ok');
-		var content = require('fs').readFileSync('/tmp/ramune_perm_all.txt', 'utf8');
-		require('fs').rmSync('/tmp/ramune_perm_all.txt');
+		require('fs').writeFileSync(` + quoted + `, 'ok');
+		var content = require('fs').readFileSync(` + quoted + `, 'utf8');
+		require('fs').rmSync(` + quoted + `);
 		content;
 	`)
 	if err != nil {

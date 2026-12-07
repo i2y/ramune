@@ -580,6 +580,7 @@ function ensureNodeLoader() {
 		var state = {
 			__proto__: null,
 			process: makeNodeProcess(),
+			get realProcess() { return startupProcess; },
 			lazyContext: makeLazyContext(),
 			compileNodeModule: compileNodeModuleGo,
 			nodeNatives: nodeNativesGo,
@@ -601,6 +602,12 @@ function ensureNodeLoader() {
 			stdioNative: startupStdioNative,
 			nodeURL: startupNodeURL,
 			signalNative: startupSignalNative,
+			osNative: startupOsNative,
+			processMethodsNative: startupProcessMethodsNative,
+			cwdNative: startupCwdNative,
+			chdirNative: startupChdirNative,
+			umaskNative: startupUmaskNative,
+			reallyExitNative: startupReallyExitNative,
 			loopTimers: startupLoopTimers,
 			nodeConstants: nodeConstants,
 			queueTask: startupQueueTask,
@@ -698,6 +705,12 @@ var startupStdioNative;
 var startupNodeURL;
 // The Go native of nodebinding/signal_wrap.js (signal_node.go).
 var startupSignalNative;
+var startupOsNative;
+var startupProcessMethodsNative;
+var startupCwdNative;
+var startupChdirNative;
+var startupUmaskNative;
+var startupReallyExitNative;
 var startupLoopTimers;
 // The marks of markAsUntransferable(), which the structured serialization of
 // the web platform layer (webmessaging.go) keeps and checks.
@@ -860,6 +873,18 @@ function captureStartupGlobals() {
 		startupSignalNative = globalObject.__go_signal;
 		delete globalObject.__go_signal;
 	}
+	if (typeof globalObject.__go_os === 'function') {
+		startupOsNative = globalObject.__go_os;
+		delete globalObject.__go_os;
+	}
+	if (typeof globalObject.__go_process_methods === 'function') {
+		startupProcessMethodsNative = globalObject.__go_process_methods;
+		delete globalObject.__go_process_methods;
+	}
+	if (typeof globalObject.__go_cwd === 'function') startupCwdNative = globalObject.__go_cwd;
+	if (typeof globalObject.__go_chdir === 'function') startupChdirNative = globalObject.__go_chdir;
+	if (typeof globalObject.__go_umask === 'function') startupUmaskNative = globalObject.__go_umask;
+	if (typeof globalObject.__go_process_exit === 'function') startupReallyExitNative = globalObject.__go_process_exit;
 	var eventLoop = globalObject.__eventLoop;
 	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.queueTask === 'function') startupQueueTask = eventLoop.queueTask;
 	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.queueClose === 'function') startupQueueClose = eventLoop.queueClose;

@@ -1,0 +1,103 @@
+{
+  "13": {
+    "result": [
+      [
+        [
+          "name",
+          "value",
+          false,
+          true,
+          true
+        ],
+        [
+          "sourceUrl",
+          "value",
+          false,
+          true,
+          true
+        ],
+        [
+          "headersUrl",
+          "value",
+          false,
+          true,
+          true
+        ]
+      ],
+      {
+        "object": "[object Object]",
+        "props": {
+          "configurable": true,
+          "enumerable": true,
+          "value": {
+            "object": "[object Object]",
+            "props": {
+              "headersUrl": "https://nodejs.org/download/release/v20.0.0/node-v20.0.0-headers.tar.gz",
+              "name": "node",
+              "sourceUrl": "https://nodejs.org/download/release/v20.0.0/node-v20.0.0.tar.gz"
+            }
+          },
+          "writable": false
+        }
+      }
+    ],
+    "reason": "process.version intentionally remains v20.0.0, so process.release reports Node v20.0.0 and has no lts key"
+  },
+  "15": {
+    "result": [
+      "asan",
+      "host_arch",
+      "target_arch",
+      "is_debug",
+      "node_use_dtls",
+      "node_use_quic",
+      "v8_enable_i18n_support"
+    ],
+    "reason": "process.config intentionally holds only Ramune's small set of build facts, not the build variables of the reference Node binary"
+  },
+  "16": {
+    "result": [
+      true,
+      true,
+      {
+        "undefined": true
+      },
+      "object",
+      "function",
+      "function",
+      "function",
+      "function",
+      "function",
+      [
+        "Error",
+        "ERR_DLOPEN_DISABLED",
+        "Cannot load native addon because loading addons is disabled."
+      ],
+      [
+        "Error",
+        "ERR_INVALID_MODULE",
+        "No such binding was linked: missing"
+      ]
+    ],
+    "reason": "Ramune behaves as node --no-addons, whose DLOpen (node_binding.cc) throws ERR_DLOPEN_DISABLED before it checks its arguments; the reference run has addons enabled"
+  },
+  "19": {
+    "result": [
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      "transform"
+    ],
+    "reason": "process.features reports Ramune's true capabilities rather than the reference Node build's inspector, TLS, addon and TypeScript configuration"
+  }
+}

@@ -67,19 +67,7 @@ func (r *Runtime) installProcessDirLocked() error {
 		// code, the working directory, directory].
 		"__go_chdir": func(args []any) (any, error) {
 			dir, _ := argAt(args, 0).(string)
-			// uv_chdir takes a C string, which ends at the first NUL.
-			if i := strings.IndexByte(dir, 0); i >= 0 {
-				dir = dir[:i]
-			}
-			if err := r.perms.CheckRead(dir); err != nil {
-				return []any{"denied", err.Error(), dir}, nil
-			}
-			if err := os.Chdir(dir); err != nil {
-				cwd, _ := getwd()
-				return []any{"uv", float64(uvErrorOf(err)), cwd, dir}, nil
-			}
-			cwdGeneration.Add(1)
-			return nil, nil
+			return runtimeChdir(r, dir), nil
 		},
 		// __go_umask(mask) sets the file mode creation mask to mask, a
 		// 32-bit unsigned integer, and returns the one it replaced;
@@ -99,6 +87,25 @@ func (r *Runtime) installProcessDirLocked() error {
 			return err
 		}
 	}
+	return nil
+}
+
+// runtimeChdir is the chdir native's operation, shared by the process_methods
+// binding. Its result is null, ['denied', message, directory], or ['uv',
+// code, the working directory, directory].
+func runtimeChdir(r *Runtime, dir string) any {
+	// uv_chdir takes a C string, which ends at the first NUL.
+	if i := strings.IndexByte(dir, 0); i >= 0 {
+		dir = dir[:i]
+	}
+	if err := r.perms.CheckRead(dir); err != nil {
+		return []any{"denied", err.Error(), dir}
+	}
+	if err := os.Chdir(dir); err != nil {
+		cwd, _ := getwd()
+		return []any{"uv", float64(uvErrorOf(err)), cwd, dir}
+	}
+	cwdGeneration.Add(1)
 	return nil
 }
 
