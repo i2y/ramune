@@ -1,6 +1,7 @@
 package ramune_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -123,5 +124,43 @@ func TestWorkerPostMessage(t *testing.T) {
 	}
 	if s != "hello from parent" {
 		t.Fatalf("got %q, want %q", s, "hello from parent")
+	}
+}
+
+// TestWorkerFileURL checks a Worker of a file URL, which Node takes as the
+// file's path (lib/internal/worker.js).
+func TestWorkerFileURL(t *testing.T) {
+	rt, err := ramune.New(ramune.NodeCompat())
+	if err != nil {
+		t.Skipf("engine not available: %v", err)
+	}
+	defer rt.Close()
+
+	workerFile := filepath.Join(t.TempDir(), "worker_url.js")
+	if err := os.WriteFile(workerFile, []byte(`
+		require('worker_threads').parentPort.postMessage(__filename);
+	`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	quoted, _ := json.Marshal(workerFile)
+	v, err := rt.EvalAsync(`
+		new Promise(function(resolve, reject) {
+			var { Worker } = require('worker_threads');
+			var w = new Worker(require('url').pathToFileURL(` + string(quoted) + `));
+			w.on('message', function(msg) { w.terminate(); resolve(msg); });
+			w.on('error', reject);
+		})
+	`)
+	if err != nil {
+		t.Fatalf("EvalAsync failed: %v", err)
+	}
+	defer v.Close()
+	got, _ := v.GoString()
+	want, err := filepath.EvalSymlinks(workerFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("the worker's __filename is %q, want %q", got, want)
 	}
 }

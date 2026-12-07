@@ -521,7 +521,6 @@ var messaging = globalThis.__ramuneWebInternal.takeMessaging();
 messaging.attachHub(hubNatives);
 
 function nodeModule(id) { return ramuneUtil.requireNode(id); }
-function builtinModule(id) { return ramuneUtil.loadBuiltinModule(id); }
 function errorCodes() { return nodeModule('internal/errors').codes; }
 function validators() { return nodeModule('internal/validators'); }
 
@@ -1001,7 +1000,7 @@ function makeWorkerClass(EventEmitter) {
 			} else if (isURL(filename) && filename.protocol === 'data:') {
 				throw new Error('Workers from data: URLs are not supported');
 			} else if (isURL(filename)) {
-				filename = builtinModule('url').fileURLToPath(filename);
+				filename = nodeModule('url').fileURLToPath(filename);
 			} else if (typeof filename !== 'string') {
 				throw new codes.ERR_INVALID_ARG_TYPE('filename', ['string', 'URL'], filename);
 			} else if (path.isAbsolute(filename) || /^\.\.?[\\/]/.test(filename)) {
