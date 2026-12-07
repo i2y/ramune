@@ -20,11 +20,12 @@ type asyncProcess struct {
 	mu       sync.Mutex
 	events   []processEvent // pending events to deliver to JS
 	exited   bool
+	closed   bool // the last event, "close", is queued
 	exitCode int
 }
 
 type processEvent struct {
-	Kind      string // "stdout", "stderr", "exit", "error"
+	Kind      string // "stdout", "stderr", "exit", "close", "error"
 	Data      string
 	PayloadID int
 	Code      int
@@ -81,13 +82,14 @@ func (pm *processManager) spawnProcess(command string, args []string, opts child
 	pm.processes[id] = proc
 	pm.mu.Unlock()
 
-	// Wait for stdout/stderr readers to finish before signaling exit.
+	// The readers close their pipe at the end of the output.
 	var ioWg sync.WaitGroup
 	ioWg.Add(2)
 
 	// Read stdout in background goroutine.
 	go func() {
 		defer ioWg.Done()
+		defer stdout.Close()
 		reader := bufio.NewReader(stdout)
 		for {
 			chunk, err := reader.ReadBytes('\n')
@@ -109,6 +111,7 @@ func (pm *processManager) spawnProcess(command string, args []string, opts child
 	// Read stderr in background goroutine.
 	go func() {
 		defer ioWg.Done()
+		defer stderr.Close()
 		reader := bufio.NewReader(stderr)
 		for {
 			chunk, err := reader.ReadBytes('\n')
@@ -127,20 +130,31 @@ func (pm *processManager) spawnProcess(command string, args []string, opts child
 		}
 	}()
 
-	// Wait for process exit in background goroutine.
+	// Reap the process when it exits ("exit"), and end with "close" once
+	// both outputs have ended, as Node's ChildProcess emits them. The
+	// process is waited for with Process.Wait, not Cmd.Wait: Cmd.Wait closes
+	// the pipes as soon as the process exits, which loses the output the
+	// readers have not read yet (os/exec: it is incorrect to call Wait
+	// before all reads from the pipe have completed).
 	go func() {
-		err := cmd.Wait()
-		ioWg.Wait() // ensure all stdout/stderr is read before signaling exit
 		exitCode := 0
-		if err != nil {
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				exitCode = exitErr.ExitCode()
-			}
+		if state, err := cmd.Process.Wait(); err == nil {
+			exitCode = state.ExitCode()
 		}
+		// The process can read no more of its input.
+		stdin.Close()
 		proc.mu.Lock()
 		proc.exited = true
 		proc.exitCode = exitCode
 		proc.events = append(proc.events, processEvent{Kind: "exit", Code: exitCode})
+		proc.mu.Unlock()
+		if pm.wakeFn != nil {
+			pm.wakeFn()
+		}
+		ioWg.Wait()
+		proc.mu.Lock()
+		proc.closed = true
+		proc.events = append(proc.events, processEvent{Kind: "close", Code: exitCode})
 		proc.mu.Unlock()
 		if pm.wakeFn != nil {
 			pm.wakeFn()
@@ -162,20 +176,14 @@ func (pm *processManager) drainEvents(id int) []processEvent {
 	proc.mu.Lock()
 	events := proc.events
 	proc.events = nil
-	exited := proc.exited
+	closed := proc.closed
 	proc.mu.Unlock()
 
-	// Clean up finished processes.
-	if exited && len(events) > 0 {
-		// Check if exit event is in this batch — clean up after delivery.
-		for _, e := range events {
-			if e.Kind == "exit" {
-				pm.mu.Lock()
-				delete(pm.processes, id)
-				pm.mu.Unlock()
-				break
-			}
-		}
+	// A process whose last event is in this batch is done.
+	if closed {
+		pm.mu.Lock()
+		delete(pm.processes, id)
+		pm.mu.Unlock()
 	}
 
 	return events
@@ -239,19 +247,19 @@ func (pm *processManager) processEvents(r *Runtime) {
 		events []processEvent
 	}
 	var all []pidEvents
-	var exited []int
+	var closed []int
 	for id, proc := range pm.processes {
 		proc.mu.Lock()
 		if len(proc.events) > 0 {
 			all = append(all, pidEvents{id, proc.events})
 			proc.events = nil
-			if proc.exited {
-				exited = append(exited, id)
+			if proc.closed {
+				closed = append(closed, id)
 			}
 		}
 		proc.mu.Unlock()
 	}
-	for _, id := range exited {
+	for _, id := range closed {
 		delete(pm.processes, id)
 	}
 	pm.mu.Unlock()
@@ -503,10 +511,11 @@ func asyncSpawnJSSource() string {
 					emitChildOutput(child.stderr, takeBytePayload(ev.PayloadID));
 				} else if (ev.Kind === 'exit') {
 					child.exitCode = ev.Code;
+					child.emit('exit', ev.Code);
+				} else if (ev.Kind === 'close') {
 					endChildOutput(child.stdout);
 					endChildOutput(child.stderr);
 					child.emit('close', ev.Code);
-					child.emit('exit', ev.Code);
 					delete __activeProcesses[pid];
 				} else if (ev.Kind === 'error') {
 					child.emit('error', new Error(ev.Data));
