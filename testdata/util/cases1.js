@@ -460,4 +460,19 @@ add(() => {
   return sites.map((s) => [s.functionName, s.scriptName === __filename]);
 });
 
+// 65: util.aborted waits for AbortSignal.timeout(), which does not keep the
+// event loop alive; the reasons of abort() and AbortSignal.abort() given
+// none, and the timeout's.
+add(async () => {
+  const describe = (r) => [r instanceof DOMException, r.name, r.code, r.message];
+  const ac = new AbortController();
+  ac.abort();
+  const timeout = AbortSignal.timeout(1);
+  const resource = {};
+  const keep = setTimeout(() => {}, 1000);
+  await util.aborted(timeout, resource);
+  clearTimeout(keep);
+  return [describe(ac.signal.reason), describe(AbortSignal.abort().reason), describe(timeout.reason), typeof resource];
+});
+
 module.exports = cases;

@@ -91,44 +91,6 @@
     ],
     "reason": "Ramune deliberately exposes the Web Locks standard's LockManager and Lock interface objects; Node does not expose them"
   },
-  "7": {
-    "result": [
-      [
-        "AbortError",
-        20,
-        "The operation was aborted."
-      ],
-      [
-        "thrown",
-        "string"
-      ]
-    ],
-    "reason": "Ramune's existing AbortSignal default reason is a DOMException whose message is 'The operation was aborted.'; Node's message is 'This operation was aborted'"
-  },
-  "8": {
-    "result": [
-      1,
-      [
-        "AbortError",
-        20,
-        "The operation was aborted."
-      ],
-      false
-    ],
-    "reason": "Ramune's existing AbortSignal default reason is a DOMException whose message is 'The operation was aborted.'; Node's message is 'This operation was aborted'"
-  },
-  "14": {
-    "result": [
-      [
-        "AbortError",
-        20,
-        "The operation was aborted."
-      ],
-      false,
-      "second"
-    ],
-    "reason": "Ramune's existing AbortSignal default reason is a DOMException whose message is 'The operation was aborted.'; Node's message is 'This operation was aborted'"
-  },
   "18": {
     "result": [
       false,

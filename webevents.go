@@ -963,8 +963,12 @@ function* runAbortSteps(state) {
 	updateAbortSignalRetention(state.object);
 }
 
+// makeAbortError is the default reason of AbortSignal.abort() and
+// AbortController.prototype.abort(): a new "AbortError" DOMException, as the
+// DOM Standard says. The standard leaves the message open; this one, and
+// AbortSignal.timeout()'s, are Node's (lib/internal/abort_controller.js).
 function makeAbortError() {
-	return new DOMException('The operation was aborted.', 'AbortError');
+	return new DOMException('This operation was aborted', 'AbortError');
 }
 
 function createAbortSignal() {
@@ -1004,7 +1008,7 @@ class AbortSignal extends EventTarget {
 		// The timeout does not keep the event loop alive, as in Node.js, Deno
 		// and Bun: a script that waits for nothing else ends before it.
 		globalThis.__eventLoop.scheduleSteps(function() {
-			return signalAbortSteps(state, new DOMException('The operation timed out.', 'TimeoutError'));
+			return signalAbortSteps(state, new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
 		}, milliseconds, false);
 		return signal;
 	}
