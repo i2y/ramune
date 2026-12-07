@@ -821,16 +821,23 @@ class MessagePort extends EventTarget {
 		var endpoint = state.endpoint;
 		// Node.js serializes and transfers even when this port is closed or
 		// was itself transferred, then drops the message: the errors still
-		// surface, and a valid transfer list is still detached.
+		// surface, a valid transfer list is still detached, and the ports the
+		// message carries are closed, which their entangled ports learn.
 		if (endpoint.hubId !== 0) {
 			var outgoing = serializeForHub(message, transfer, this);
+			// The hub drops a message to a closed port itself.
 			if (!state.transferred && !endpoint.closed) hub.post(endpoint.hubId, '', outgoing.data, outgoing.ports, outgoing.shared, outgoing.buffers);
+			else for (var i = 0; i < outgoing.portIds.length; i++) hub.close(outgoing.portIds[i]);
 			return;
 		}
 		var serialized = serializeWithTransfer(message, transfer, this);
-		if (state.transferred) return;
 		var target = endpoint.entangled;
-		if (!target || endpoint.closed) return;
+		if (state.transferred || !target || endpoint.closed) {
+			for (var j = 0; j < serialized.transferredPorts.length; j++) {
+				closeEndpoint(portStates.get(serialized.transferredPorts[j]).endpoint);
+			}
+			return;
+		}
 		target.queue.push({
 			data: serialized.value,
 			ports: Object.freeze(serialized.transferredPorts.slice())
@@ -1443,7 +1450,7 @@ function serializeForHub(value, transferInput, sourcePort) {
 			hubIds.push(id);
 		}
 	}
-	return { data: data, buffers: writer.buffers, shared: writer.shared, ports: JSON.stringify(hubIds) };
+	return { data: data, buffers: writer.buffers, shared: writer.shared, ports: JSON.stringify(hubIds), portIds: hubIds };
 }
 
 // packShared gives the natives that post a message the parcel of its

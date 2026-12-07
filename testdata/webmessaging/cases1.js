@@ -448,4 +448,47 @@ module.exports = [
     worker.on('exit', () => resolve(result));
     worker.terminate();
   }),
+
+  // 72: a message posted through a closed port, a transferred one, or one
+  // whose entangled port closed is dropped, and the ports it carries are
+  // closed: their entangled ports get close.
+  () => new Promise((resolve) => {
+    const log = [];
+    function watch(label) {
+      const channel = new MessageChannel();
+      channel.port2.on('close', () => log.push(label));
+      channel.port2.on('message', (m) => log.push(['message', label, m]));
+      return channel.port1;
+    }
+    const closed = new MessageChannel();
+    closed.port1.close();
+    closed.port1.postMessage('x', [watch('through a closed port')]);
+    const moved = new MessageChannel();
+    const clone = structuredClone(moved.port1, { transfer: [moved.port1] });
+    moved.port1.postMessage('y', [watch('through a transferred port')]);
+    const alone = new MessageChannel();
+    alone.port2.close();
+    setTimeout(() => {
+      alone.port1.postMessage('z', [watch('to a closed partner')]);
+      setTimeout(() => {
+        clone.close();
+        moved.port2.close();
+        resolve(log.sort());
+      }, 100);
+    }, 50);
+  }),
+
+  // 73: the same through a closed port whose entangled port went to a
+  // worker, a message that would leave the Runtime.
+  () => new Promise((resolve) => {
+    const log = [];
+    const channel = new MessageChannel();
+    const worker = new Worker('', { eval: true });
+    worker.postMessage(null, [channel.port2]);
+    channel.port1.close();
+    const carried = new MessageChannel();
+    carried.port2.on('close', () => log.push('closed'));
+    channel.port1.postMessage('x', [carried.port1]);
+    worker.on('exit', () => setTimeout(() => resolve(log), 50));
+  }),
 ];
