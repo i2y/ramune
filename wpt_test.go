@@ -56,13 +56,13 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 	metaScripts := parseMetaScripts(string(testSrc), filepath.Dir(testPath))
 
 	// Load META script sources.
-	var metaSrcs []string
+	var metaSrcs []wptScript
 	for _, sp := range metaScripts {
 		data, err := os.ReadFile(sp)
 		if err != nil {
 			t.Skipf("cannot read META script %s: %v", sp, err)
 		}
-		metaSrcs = append(metaSrcs, string(data))
+		metaSrcs = append(metaSrcs, wptScript{string(data), wptURL(sp)})
 	}
 
 	// The test sees the URL a browser would load it from, on the origin the
@@ -376,11 +376,20 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 	// The scripts of the test page, in its order: shim, testharness.js,
 	// hooks, the META scripts, the test. Each runs as a script of its own,
 	// as each is a script element of the page: a "use strict" directive at
-	// the top of one applies to that script alone.
-	scripts := append([]string{shim, string(harness), hooks}, metaSrcs...)
-	scripts = append(scripts, string(testSrc), "done();")
+	// the top of one applies to that script alone. The page's own scripts
+	// have the URLs the WPT server serves them at, which stack traces and
+	// error events report; the runner's have none.
+	scripts := []wptScript{{shim, ""}, {string(harness), wptURL(filepath.Join(wptDir, "resources", "testharness.js"))}, {hooks, ""}}
+	scripts = append(scripts, metaSrcs...)
+	scripts = append(scripts, wptScript{string(testSrc), wptURL(testPath)}, wptScript{"done();", ""})
 	for _, script := range scripts {
-		if err := r.Exec(script); err != nil {
+		var err error
+		if script.url == "" {
+			err = r.Exec(script.source)
+		} else {
+			err = ramune.ExecNamed(r, script.source, script.url)
+		}
+		if err != nil {
 			// A script that throws while loading is a failure of the file:
 			// what it would have registered never ran. As in a browser,
 			// the page's other scripts still run.
@@ -473,6 +482,19 @@ func parseMetaScripts(src, testDir string) []string {
 	return paths
 }
 
+// wptScript is a script of a test page and the URL it has there, or "" for
+// the runner's own.
+type wptScript struct {
+	source string
+	url    string
+}
+
+// wptURL is the URL the WPT server serves the file at path in the checkout
+// at.
+func wptURL(path string) string {
+	return wptOrigin + "/" + filepath.ToSlash(strings.TrimPrefix(filepath.Clean(path), filepath.Clean(wptDir)+string(filepath.Separator)))
+}
+
 // wptCategory defines a set of WPT tests to run.
 type wptCategory struct {
 	Name  string
@@ -537,6 +559,13 @@ func TestWPT(t *testing.T) {
 		{"html/webappapis/timers", discoverWPTTests("html/webappapis/timers")},
 		{"html/webappapis/microtask-queuing", discoverWPTTests("html/webappapis/microtask-queuing")},
 		{"html/webappapis/structured-clone", discoverWPTTests("html/webappapis/structured-clone")},
+		{"html/webappapis/scripting", discoverWPTTests("html/webappapis/scripting")},
+		{"html/webappapis/system-state-and-capabilities", discoverWPTTests("html/webappapis/system-state-and-capabilities")},
+		// Structured cloning through MessageChannel. The directory's other
+		// tests need a browser's cross-origin isolation or Notifications.
+		{"html/infrastructure/safe-passing-of-structured-data", []string{
+			filepath.Join(wptDir, "html", "infrastructure", "safe-passing-of-structured-data", "messagechannel.any.js"),
+		}},
 		{"fetch/api/headers", discoverWPTTests("fetch/api/headers")},
 		{"fetch/api/request", discoverWPTTests("fetch/api/request")},
 		{"fetch/api/response", discoverWPTTests("fetch/api/response")},

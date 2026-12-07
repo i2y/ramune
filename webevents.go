@@ -1106,18 +1106,30 @@ defineGlobal('AbortController', AbortController);
 // --- ErrorEvent and PromiseRejectionEvent ---
 
 var errorEventStates = new WeakMap();
+var stringToWellFormed = String.prototype.toWellFormed;
 class ErrorEvent extends Event {
 	constructor(type, eventInitDict) {
 		if (arguments.length === 0) throw new TypeError("Failed to construct 'ErrorEvent': 1 argument required");
 		super(type, eventInitDict);
 		var init = dictionaryObject(eventInitDict);
-		errorEventStates.set(this, {
-			message: init === null || init.message === undefined ? '' : webIDLString(init.message),
-			filename: init === null || init.filename === undefined ? '' : webIDLString(init.filename),
-			lineno: init === null || init.lineno === undefined ? 0 : +init.lineno,
-			colno: init === null || init.colno === undefined ? 0 : +init.colno,
-			error: init === null || init.error === undefined ? null : init.error
-		});
+		// The attributes' initial values (error's is undefined), then
+		// ErrorEventInit's members present, converted in the lexicographic
+		// order Web IDL converts a dictionary's members in, after those of
+		// EventInit. lineno and colno are unsigned longs: ToUint32.
+		var state = { message: '', filename: '', lineno: 0, colno: 0, error: undefined };
+		if (init !== null) {
+			var colno = init.colno;
+			if (colno !== undefined) state.colno = colno >>> 0;
+			var error = init.error;
+			if (error !== undefined) state.error = error;
+			var filename = init.filename;
+			if (filename !== undefined) state.filename = callFunction(stringToWellFormed, webIDLString(filename));
+			var lineno = init.lineno;
+			if (lineno !== undefined) state.lineno = lineno >>> 0;
+			var message = init.message;
+			if (message !== undefined) state.message = webIDLString(message);
+		}
+		errorEventStates.set(this, state);
 	}
 	get message() { return errorEventStateOf(this).message; }
 	get filename() { return errorEventStateOf(this).filename; }
@@ -1234,41 +1246,150 @@ defineEventHandlerAttribute(globalThis, 'error', 'onerror');
 defineEventHandlerAttribute(globalThis, 'unhandledrejection', 'onunhandledrejection');
 defineEventHandlerAttribute(globalThis, 'rejectionhandled', 'onrejectionhandled');
 
-var reportDepth = 0;
 // The Node.js compatibility layer's handling of an exception or a rejection
 // that no listener canceled: uncaughtHook(error, fromPromise, promise)
 // reports whether it handled it, in place of the report on the console
 // (onUncaught in nodecompat.go).
 var uncaughtHook = null;
 
-function reportException(exception) {
-	if (reportDepth > 2) {
-		if (typeof console !== 'undefined' && console.error) console.error('Uncaught', exception);
-		return;
+// The global object's "in error reporting mode" (HTML): an exception
+// reported while the error event of another is being dispatched, such as
+// one that an error listener throws, is not dispatched again.
+var inErrorReportingMode = false;
+
+var ErrorConstructor = Error;
+var errorIsError = Error.isError;
+var objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+var objectGetPrototypeOf = Object.getPrototypeOf;
+var symbolToString = Symbol.prototype.toString;
+var stringSplit = String.prototype.split;
+var stringStartsWith = String.prototype.startsWith;
+var regExpExec = RegExp.prototype.exec;
+var weakMapGet = WeakMap.prototype.get;
+
+// The value of the data property key of object or of the first object on its
+// prototype chain that has the property, or undefined where that property is
+// an accessor: no getter runs.
+function dataProperty(object, key) {
+	for (var o = object; o !== null; o = objectGetPrototypeOf(o)) {
+		var desc = objectGetOwnPropertyDescriptor(o, key);
+		if (desc !== undefined) return callFunction(hasOwn, desc, 'value') ? desc.value : undefined;
 	}
-	reportDepth++;
-	try {
-		var message = '';
-		if (exception !== null && exception !== undefined) {
-			try { message = webIDLString(exception.message !== undefined ? exception.message : exception); } catch (_) { message = ''; }
+	return undefined;
+}
+
+// A string for value that runs no script code: a symbol's description form,
+// and for an object, which converting would call its methods, what
+// Object.prototype.toString gives an ordinary object or function.
+function describeValue(value) {
+	if (typeof value === 'string') return value;
+	if (typeof value === 'symbol') return callFunction(symbolToString, value);
+	if (typeof value === 'function') return '[object Function]';
+	if (value !== null && typeof value === 'object') return '[object Object]';
+	return '' + value;
+}
+
+// The message of HTML's "extract error information", which leaves it to the
+// implementation. As WebKit's sanitizedToString does, an error's is what
+// Error.prototype.toString would give, from its name and message data
+// properties (a DOMException's own name and message), without running a
+// getter; any other value is described as it is.
+function exceptionMessage(exception) {
+	if (!errorIsError(exception)) return describeValue(exception);
+	var name, message;
+	var state = callFunction(weakMapGet, domExceptionStates, exception);
+	if (state !== undefined) {
+		name = state.name;
+		message = state.message;
+	} else {
+		name = dataProperty(exception, 'name');
+		message = dataProperty(exception, 'message');
+	}
+	name = name === undefined ? 'Error' : describeValue(name);
+	message = message === undefined ? '' : describeValue(message);
+	if (name === '') return message;
+	if (message === '') return name;
+	return name + ': ' + message;
+}
+
+// A frame of a stack trace that names a script: JavaScriptCore writes
+// name@url:line:column, Ekuma "    at name (url:line:column)" or
+// "    at url:line:column".
+var stackFrame = /^(?:[^\n]*@|\s*at (?:[^\n]*\()?)([^\n]+?):(\d+):(\d+)\)?$/;
+
+// The location of the first frame in stack that is in a script of the
+// page's, as { filename, lineno, colno }, or null. The runtime's own scripts
+// have no URL (JavaScriptCore writes none, Ekuma <eval>), and its ports of
+// Node.js's modules are node: scripts.
+function stackLocation(stack) {
+	if (typeof stack !== 'string') return null;
+	var lines = callFunction(stringSplit, stack, '\n');
+	for (var i = 0; i < lines.length; i++) {
+		var match = callFunction(regExpExec, stackFrame, lines[i]);
+		if (match === null) continue;
+		var url = match[1];
+		if (url === '<eval>' || url === '[native code]' || callFunction(stringStartsWith, url, 'node:')) continue;
+		return { filename: url, lineno: +match[2], colno: +match[3] };
+	}
+	return null;
+}
+
+// Where an error was made: JavaScriptCore's sourceURL, line and column
+// properties, or the first frame of its stack. null for other values and for
+// errors that carry no location.
+function errorLocation(exception) {
+	if (exception === null || (typeof exception !== 'object' && typeof exception !== 'function')) return null;
+	var url = dataProperty(exception, 'sourceURL');
+	var line = dataProperty(exception, 'line');
+	var column = dataProperty(exception, 'column');
+	if (typeof url === 'string' && url !== '' && typeof line === 'number' && typeof column === 'number') {
+		return { filename: url, lineno: line, colno: column };
+	}
+	if (!errorIsError(exception)) return null;
+	return stackLocation(dataProperty(exception, 'stack'));
+}
+
+// The location of the running script: the first frame outside the runtime's
+// own scripts of a stack taken now.
+function runningScriptLocation() {
+	return stackLocation(new ErrorConstructor().stack);
+}
+
+// HTML's "report an exception" for the global object. locate, if given,
+// finds where the exception happened when the value does not carry that:
+// reportError's finds its caller.
+function reportException(exception, locate) {
+	var notHandled = true;
+	if (!inErrorReportingMode) {
+		// A proxy's traps can throw (a revoked one always does): its
+		// message is then empty and its location unknown.
+		var message = '', where = null;
+		try { message = exceptionMessage(exception); } catch (_) {}
+		try { where = errorLocation(exception); } catch (_) {}
+		if (where === null && locate !== undefined) {
+			try { where = locate(); } catch (_) {}
 		}
-		var init = { message: message, error: exception, cancelable: true };
-		if (exception !== null && typeof exception === 'object') {
-			// JavaScriptCore puts the throw site on Error objects.
-			try {
-				if (typeof exception.sourceURL === 'string') init.filename = exception.sourceURL;
-				if (typeof exception.line === 'number') init.lineno = exception.line;
-				if (typeof exception.column === 'number') init.colno = exception.column;
-			} catch (_) {}
+		// The event's attributes are set, not converted from a dictionary,
+		// so error is the exception even when that is undefined.
+		var event = new ErrorEvent('error', { cancelable: true });
+		var state = callFunction(weakMapGet, errorEventStates, event);
+		state.message = message;
+		if (where !== null) {
+			state.filename = where.filename;
+			state.lineno = where.lineno;
+			state.colno = where.colno;
 		}
-		var event = new ErrorEvent('error', init);
-		var notCanceled = dispatchEventImpl(globalThis, event, true);
-		if (notCanceled && (uncaughtHook === null || !uncaughtHook(exception, false)) &&
-			typeof console !== 'undefined' && console.error) {
-			console.error('Uncaught', exception);
+		state.error = exception;
+		inErrorReportingMode = true;
+		try {
+			notHandled = dispatchEventImpl(globalThis, event, true);
+		} finally {
+			inErrorReportingMode = false;
 		}
-	} finally {
-		reportDepth--;
+	}
+	if (notHandled && (uncaughtHook === null || !uncaughtHook(exception, false)) &&
+		typeof console !== 'undefined' && console.error) {
+		console.error('Uncaught', exception);
 	}
 }
 
@@ -1303,7 +1424,7 @@ function notifyUnhandledRejection(promise, reason) {
 
 defineGlobal('reportError', function reportError(exception) {
 	if (arguments.length === 0) throw new TypeError("Failed to execute 'reportError': 1 argument required");
-	reportException(exception);
+	reportException(exception, runningScriptLocation);
 });
 
 defineGlobal('queueMicrotask', function queueMicrotask(callback) {

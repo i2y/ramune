@@ -393,6 +393,88 @@ func TestQueueMicrotaskErrorEvent(t *testing.T) {
 	`)
 }
 
+// reportError reports as HTML's "report an exception" does: the error
+// event's message and location come from the exception without running its
+// getters, a value without a location gets the caller's, and an exception
+// reported while an error event is being dispatched goes to the console.
+func TestReportErrorAsHTML(t *testing.T) {
+	var stderr bytes.Buffer
+	r := newWebEventsRuntime(t, ramune.WithWinterTC(), ramune.WithStderr(&stderr))
+	defer r.Close()
+	const url = "https://example.test/page.js"
+	script := `
+		globalThis.__errors = [];
+		function check(cond, msg) { if (!cond) __errors.push(msg); }
+		function checkEq(actual, expected, msg) {
+			if (!Object.is(actual, expected)) __errors.push(msg + ': expected ' + String(expected) + ', got ' + String(actual));
+		}
+		var events = [];
+		function record(e) { events.push(e); e.preventDefault(); }
+		addEventListener('error', record);
+		var invoked = false;
+		var withGetters = {
+			get name() { invoked = true; return 'N'; },
+			get message() { invoked = true; return 'M'; },
+			toString: function () { invoked = true; return 'S'; }
+		};
+		var named = new Error('x');
+		Object.defineProperty(named, 'name', { get: function () { invoked = true; return 'N'; } });
+		reportError(1);
+		reportError(undefined);
+		reportError(new TypeError());
+		reportError(new Error('boom'));
+		reportError(new DOMException('m', 'AbortError'));
+		reportError(withGetters);
+		reportError(Symbol('s'));
+		reportError(named);
+		var revoked = Proxy.revocable({}, {});
+		revoked.revoke();
+		reportError(revoked.proxy);
+		check(!invoked, 'reportError ran a getter or toString');
+		var messages = events.map(function (e) { return e.message; });
+		checkEq(messages.join('|'), '1|undefined|TypeError|Error: boom|AbortError: m|[object Object]|Symbol(s)|Error: x|[object Object]', 'messages');
+		checkEq(events[0].filename, '` + url + `', 'caller filename');
+		checkEq(events[0].lineno, 18, 'caller line');
+		check(events[0].colno > 0, 'caller column');
+		checkEq(events[1].error, undefined, 'error of reportError(undefined)');
+		checkEq(events[3].filename, '` + url + `', 'error filename');
+		check(events[3].lineno === 21 && events[3].colno > 0, 'error location ' + events[3].lineno + ':' + events[3].colno);
+		removeEventListener('error', record);
+		var dispatched = 0;
+		addEventListener('error', function (e) {
+			dispatched++;
+			reportError('nested');
+			e.preventDefault();
+		});
+		reportError('outer');
+		checkEq(dispatched, 1, 'error events while in error reporting mode');
+
+		checkEq(new ErrorEvent('error').error, undefined, 'initial error');
+		checkEq(new ErrorEvent('error', { error: null }).error, null, 'error null');
+		checkEq(new ErrorEvent('error', { error: undefined }).error, undefined, 'error undefined');
+		checkEq(new ErrorEvent('error', { lineno: -1 }).lineno, 4294967295, 'lineno as unsigned long');
+		checkEq(new ErrorEvent('error', { colno: 4294967301 }).colno, 5, 'colno as unsigned long');
+		checkEq(new ErrorEvent('error', { filename: 'a\ud800' }).filename, 'a�', 'filename as USVString');
+		var order = [];
+		new ErrorEvent('error', new Proxy({}, { get: function (target, key) { if (typeof key === 'string') order.push(key); return undefined; } }));
+		checkEq(order.join(), 'bubbles,cancelable,composed,colno,error,filename,lineno,message', 'dictionary order');
+	`
+	if err := ramune.ExecNamed(r, script, url); err != nil {
+		t.Fatalf("exec: %v", err)
+	}
+	v, err := r.Eval(`globalThis.__errors.join("\n")`)
+	if err != nil {
+		t.Fatalf("read errors: %v", err)
+	}
+	defer v.Close()
+	if s, _ := v.GoString(); s != "" {
+		t.Fatalf("JS assertions failed:\n%s", s)
+	}
+	if !strings.Contains(stderr.String(), "Uncaught nested") {
+		t.Fatalf("the nested report is not on the console: %q", stderr.String())
+	}
+}
+
 func TestWebIDLShape(t *testing.T) {
 	r := newWebEventsRuntime(t)
 	defer r.Close()
