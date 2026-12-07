@@ -371,7 +371,7 @@ func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerO
 	// streams give it to the parent's process.stdout and process.stderr.
 	parent := wm.parent
 	rt, err := newInternal(NodeCompat(), WithFetch(), WithPermissions(parent.perms), asWorker(self),
-		withWorkerEnv(env, parent.procEnv),
+		withWorkerEnv(env, parent.procEnv), withWebLocks(parent.webLocks),
 		WithStdout(&workerStdio{hub: hub, end: self.parentEnd, kind: "stdout"}),
 		WithStderr(&workerStdio{hub: hub, end: self.parentEnd, kind: "stderr"}))
 	if err != nil {
@@ -1124,6 +1124,19 @@ function makeWorkerClass(EventEmitter) {
 	return Worker;
 }
 
+// internal/locks reads Node's internal/worker for the thread id in a
+// lock's clientId. The runtime's worker implementation already knows it
+// here; the lazy graph's small fallback does not.
+ramuneUtil.provideNodeModule('internal/worker', function() {
+	return {
+		__proto__: null,
+		isMainThread: isMainThread,
+		ownsProcessState: isMainThread,
+		threadId: threadId,
+		threadName: threadName
+	};
+});
+
 ramuneUtil.defineBuiltinModule('worker_threads', function() {
 	var Worker = makeWorkerClass(nodeModule('events'));
 	var internalBuffer = nodeModule('internal/buffer');
@@ -1137,7 +1150,7 @@ ramuneUtil.defineBuiltinModule('worker_threads', function() {
 			originalChdir(path);
 		};
 	}
-	return {
+	var exports = {
 		isInternalThread: false,
 		isMainThread: isMainThread,
 		MessagePort: MessagePortConstructor,
@@ -1157,6 +1170,10 @@ ramuneUtil.defineBuiltinModule('worker_threads', function() {
 		setEnvironmentData: setEnvironmentData,
 		getEnvironmentData: getEnvironmentData
 	};
+	// As Node's lib/worker_threads.js: the Web Locks API loads once locks is
+	// used.
+	nodeModule('internal/util').defineLazyProperties(exports, 'internal/locks', ['locks']);
+	return exports;
 });
 })();
 `

@@ -562,6 +562,7 @@ func TestWPT(t *testing.T) {
 		{"urlpattern", discoverWPTTests("urlpattern")},
 		{"dom/abort", discoverWPTTests("dom/abort")},
 		{"dom/events", discoverWPTTests("dom/events")},
+		{"web-locks", discoverWPTTests("web-locks")},
 		{"compression", discoverWPTTests("compression")},
 		{"streams", discoverWPTTests("streams")},
 		{"webmessaging", discoverWPTTests("webmessaging")},

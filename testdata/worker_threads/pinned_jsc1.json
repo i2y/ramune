@@ -18,9 +18,10 @@
       "workerData",
       "BroadcastChannel",
       "setEnvironmentData",
-      "getEnvironmentData"
+      "getEnvironmentData",
+      "locks"
     ],
-    "reason": "moveMessagePortToContext, postMessageToThread and locks are not implemented"
+    "reason": "moveMessagePortToContext and postMessageToThread are not implemented"
   },
   "7": {
     "result": [

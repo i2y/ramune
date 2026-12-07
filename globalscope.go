@@ -23,7 +23,9 @@ func (r *Runtime) installGlobalScope() error {
 			configurable: true
 		});
 	}
-	if (typeof globalThis.navigator === 'undefined') {
+	// Node.js compatibility's navigator is an accessor that loads Node's
+	// navigator on first use, so only its presence is tested.
+	if (!Object.prototype.hasOwnProperty.call(globalThis, 'navigator')) {
 		globalThis.navigator = { userAgent: ` + jsQuoteName(userAgent) + ` };
 	}
 })();`)

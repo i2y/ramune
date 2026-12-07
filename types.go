@@ -121,13 +121,14 @@ type config struct {
 	gc             *GCConfig
 	permissions    *Permissions
 	resourceLimits *ResourceLimits
-	modules        []Module      // user-provided modules for require()
-	tickManagers   []TickManager // custom event loop managers
-	stdout         io.Writer     // console.log output (default: os.Stdout)
-	stderr         io.Writer     // console.error output (default: os.Stderr)
-	location       *string       // the environment's URL (WithLocation)
-	locationHref   string        // its serialization, once resolveLocation checked it
-	worker         *workerSelf   // the worker this Runtime runs (worker.go), or nil
+	modules        []Module        // user-provided modules for require()
+	tickManagers   []TickManager   // custom event loop managers
+	stdout         io.Writer       // console.log output (default: os.Stdout)
+	stderr         io.Writer       // console.error output (default: os.Stderr)
+	location       *string         // the environment's URL (WithLocation)
+	locationHref   string          // its serialization, once resolveLocation checked it
+	worker         *workerSelf     // the worker this Runtime runs (worker.go), or nil
+	webLocks       *webLockManager // a worker's lock manager, its parent's
 	// env and procEnv are a worker's process.env and its process's
 	// environment (env.go); a main Runtime makes its own.
 	env, procEnv *envStore

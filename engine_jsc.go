@@ -223,6 +223,8 @@ type Runtime struct {
 	webviewMgr         *webviewManager     // WebView manager
 	workerMgr          *workerManager      // worker threads manager
 	workerSelf         *workerSelf         // the worker this Runtime runs, or nil
+	webLocks           *webLockManager     // Web Locks manager (locks.go)
+	webLockClient      *webLockClient      // this Runtime in that manager
 	bytePayloads       *bytePayloadStore   // binary event payloads, taken once by JS
 	http2Mgr           *http2Manager       // HTTP/2 session manager
 	nativePromiseCount atomic.Int32        // pending Go *promise.Promise[T] -> JS Promise bridges
@@ -354,6 +356,7 @@ func newRuntime(opts []Option) (*Runtime, error) {
 	}
 	rt.customTickMgrs = cfg.tickManagers
 	rt.workerSelf = cfg.worker
+	rt.webLocks = cfg.webLocks
 	rt.env, rt.procEnv = cfg.env, cfg.procEnv
 	rt.stdout = cfg.stdout
 	if rt.stdout == nil {
@@ -542,6 +545,11 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 		if err := r.installDgram(); err != nil {
 			releaseCtx()
 			initErr <- fmt.Errorf("ramune: failed to install dgram: %w", err)
+			return
+		}
+		if err := r.installWebLocks(); err != nil {
+			releaseCtx()
+			initErr <- fmt.Errorf("ramune: failed to install Web Locks: %w", err)
 			return
 		}
 		if err := r.installWorkerThreads(); err != nil {

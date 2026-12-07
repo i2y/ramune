@@ -948,6 +948,9 @@ function buildModuleSupport() {
 		},
 		isInsideNodeModules: isInsideNodeModules,
 		defineLazyProperties: defineLazyProperties,
+		// SharedArrayBuffer.prototype.growable's getter, which webidl.js
+		// calls on a SharedArrayBuffer, as Node's binding has it.
+		getSharedArrayBufferGrowable: state.sharedArrayBufferGrowable,
 		// The global SharedArrayBuffer at startup: the engine's, or the one
 		// NodeCompat installs on JavaScriptCore, which the snapshot of the
 		// intrinsics predates.
@@ -1013,7 +1016,21 @@ function buildModuleSupport() {
 		constantsBinding.internal = { __proto__: null, EXTENSIONLESS_FORMAT_JAVASCRIPT: 0, EXTENSIONLESS_FORMAT_WASM: 1 };
 		return constantsBinding;
 	}
-	var configBinding = { __proto__: null, hasIntl: false };
+	var configBinding = {
+		__proto__: null,
+		hasIntl: false,
+		// The engine's default locale. JavaScriptCore's Intl uses the
+		// process's locale environment as ICU's default; Ekuma has no Intl,
+		// where the answer is en-US.
+		getDefaultLocale: function getDefaultLocale() {
+			if (state.intlDateTimeFormat === undefined) return 'en-US';
+			try {
+				return new state.intlDateTimeFormat().resolvedOptions().locale || 'en-US';
+			} catch (e) {
+				return 'en-US';
+			}
+		},
+	};
 
 	var nodeNatives;
 	var nodeNativesLoaded = false;
@@ -1021,6 +1038,7 @@ function buildModuleSupport() {
 		__proto__: null,
 		backend: consoleBackend,
 		startupGlobalNames: startupGlobalNames,
+		userAgent: state.userAgent,
 		// The byteLength accessor of the global SharedArrayBuffer at
 		// startup, uncurried (nodebinding/buffer.js).
 		sharedArrayBufferByteLength: state.sharedArrayBufferByteLength,
@@ -1051,6 +1069,8 @@ function buildModuleSupport() {
 		loopTimers: state.loopTimers,
 		// The Go native of nodebinding/signal_wrap.js, signal(op, ...).
 		signal: state.signalNative,
+		// The Go native of nodebinding/locks.js, locks(op, ...).
+		locks: state.locksNative,
 		// The Go natives of nodebinding/os.js, process_methods.js and credentials.js.
 		os: state.osNative,
 		processMethods: state.processMethodsNative,
@@ -1097,6 +1117,7 @@ function buildModuleSupport() {
 		fs_dir: 'binding:fs_dir',
 		fs_event_wrap: 'binding:fs_event_wrap',
 		signal_wrap: 'binding:signal_wrap',
+		locks: 'binding:locks',
 		diagnostics_channel: 'binding:diagnostics_channel',
 		url: 'binding:url',
 		encoding_binding: 'binding:encoding_binding',
@@ -1559,6 +1580,9 @@ function buildModuleSupport() {
 		'internal/errors': true,
 		'internal/validators': true,
 		'internal/util': true,
+		'internal/webidl': true,
+		'internal/navigator': true,
+		'internal/locks': true,
 		'internal/util/types': true,
 		'internal/util/inspect': true,
 		'internal/util/colors': true,
@@ -1616,6 +1640,7 @@ function buildModuleSupport() {
 		'binding:fs_dir': true,
 		'binding:fs_event_wrap': true,
 		'binding:signal_wrap': true,
+		'binding:locks': true,
 		'binding:diagnostics_channel': true,
 		'binding:url': true,
 		'binding:encoding_binding': true,
@@ -1712,7 +1737,12 @@ function buildModuleSupport() {
 		'internal/event_target': eventTargetModule,
 		'internal/ramune/process_methods_binding': function() { return internalBinding('process_methods'); },
 		'internal/ramune/credentials_binding': function() { return internalBinding('credentials'); },
-		'internal/worker': function() { const owns = state.processMethodsNative !== undefined && state.processMethodsNative('ownsProcessState'); return { __proto__: null, isMainThread: owns, ownsProcessState: owns }; },
+		'internal/worker': function() {
+			const load = state.publicModules['internal/worker'];
+			if (load !== undefined) return load();
+			const owns = state.processMethodsNative !== undefined && state.processMethodsNative('ownsProcessState');
+			return { __proto__: null, isMainThread: owns, ownsProcessState: owns, threadId: 0 };
+		},
 		'internal/bootstrap/switches/worker_thread_only': function() { return { ownsProcessState: state.processMethodsNative !== undefined && state.processMethodsNative('ownsProcessState') }; },
 	};
 	// Node's EventTarget keeps its maximum number of listeners per event

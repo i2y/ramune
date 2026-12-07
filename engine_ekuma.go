@@ -65,6 +65,8 @@ type Runtime struct {
 	webviewMgr         *webviewManager
 	workerMgr          *workerManager
 	workerSelf         *workerSelf // the worker this Runtime runs, or nil
+	webLocks           *webLockManager
+	webLockClient      *webLockClient
 	bytePayloads       *bytePayloadStore
 	http2Mgr           *http2Manager
 	sabMgr             *sharedMemoryManager
@@ -238,6 +240,7 @@ func newRuntime(opts []Option) (*Runtime, error) {
 	}
 	r.customTickMgrs = cfg.tickManagers
 	r.workerSelf = cfg.worker
+	r.webLocks = cfg.webLocks
 	r.env, r.procEnv = cfg.env, cfg.procEnv
 	r.stdout = cfg.stdout
 	if r.stdout == nil {
@@ -331,6 +334,7 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 			{"async net", r.installAsyncNet},
 			{"tcp server", r.installTCPServer},
 			{"dgram", r.installDgram},
+			{"Web Locks", r.installWebLocks},
 			{"worker_threads", r.installWorkerThreads},
 			{"http2", r.installHTTP2},
 			{"SharedArrayBuffer", r.installSharedArrayBuffer},

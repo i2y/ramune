@@ -587,6 +587,7 @@ function ensureNodeLoader() {
 			modules: objectCreate(null),
 			sharedArrayBuffer: startupSharedArrayBuffer,
 			sharedArrayBufferByteLength: startupSharedArrayBufferByteLength,
+			sharedArrayBufferGrowable: startupSharedArrayBufferGrowable,
 			webBlob: startupBlob,
 			webFile: startupFile,
 			webResolveObjectURL: startupResolveObjectURL,
@@ -602,8 +603,10 @@ function ensureNodeLoader() {
 			stdioNative: startupStdioNative,
 			nodeURL: startupNodeURL,
 			signalNative: startupSignalNative,
+			locksNative: startupLocksNative,
 			osNative: startupOsNative,
 			processMethodsNative: startupProcessMethodsNative,
+			userAgent: startupUserAgent,
 			cwdNative: startupCwdNative,
 			chdirNative: startupChdirNative,
 			umaskNative: startupUmaskNative,
@@ -619,6 +622,7 @@ function ensureNodeLoader() {
 			markPromiseAsHandled: startupMarkPromiseAsHandled,
 			cryptoKeySlots: startupCryptoKeySlots,
 			isAbortSignal: startupIsAbortSignal,
+			intlDateTimeFormat: startupIntlDateTimeFormat,
 			loadHooks: nodeModuleLoadHooks,
 			publicModules: nodePublicModules,
 			loader: undefined,
@@ -677,12 +681,18 @@ var startupResolveObjectURL;
 // engine's, or the one NodeCompat installs on JavaScriptCore.
 var startupSharedArrayBuffer;
 var startupSharedArrayBufferByteLength;
+// The growable getter of the global SharedArrayBuffer's prototype at
+// startup, as it is (internalBinding('util').getSharedArrayBufferGrowable).
+var startupSharedArrayBufferGrowable;
 var startupDOMException;
 var startupAtob;
 var startupBtoa;
 var startupProcess;
 var startupProcessVersions;
 var startupProcessPlatform;
+var startupProcessArch;
+var startupProcessVersion;
+var startupUserAgent;
 var startupConsole;
 var startupIsBlob;
 // The File API's "create a Blob" over bytes and the Streams Standard's
@@ -705,6 +715,7 @@ var startupStdioNative;
 var startupNodeURL;
 // The Go native of nodebinding/signal_wrap.js (signal_node.go).
 var startupSignalNative;
+var startupLocksNative;
 var startupOsNative;
 var startupProcessMethodsNative;
 var startupCwdNative;
@@ -749,6 +760,9 @@ var startupMarkPromiseAsHandled;
 var startupCryptoKeySlots;
 // The brand check of AbortSignal (webevents.go), for internal/abort_controller.
 var startupIsAbortSignal;
+// The engine's Intl.DateTimeFormat at startup, whose default locale is the
+// process locale on JavaScriptCore. Ekuma has no Intl.
+var startupIntlDateTimeFormat;
 // The functions the install steps register to run after a Node module
 // first loads (whenNodeModuleLoads), and the modules, or parts of modules,
 // the runtime implements itself that Node's modules require
@@ -804,6 +818,7 @@ function nodeConstants() {
 }
 function captureStartupGlobals() {
 	if (typeof utilBridge.nodeURL === 'function') startupNodeURL = utilBridge.nodeURL;
+	if (typeof utilBridge.userAgent === 'string') startupUserAgent = utilBridge.userAgent;
 	delete utilBridge.captureStartupGlobals;
 	// What the install steps registered is final once user code may run.
 	delete utilBridge.whenNodeModuleLoads;
@@ -831,10 +846,17 @@ function captureStartupGlobals() {
 			startupSharedArrayBuffer = sharedArrayBufferConstructor;
 			startupSharedArrayBufferByteLength = uncurryThis(sharedArrayBufferByteLength.get);
 		}
+		var sharedArrayBufferGrowable = reflectGetOwnPropertyDescriptor(sharedArrayBufferConstructor.prototype, 'growable');
+		if (sharedArrayBufferGrowable !== undefined && typeof sharedArrayBufferGrowable.get === 'function') {
+			startupSharedArrayBufferGrowable = sharedArrayBufferGrowable.get;
+		}
 	}
 	if (typeof globalObject.Blob === 'function') startupBlob = globalObject.Blob;
 	if (typeof globalObject.File === 'function') startupFile = globalObject.File;
 	if (typeof globalObject.DOMException === 'function') startupDOMException = globalObject.DOMException;
+	if (globalObject.Intl !== null && typeof globalObject.Intl === 'object' && typeof globalObject.Intl.DateTimeFormat === 'function') {
+		startupIntlDateTimeFormat = globalObject.Intl.DateTimeFormat;
+	}
 	if (typeof globalObject.atob === 'function') startupAtob = globalObject.atob;
 	if (typeof globalObject.btoa === 'function') startupBtoa = globalObject.btoa;
 	if (globalObject.console !== null && typeof globalObject.console === 'object') startupConsole = globalObject.console;
@@ -872,6 +894,10 @@ function captureStartupGlobals() {
 	if (typeof globalObject.__go_signal === 'function') {
 		startupSignalNative = globalObject.__go_signal;
 		delete globalObject.__go_signal;
+	}
+	if (typeof globalObject.__go_locks === 'function') {
+		startupLocksNative = globalObject.__go_locks;
+		delete globalObject.__go_locks;
 	}
 	if (typeof globalObject.__go_os === 'function') {
 		startupOsNative = globalObject.__go_os;
@@ -925,6 +951,8 @@ function captureStartupGlobals() {
 			}
 		}
 		if (typeof processObject.platform === 'string') startupProcessPlatform = processObject.platform;
+		if (typeof processObject.arch === 'string') startupProcessArch = processObject.arch;
+		if (typeof processObject.version === 'string') startupProcessVersion = processObject.version;
 	}
 }
 
@@ -941,6 +969,8 @@ function makeNodeProcess() {
 	return {
 		__proto__: null,
 		platform: startupProcessPlatform || consolePlatform || 'linux',
+		arch: startupProcessArch || 'x64',
+		version: startupProcessVersion || 'v20.0.0',
 		versions: startupProcessVersions || objectCreate(null),
 		get env() {
 			var env = real === undefined ? undefined : real.env;

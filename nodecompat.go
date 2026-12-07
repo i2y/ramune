@@ -278,6 +278,11 @@ func nodeCompatJSSource() string {
 	var stringReplace = uncurryThis(String.prototype.replace);
 	var stringToLowerCase = uncurryThis(String.prototype.toLowerCase);
 	var ramuneUtilBridge = globalThis.__ramuneUtil;
+	// The navigator.userAgent of Node's navigator (nodelib/internal/navigator.js):
+	// the runtime's single product token (globalscope.go).
+	objectDefineProperty(ramuneUtilBridge, 'userAgent', {
+		__proto__: null, value: '__USER_AGENT__', writable: false, enumerable: false, configurable: false
+	});
 	// process.platform (guessPlatform).
 	var _platform = '__PLATFORM__';
 	// Node's own modules, which load on first use (inspect_lazy.js).
@@ -1996,14 +2001,50 @@ func nodeCompatJSSource() string {
 	};
 
 	// --- navigator ---
-	if (typeof globalThis.navigator === 'undefined') {
-		globalThis.navigator = {
-			userAgent: '__USER_AGENT__',
-			platform: p.platform || 'unknown',
-			hardwareConcurrency: typeof __go_os_num_cpus === 'function' ? __go_os_num_cpus() : 1,
-			language: 'en',
-			languages: ['en']
-		};
+	// Node's navigator and Navigator (nodelib/internal/navigator.js), as
+	// Node's setupNavigator defines them: navigator is a replaceable lazy
+	// attribute without a setter, Navigator a lazily exposed interface.
+	// Ramune: the Web Locks standard exposes the LockManager and Lock
+	// interfaces on the global object, which Node does not; they are Node's
+	// classes (nodelib/internal/locks.js).
+	function getNavigator() { return nodeModule('internal/navigator').navigator; }
+	objectDefineProperty(getNavigator, 'name', { __proto__: null, value: 'get navigator' });
+	objectDefineProperty(globalThis, 'navigator', {
+		__proto__: null, get: getNavigator, set: undefined, enumerable: true, configurable: true
+	});
+	exposeLazyInterface('Navigator', 'internal/navigator');
+	exposeLazyInterface('LockManager', 'internal/locks');
+	exposeLazyInterface('Lock', 'internal/locks');
+	// exposeLazyInterface defines name on the global object as the interface
+	// object that the Node module id exports, which loads on first use.
+	// Node's lazily exposed interfaces are V8 lazy data properties, which
+	// JavaScript cannot make: as defineLazyProperties in inspect_lazy.js,
+	// the property is an accessor that becomes the data property it stands
+	// for when it is first read or written, or when its module loads for
+	// another reason (navigator.locks, worker_threads.locks).
+	function exposeLazyInterface(name, id) {
+		function dataProperty(value) {
+			objectDefineProperty(globalThis, name, { __proto__: null, value: value, writable: true });
+		}
+		function get() {
+			var value = nodeModule(id)[name];
+			dataProperty(value);
+			return value;
+		}
+		function set(value) {
+			if (this === globalThis) {
+				dataProperty(value);
+			} else if ((typeof this === 'object' && this !== null) || typeof this === 'function') {
+				objectDefineProperty(this, name, { __proto__: null, value: value, writable: true, enumerable: true, configurable: true });
+			}
+		}
+		objectDefineProperty(get, 'name', { __proto__: null, value: 'get ' + name });
+		objectDefineProperty(set, 'name', { __proto__: null, value: 'set ' + name });
+		objectDefineProperty(globalThis, name, { __proto__: null, get: get, set: set, enumerable: false, configurable: true });
+		ramuneUtilBridge.whenNodeModuleLoads(id, function(exports) {
+			var descriptor = reflectGetOwnPropertyDescriptor(globalThis, name);
+			if (descriptor !== undefined && objectHasOwn(descriptor, 'get') && descriptor.get === get) dataProperty(exports[name]);
+		});
 	}
 
 	// Node prints warnings to stderr unless NODE_NO_WARNINGS is 1 (or

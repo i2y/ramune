@@ -1104,7 +1104,7 @@ Linux does not need JIT setup.
 | http/https | 80% (createServer with streaming response) | | assert | 95% (Node's own lib/assert.js and assert/strict; the message of a failed assert.ok shows the source of the call in the modules the loader compiles, after the CommonJS compile for ES modules and TypeScript; not in eval code) |
 | http2 | 75% (connect, createServer, trailers, multiplexing) | | dns | basic |
 | net/tls | 70% (+ net.createServer) | | readline | 95% (Node's own lib/readline.js and readline/promises) |
-| worker_threads | 90% (Node's Worker and MessagePort API, env option and SHARE_ENV, structured clone, SharedArrayBuffer, Atomics.waitAsync; terminate() stops busy workers; no resource limits) | | querystring | 100% (Node's own lib/querystring.js) |
+| worker_threads | 90% (Node's Worker and MessagePort API, env option and SHARE_ENV, structured clone, SharedArrayBuffer, Atomics.waitAsync, worker_threads.locks; terminate() stops busy workers; no resource limits) | | querystring | 100% (Node's own lib/querystring.js) |
 | vm | 70% | | perf_hooks | basic |
 | timers | 95% (Timeout and Immediate objects: ref/unref, hasRef, refresh, close, Symbol.dispose; the event loop runs in libuv's phases, as Node's: timers, I/O, immediates, close callbacks) | | timers/promises | 95% (setTimeout, setImmediate, setInterval async iterator, scheduler, AbortSignal) |
 | util | 95% (Node's own lib/util.js: inspect, isDeepStrictEqual, parseArgs, MIMEType, parseEnv, styleText, diff, debounce, throttle, getCallSites; no setTraceSigInt) | | process | 92% (Node's per-thread process methods: hrtime, cpuUsage, threadCpuUsage, resourceUsage, memoryUsage over the engines' heap statistics (JavaScriptCore counts its heap's objects for them: about 20 ms per million objects, while memoryUsage.rss() stays cheap), execve, loadEnvFile, abort by SIGABRT, debugProcess, ppid, title, credentials and worker-only unavailable operations; stdin as Node makes it, signal events and process.kill, exit events, env, cwd, chdir and umask as Node's, monotonic hrtime; no report, inspector or addons) |
@@ -1187,7 +1187,8 @@ Ramune implements the [WinterTC Minimum Common Web API](https://min-common-api.p
 | `structuredClone` | Supported (HTML structured serialization; transfers ArrayBuffers and MessagePorts) |
 | `atob` / `btoa` | Supported |
 | `setTimeout` / `setInterval` / `queueMicrotask` | Supported |
-| `navigator.userAgent` | Supported |
+| `navigator` | Supported (`userAgent`; with Node.js compatibility, Node's `Navigator`: `hardwareConcurrency`, `language`, `languages`, `platform`, `locks`) |
+| `navigator.locks` / `LockManager` / `Lock` | Supported with Node.js compatibility (Node's Web Locks implementation; shared with the worker threads of one Runtime tree, isolated between independent Runtimes) |
 | `reportError` / `onerror` / `onunhandledrejection` | Supported |
 | `CountQueuingStrategy` / `ByteLengthQueuingStrategy` | Supported |
 | `WebAssembly` | Supported (compile, instantiate, validate, streaming; no shared memories on Ekuma) |
