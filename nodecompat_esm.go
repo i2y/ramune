@@ -183,7 +183,8 @@ func (r *Runtime) goModuleReadFunc() GoFunc {
 //   - undefined: an ES module if it has ESM syntax, else CommonJS.
 //
 // In each, import() calls become calls of the module's import function
-// (internal/importcall). It returns [code, format], where format is
+// (internal/importcall). The module of a data: URL has the URL as filename.
+// It returns [code, format], where format is
 // "commonjs", "module" (an ES module) or "module-async" (one with top-level
 // await, which its CommonJS keeps, for an async module wrapper); for a
 // source that does not parse, [message, "syntax-error", line, startColumn,
@@ -199,6 +200,12 @@ func (r *Runtime) goModuleCompileFunc() GoFunc {
 		format := ""
 		if len(args) > 2 {
 			format, _ = args[2].(string)
+		}
+		// The module of a data: URL, whose file is its URL (nodecompat.go's
+		// dataModule), is JavaScript, an ES module, as its MIME type says:
+		// tsgo parses it under the name of such a file.
+		if strings.HasPrefix(filename, "data:") {
+			filename = "data.mjs"
 		}
 		isTS := false
 		var isESM bool

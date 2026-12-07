@@ -208,4 +208,53 @@ module.exports = [
     }
   },
   () => import('./fixtures/syntax_error.mts').then(() => 'fulfilled', (e) => [typeof e, e.name, e instanceof SyntaxError]),
+  // The module of a data: URL: an ES module, whose source is the URL's body (percent-decoded,
+  // or base64), of the JavaScript MIME types in any case and with a UTF-8 charset parameter.
+  () => Promise.all(['data:text/javascript,export default 1', 'data:text/javascript;base64,ZXhwb3J0IGRlZmF1bHQgMg==',
+    'data:text/javascript;charset=utf-8,export default 3', 'data:TEXT/JAVASCRIPT,export default 4', 'data:application/javascript,export default 5',
+    'data:text/javascript;charset=latin1,export default 6', 'data:text/javascript ; charset=UTF8,export default 7', 'data:text/javascript,%65xport default 8',
+    'data:text/javascript,export default "%E3%81%82"', 'data:text/javascript,export default 1#fragment'].map((url) => import(url).then((ns) => [keys(ns), ns.default], failure))),
+  // Each URL has one module, and a module evaluates once.
+  () => Promise.all([import('data:text/javascript,globalThis.__dataCount = (globalThis.__dataCount || 0) + 1; export default globalThis.__dataCount'),
+    import('data:text/javascript,globalThis.__dataCount = (globalThis.__dataCount || 0) + 1; export default globalThis.__dataCount'),
+    import('data:text/javascript,globalThis.__dataCount = (globalThis.__dataCount || 0) + 1; export default globalThis.__dataCount;')])
+    .then(([a, b, c]) => [a === b, a === c, a.default, c.default, globalThis.__dataCount]),
+  // A JSON module needs the type json; other types and MIME types fail as Node's loader does.
+  () => Promise.all([undefined, { with: { type: 'json' } }].map((options) => import('data:application/json,{"a":[1,2]}', options).then((ns) => [keys(ns), ns.default], failure))),
+  () => Promise.all([['data:application/json,{bad', { with: { type: 'json' } }], ['data:text/javascript,export default 1', { with: { type: 'json' } }],
+    ['data:text/plain,hi'], ['data:,1'], ['data:text/plain,hi', { with: { type: 'json' } }], ['data:text/javascript;base64,!!!'],
+    ['data:text/javascript,export default 1', { with: { type: 'css' } }], ['data:text/javascript,throw new RangeError("from data")']]
+    .map(([url, options]) => import(url, options).then((ns) => ['fulfilled', keys(ns)], (e) => {
+      // JSON.parse's own message is the engine's: only the URL Node puts before it is compared.
+      const message = e.name === 'SyntaxError' ? e.message.slice(0, e.message.indexOf(': ') + 2) : e.message;
+      return [e.name, e.code === undefined ? null : e.code, message];
+    }))),
+  // Its imports: builtin modules, and absolute URLs; a relative or bare specifier cannot resolve
+  // from it, and import.meta.resolve likewise.
+  () => Promise.all(['data:text/javascript,import fs from "fs"; export default typeof fs.readFileSync',
+    'data:text/javascript,import p from "node:path"; export default p.sep',
+    'data:text/javascript,export { default } from "data:text/javascript,export default 9"',
+    'data:text/javascript,export default (await import("data:application/json,[3]", { with: { type: "json" } })).default',
+    'data:text/javascript,import "./x.js"', 'data:text/javascript,import "/abs.js"', 'data:text/javascript,import "some-package"',
+    'data:text/javascript,export default await import("./x.js")']
+    .map((url) => import(url).then((ns) => ['fulfilled', ns.default], (e) => [e.name, e.code, e.message]))),
+  () => import('data:text/javascript,export const u = import.meta.url, k = Reflect.ownKeys(import.meta), m = import.meta.main, f = import.meta.filename, d = import.meta.dirname, r = import.meta.resolve("fs"), p = Object.getPrototypeOf(import.meta)')
+    .then((ns) => [ns.u, ns.k, ns.m, ns.f, ns.d, ns.r, ns.p]),
+  () => import('data:text/javascript,export function resolve(s) { return import.meta.resolve(s); }').then((ns) => {
+    try {
+      return ns.resolve('./x.js');
+    } catch (e) {
+      return [e.name, e.code, e.message];
+    }
+  }),
+  // An ES module's static import of one, and require of one, which require does not load.
+  () => import('./fixtures/data_importer.mjs').then((ns) => [ns.value, ns.json]),
+  () => {
+    try {
+      require('data:text/javascript,export default 1');
+      return 'loaded';
+    } catch (e) {
+      return [e.name, e.code];
+    }
+  },
 ];

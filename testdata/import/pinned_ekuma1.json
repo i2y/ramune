@@ -26,19 +26,5 @@
       }
     },
     "reason": "import() of a file URL also tries extensions and directory indexes, as require and Ramune's static imports do; Node takes only the file the URL names"
-  },
-  "48": {
-    "result": {
-      "object": "[object Object]",
-      "props": {
-        "name": "Error",
-        "code": "ERR_UNSUPPORTED_ESM_URL_SCHEME",
-        "message": "Only URLs with a scheme in: file and data are supported by the default ESM loader. Received protocol 'data:'",
-        "url": {
-          "undefined": true
-        }
-      }
-    },
-    "reason": "data: URLs are not supported"
   }
 }

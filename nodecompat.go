@@ -4790,7 +4790,7 @@ func nodeCompatJSSource() string {
 	var syntaxErrorConstructor = SyntaxError;
 	function moduleSyntaxError(compiled, filename, content) {
 		var error = new syntaxErrorConstructor(compiled[0]);
-		var resourceName = compiled[5] === true ? filePathToURL(filename).href : filename;
+		var resourceName = compiled[5] === true ? moduleURLOf(filename) : filename;
 		setErrorArrow(error, resourceName, content, compiled[2], compiled[3], compiled[4]);
 		return error;
 	}
@@ -4832,6 +4832,7 @@ func nodeCompatJSSource() string {
 		}, function(reason) {
 			weakMapDelete(moduleEvaluations, module);
 			if (Module._cache[filename] === module) delete Module._cache[filename];
+			if (mapGet(dataModules, filename) === module) dataModulesDelete(dataModules, filename);
 			removeChild(weakMapGet(moduleLastParents, module), module);
 			if (isMain) webEvents.reportException(reason);
 		}]);
@@ -4967,6 +4968,7 @@ func nodeCompatJSSource() string {
 			var request = resolveImport(module.filename, specifier);
 			if (request.kind === 'builtin') return builtinModuleExports(request.id);
 			if (request.kind === 'dependency') return request.exports;
+			if (request.kind === 'data') return dataModuleExports(request);
 			return wrapModuleLoad(request.path, module, false, kShouldSkipModuleHooks);
 		}
 		require.resolve = commonJSRequire.resolve;
@@ -5367,9 +5369,15 @@ func nodeCompatJSSource() string {
 	function moduleImportMeta(filename) {
 		var meta;
 		return function() {
-			if (meta === undefined) meta = createImportMeta(filePathToURL(filename).href, false);
+			if (meta === undefined) meta = createImportMeta(moduleURLOf(filename), false);
 			return meta;
 		};
+	}
+	// moduleURLOf returns the URL of the module or script whose file is
+	// filename: its file's, or for the module of a data: URL, whose file is
+	// the URL (dataModule), the URL.
+	function moduleURLOf(filename) {
+		return stringStartsWith(filename, 'data:') ? filename : filePathToURL(filename).href;
 	}
 	// programImportMeta returns the import.meta function of a program's
 	// entry function (runfile.go's entrySource). The files of the entry's
@@ -5437,6 +5445,9 @@ func nodeCompatJSSource() string {
 		var key = request.url + '\u0000' + (objectHasOwn(attributes, 'type') ? attributes.type : '');
 		var cached = mapGet(importCache, key);
 		if (cached !== undefined) return cached;
+		// As Node's defaultLoad, a data: URL's source and format come before
+		// the attributes are validated.
+		if (request.kind === 'data') loadDataURL(request);
 		validateImportAttributes(request.url, request.format, attributes);
 		var result;
 		try {
@@ -5456,6 +5467,9 @@ func nodeCompatJSSource() string {
 		for (var i = 0; i < keys.length; i++) {
 			if (keys[i] !== 'type') throw new codes.ERR_IMPORT_ATTRIBUTE_UNSUPPORTED(keys[i], attributes[keys[i]], url);
 		}
+		// Node ignores the type of a module whose format it does not know
+		// (formatTypeMap), which then fails (throwUnknownModuleFormat).
+		if (format === null) return;
 		var hasType = objectHasOwn(attributes, 'type');
 		if (format === 'json') {
 			if (attributes.type === 'json') return;
@@ -5504,7 +5518,7 @@ func nodeCompatJSSource() string {
 			var dependency = dependencyModule(specifier);
 			if (dependency !== undefined) return { kind: 'dependency', exports: dependency.exports, url: 'ramune-dependency:' + specifier, format: 'commonjs' };
 		}
-		var parentURL = filePathToURL(referrer).href;
+		var parentURL = moduleURLOf(referrer);
 		var resolved;
 		try {
 			resolved = esmResolver().defaultResolve(specifier, { __proto__: null, parentURL: parentURL });
@@ -5519,6 +5533,9 @@ func nodeCompatJSSource() string {
 			if (!isBuiltinModule(id)) throw new codes.ERR_UNKNOWN_BUILTIN_MODULE(resolvedURL);
 			return { kind: 'builtin', id: id, url: resolvedURL, format: 'builtin' };
 		}
+		// The module of a data: URL, whose source and format loadDataURL
+		// finds.
+		if (stringStartsWith(resolvedURL, 'data:')) return { kind: 'data', url: resolvedURL, format: undefined, source: undefined };
 		var url = new fileURLConstructor(resolvedURL);
 		if (url.protocol !== 'file:') throw new codes.ERR_UNSUPPORTED_ESM_URL_SCHEME(url, ['file', 'data']);
 		return fileRequest(fileURLToFilePath(url), url.search, url.hash);
@@ -5586,6 +5603,7 @@ func nodeCompatJSSource() string {
 	function evaluateImport(request) {
 		if (request.kind === 'builtin') return builtinNamespace(builtinModuleExports(request.id));
 		if (request.kind === 'dependency') return commonJSNamespace(request.exports);
+		if (request.kind === 'data') return dataNamespace(request);
 		if (request.format === 'json') return jsonNamespace(request);
 		var filename = request.path;
 		if (stringEndsWith(filename, '.node')) {
@@ -5611,13 +5629,7 @@ func nodeCompatJSSource() string {
 			loadedNow = true;
 		}
 		var format = weakMapGet(moduleFormats, moduleObj);
-		if (format === 'module' || format === 'module-async') {
-			var evaluation = weakMapGet(moduleEvaluations, moduleObj);
-			if (evaluation !== undefined) {
-				return reflectApply(modulePromiseThen, evaluation, [function() { return esModuleNamespace(moduleObj); }]);
-			}
-			return esModuleNamespace(moduleObj);
-		}
+		if (format === 'module' || format === 'module-async') return esModuleResult(moduleObj);
 		if (loadedNow) {
 			if (!moduleObj.loaded) {
 				moduleObj.exports = exports;
@@ -5634,6 +5646,112 @@ func nodeCompatJSSource() string {
 		if (exportNames === undefined) exportNames = cjsPreparseModuleExports(filename, true);
 		return commonJSNamespace(exports, exportNames);
 	}
+	// esModuleResult is the namespace of moduleObj, an ES module, or the
+	// Promise of it while the module evaluates (top-level await).
+	function esModuleResult(moduleObj) {
+		var evaluation = weakMapGet(moduleEvaluations, moduleObj);
+		if (evaluation !== undefined) {
+			return reflectApply(modulePromiseThen, evaluation, [function() { return esModuleNamespace(moduleObj); }]);
+		}
+		return esModuleNamespace(moduleObj);
+	}
+
+	// --- Modules of data: URLs ---
+	//
+	// import() and the static imports of ES modules load the module of a
+	// data: URL as Node's loader does (lib/internal/modules/esm/load.js and
+	// translators.js): its source is the body of the URL, and its format
+	// the one the URL's MIME type gives, an ES module or a JSON module. A
+	// data: URL module's file is its URL, which names its script, is the
+	// referrer of its imports (moduleURLOf), and is the url of its
+	// import.meta.
+
+	// loadDataURL gives request, that of the module of a data: URL, the
+	// module's source and format, as Node's defaultLoad does: the body of
+	// the URL (getSourceSync, with internal/data_url's dataURLProcessor),
+	// whose absence is an ERR_INVALID_URL, and the format of its MIME type
+	// (get_format.js's defaultGetFormat), null for one Node does not load.
+	function loadDataURL(request) {
+		if (request.source !== undefined) return;
+		var url = new fileURLConstructor(request.url);
+		var result = nodeModule('internal/data_url').dataURLProcessor(url);
+		if (result === 'failure') throw new (importErrors().ERR_INVALID_URL)(request.url);
+		request.source = result.body;
+		request.format = nodeModule('internal/modules/esm/get_format').defaultGetFormat(url, { __proto__: null, source: result.body });
+	}
+	// The modules of data: URLs, by URL: each URL has one, which, as no file
+	// has it, is not in require's cache. A module whose evaluation fails
+	// leaves it, as a file's module leaves require's cache.
+	var dataModules = new Map();
+	var dataModulesDelete = uncurryThis(Map.prototype.delete);
+	// dataModule returns the module of request, that of a data: URL with
+	// its source and format (loadDataURL), evaluating it the first time:
+	// translators.js's JSON and ES module translators, whose source is the
+	// URL's body as UTF-8 (stringify). Ramune has no translator for other
+	// formats: one Node does not know fails as in Node
+	// (throwUnknownModuleFormat), and WebAssembly as Node's loader fails for
+	// a format without a translator.
+	function dataModule(request) {
+		var url = request.url;
+		var module = mapGet(dataModules, url);
+		if (module !== undefined) return module;
+		var format = request.format;
+		if (format === 'wasm') throw new (importErrors().ERR_UNKNOWN_MODULE_FORMAT)(format, url);
+		if (format !== 'module' && format !== 'json') throwUnknownModuleFormat(url, format);
+		var source = new (nodeModule('internal/encoding').TextDecoder)().decode(request.source);
+		module = new Module(url, null);
+		module.filename = url;
+		module.paths = [];
+		module[kURL] = url;
+		module[kFormat] = format;
+		if (format === 'json') {
+			try {
+				module.exports = jsonParse(stripBOM(source));
+			} catch (err) {
+				err.message = url + ': ' + err.message;
+				throw err;
+			}
+			module.loaded = true;
+			mapSet(dataModules, url, module);
+			return module;
+		}
+		mapSet(dataModules, url, module);
+		weakMapSet(moduleLoadKinds, module, 'import');
+		var threw = true;
+		try {
+			reflectApply(moduleProtoCompile, module, [source, url, 'module']);
+			threw = false;
+		} finally {
+			weakMapDelete(moduleLoadKinds, module);
+			if (threw) dataModulesDelete(dataModules, url);
+		}
+		if (weakMapGet(moduleEvaluations, module) === undefined) module.loaded = true;
+		return module;
+	}
+	// dataNamespace is the namespace of the module of request, that of a
+	// data: URL, or the Promise of it.
+	function dataNamespace(request) {
+		var module = dataModule(request);
+		if (request.format !== 'json') return esModuleResult(module);
+		var exports = module.exports;
+		return moduleNamespace(['default'], function() { return exports; });
+	}
+	// dataModuleExports is what an ES module's static import of the module
+	// of request, that of a data: URL, takes: its exports.
+	function dataModuleExports(request) {
+		loadDataURL(request);
+		var module = dataModule(request);
+		if (weakMapGet(moduleEvaluations, module) !== undefined) throw requireAsyncModule(request.url, undefined);
+		return module.exports;
+	}
+	// throwUnknownModuleFormat is Node's (lib/internal/modules/esm/load.js):
+	// the failure of a module of a format the loader does not know, which
+	// names the MIME type of a data: URL.
+	function throwUnknownModuleFormat(url, format) {
+		var dataUrl = regExpExec(/^data:([^/]+\/[^;,]+)(?:;[^,]*)?,/, url);
+		throw new (importErrors().ERR_UNKNOWN_MODULE_FORMAT)(dataUrl ? dataUrl[1] : format, url);
+	}
+
 	// jsonNamespace is the namespace of the JSON module of request, as
 	// Node's json translator makes it: the module of the file in the cache
 	// of require, if it is loaded, or a new one that goes into the cache,

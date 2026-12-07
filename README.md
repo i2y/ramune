@@ -1275,11 +1275,13 @@ const utils = require('./utils.ts');         // TypeScript stripping
 const pkg = require('some-package');         // node_modules resolution
 ```
 
-ESM detection: `.mjs` extension, `package.json` `"type": "module"`, or `import`/`export` keywords. TypeScript ESM files (`.ts` with `import`/`export`) are processed in a single tsgo emit pass that strips types and converts ESM to CommonJS in one shot. Modules are cached by resolved absolute path. Per-module `require` functions ensure correct relative path resolution in nested imports.
+ESM detection: `.mjs` extension, `package.json` `"type": "module"`, `import`/`export` keywords, or `import.meta`; `.cjs` and `.cts` files are CommonJS. TypeScript ESM files (`.ts` with `import`/`export`) are processed in a single tsgo emit pass that strips types and converts ESM to CommonJS in one shot. Modules are cached by resolved absolute path. Per-module `require` functions ensure correct relative path resolution in nested imports.
 
 Modules resolve as in Node.js: `require` and `require.resolve` follow Node's CommonJS loader (`"main"`, `"exports"` and `"imports"` with their conditions and patterns, self-references, symbolic links resolved to real paths, `NODE_PATH` and the global folders, `require.resolve`'s `paths` option), and `import()` runs Node's own ESM resolver. Ramune cannot load addons: as with Node's `--no-addons`, the `node-addons` condition is off and a `.node` file fails with `ERR_DLOPEN_DISABLED`. Where Node's ESM resolution finds no file, `import()` and static imports also try what `require` tries: extensions and directory indexes.
 
 `import()` works in CommonJS modules and scripts too. The namespace of a CommonJS module has the named exports Node gives it: the names Node's lexer finds in the module's source (`exports.x = ...`, `Object.defineProperty(exports, ...)`, `module.exports = { ... }`, and the re-exports TypeScript, Babel and esbuild emit), with Ramune running a Go translation of the same lexer.
+
+An ES module's `import.meta` is the object Node gives it: `url`, `filename`, `dirname`, `main` (true for the program's entry) and `resolve()`. `import()` and static imports also load the modules of `data:` URLs (JavaScript and JSON), as Node's loader does.
 
 ## TypeScript-to-Go Transpiler
 
