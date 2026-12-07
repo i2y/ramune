@@ -498,12 +498,12 @@ Enabled via `ramune.NodeCompat()`:
 | net/tls | 70% | net.Socket, net.createConnection, net.createServer, tls.connect (async goroutines) |
 | Buffer | 99% | Node's own lib/buffer.js and string_decoder |
 | url | 80% | parse, format, resolve, fileURLToPath |
-| assert | 80% | ok, strictEqual, deepStrictEqual, throws, doesNotThrow |
-| util | 80% | types, promisify (with util.promisify.custom), callbackify, format, inspect, debuglog, getSystemErrorName, getSystemErrorMessage, getSystemErrorMap |
+| assert | 95% | Node's own lib/assert.js and assert/strict: ok (its message shows the source of the call), equal, strictEqual, deepStrictEqual, partialDeepStrictEqual, throws, rejects, doesNotThrow, doesNotReject, match, ifError, fail, AssertionError, Assert |
+| util | 95% | Node's own lib/util.js: inspect, format, promisify, callbackify, types, isDeepStrictEqual, parseArgs, MIMEType, parseEnv, styleText, diff, debounce, throttle, getCallSites, debuglog, getSystemErrorName, getSystemErrorMessage, getSystemErrorMap; no setTraceSigInt |
 | worker_threads | 90% | Node's Worker and MessagePort API: Worker (eval, file, ES module and TypeScript), parentPort, workerData, MessageChannel, BroadcastChannel, receiveMessageOnPort, environment data, structured clone with transfers, SharedArrayBuffer, Atomics.waitAsync, terminate() of busy workers; no resource limits |
 | vm | 70% | createContext, runInContext, runInNewContext, Script |
 | readline | 70% | async iterator support |
-| querystring | 80% | escape, unescape, stringify, parse |
+| querystring | 100% | Node's own lib/querystring.js: escape, unescape, unescapeBuffer, stringify, parse |
 | timers | 95% | setTimeout/setInterval return Timeout objects (ref, unref, hasRef, refresh, close, Symbol.dispose), setImmediate returns Immediate objects; timers measure a monotonic clock |
 | timers/promises | 95% | setTimeout, setImmediate, setInterval (async iterator), scheduler.wait/yield, AbortSignal, ref: false |
 | perf_hooks | basic | performance.now, mark, measure |

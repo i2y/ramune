@@ -1101,7 +1101,7 @@ Linux does not need JIT setup.
 | child_process | 80% (the environment, options.env or process.env, and the lookup of a command in its PATH are Node's) | | events | 95% (Node's own lib/events.js) |
 | crypto | 85% (+ crypto.subtle) | | url | 80% |
 | stream | 95% (Node's own lib/stream.js and internal streams) | | Buffer | 99% (Node's own lib/buffer.js and string_decoder) |
-| http/https | 80% (createServer with streaming response) | | assert | 80% |
+| http/https | 80% (createServer with streaming response) | | assert | 95% (Node's own lib/assert.js and assert/strict; the message of a failed assert.ok shows the source of the call in the modules the loader compiles, after the CommonJS compile for ES modules and TypeScript; not in eval code) |
 | http2 | 75% (connect, createServer, trailers, multiplexing) | | dns | basic |
 | net/tls | 70% (+ net.createServer) | | readline | 95% (Node's own lib/readline.js and readline/promises) |
 | worker_threads | 90% (Node's Worker and MessagePort API, env option and SHARE_ENV, structured clone, SharedArrayBuffer, Atomics.waitAsync; terminate() stops busy workers; no resource limits) | | querystring | 100% (Node's own lib/querystring.js) |

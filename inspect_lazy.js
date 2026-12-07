@@ -643,14 +643,17 @@ function buildModuleSupport() {
 		return false;
 	}
 
-	// The frames of a stack trace that run JavaScript source at a position,
-	// innermost first, as {name, script, line, column}: the name of the
-	// function ('' for an anonymous one or for top-level code) and the
-	// script's name. JavaScriptCore writes a frame as name@url:line:column,
-	// Ekuma as "    at name (url:line:column)", where name may be
-	// "new Name" (a construction) or "Type.name" (a method called on an
-	// object of the type).
-	function stackCallFrames(stack) {
+	// The frames of a stack trace, innermost first, as {name, script, line,
+	// column}: the name of the function ('' for an anonymous one or for
+	// top-level code), the script's name and the position, whose line and
+	// column are undefined for a frame without one: native code's, and on
+	// JavaScriptCore eval code's and the runtime's own scripts', which it
+	// gives no URL (script is then what the frame names, '[native code]' or
+	// ''). JavaScriptCore writes a frame as name@url:line:column, Ekuma as
+	// "    at name (url:line:column)", where name may be "new Name" (a
+	// construction) or "Type.name" (a method called on an object of the
+	// type).
+	function stackFrames(stack) {
 		var frames = [];
 		var lines = P.StringPrototypeSplit(stack, '\n');
 		for (var i = 0; i < lines.length; i++) {
@@ -676,21 +679,30 @@ function buildModuleSupport() {
 				}
 				if (name === '<anonymous>') name = '';
 			} else {
+				if (line.length === 0) continue;
 				var sign = P.StringPrototypeIndexOf(line, '@');
 				name = sign === -1 ? '' : P.StringPrototypeSlice(line, 0, sign);
 				location = sign === -1 ? line : P.StringPrototypeSlice(line, sign + 1);
 				if (name === 'global code' || name === 'module code' || name === 'eval code') name = '';
 			}
+			var frame = { __proto__: null, name: name, script: location, line: undefined, column: undefined };
 			var position = P.RegExpPrototypeExec(stackPositionRegExp, location);
-			if (position === null) continue;
-			var numbers = P.StringPrototypeSplit(P.StringPrototypeSlice(location, position.index + 1), ':');
-			P.ArrayPrototypePush(frames, {
-				__proto__: null,
-				name: name,
-				script: P.StringPrototypeSlice(location, 0, position.index),
-				line: numberConstructor(numbers[0]),
-				column: numberConstructor(numbers[1]),
-			});
+			if (position !== null) {
+				var numbers = P.StringPrototypeSplit(P.StringPrototypeSlice(location, position.index + 1), ':');
+				frame.script = P.StringPrototypeSlice(location, 0, position.index);
+				frame.line = numberConstructor(numbers[0]);
+				frame.column = numberConstructor(numbers[1]);
+			}
+			P.ArrayPrototypePush(frames, frame);
+		}
+		return frames;
+	}
+	// The frames of a stack trace that run JavaScript source at a position.
+	function stackCallFrames(stack) {
+		var all = stackFrames(stack);
+		var frames = [];
+		for (var i = 0; i < all.length; i++) {
+			if (all[i].line !== undefined) P.ArrayPrototypePush(frames, all[i]);
 		}
 		return frames;
 	}
@@ -763,6 +775,105 @@ function buildModuleSupport() {
 			});
 		}
 		return callSites;
+	}
+
+	// GetErrorSourcePositions (src/node_errors.cc): where the stack trace of
+	// error starts, as V8's Exception::CreateMessage takes it, as
+	// {sourceLine, scriptResourceName, lineNumber, startColumn}: the line of
+	// source, the script's name, the line number and the 0-based column.
+	// lib/internal/assert/utils.js asks it where an assert function was
+	// called: Error.captureStackTrace left the frames of the function and
+	// of its callees out of error's stack trace, so the first frame is the
+	// call's. V8's column of a call is that of the property name of a.b(),
+	// of the callee of f(), and of the '(' after other callees, a[k] or (f).
+	// Ramune: V8 has the source of every script; the runtime has that of the
+	// modules its loader compiles (scriptSource, which nodecompat.go provides
+	// as 'internal/ramune/script_source'), so sourceLine is undefined for a
+	// call elsewhere (eval code, new Function). Ekuma has no
+	// Error.captureStackTrace, so error has no stack trace there: the frame
+	// is the first that follows this binding's, those of Node's modules and
+	// those of native code. Both engines run strict-mode tail calls in place
+	// of the caller's frame, so the call of a function that returns
+	// assert.ok(...) has no frame and the position is its caller's call.
+	function getErrorSourcePositions(error) {
+		var frame;
+		var stackDescriptor = reflectGetOwnPropertyDescriptor(error, 'stack');
+		if (stackDescriptor !== undefined && typeof stackDescriptor.value === 'string') {
+			frame = stackFrames(stackDescriptor.value)[0];
+		} else if (consoleBackend === 'ekuma') {
+			frame = callerFrame();
+		}
+		var positions = { __proto__: null, sourceLine: undefined, scriptResourceName: undefined, lineNumber: undefined, startColumn: undefined };
+		if (frame === undefined || frame.line === undefined) return positions;
+		positions.scriptResourceName = frame.script;
+		positions.lineNumber = frame.line;
+		positions.startColumn = frame.column - 1;
+		var sources = runtimePart('internal/ramune/script_source');
+		var text = sources === undefined ? undefined : sources.scriptSource(frame.script);
+		if (typeof text !== 'string') return positions;
+		var sourceLine = sourceLineAt(text, frame.line);
+		if (sourceLine === undefined) return positions;
+		positions.sourceLine = sourceLine;
+		positions.startColumn = consoleBackend === 'ekuma' ?
+			ekumaCallColumn(sourceLine, positions.startColumn) :
+			callColumn(sourceLine, positions.startColumn);
+		return positions;
+	}
+	// The frame of the caller of the function of Node's modules that called
+	// this binding: the first that follows this script's frames, those of
+	// Node's modules (node:*) and those of native code.
+	function callerFrame() {
+		var frames = stackFrames(new ErrorCtor().stack);
+		var ownScript = moduleSupportScriptName();
+		var i = 0;
+		while (i < frames.length && frames[i].script === ownScript) i++;
+		while (i < frames.length && (frames[i].line === undefined || P.StringPrototypeStartsWith(frames[i].script, 'node:'))) i++;
+		return frames[i];
+	}
+	// The line lineNumber (from 1) of the source text, without its line
+	// terminator, or undefined if text has fewer lines.
+	var lineTerminatorRegExp = /\r\n?|[\n\u2028\u2029]/g;
+	function sourceLineAt(text, lineNumber) {
+		var start = 0;
+		lineTerminatorRegExp.lastIndex = 0;
+		for (var line = 1; line < lineNumber; line++) {
+			var terminator = P.RegExpPrototypeExec(lineTerminatorRegExp, text);
+			if (terminator === null) return undefined;
+			start = terminator.index + terminator[0].length;
+		}
+		var end = P.RegExpPrototypeExec(lineTerminatorRegExp, text);
+		return P.StringPrototypeSlice(text, start, end === null ? text.length : end.index);
+	}
+	// V8's column of a call in line that Ekuma puts at column: Ekuma's is
+	// V8's but for a parenthesized callee, (0, f)(), where it is the
+	// callee's ')' (V8 never puts a call there): V8's is the '(' after it.
+	function ekumaCallColumn(line, column) {
+		if (P.StringPrototypeCharCodeAt(line, column) !== 0x29) return column;
+		var next = column + 1;
+		while (next < line.length && (P.StringPrototypeCharCodeAt(line, next) === 0x20 || P.StringPrototypeCharCodeAt(line, next) === 0x09)) next++;
+		return P.StringPrototypeCharCodeAt(line, next) === 0x28 ? next : column;
+	}
+	// V8's column of a call in line that JavaScriptCore puts where its callee
+	// ends, at end: the start of the identifier the callee ends with (the
+	// property name of a.b(), the callee of f()), or end, after other
+	// callees.
+	function callColumn(line, end) {
+		var acorn = requireInternal('internal/deps/acorn/acorn/dist/acorn');
+		var start = end;
+		while (start > 0) {
+			var code = P.StringPrototypeCharCodeAt(line, start - 1);
+			var width = 1;
+			if (code >= 0xDC00 && code <= 0xDFFF && start > 1) {
+				var high = P.StringPrototypeCharCodeAt(line, start - 2);
+				if (high >= 0xD800 && high <= 0xDBFF) {
+					code = (high - 0xD800) * 0x400 + (code - 0xDC00) + 0x10000;
+					width = 2;
+				}
+			}
+			if (!acorn.isIdentifierChar(code, true)) break;
+			start -= width;
+		}
+		return start;
 	}
 
 	// DefineLazyProperties (src/node_util.cc): target gets, for each key, a
@@ -871,6 +982,7 @@ function buildModuleSupport() {
 		triggerUncaughtException: function triggerUncaughtException(error, fromPromise) {
 			ramuneBinding.reportException(error);
 		},
+		getErrorSourcePositions: getErrorSourcePositions,
 	};
 	// internalBinding('constants'), made on first use: os and fs are the
 	// objects of os.constants and fs.constants (nodeConstants in
@@ -1500,6 +1612,12 @@ function buildModuleSupport() {
 		'querystring': true,
 		'internal/querystring': true,
 		'binding:dotenv': true,
+		'assert': true,
+		'assert/strict': true,
+		'internal/assert/assertion_error': true,
+		'internal/assert/utils': true,
+		'internal/errors/error_source': true,
+		'internal/deps/acorn/acorn/dist/acorn': true,
 	};
 	var shims = {
 		__proto__: null,

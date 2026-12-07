@@ -2306,7 +2306,9 @@ func nodeCompatJSSource() string {
 		'diagnostics_channel': true,
 		'punycode': true,
 		'util': true,
-		'querystring': true
+		'querystring': true,
+		'assert': true,
+		'assert/strict': true
 	};
 	objectDefineProperty(ramuneUtilBridge, 'defineBuiltinModule', {
 		__proto__: null, value: defineBuiltinModule, writable: false, enumerable: false, configurable: false
@@ -2335,30 +2337,7 @@ func nodeCompatJSSource() string {
 				this.rows = size.rows;
 				this.getWindowSize = function() { return [this.columns, this.rows]; };
 			}
-		},
-		'assert': (function() {
-			function AssertionError(msg) { this.message = msg; this.name = 'AssertionError'; }
-			AssertionError.prototype = Object.create(Error.prototype);
-			function assertFn(v, msg) { if (!v) throw new AssertionError(msg || 'assertion failed'); }
-			assertFn.ok = assertFn;
-			assertFn.strictEqual = function(a, b, msg) { if (a !== b) throw new AssertionError(msg || JSON.stringify(a) + ' !== ' + JSON.stringify(b)); };
-			assertFn.notStrictEqual = function(a, b, msg) { if (a === b) throw new AssertionError(msg || 'values are strictly equal'); };
-			assertFn.deepStrictEqual = function(a, b, msg) { if (JSON.stringify(a) !== JSON.stringify(b)) throw new AssertionError(msg || 'not deep equal'); };
-			assertFn.notDeepStrictEqual = function(a, b, msg) { if (JSON.stringify(a) === JSON.stringify(b)) throw new AssertionError(msg || 'deep equal'); };
-			assertFn.throws = function(fn, expected, msg) {
-				try { fn(); } catch(e) {
-					if (expected && typeof expected === 'function' && !(e instanceof expected)) throw new AssertionError(msg || 'wrong error type');
-					return;
-				}
-				throw new AssertionError(msg || 'missing expected exception');
-			};
-			assertFn.doesNotThrow = function(fn, msg) { try { fn(); } catch(e) { throw new AssertionError(msg || 'got unwanted exception: ' + e); } };
-			assertFn.fail = function(msg) { throw new AssertionError(msg || 'assertion failed'); };
-			assertFn.equal = function(a, b, msg) { if (a != b) throw new AssertionError(msg || a + ' != ' + b); };
-			assertFn.notEqual = function(a, b, msg) { if (a == b) throw new AssertionError(msg || 'values are equal'); };
-			assertFn.AssertionError = AssertionError;
-			return assertFn;
-		})()
+		}
 	};
 	if (!nodeFsPorted) _modules.fs = fsPolyfill();
 	// setBuiltinModule makes exports the builtin module name (the modules
@@ -3565,6 +3544,11 @@ func nodeCompatJSSource() string {
 			fileURLToPath: function fileURLToPath(fileURL) { return fileURLToFilePath(fileURL); }
 		};
 	});
+	// The source text of the scripts of the modules the loader compiled, by
+	// name, which V8 has and Node's internalBinding('errors') reads.
+	ramuneUtilBridge.provideNodeModule('internal/ramune/script_source', function() {
+		return { __proto__: null, scriptSource: scriptSource };
+	});
 	ramuneUtilBridge.provideNodeModule('internal/bootstrap/realm', function() {
 		return {
 			__proto__: null,
@@ -3634,8 +3618,23 @@ func nodeCompatJSSource() string {
 			// It does not compile as a script: the Function constructor
 			// throws its SyntaxError.
 			outer = new functionConstructor('__IMPORT_BINDING__', body);
+		} else {
+			mapSet(compiledScripts, filename, outer);
 		}
 		return outer(importFunction(filename));
+	}
+	// The scripts of the modules the loader compiled, by name, whose source
+	// lines internalBinding('errors') reads as V8 reads a script's
+	// (getErrorSourcePositions in inspect_lazy.js, through scriptSource):
+	// the function each script evaluates to, whose source text is the
+	// script's but for the parentheses around it, or the text of the script
+	// that runs the code a replaced Module.wrap made. A name keeps its
+	// latest script, as the module cache keeps a file's latest module.
+	var compiledScripts = new Map();
+	function scriptSource(name) {
+		var script = mapGet(compiledScripts, name);
+		if (typeof script === 'function') return '(' + reflectApply(functionToString, script, []) + ')';
+		return script;
 	}
 	// stripBOM is internal/modules/helpers': the source without its byte
 	// order mark.
@@ -3950,7 +3949,10 @@ func nodeCompatJSSource() string {
 			var wrapped = Module.wrap(content);
 			validateStringArgument(wrapped, 'code');
 			var runWrapped = compileFunctionNative('(function (__IMPORT_BINDING__) { return eval(arguments[1]); })', filename);
-			return runWrapped(importFunction(filename), wrapped + '\n//# sourceURL=' + stringReplace(filename, /[\r\n]/g, ' '));
+			var sourceURL = stringReplace(filename, /[\r\n]/g, ' ');
+			var script = wrapped + '\n//# sourceURL=' + sourceURL;
+			mapSet(compiledScripts, sourceURL, script);
+			return runWrapped(importFunction(filename), script);
 		}
 		return compileModuleFunction(content, filename, false);
 	}
@@ -5046,8 +5048,16 @@ func nodeCompatJSSource() string {
 					entryModule[kIsExecuting] = true;
 				}
 				try {
+					// The entry's script is one of the loader's
+					// (compiledScripts): a function's source text is that of
+					// runfile.go's entrySource but for its parentheses.
 					if (typeof entry !== 'function') {
-						result = indirectEval(entry + '\n//# sourceURL=' + stringReplace(entryName, /[\r\n]/g, ' '));
+						var entryURL = stringReplace(entryName, /[\r\n]/g, ' ');
+						var entryScript = entry + '\n//# sourceURL=' + entryURL;
+						mapSet(compiledScripts, entryURL, entryScript);
+						result = indirectEval(entryScript);
+					} else {
+						mapSet(compiledScripts, entryName, entry);
 					}
 					if (shape !== 'script') {
 						var entryFunction = result(importFunction(programReferrer()));

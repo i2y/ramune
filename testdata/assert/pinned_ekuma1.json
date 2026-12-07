@@ -1,0 +1,44 @@
+{
+  "61": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "error": {
+          "object": "[object Object]",
+          "props": {
+            "name": "AssertionError",
+            "code": "ERR_ASSERTION",
+            "message": "0 == true",
+            "assertion": true,
+            "generatedMessage": true,
+            "operator": "==",
+            "actual": 0,
+            "expected": true
+          }
+        }
+      }
+    },
+    "reason": "Code whose source the runtime does not keep: V8 has the source of every script, eval code's included, so Node's message has the expression assert.ok was called with. Ramune keeps the source of the modules its loader compiles (internalBinding('errors').getErrorSourcePositions); for eval code and new Function, the message is the one AssertionError makes, \"0 == true\" (Node's own innerOk would throw ERR_INVALID_ARG_TYPE for the undefined message)."
+  },
+  "62": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "error": {
+          "object": "[object Object]",
+          "props": {
+            "name": "AssertionError",
+            "code": "ERR_ASSERTION",
+            "message": "The expression evaluated to a falsy value:\n\n  check(0)\n",
+            "assertion": true,
+            "generatedMessage": true,
+            "operator": "==",
+            "actual": 0,
+            "expected": true
+          }
+        }
+      }
+    },
+    "reason": "JavaScriptCore and Ekuma run a strict-mode call in tail position (here the body of check, an arrow function) in place of its caller's frame, as ECMAScript's proper tail calls ask; V8 does not. The stack has no frame for check, so the expression is the call of check, where Node's is the call of assert.ok in check."
+  }
+}
