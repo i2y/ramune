@@ -2756,9 +2756,12 @@ func nodeCompatJSSource() string {
 		}
 	};
 
-	// --- Symbol.dispose / Symbol.asyncDispose (TC39 Explicit Resource Management) ---
-	if (!Symbol.dispose) Symbol.dispose = Symbol('Symbol.dispose');
-	if (!Symbol.asyncDispose) Symbol.asyncDispose = Symbol('Symbol.asyncDispose');
+	// --- Symbol.dispose / Symbol.asyncDispose (ECMAScript's explicit resource management) ---
+	// Where the engine has none (JavaScriptCore), well-known symbols as
+	// ECMAScript defines them: properties of the Symbol constructor that are
+	// not writable, enumerable or configurable.
+	if (typeof Symbol.dispose !== 'symbol') objectDefineProperty(Symbol, 'dispose', { __proto__: null, value: Symbol('Symbol.dispose') });
+	if (typeof Symbol.asyncDispose !== 'symbol') objectDefineProperty(Symbol, 'asyncDispose', { __proto__: null, value: Symbol('Symbol.asyncDispose') });
 
 	// --- timers ---
 	// NodeCompat replaces the HTML timer handles with Node's Timeout and

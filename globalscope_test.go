@@ -42,3 +42,27 @@ func TestGlobalScopeSelfAndUserAgent(t *testing.T) {
 		})
 	}
 }
+
+// TestSymbolDisposeWellKnown checks Symbol.dispose and Symbol.asyncDispose,
+// which NodeCompat defines where the engine does not (JavaScriptCore), as
+// ECMAScript defines well-known symbols: properties of the Symbol
+// constructor that are not writable, enumerable or configurable.
+func TestSymbolDisposeWellKnown(t *testing.T) {
+	r, err := ramune.New(ramune.NodeCompat())
+	if err != nil {
+		t.Skipf("engine not available: %v", err)
+	}
+	defer r.Close()
+	v, err := r.Eval(`['dispose', 'asyncDispose'].map(function(name) {
+		var d = Object.getOwnPropertyDescriptor(Symbol, name);
+		return [name, typeof d.value, d.value.description, d.writable, d.enumerable, d.configurable].join();
+	}).join('|')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	got, _ := v.GoString()
+	if want := "dispose,symbol,Symbol.dispose,false,false,false|asyncDispose,symbol,Symbol.asyncDispose,false,false,false"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
