@@ -231,6 +231,7 @@ type Runtime struct {
 	streamMgr          *streamManager      // bidirectional stream bridge
 	compressionMgr     *compressionManager // CompressionStream / DecompressionStream contexts
 	fetchMgr           *fetchManager       // streaming fetch request manager
+	wsClientMgr        *wsClientManager    // WHATWG WebSocket client connections
 	bunSrv             *bunServerState     // Bun.serve() state
 	customTickMgrs     []TickManager       // user-registered event loop managers
 	readHandles        *readHandleManager  // process.stdin and tty.ReadStream (stdio_read.go)
@@ -671,6 +672,11 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 			initErr <- fmt.Errorf("ramune: failed to install fetch: %w", err)
 			return
 		}
+		if err := r.installWebSocketClient(); err != nil {
+			releaseCtx()
+			initErr <- fmt.Errorf("ramune: failed to install WebSocket: %w", err)
+			return
+		}
 	}
 
 	if err := r.captureStartupGlobalsLocked(); err != nil {
@@ -780,6 +786,9 @@ func (r *Runtime) Close() error {
 		}
 		if r.fetchMgr != nil {
 			r.fetchMgr.closeAll()
+		}
+		if r.wsClientMgr != nil {
+			r.wsClientMgr.closeAll()
 		}
 		if r.streamMgr != nil {
 			r.streamMgr.closeAll()

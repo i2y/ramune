@@ -181,6 +181,9 @@ func (r *Runtime) tickManagers() {
 	if r.fetchMgr != nil {
 		r.fetchMgr.processEvents(r)
 	}
+	if r.wsClientMgr != nil {
+		r.wsClientMgr.processEvents(r)
+	}
 	if r.streamMgr != nil {
 		r.streamMgr.processEvents(r)
 	}
@@ -431,6 +434,9 @@ func (r *Runtime) hasPendingLocked() bool {
 	}
 	// Check for active fetch requests.
 	if r.fetchMgr != nil && r.fetchMgr.hasActive() {
+		return true
+	}
+	if r.wsClientMgr != nil && r.wsClientMgr.hasActive() {
 		return true
 	}
 	for _, m := range r.customTickMgrs {

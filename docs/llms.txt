@@ -94,7 +94,7 @@ Two backends, same API:
 - [Web Streams (webstreams.go)](https://github.com/i2y/ramune/blob/main/webstreams.go): ReadableStream, WritableStream, TransformStream with pipeTo/pipeThrough/tee/async iterator
 - [Web Crypto (webcrypto.go)](https://github.com/i2y/ramune/blob/main/webcrypto.go): crypto.subtle — digest, sign/verify, encrypt/decrypt, importKey/exportKey, deriveBits/deriveKey, getRandomValues, randomUUID
 - Blob, File, FormData, Headers, Request, Response (with ReadableStream body)
-- EventTarget/Event, AbortController/AbortSignal, MessageChannel, BroadcastChannel, structuredClone, FileReader, URL.createObjectURL (blob: URLs), performance (mark, measure, PerformanceObserver), TextEncoder/TextDecoder, URL/URLSearchParams/URLPattern, CompressionStream, navigator, WebSocket (server-side)
+- EventTarget/Event, AbortController/AbortSignal, MessageChannel, BroadcastChannel, structuredClone, FileReader, URL.createObjectURL (blob: URLs), performance (mark, measure, PerformanceObserver), TextEncoder/TextDecoder, URL/URLSearchParams/URLPattern, CompressionStream, navigator, WebSocket/CloseEvent (client), WebSocket server
 
 ## Terminal UI (Ramune.tui)
 
@@ -108,7 +108,7 @@ Two backends, same API:
 ## Ramune APIs & Bun Compatibility
 
 - [Ramune/Bun APIs (buncompat.go)](https://github.com/i2y/ramune/blob/main/buncompat.go): Ramune.serve() (HTTP server), Ramune.file(), Ramune.write(), Ramune.password, Ramune.sleep(), Ramune.hash(), Ramune.plugin() (onLoad filters, virtual modules), Request/Response with ReadableStream body. Bun.* available as alias. Works with Hono.
-- [WebSocket (websocket.go)](https://github.com/i2y/ramune/blob/main/websocket.go): WebSocket server for Ramune.serve()
+- [WebSocket (websocketclient.go, websocket.go)](https://github.com/i2y/ramune/blob/main/websocketclient.go): WHATWG WebSocket/CloseEvent client; websocket.go is the server for Ramune.serve()
 - [SQLite (sqlite.go)](https://github.com/i2y/ramune/blob/main/sqlite.go): bun:sqlite — pure Go SQLite via modernc.org/sqlite
 
 ## Node.js Compatibility

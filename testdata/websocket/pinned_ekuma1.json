@@ -1,0 +1,64 @@
+{
+  "54": {
+    "reason": "Web IDL BufferSource without [AllowShared] rejects a view over a SharedArrayBuffer; undici accepts it and reaches the CONNECTING-state error",
+    "result": [
+      "TypeError",
+      "A view on a SharedArrayBuffer is not a BufferSource",
+      null
+    ]
+  },
+  "58": {
+    "reason": "A Web IDL enumeration setter first applies ToString, so this object becomes 'arraybuffer'; undici compares the object itself and resets binaryType to blob",
+    "result": "arraybuffer"
+  },
+  "59": {
+    "reason": "A Web IDL enumeration setter applies ToString, which throws for a Symbol; undici compares the Symbol itself and ignores the assignment",
+    "result": [
+      "TypeError",
+      "Cannot convert a Symbol value to a string",
+      null
+    ]
+  },
+  "62": {
+    "reason": "Web IDL ignores a value outside the enumeration and the attribute keeps its value; undici resets binaryType to blob",
+    "result": "arraybuffer"
+  },
+  "71": {
+    "reason": "Web IDL reads the inherited EventInit members first and then CloseEventInit's code, reason and wasClean members; undici reads one lexicographically sorted list",
+    "result": [
+      "bubbles",
+      "cancelable",
+      "composed",
+      "code",
+      "reason",
+      "wasClean"
+    ]
+  },
+  "72": {
+    "reason": "Web IDL reads the inherited EventInit members first and then CloseEventInit's code, reason and wasClean members; undici reads one lexicographically sorted list",
+    "result": [
+      [
+        "bubbles",
+        "cancelable",
+        "composed",
+        "code",
+        "reason",
+        "wasClean"
+      ],
+      true,
+      true,
+      true,
+      1000,
+      "r",
+      true
+    ]
+  },
+  "75": {
+    "reason": "Web IDL unsigned short truncates and then uses modulo 65536, so -1 becomes 65535; undici uses JavaScript's signed remainder and keeps -1",
+    "result": [
+      0,
+      65535,
+      1
+    ]
+  }
+}

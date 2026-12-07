@@ -74,6 +74,7 @@ type Runtime struct {
 	streamMgr          *streamManager
 	compressionMgr     *compressionManager
 	fetchMgr           *fetchManager
+	wsClientMgr        *wsClientManager
 	bunSrv             *bunServerState
 	poolHandleFn       ekuma.Value // __poolHandleFast, once a RuntimePool looks it up
 	customTickMgrs     []TickManager
@@ -396,6 +397,10 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 			initErr <- fmt.Errorf("ramune: failed to install fetch: %w", err)
 			return
 		}
+		if err := r.installWebSocketClient(); err != nil {
+			initErr <- fmt.Errorf("ramune: failed to install WebSocket: %w", err)
+			return
+		}
 	}
 
 	if err := r.captureStartupGlobalsLocked(); err != nil {
@@ -545,6 +550,9 @@ func (r *Runtime) Close() error {
 		}
 		if r.fetchMgr != nil {
 			r.fetchMgr.closeAll()
+		}
+		if r.wsClientMgr != nil {
+			r.wsClientMgr.closeAll()
 		}
 		if r.streamMgr != nil {
 			r.streamMgr.closeAll()

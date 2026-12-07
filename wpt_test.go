@@ -52,6 +52,13 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 		return nil
 	}
 
+	isWebSocketWPT := strings.Contains(filepath.ToSlash(testPath), "/websockets/")
+	wsPort := 0
+	if isWebSocketWPT {
+		wsPort = startWPTWebSocketServer()
+		testSrc = []byte(substituteWPTWebSocketTemplates(string(testSrc), wsPort))
+	}
+
 	// Parse META headers for script dependencies.
 	metaScripts := parseMetaScripts(string(testSrc), filepath.Dir(testPath))
 
@@ -61,6 +68,9 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 		data, err := os.ReadFile(sp)
 		if err != nil {
 			t.Skipf("cannot read META script %s: %v", sp, err)
+		}
+		if isWebSocketWPT {
+			data = []byte(substituteWPTWebSocketTemplates(string(data), wsPort))
 		}
 		metaSrcs = append(metaSrcs, wptScript{string(data), wptURL(sp)})
 	}
@@ -96,6 +106,11 @@ func runWPTFile(t *testing.T, testPath string) []wptResult {
 	// an interval for ever: every run of the loop below ends when the
 	// harness completes.
 	pageCtx, pageDone := context.WithCancel(context.Background())
+	if isWebSocketWPT {
+		// A failed WebSocket test leaves an open socket, which correctly keeps
+		// the runtime alive. A browser test page still has the runner's timeout.
+		pageCtx, pageDone = context.WithTimeout(context.Background(), 10*time.Second)
+	}
 	defer pageDone()
 
 	r.RegisterFunc("__wpt_result", func(args []any) (any, error) {
@@ -583,6 +598,7 @@ func TestWPT(t *testing.T) {
 		{"wasm/jsapi", discoverWPTTests("wasm/jsapi")},
 		{"wasm/webapi", discoverWPTTests("wasm/webapi")},
 		{"WebCryptoAPI", discoverWPTTests("WebCryptoAPI")},
+		{"websockets", discoverWPTTests("websockets")},
 		// WebIDL checks of interfaces whose other tests are not run here.
 		{"idlharness", []string{
 			filepath.Join(wptDir, "dom", "idlharness.any.js"),
