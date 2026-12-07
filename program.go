@@ -62,6 +62,10 @@ func init() {
 		default:
 			return 1, fmt.Errorf("ramune: runmain: unknown kind %d", kind)
 		}
+		// While the program runs, its process ends as Node's does on a
+		// signal no script listens for (SignalExit).
+		disarm := armSignalExit()
+		defer disarm()
 		exitCode, _, err := r.runProgram(context.Background(), start, filename, entry, shape)
 		// The ramune command exits once the program ends. As Node does when
 		// the process exits (ResetStdio), the terminal gets back its mode

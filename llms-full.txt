@@ -487,7 +487,7 @@ Enabled via `ramune.NodeCompat()`:
 |--------|----------|---------------|
 | path | 100% | Node's own lib/path.js: join, resolve, relative, normalize, isAbsolute, parse, format, toNamespacedPath, matchesGlob; path.posix and path.win32 |
 | fs | 95% | Node's own lib/fs.js and fs/promises over a Go translation of libuv's file system (macOS and Linux): sync, callback and promise APIs, FileHandle, streams, Dir, glob, cp, rm, statfs, watch (kqueue or inotify), watchFile; openAsBlob reads the file at once; Windows has a smaller implementation |
-| child_process | 80% | spawnSync, execSync, execFileSync, spawn (async goroutine I/O) |
+| child_process | 80% | spawnSync, execSync, execFileSync, spawn (async goroutine I/O; kill sends a signal, and exit and close report the one that ended the process) |
 | crypto | 85% | randomBytes, randomUUID, createHash, createHmac, scryptSync, pbkdf2Sync, createCipheriv, createDecipheriv, randomInt, timingSafeEqual, createSign/Verify, generateKeyPairSync, crypto.subtle |
 | stream | 95% | Node's own lib/stream.js and internal streams: Readable, Writable, Duplex, Transform, PassThrough (class extends supported), pipe, async iterators, backpressure, cork/uncork, objectMode, pipeline, finished, compose, Readable.from |
 | zlib | 90% | Node's own lib/zlib.js over a Go translation of zlib 1.4 (the same bytes as zlib 1.4): streams, callbacks and *Sync for gzip, deflate, deflateRaw and unzip, Brotli (no custom dictionaries), crc32; no zstd, no ZIP API |
@@ -507,7 +507,7 @@ Enabled via `ramune.NodeCompat()`:
 | timers | 95% | setTimeout/setInterval return Timeout objects (ref, unref, hasRef, refresh, close, Symbol.dispose), setImmediate returns Immediate objects; timers measure a monotonic clock |
 | timers/promises | 95% | setTimeout, setImmediate, setInterval (async iterator), scheduler.wait/yield, AbortSignal, ref: false |
 | perf_hooks | basic | performance.now, mark, measure |
-| process | 90% | env, cwd, platform, arch, hrtime and hrtime.bigint (monotonic), nextTick (as a microtask), exit, exitCode, beforeExit and exit events, uncaughtException, unhandledRejection, signals via EventEmitter, stdin/stdout/stderr with isTTY |
+| process | 90% | env, cwd, platform, arch, hrtime and hrtime.bigint (monotonic), nextTick (as a microtask), exit, exitCode, beforeExit and exit events, uncaughtException, unhandledRejection, signal events and process.kill as Node's (a program ends by a signal it does not listen for), stdin/stdout/stderr with isTTY |
 | tty | 70% | isatty, ReadStream, WriteStream with columns/rows |
 | dgram | 70% | UDP sockets |
 | async_hooks | basic | AsyncLocalStorage |

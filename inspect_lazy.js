@@ -1045,6 +1045,8 @@ function buildModuleSupport() {
 		// the event loop's internal timers (StatWatcher's).
 		fs: state.fsNative,
 		loopTimers: state.loopTimers,
+		// The Go native of nodebinding/signal_wrap.js, signal(op, ...).
+		signal: state.signalNative,
 		// The platform's constants and libuv's errors (nodeConstants in
 		// inspect_shims.js), for binding:uv.
 		nodeConstants: state.nodeConstants,
@@ -1073,6 +1075,7 @@ function buildModuleSupport() {
 		fs: 'binding:fs',
 		fs_dir: 'binding:fs_dir',
 		fs_event_wrap: 'binding:fs_event_wrap',
+		signal_wrap: 'binding:signal_wrap',
 		diagnostics_channel: 'binding:diagnostics_channel',
 	};
 	function internalBinding(name) {
@@ -1526,6 +1529,7 @@ function buildModuleSupport() {
 		'internal/util/colors': true,
 		'internal/assert': true,
 		'internal/process/warning': true,
+		'internal/process/signal': true,
 		'internal/constants': true,
 		'internal/fixed_queue': true,
 		'internal/trace_events': true,
@@ -1576,6 +1580,7 @@ function buildModuleSupport() {
 		'binding:fs_req': true,
 		'binding:fs_dir': true,
 		'binding:fs_event_wrap': true,
+		'binding:signal_wrap': true,
 		'binding:diagnostics_channel': true,
 		'diagnostics_channel': true,
 		'punycode': true,

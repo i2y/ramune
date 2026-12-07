@@ -54,7 +54,7 @@ func guessHandle(fd int) int {
 }
 
 // uvErrorCode is libuv's code for a system error (uv_translate_sys_error),
-// for the errors the read handles report.
+// for the errors the read handles and uv_kill report.
 func uvErrorCode(errno syscall.Errno) int {
 	name := "EIO"
 	switch errno {
@@ -64,7 +64,16 @@ func uvErrorCode(errno syscall.Errno) int {
 		name = "EBADF"
 	case windows.ERROR_NOT_SUPPORTED:
 		name = "ENOTSUP"
+	case windows.ERROR_ACCESS_DENIED:
+		name = "EPERM"
+	case syscall.ENOSYS:
+		name = "ENOSYS"
 	}
+	return uvNamedCode(name)
+}
+
+// uvNamedCode is the value of libuv's error code UV_<name> on Windows.
+func uvNamedCode(name string) int {
 	if t := nodeconst.Current(); t != nil {
 		for _, e := range t.UV {
 			if e.Name == name {

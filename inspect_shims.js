@@ -598,6 +598,7 @@ function ensureNodeLoader() {
 			zlibNatives: startupZlibNatives,
 			fsNative: startupFsNative,
 			stdioNative: startupStdioNative,
+			signalNative: startupSignalNative,
 			loopTimers: startupLoopTimers,
 			nodeConstants: nodeConstants,
 			queueTask: startupQueueTask,
@@ -686,6 +687,8 @@ var startupQueueTask;
 // libuv's uv_fs_poll does: schedule, cancel, setKeepAlive and now.
 var startupFsNative;
 var startupStdioNative;
+// The Go native of nodebinding/signal_wrap.js (signal_node.go).
+var startupSignalNative;
 var startupLoopTimers;
 // The marks of markAsUntransferable(), which the structured serialization of
 // the web platform layer (webmessaging.go) keeps and checks.
@@ -832,6 +835,10 @@ function captureStartupGlobals() {
 		startupStdioNative = globalObject.__go_stdio;
 		delete globalObject.__go_stdio;
 	}
+	if (typeof globalObject.__go_signal === 'function') {
+		startupSignalNative = globalObject.__go_signal;
+		delete globalObject.__go_signal;
+	}
 	var eventLoop = globalObject.__eventLoop;
 	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.queueTask === 'function') startupQueueTask = eventLoop.queueTask;
 	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.cancelScheduled === 'function') {
@@ -958,6 +965,10 @@ function makeNodeProcess() {
 		removeListener: function removeListener(...args) {
 			if (real !== undefined && typeof real.removeListener === 'function') reflectApply(real.removeListener, real, args);
 			return this;
+		},
+		listenerCount: function listenerCount(...args) {
+			if (real !== undefined && typeof real.listenerCount === 'function') return reflectApply(real.listenerCount, real, args);
+			return 0;
 		},
 	};
 }

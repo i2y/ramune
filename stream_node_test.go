@@ -54,8 +54,11 @@ func TestNodeEventsLoadedOnFirstUse(t *testing.T) {
 			eventsCount: process._eventsCount
 		});
 	})()`)
+	// process's events are Node's: the newListener and removeListener
+	// listeners of its signals (lib/internal/process/signal.js), the
+	// default 'warning' listener, and the script's.
 	want := `{"startup":"false,false","emitted":true,"unheard":false,"afterSingle":"false,false","afterRequire":"true,false",` +
-		`"seen":["a 1 2 true","a 3 4 true"],"instance":true,"proto":true,"on":true,"count":1,"warning":1,"eventsCount":2}`
+		`"seen":["a 1 2 true","a 3 4 true"],"instance":true,"proto":true,"on":true,"count":1,"warning":1,"eventsCount":4}`
 	if got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}

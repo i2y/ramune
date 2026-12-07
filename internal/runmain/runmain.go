@@ -20,5 +20,6 @@ const (
 // main script, and returns the program's exit code. async reports whether
 // code has top-level await. err is an error Run did not report on the
 // Runtime's console: an exception that ended the program was reported
-// there.
+// there. While the program runs, the process ends as Node.js's does on a
+// signal no script listens for.
 var Run func(rt any, filename, code string, kind int, async bool) (exitCode int, err error)

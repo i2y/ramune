@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 // asyncProcess represents a running subprocess managed by the Runtime.
@@ -22,6 +23,10 @@ type asyncProcess struct {
 	exited   bool
 	closed   bool // the last event, "close", is queued
 	exitCode int
+	// killSignal is the signal of the last kill that succeeded (0 for a
+	// check that the process runs), which libuv reports as the signal of a
+	// Windows process's exit.
+	killSignal int
 }
 
 type processEvent struct {
@@ -29,6 +34,9 @@ type processEvent struct {
 	Data      string
 	PayloadID int
 	Code      int
+	// Signal is the name of the signal that ended the process (libuv's
+	// term_signal, as Node's signo_string names it), or "".
+	Signal string
 }
 
 // processManager tracks all async processes for a Runtime.
@@ -48,25 +56,26 @@ func newProcessManager(payloads *bytePayloadStore) *processManager {
 	}
 }
 
-// spawnProcess starts a new async subprocess.
-func (pm *processManager) spawnProcess(command string, args []string, opts childOptions) (int, error) {
+// spawnProcess starts a new async subprocess: its number in pm, and its
+// process id.
+func (pm *processManager) spawnProcess(command string, args []string, opts childOptions) (int, int, error) {
 	cmd := childCommand(command, args, opts)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	if err := cmd.Start(); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	proc := &asyncProcess{
@@ -137,16 +146,17 @@ func (pm *processManager) spawnProcess(command string, args []string, opts child
 	// readers have not read yet (os/exec: it is incorrect to call Wait
 	// before all reads from the pipe have completed).
 	go func() {
-		exitCode := 0
-		if state, err := cmd.Process.Wait(); err == nil {
-			exitCode = state.ExitCode()
-		}
+		state, waitErr := cmd.Process.Wait()
 		// The process can read no more of its input.
 		stdin.Close()
 		proc.mu.Lock()
+		exitCode, signal := 0, 0
+		if waitErr == nil {
+			exitCode, signal = childExit(state, proc.killSignal)
+		}
 		proc.exited = true
 		proc.exitCode = exitCode
-		proc.events = append(proc.events, processEvent{Kind: "exit", Code: exitCode})
+		proc.events = append(proc.events, processEvent{Kind: "exit", Code: exitCode, Signal: signoString(signal)})
 		proc.mu.Unlock()
 		if pm.wakeFn != nil {
 			pm.wakeFn()
@@ -161,7 +171,7 @@ func (pm *processManager) spawnProcess(command string, args []string, opts child
 		}
 	}()
 
-	return id, nil
+	return id, cmd.Process.Pid, nil
 }
 
 // drainEvents returns and clears pending events for a process.
@@ -212,15 +222,28 @@ func (pm *processManager) closeStdin(id int) error {
 	return proc.stdin.Close()
 }
 
-// killProcess kills the process.
-func (pm *processManager) killProcess(id int) error {
+// killProcess is uv_process_kill: it sends the process sig, 0 or libuv's
+// error. A process that was reaped is gone (ESRCH).
+func (pm *processManager) killProcess(id, sig int) int {
 	pm.mu.Lock()
 	proc, ok := pm.processes[id]
 	pm.mu.Unlock()
 	if !ok {
-		return nil
+		return uvErrorCode(syscall.ESRCH)
 	}
-	return proc.cmd.Process.Kill()
+	proc.mu.Lock()
+	exited := proc.exited
+	proc.mu.Unlock()
+	if exited {
+		return uvErrorCode(syscall.ESRCH)
+	}
+	err := signalChild(proc.cmd.Process, sig)
+	if err == 0 {
+		proc.mu.Lock()
+		proc.killSignal = sig
+		proc.mu.Unlock()
+	}
+	return err
 }
 
 // hasActive returns true if any process is still running.
@@ -274,7 +297,7 @@ func (pm *processManager) processEvents(r *Runtime) {
 		key := itoa(pe.id)
 		evs := make([]map[string]any, len(pe.events))
 		for i, e := range pe.events {
-			evs[i] = map[string]any{"Kind": e.Kind, "Data": e.Data, "PayloadID": e.PayloadID, "Code": e.Code}
+			evs[i] = map[string]any{"Kind": e.Kind, "Data": e.Data, "PayloadID": e.PayloadID, "Code": e.Code, "Signal": e.Signal}
 		}
 		evMap[key] = evs
 	}
@@ -305,11 +328,12 @@ func goAsyncSpawn(pm *processManager) GoFunc {
 			}
 		}
 
-		id, err := pm.spawnProcess(command, cmdArgs, opts)
+		id, pid, err := pm.spawnProcess(command, cmdArgs, opts)
 		if err != nil {
 			return nil, err
 		}
-		return float64(id), nil
+		// The process's number here, and its process id.
+		return jsArray{float64(id), float64(pid)}, nil
 	}
 }
 
@@ -334,13 +358,10 @@ func goAsyncSpawnCloseStdin(pm *processManager) GoFunc {
 	}
 }
 
+// goAsyncSpawnKill is kill(id, signal): 0 or libuv's error.
 func goAsyncSpawnKill(pm *processManager) GoFunc {
 	return func(args []any) (any, error) {
-		if len(args) < 1 {
-			return nil, fmt.Errorf("kill: pid required")
-		}
-		id, _ := args[0].(float64)
-		return nil, pm.killProcess(int(id))
+		return float64(pm.killProcess(goFuncIntArg(args, 0), goFuncIntArg(args, 1))), nil
 	}
 }
 
@@ -437,9 +458,12 @@ func asyncSpawnJSSource() string {
 		var argsJSON = args ? JSON.stringify(args) : '[]';
 		var optsJSON = JSON.stringify({cwd: opts && opts.cwd || '', envPairs: spawnEnvPairs(opts)});
 
-		var pid;
+		// The process's number in the runtime, and its process id.
+		var id, pid;
 		try {
-			pid = __go_async_spawn(cmd, argsJSON, optsJSON);
+			var spawned = __go_async_spawn(cmd, argsJSON, optsJSON);
+			id = spawned[0];
+			pid = spawned[1];
 		} catch(e) {
 			// The permission policy refuses the command, as Node's
 			// permission model does, at once.
@@ -455,7 +479,9 @@ func asyncSpawnJSSource() string {
 		child.pid = pid;
 		child.killed = false;
 		child.exitCode = null;
+		child.signalCode = null;
 		child.connected = true;
+		var exited = false;
 
 		child.stdout = childOutput();
 		child.stdout.pipe = function(dest) {
@@ -469,36 +495,62 @@ func asyncSpawnJSSource() string {
 		child.stdin = newEventEmitter();
 		child.stdin.writable = true;
 		child.stdin.write = function(data) {
-			try { var B = requireNode('buffer').Buffer; __go_async_spawn_write(pid, typeof data === 'string' ? B.from(data) : data); } catch(e) {}
+			try { var B = requireNode('buffer').Buffer; __go_async_spawn_write(id, typeof data === 'string' ? B.from(data) : data); } catch(e) {}
 			return true;
 		};
 		child.stdin.end = function(data) {
 			if (data) child.stdin.write(data);
-			try { __go_async_spawn_close_stdin(pid); } catch(e) {}
+			try { __go_async_spawn_close_stdin(id); } catch(e) {}
 		};
 
-		child.kill = function(signal) {
-			child.killed = true;
-			try { __go_async_spawn_kill(pid); } catch(e) {}
+		// ChildProcess.prototype.kill (lib/internal/child_process.js): a
+		// signal Node knows, sent as uv_process_kill sends it, until the
+		// process exits.
+		child.kill = function kill(sig) {
+			var signal = sig === 0 ? sig :
+				requireNode('internal/util').convertToValidSignal(sig === undefined ? 'SIGTERM' : sig);
+			if (!exited) {
+				var err = __go_async_spawn_kill(id, signal);
+				if (err === 0) {
+					/* Success. */
+					child.killed = true;
+					return true;
+				}
+				var uv = requireNode('binding:uv');
+				var errors = requireNode('internal/errors');
+				if (err === uv.UV_ESRCH) {
+					/* Already dead. */
+				} else if (err === uv.UV_EINVAL || err === uv.UV_ENOSYS) {
+					/* The underlying platform doesn't support this signal. */
+					throw new errors.ErrnoException(err, 'kill');
+				} else {
+					/* Other error, almost certainly EPERM. */
+					child.emit('error', new errors.ErrnoException(err, 'kill'));
+				}
+			}
+			/* Kill didn't succeed. */
+			return false;
 		};
 		child.ref = function() { return child; };
 		child.unref = function() { return child; };
 
 		// Register in process registry for event delivery.
-		__activeProcesses[String(pid)] = child;
+		__activeProcesses[String(id)] = { child: child, onExit: function() { exited = true; } };
 		return child;
 	};
 
-	// Registry of active child processes by pid.
+	// Registry of active child processes by their number: each child, and
+	// what marks it as exited.
 	var __activeProcesses = {};
 
 	// Called by Go during event loop tick to deliver events.
 	globalThis.__processDeliverEvents = function(eventsMap) {
-		var pids = Object.keys(eventsMap);
-		for (var p = 0; p < pids.length; p++) {
-			var pid = pids[p];
-			var child = __activeProcesses[pid];
-			var events = eventsMap[pid];
+		var keys = Object.keys(eventsMap);
+		for (var p = 0; p < keys.length; p++) {
+			var key = keys[p];
+			var entry = __activeProcesses[key];
+			var child = entry && entry.child;
+			var events = eventsMap[key];
 			if (!child) {
 				for (var d = 0; d < events.length; d++) if (events[d].PayloadID) takeBytePayload(events[d].PayloadID);
 				continue;
@@ -510,16 +562,23 @@ func asyncSpawnJSSource() string {
 				} else if (ev.Kind === 'stderr') {
 					emitChildOutput(child.stderr, takeBytePayload(ev.PayloadID));
 				} else if (ev.Kind === 'exit') {
-					child.exitCode = ev.Code;
-					child.emit('exit', ev.Code);
+					// The process's onexit (lib/internal/child_process.js):
+					// the signal that ended it, or its exit code.
+					if (ev.Signal) {
+						child.signalCode = ev.Signal;
+					} else {
+						child.exitCode = ev.Code;
+					}
+					entry.onExit();
+					child.emit('exit', child.exitCode, child.signalCode);
 				} else if (ev.Kind === 'close') {
 					endChildOutput(child.stdout);
 					endChildOutput(child.stderr);
-					child.emit('close', ev.Code);
-					delete __activeProcesses[pid];
+					child.emit('close', child.exitCode, child.signalCode);
+					delete __activeProcesses[key];
 				} else if (ev.Kind === 'error') {
 					child.emit('error', new Error(ev.Data));
-					delete __activeProcesses[pid];
+					delete __activeProcesses[key];
 				}
 			}
 		}

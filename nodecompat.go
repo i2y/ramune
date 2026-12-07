@@ -148,6 +148,9 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.installReadHandlesLocked(); err != nil {
 		return err
 	}
+	if err := r.installSignalsLocked(); err != nil {
+		return err
+	}
 	if err := r.registerFuncLocked("__go_process_exit", func(args []any) (any, error) {
 		code := 0
 		if len(args) > 0 {
@@ -738,8 +741,10 @@ func nodeCompatJSSource() string {
 				}
 			}
 
+			// The command runs later: no process has started yet, and a
+			// ChildProcess without a process has no pid.
 			var child = new (nodeEventEmitter())();
-			child.pid = 1;
+			child.pid = undefined;
 			child.killed = false;
 			child.exitCode = null;
 			child.connected = true;
@@ -991,6 +996,42 @@ func nodeCompatJSSource() string {
 		}
 		p.reallyExit(p.exitCode || 0);
 	};
+	// process.kill is Node's (lib/internal/process/per_thread.js), over
+	// process._kill (Kill in src/node_process_methods.cc), uv_kill.
+	var signalNative = globalThis.__go_signal;
+	p._kill = function _kill() {
+		// The arguments as Int32Value takes them: missing ones are 0, and
+		// Node's _kill returns uv_kill's result for them too.
+		var pid = arguments[0] | 0;
+		var sig = arguments[1] | 0;
+		return signalNative('kill', pid, sig);
+	};
+	p.kill = function kill(pid, sig) {
+		var err;
+
+		// eslint-disable-next-line eqeqeq
+		if (pid != (pid | 0)) {
+			throw new (nodeErrors().codes.ERR_INVALID_ARG_TYPE)('pid', 'number', pid);
+		}
+
+		// Preserve null signal
+		if (sig === (sig | 0)) {
+			err = p._kill(pid, sig);
+		} else {
+			sig ||= 'SIGTERM';
+			var constants = ramuneUtilBridge.nodeConstants().os.signals;
+			if (constants[sig]) {
+				err = p._kill(pid, constants[sig]);
+			} else {
+				throw new (nodeErrors().codes.ERR_UNKNOWN_SIGNAL)(sig);
+			}
+		}
+
+		if (err)
+			throw new (nodeErrors().ErrnoException)(err, 'kill');
+
+		return true;
+	};
 	// process.nextTick(callback[, ...args]) calls callback with args and
 	// an undefined this, as Node's does.
 	var queueMicrotaskFunction = queueMicrotask;
@@ -1048,6 +1089,32 @@ func nodeCompatJSSource() string {
 	// EventEmitter's method. A listener's rejected promise is not captured
 	// before then: EventEmitter.captureRejections needs the module.
 	var loadedEventEmitter;
+	// Signal events (lib/internal/bootstrap/switches/is_main_thread.js): on
+	// the main thread, Node starts with lib/internal/process/signal.js's
+	// startListeningIfSignal and stopListeningIfSignal as process's first
+	// newListener and removeListener listeners, which make process watch a
+	// signal while it has listeners of the signal's name. Ramune adds them
+	// when the events module loads; until then, the path above adds a
+	// type's first listener to a process without newListener listeners, and
+	// starts the watch of a signal as startListeningIfSignal would.
+	var signalListening = signalNative('mainThread') === true;
+	var processSignalModule;
+	function processSignals() {
+		if (processSignalModule === undefined) processSignalModule = ramuneUtilBridge.requireNode('internal/process/signal');
+		return processSignalModule;
+	}
+	function mayBeSignal(type) {
+		return typeof type === 'string' && type.length > 3 && type[0] === 'S' && type[1] === 'I' && type[2] === 'G';
+	}
+	// The listeners of an event with listener first.
+	function listenersWithFirst(listener, existing) {
+		if (existing === undefined) return listener;
+		if (typeof existing === 'function') return [listener, existing];
+		var listeners = [listener];
+		for (var i = 0; i < existing.length; i++) listeners[listeners.length] = existing[i];
+		return listeners;
+	}
+	var signalOwnKeys = Reflect.ownKeys;
 	function eventEmitterMethod(name, self, args) {
 		var EventEmitter = loadedEventEmitter !== undefined ? loadedEventEmitter : nodeEventEmitter();
 		return reflectApply(EventEmitter.prototype[name], self, args);
@@ -1057,6 +1124,9 @@ func nodeCompatJSSource() string {
 			var events = this._events;
 			if (loadedEventEmitter === undefined && typeof listener === 'function' && events !== undefined &&
 				events.newListener === undefined && events[type] === undefined) {
+				if (signalListening && events === p._events && mayBeSignal(type)) {
+					processSignals().startListeningIfSignal(type);
+				}
 				events[type] = listener;
 				++this._eventsCount;
 				return this;
@@ -1111,6 +1181,20 @@ func nodeCompatJSSource() string {
 		var eventsCount = p._eventsCount;
 		p._events = undefined;
 		reflectApply(EventEmitter, p, []);
+		if (signalListening) {
+			// The signal listeners, first in _events as in Node's.
+			var signals = processSignals();
+			var hooked = { __proto__: null };
+			hooked.newListener = listenersWithFirst(signals.startListeningIfSignal, events.newListener);
+			hooked.removeListener = listenersWithFirst(signals.stopListeningIfSignal, events.removeListener);
+			if (events.newListener === undefined) eventsCount++;
+			if (events.removeListener === undefined) eventsCount++;
+			var keys = signalOwnKeys(events);
+			for (var k = 0; k < keys.length; k++) {
+				if (keys[k] !== 'newListener' && keys[k] !== 'removeListener') hooked[keys[k]] = events[keys[k]];
+			}
+			events = hooked;
+		}
 		p._events = events;
 		p._eventsCount = eventsCount;
 	});

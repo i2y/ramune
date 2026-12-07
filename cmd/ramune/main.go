@@ -24,13 +24,11 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"regexp"
 	goruntime "runtime"
 	"runtime/debug"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -435,19 +433,6 @@ func runCmd(args []string) {
 		os.Exit(1)
 	}
 	defer rt.Close()
-
-	// Forward OS signals to process.emit().
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		for sig := range sigCh {
-			name := "SIGINT"
-			if sig == syscall.SIGTERM {
-				name = "SIGTERM"
-			}
-			rt.Exec(fmt.Sprintf(`if (typeof process !== 'undefined' && process.emit) { if (!process.emit('%s')) process.exit(1); }`, name))
-		}
-	}()
 
 	// The entry as Node takes it: process.argv[1] is its absolute path
 	// (path.resolve), and the main module is that file's real path
