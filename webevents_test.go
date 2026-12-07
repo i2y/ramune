@@ -638,7 +638,16 @@ func TestUnhandledRejectionEvent(t *testing.T) {
 		Promise.reject('loud');
 		(async function() { throw new Error('async'); })();
 		new Promise(function(_, reject) { setTimeout(function() { reject('later'); }, 0); });
-		setTimeout(function() {
+		// The event for 'later' fires in a task that the microtask checkpoint
+		// after its timer queues. A timer due in the same turn runs first (the
+		// first turn's tasks can outlast 20 ms on a slow machine), so the check
+		// waits for the event.
+		var deadline = Date.now() + 5000;
+		setTimeout(function verify() {
+			if (seen.length < 4 && Date.now() < deadline) {
+				setTimeout(verify, 5);
+				return;
+			}
 			checkEq(seen.join(','), 'quiet:true:true:true,loud:true:true:true,Error: async:true:true:true,later:true:true:true', 'unhandledrejection events');
 		}, 20);
 	`)
