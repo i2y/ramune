@@ -257,6 +257,25 @@ func FirstError(diags []*ast.Diagnostic) error {
 	return nil
 }
 
+// SyntaxError is where a source does not parse: the message of a
+// diagnostic and its span in the source, as byte offsets [Start, End).
+type SyntaxError struct {
+	Message    string
+	Start, End int
+}
+
+// FirstSyntaxError returns the diagnostic FirstError formats, the first
+// CategoryError one in diags, as a SyntaxError: a transpile reports where
+// its source does not parse (Result), so each of its errors is one.
+func FirstSyntaxError(diags []*ast.Diagnostic) (SyntaxError, bool) {
+	for _, d := range diags {
+		if d != nil && d.Category() == diagnostics.CategoryError {
+			return SyntaxError{Message: d.String(), Start: d.Pos(), End: d.End()}, true
+		}
+	}
+	return SyntaxError{}, false
+}
+
 // syntheticDir returns the absolute directory used to anchor in-memory
 // inputs. tsgo only uses it as a virtual path; nothing is read from or
 // written to disk through it.

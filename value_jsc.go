@@ -542,16 +542,3 @@ func isASCII(s string) bool {
 	}
 	return true
 }
-
-// utf16Units is the number of UTF-16 code units of the UTF-8 string s.
-func utf16Units(s string) int {
-	n := 0
-	for _, c := range s {
-		if c >= 0x10000 {
-			n += 2
-		} else {
-			n++
-		}
-	}
-	return n
-}

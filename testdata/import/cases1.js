@@ -197,4 +197,15 @@ module.exports = [
   () => mask(require('./fixtures/meta.mjs').meta.url),
   // A CommonJS module has none.
   () => import('./fixtures/meta_commonjs.cjs').then(() => 'fulfilled', (e) => e.name),
+  // A module that does not parse fails with a SyntaxError (whose message is the parser's).
+  () => import('./fixtures/syntax_error.mjs').then(() => 'fulfilled', (e) => [typeof e, e.name, e instanceof SyntaxError, Object.getPrototypeOf(e) === SyntaxError.prototype]),
+  () => {
+    try {
+      require('./fixtures/syntax_error.mjs');
+      return 'loaded';
+    } catch (e) {
+      return [typeof e, e.name, e instanceof SyntaxError];
+    }
+  },
+  () => import('./fixtures/syntax_error.mts').then(() => 'fulfilled', (e) => [typeof e, e.name, e instanceof SyntaxError]),
 ];

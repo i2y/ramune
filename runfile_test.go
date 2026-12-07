@@ -227,3 +227,37 @@ globalThis.__result = JSON.stringify([import.meta.url, import.meta.main, sibling
 		})
 	}
 }
+
+// TestRunFileSyntaxErrorArrow checks the SyntaxError of an ES module that
+// does not parse: uncaught, it ends the program, and the console shows the
+// arrow Node prints above it, the module's URL and line, the source line
+// and carets.
+func TestRunFileSyntaxErrorArrow(t *testing.T) {
+	probe := newOrSkip(t)
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var stderr strings.Builder
+	rt, err := ramune.New(ramune.NodeCompat(), ramune.WithStderr(&stderr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	dir := writeRunFileFixtures(t, map[string]string{
+		"entry.cjs": "require('./bad.mjs');\n",
+		"bad.mjs":   "export default 1;\nlet x = ;\n",
+	})
+	err = ramune.RunFile(rt, filepath.Join(dir, "entry.cjs"), ramune.RunFileOptions{})
+	if err == nil || !strings.Contains(err.Error(), "SyntaxError") {
+		t.Fatalf("RunFile returned %v, want the SyntaxError", err)
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.ReplaceAll(stderr.String(), real, "<dir>")
+	want := "file://<dir>/bad.mjs:2\nlet x = ;\n        ^\n\nUncaught SyntaxError: "
+	if !strings.HasPrefix(got, want) {
+		t.Fatalf("stderr is\n%s\nwant it to start with\n%s", got, want)
+	}
+}

@@ -54,6 +54,19 @@ func isESMSource(filename, source string) bool {
 // calls require() calls, so a caller that wants Node's import() rewrites
 // them first (internal/importcall).
 func transformSource(filename, source string, commonJS bool) (string, error) {
+	r, err := transpileSource(filename, source, commonJS)
+	if err != nil {
+		return "", fmt.Errorf("transform %s: %w", filepath.Base(filename), err)
+	}
+	if e := tsgotranspile.FirstError(r.Diagnostics); e != nil {
+		return "", fmt.Errorf("transform %s: %w", filepath.Base(filename), e)
+	}
+	return r.JS, nil
+}
+
+// transpileSource runs transformSource's tsgo emit, and returns its result
+// with the diagnostics.
+func transpileSource(filename, source string, commonJS bool) (tsgotranspile.Result, error) {
 	module := core.ModuleKindPreserve
 	feedName := filepath.Base(filename)
 	if commonJS {
@@ -68,19 +81,73 @@ func transformSource(filename, source string, commonJS bool) (string, error) {
 			feedName = strings.TrimSuffix(feedName, filepath.Ext(feedName)) + ".ts"
 		}
 	}
-	r, err := tsgotranspile.Transpile(source, tsgotranspile.Options{
+	return tsgotranspile.Transpile(source, tsgotranspile.Options{
 		FileName:               feedName,
 		Target:                 tsgoTarget(),
 		Module:                 module,
 		ExperimentalDecorators: true,
 	})
+}
+
+// sourceSyntaxError is where a module's source does not parse, as an
+// engine reports a SyntaxError: the message, and the line (from 1) and the
+// columns [startColumn, endColumn) on it, in UTF-16 code units.
+type sourceSyntaxError struct {
+	message                      string
+	line, startColumn, endColumn int
+}
+
+// findSyntaxError returns where source, the source of the module of the
+// file filename, does not parse, as transformSource transpiles it, if it
+// does not.
+func findSyntaxError(filename, source string) (sourceSyntaxError, bool) {
+	r, err := transpileSource(filename, source, true)
 	if err != nil {
-		return "", fmt.Errorf("transform %s: %w", filepath.Base(filename), err)
+		return sourceSyntaxError{}, false
 	}
-	if e := tsgotranspile.FirstError(r.Diagnostics); e != nil {
-		return "", fmt.Errorf("transform %s: %w", filepath.Base(filename), e)
+	found, ok := tsgotranspile.FirstSyntaxError(r.Diagnostics)
+	if !ok {
+		return sourceSyntaxError{}, false
 	}
-	return r.JS, nil
+	start := min(max(found.Start, 0), len(source))
+	end := min(max(found.End, start), len(source))
+	// ECMAScript's line terminators.
+	line, lineStart := 1, 0
+	for i := 0; i < start; {
+		c, size := utf8.DecodeRuneInString(source[i:])
+		if c == '\r' && i+1 < start && source[i+1] == '\n' {
+			size = 2
+		}
+		i += size
+		if c == '\n' || c == '\r' || c == '\u2028' || c == '\u2029' {
+			line++
+			lineStart = i
+		}
+	}
+	lineEnd := len(source)
+	if k := strings.IndexAny(source[lineStart:], "\r\n\u2028\u2029"); k >= 0 {
+		lineEnd = lineStart + k
+	}
+	startColumn := utf16Units(source[lineStart:start])
+	return sourceSyntaxError{
+		message:     found.Message,
+		line:        line,
+		startColumn: startColumn,
+		endColumn:   startColumn + utf16Units(source[start:max(start, min(end, lineEnd))]),
+	}, true
+}
+
+// utf16Units is the number of UTF-16 code units of the UTF-8 string s.
+func utf16Units(s string) int {
+	n := 0
+	for _, c := range s {
+		if c >= 0x10000 {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
 }
 
 // goModuleReadFunc returns __go_module_read(path), the source of the file of
@@ -118,7 +185,10 @@ func (r *Runtime) goModuleReadFunc() GoFunc {
 // In each, import() calls become calls of the module's import function
 // (internal/importcall). It returns [code, format], where format is
 // "commonjs", "module" (an ES module) or "module-async" (one with top-level
-// await, which its CommonJS keeps, for an async module wrapper).
+// await, which its CommonJS keeps, for an async module wrapper); for a
+// source that does not parse, [message, "syntax-error", line, startColumn,
+// endColumn, esm], where the source does not parse (findSyntaxError) and
+// whether it is an ES module.
 func (r *Runtime) goModuleCompileFunc() GoFunc {
 	return func(args []any) (any, error) {
 		if len(args) < 2 {
@@ -168,6 +238,11 @@ func (r *Runtime) goModuleCompileFunc() GoFunc {
 			var err error
 			code, err = transformSource(filename, code, true)
 			if err != nil {
+				// A source that does not parse is a SyntaxError, as the
+				// engine's for a CommonJS module, where it is in the source.
+				if found, ok := findSyntaxError(filename, source); ok {
+					return []any{found.message, "syntax-error", found.line, found.startColumn, found.endColumn, isESM}, nil
+				}
 				return nil, err
 			}
 		}

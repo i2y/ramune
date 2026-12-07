@@ -4750,6 +4750,7 @@ func nodeCompatJSSource() string {
 	// not take it.
 	function moduleProtoCompile(content, filename, format) {
 		var compiled = moduleCompileNative(content, filename, format);
+		if (compiled[1] === 'syntax-error') throw moduleSyntaxError(compiled, filename, content);
 		var code = compiled[0];
 		var outFormat = compiled[1];
 		weakMapSet(moduleFormats, this, outFormat);
@@ -4778,6 +4779,45 @@ func nodeCompatJSSource() string {
 		if (!async) return result;
 		followModuleEvaluation(module, filename, result, loadKind === 'main');
 		return undefined;
+	}
+	// moduleSyntaxError returns the SyntaxError of content, the source of the
+	// module of the file filename, which does not parse: compiled is what
+	// __go_module_compile returns for it, [message, 'syntax-error', line,
+	// startColumn, endColumn, esm]. As Node does for a module's (its
+	// AppendExceptionLine), the error has the arrow that an uncaught one
+	// prints above itself (errorArrow), which names an ES module by its URL
+	// and a CommonJS one by its path.
+	var syntaxErrorConstructor = SyntaxError;
+	function moduleSyntaxError(compiled, filename, content) {
+		var error = new syntaxErrorConstructor(compiled[0]);
+		var resourceName = compiled[5] === true ? filePathToURL(filename).href : filename;
+		setErrorArrow(error, resourceName, content, compiled[2], compiled[3], compiled[4]);
+		return error;
+	}
+	// The arrows of errors: where in the source of a script an error is, as
+	// Node's arrow_message_private_symbol holds it for an error V8 reports.
+	var errorArrows = new WeakMap();
+	var arrowLineTerminator = /\r\n?|[\n\u2028\u2029]/;
+	// setErrorArrow gives error the arrow of the line (from 1) of source,
+	// the source of the script resourceName, with carets under the columns
+	// [startColumn, endColumn): Node's GetErrorSource (src/node_errors.cc),
+	// whose columns are V8's.
+	function setErrorArrow(error, resourceName, source, line, startColumn, endColumn) {
+		var lines = stringSplit(source, arrowLineTerminator);
+		var sourceLine = line >= 1 && line <= lines.length ? lines[line - 1] : '';
+		var arrow = resourceName + ':' + line + '\n' + sourceLine + '\n';
+		if (startColumn <= endColumn && startColumn >= 0 && endColumn <= sourceLine.length) {
+			var underline = '';
+			for (var i = 0; i < startColumn; i++) underline += sourceLine[i] === '\t' ? '\t' : ' ';
+			for (var j = startColumn; j < endColumn; j++) underline += '^';
+			arrow += underline + '\n';
+		}
+		weakMapSet(errorArrows, error, arrow);
+	}
+	// errorArrow returns the arrow of error, or undefined.
+	function errorArrow(error) {
+		if (error === null || (typeof error !== 'object' && typeof error !== 'function')) return undefined;
+		return weakMapGet(errorArrows, error);
 	}
 	// followModuleEvaluation keeps the Promise of the evaluation of module,
 	// an ES module with top-level await, until it settles: the module is
@@ -5818,6 +5858,10 @@ func nodeCompatJSSource() string {
 	function defaultProgramEnd(error, fromPromise, code) {
 		try {
 			if (typeof console !== 'undefined' && console.error) {
+				// Above the error, its arrow, as Node prints it
+				// (ReportFatalException in src/node_errors.cc).
+				var arrow = errorArrow(error);
+				if (arrow !== undefined) console.error('%s', arrow);
 				console.error(fromPromise ? 'Uncaught (in promise)' : 'Uncaught', error);
 			}
 		} catch (_) {}
