@@ -507,7 +507,7 @@ Enabled via `ramune.NodeCompat()`:
 | timers | 95% | setTimeout/setInterval return Timeout objects (ref, unref, hasRef, refresh, close, Symbol.dispose), setImmediate returns Immediate objects; timers measure a monotonic clock |
 | timers/promises | 95% | setTimeout, setImmediate, setInterval (async iterator), scheduler.wait/yield, AbortSignal, ref: false |
 | perf_hooks | basic | performance.now, mark, measure |
-| process | 90% | env, cwd, platform, arch, hrtime and hrtime.bigint (monotonic), nextTick (as a microtask), exit, exitCode, beforeExit and exit events, uncaughtException, unhandledRejection, signal events and process.kill as Node's (a program ends by a signal it does not listen for), stdin/stdout/stderr with isTTY |
+| process | 90% | env, cwd, chdir and umask (the process's, which a worker only reads), platform, arch, hrtime and hrtime.bigint (monotonic), nextTick (as a microtask), exit, exitCode, beforeExit and exit events, uncaughtException, unhandledRejection, signal events and process.kill as Node's (a program ends by a signal it does not listen for), stdin/stdout/stderr with isTTY |
 | tty | 70% | isatty, ReadStream, WriteStream with columns/rows |
 | dgram | 70% | UDP sockets |
 | async_hooks | basic | AsyncLocalStorage |

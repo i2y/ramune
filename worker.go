@@ -1105,6 +1105,16 @@ function makeWorkerClass(EventEmitter) {
 ramuneUtil.defineBuiltinModule('worker_threads', function() {
 	var Worker = makeWorkerClass(nodeModule('events'));
 	var internalBuffer = nodeModule('internal/buffer');
+	// lib/internal/worker.js wraps the main thread's process.chdir when it
+	// loads, to count the chdirs that its workers' process.cwd() checks. The
+	// count is the process's here (processdir.go), so the wrapper only calls
+	// through.
+	if (isMainThread && typeof process.chdir === 'function') {
+		var originalChdir = process.chdir;
+		process.chdir = function(path) {
+			originalChdir(path);
+		};
+	}
 	return {
 		isInternalThread: false,
 		isMainThread: isMainThread,

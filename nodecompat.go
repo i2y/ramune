@@ -67,7 +67,7 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.installEnvLocked(); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_cwd", goCwd); err != nil {
+	if err := r.installProcessDirLocked(); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_path_join", goPathJoin); err != nil {
@@ -972,7 +972,80 @@ func nodeCompatJSSource() string {
 	objectDefineProperty(ramuneUtilBridge, 'spawnEnvPairs', {
 		__proto__: null, value: spawnEnvPairs, writable: false, enumerable: false, configurable: false
 	});
-	p.cwd = function() { return __go_cwd(); };
+	// process.cwd, process.chdir and process.umask are Node's
+	// (lib/internal/bootstrap/switches/does_own_process_state.js; in a
+	// worker, does_not_own_process_state.js and the cwd of
+	// lib/internal/main/worker_thread.js) over the process's directory and
+	// mask (processdir.go), which keeps the directory a Runtime read until a
+	// chdir.
+	function rawCwd() {
+		var dir = __go_cwd();
+		if (typeof dir !== 'string') throw uvException(dir, 'uv_cwd');
+		return dir;
+	}
+	// UVException (src/api/exceptions.cc).
+	function uvException(errno, syscall, path, dest) {
+		var entry = nodeErrors().uvErrmapGet(errno);
+		var code = entry !== undefined ? entry[0] : 'Unknown system error ' + errno;
+		var message = code + ': ' + (entry !== undefined ? entry[1] : 'Unknown system error ' + errno) + ', ' + syscall;
+		if (path !== undefined) message += " '" + path + "'";
+		if (dest !== undefined) message += " -> '" + dest + "'";
+		var e = new Error(message);
+		e.errno = errno;
+		e.code = code;
+		e.syscall = syscall;
+		if (path !== undefined) e.path = path;
+		if (dest !== undefined) e.dest = dest;
+		return e;
+	}
+	// The error of the runtime's permission checks, ERR_ACCESS_DENIED, as
+	// nodebinding/fs_req.js builds it.
+	function accessDenied(message, permission, resource) {
+		var e = new Error(message);
+		e.code = 'ERR_ACCESS_DENIED';
+		e.permission = permission;
+		e.resource = resource;
+		return e;
+	}
+	if (__go_owns_process_state()) {
+		p.chdir = function wrappedChdir(directory) {
+			nodeModule('internal/validators').validateString(directory, 'directory');
+			var failure = __go_chdir(directory);
+			if (failure != null) {
+				if (failure[0] === 'denied') throw accessDenied(failure[1], 'FileSystemRead', failure[2]);
+				throw uvException(failure[1], 'chdir', failure[2], failure[3]);
+			}
+		};
+		p.umask = function wrappedUmask(mask) {
+			if (mask !== undefined) mask = nodeModule('internal/validators').parseFileMode(mask, 'mask');
+			return __go_umask(mask);
+		};
+		p.cwd = function wrappedCwd() {
+			return rawCwd();
+		};
+	} else {
+		p.chdir = function unavailableInWorker() {
+			throw new (nodeErrors().codes.ERR_WORKER_UNSUPPORTED_OPERATION)('process.chdir()');
+		};
+		p.chdir.disabled = true;
+		p.umask = function wrappedUmask(mask) {
+			// process.umask() is a read-only operation in workers.
+			if (mask !== undefined) throw new (nodeErrors().codes.ERR_WORKER_UNSUPPORTED_OPERATION)('Setting process.umask()');
+			return __go_umask(mask);
+		};
+		p.cwd = function() {
+			return rawCwd();
+		};
+	}
+	// tryGetCwd (lib/internal/process/execution.js): getcwd(3) fails once the
+	// working directory was removed.
+	function tryGetCwd() {
+		try {
+			return p.cwd();
+		} catch (e) {
+			return path.dirname(p.execPath);
+		}
+	}
 	p.pid = __go_pid();
 	p.execPath = __go_exec_path();
 	p.platform = _platform;
@@ -4976,7 +5049,7 @@ func nodeCompatJSSource() string {
 		if (typeof filename === 'string' && path.isAbsolute(filename)) return filename;
 		var dirname = globalThis.__dirname;
 		if (typeof dirname === 'string' && path.isAbsolute(dirname)) return path.join(dirname, '[eval]');
-		return path.join(__go_cwd(), '[eval]');
+		return path.join(tryGetCwd(), '[eval]');
 	}
 	objectDefineProperty(globalThis, '__IMPORT_BINDING__', {
 		__proto__: null,
@@ -5100,7 +5173,7 @@ func nodeCompatJSSource() string {
 					globalThis.__dirname = base;
 				} else if (kind === 'eval') {
 					// evalScript's module (lib/internal/process/execution.js).
-					base = __go_cwd();
+					base = tryGetCwd();
 					module = new Module(name);
 					module.filename = path.join(base, name);
 					module.paths = Module._nodeModulePaths(base);

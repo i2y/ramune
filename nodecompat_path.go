@@ -2,7 +2,6 @@ package ramune
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 )
 
@@ -24,11 +23,11 @@ func goPathResolve(args []any) (any, error) {
 		}
 	}
 	if len(parts) == 0 {
-		return os.Getwd()
+		return getwd()
 	}
 	p := filepath.Join(parts...)
 	if !filepath.IsAbs(p) {
-		cwd, _ := os.Getwd()
+		cwd, _ := getwd()
 		p = filepath.Join(cwd, p)
 	}
 	return filepath.Clean(p), nil
@@ -83,14 +82,6 @@ func goPathIsAbsolute(args []any) (any, error) {
 	}
 	p, _ := args[0].(string)
 	return filepath.IsAbs(p), nil
-}
-
-func goCwd(args []any) (any, error) {
-	d, err := os.Getwd()
-	if err != nil {
-		return "", err
-	}
-	return d, nil
 }
 
 func goHrtime(args []any) (any, error) {
