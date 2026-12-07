@@ -27,6 +27,9 @@ const H = {
  invoke: globalThis.__wasmInvoke,
  queueTask: globalThis.__eventLoop.queueTask,
 };
+const ReflectApply = Reflect.apply;
+const StringConcat = Function.prototype.call.bind(String.prototype.concat);
+const StringIsWellFormed = Function.prototype.call.bind(String.prototype.isWellFormed);
 const slots = new WeakMap();
 const cache = new Map();
 function unwrap(x) {
@@ -122,16 +125,42 @@ class Module {
  }
  static exports(module){const s=slot(module,'module');return H.exports(s.id).map(x=>({name:x[0],kind:x[1]}))}
  static imports(module){const s=slot(module,'module');return H.imports(s.id).map(x=>({module:x[0],name:x[1],kind:x[2]}))}
- static customSections(module,name){if(arguments.length<2)throw new TypeError('name is required');const s=slot(module,'module');return H.customSections(s.id,String(name))}
+ // sectionName is a DOMString (ToString, which throws for a Symbol). A
+ // section's name is decoded from UTF-8, so it never equals a string with a
+ // lone surrogate, which the Go side would see as U+FFFD.
+ static customSections(module,name){if(arguments.length<2)throw new TypeError('name is required');const s=slot(module,'module');name=StringConcat('',name);if(!StringIsWellFormed(name))return [];return H.customSections(s.id,name)}
 }
 Object.defineProperty(Module,'length',{value:1});
+// The steps of "run a host function" after the call: a single result is
+// converted as it is; several come from iterating the returned value to the
+// end (GetMethod, GetIteratorFromMethod, which reads next once, and
+// IteratorToList), and only then are they counted and converted.
+// https://webassembly.github.io/spec/js-api/#run-a-host-function
+function isObject(v){return (typeof v==='object'&&v!==null)||typeof v==='function'}
+function iterableToList(r){
+ const method=r===undefined||r===null?undefined:r[Symbol.iterator];
+ if(method===undefined||method===null)throw new TypeError('the results of a host function with several results must be iterable');
+ if(typeof method!=='function')throw new TypeError('Symbol.iterator of the results is not a function');
+ const it=ReflectApply(method,r,[]);
+ if(!isObject(it))throw new TypeError('the iterator of the results is not an object');
+ const next=it.next;
+ const values=[];
+ for(;;){
+  const n=ReflectApply(next,it,[]);
+  if(!isObject(n))throw new TypeError('an iterator result is not an object');
+  if(n.done)return values;
+  values.push(n.value);
+ }
+}
 function hostWrapper(fn,params,results){
  return function(...args){
-  const r=fn.apply(undefined,args);
+  const r=ReflectApply(fn,undefined,args);
   if(results.length===0)return undefined;
   if(results.length===1)return convIn(r,results[0]);
-  const out=[];const it=r[Symbol.iterator]();for(let i=0;i<results.length;i++){const n=it.next();if(n.done)throw new TypeError('not enough results');out.push(convIn(n.value,results[i]))}
-  if(!it.next().done)throw new TypeError('too many results');return out;
+  const values=iterableToList(r);
+  if(values.length!==results.length)throw new TypeError('a host function returned '+values.length+' results where '+results.length+' are expected');
+  const out=[];for(let i=0;i<results.length;i++)out.push(convIn(values[i],results[i]));
+  return out;
  }
 }
 function readImports(module,importObject){

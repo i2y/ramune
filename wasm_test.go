@@ -235,6 +235,61 @@ func TestWebAssemblyConstructorOrder(t *testing.T) {
 	}
 }
 
+// wasmMultiResultModule imports m.f, a function of two i32 results, and
+// exports call, which returns the first minus the second.
+var wasmMultiResultModule = []byte{0, 97, 115, 109, 1, 0, 0, 0, 1, 10, 2, 96, 0, 2, 127, 127, 96, 0, 1, 127, 2, 7, 1, 1, 109, 1, 102, 0, 0, 3, 2, 1, 1, 7, 8, 1, 4, 99, 97, 108, 108, 0, 1, 10, 7, 1, 5, 0, 16, 0, 107, 11}
+
+// wasmCustomSectionModule has one custom section, named "na�me".
+var wasmCustomSectionModule = []byte{0, 97, 115, 109, 1, 0, 0, 0, 0, 11, 7, 110, 97, 239, 191, 189, 109, 101, 1, 2, 3}
+
+// TestWebAssemblyHostResultsAndSectionNames checks two steps of the JS API:
+// a host function's several results come from iterating what it returns to
+// the end before they are counted and converted, and customSections compares
+// its DOMString argument, lone surrogates included, with the UTF-8 names.
+func TestWebAssemblyHostResultsAndSectionNames(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+	wasmEvalBytes(t, r, "__wasmMulti", wasmMultiResultModule)
+	wasmEvalBytes(t, r, "__wasmCustom", wasmCustomSectionModule)
+	got := evalOrDie(t, r, `(()=>{
+		const order = [];
+		const results = {
+			[Symbol.iterator]() {
+				order.push('iterator');
+				let i = 0;
+				return {
+					get next() {
+						order.push('next getter');
+						return function() {
+							const k = ++i;
+							order.push('next ' + k);
+							return {
+								get done() { order.push('done ' + k); return k > 2; },
+								get value() { order.push('value ' + k); return { valueOf() { order.push('valueOf ' + k); return k === 1 ? 10 : 3; } }; },
+							};
+						};
+					},
+				};
+			},
+		};
+		const module = new WebAssembly.Module(__wasmMulti);
+		const call = (f) => new WebAssembly.Instance(module, { m: { f } }).exports.call();
+		const out = [call(() => results), order.join(',')];
+		for (const wrong of [[1], [1, 2, 3], 5]) {
+			try { call(() => wrong); out.push('no error'); } catch (e) { out.push(e.constructor.name); }
+		}
+		const custom = new WebAssembly.Module(__wasmCustom);
+		out.push(WebAssembly.Module.customSections(custom, 'na�me').length);
+		out.push(WebAssembly.Module.customSections(custom, 'na\uDC01me').length);
+		try { WebAssembly.Module.customSections(custom, Symbol()); out.push('no error'); } catch (e) { out.push(e.constructor.name); }
+		return out.join(' | ');
+	})()`).String()
+	want := "7 | iterator,next getter,next 1,done 1,value 1,next 2,done 2,value 2,next 3,done 3,valueOf 1,valueOf 2 | TypeError | TypeError | TypeError | 1 | 0 | TypeError"
+	if got != want {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
 func TestWebAssemblyMaxExecutionTime(t *testing.T) {
 	r, err := ramune.New(ramune.WithResourceLimits(ramune.ResourceLimits{MaxExecutionTime: 150 * time.Millisecond}))
 	if err != nil {
