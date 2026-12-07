@@ -64,22 +64,7 @@ func (r *Runtime) installNodeCompat() error {
 	}
 
 	// Register Go-backed functions.
-	// process.env lists only the variables scripts may read.
-	if err := r.registerFuncLocked("__go_environ", func(args []any) (any, error) {
-		return environJSON(func(name string) bool { return r.perms.CheckEnv(name) == nil }), nil
-	}); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_getenv", func(args []any) (any, error) {
-		if len(args) >= 1 {
-			if key, ok := args[0].(string); ok {
-				if err := r.perms.CheckEnv(key); err != nil {
-					return "", err
-				}
-			}
-		}
-		return goGetenv(args)
-	}); err != nil {
+	if err := r.installEnvLocked(); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_cwd", goCwd); err != nil {
@@ -295,7 +280,8 @@ func (r *Runtime) installNodeCompat() error {
 
 // Go callback implementations are in:
 //   nodecompat_fs.go     — filesystem operations
-//   nodecompat_path.go   — path, env, cwd, hrtime
+//   nodecompat_path.go   — path, cwd, hrtime
+//   env.go               — process.env
 //   nodecompat_crypto.go — crypto
 //   nodecompat_misc.go   — os, url, spawn, exec
 
@@ -308,6 +294,11 @@ func nodeCompatJSSource() string {
 	var objectDefineProperty = Object.defineProperty;
 	var objectSetPrototypeOf = Object.setPrototypeOf;
 	var objectHasOwn = Object.hasOwn;
+	var objectCreate = Object.create;
+	var reflectGet = Reflect.get;
+	var reflectSet = Reflect.set;
+	var reflectHas = Reflect.has;
+	var reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
 	var objectFreeze = Object.freeze;
 	var objectAssign = Object.assign;
 	var numberIsSafeInteger = Number.isSafeInteger;
@@ -682,7 +673,7 @@ func nodeCompatJSSource() string {
 			var argsJSON = args ? JSON.stringify(args) : '[]';
 			var encoding = opts && opts.encoding;
 			var input = opts && opts.input !== undefined && opts.input !== null ? bytesForWrite(opts.input, encoding) : undefined;
-			var optsJSON = opts ? JSON.stringify({cwd: opts.cwd, env: opts.env}) : '{}';
+			var optsJSON = JSON.stringify({cwd: opts && opts.cwd, envPairs: spawnEnvPairs(opts)});
 			var result = JSON.parse(__go_spawn_sync(cmd, argsJSON, optsJSON, input));
 			var outbuf = bufferFromUint8(bytePayloadTake(result.stdoutPayload));
 			var errbuf = bufferFromUint8(bytePayloadTake(result.stderrPayload));
@@ -697,17 +688,13 @@ func nodeCompatJSSource() string {
 			};
 		},
 		execSync: function(cmd, opts) {
-			var o = {};
-			if (opts) { o.cwd = opts.cwd; if (opts.env) o.env = opts.env; }
-			var optsJSON = JSON.stringify(o);
+			var optsJSON = JSON.stringify({cwd: opts && opts.cwd, envPairs: spawnEnvPairs(opts)});
 			var out = bufferFromUint8(__go_exec_sync(cmd, optsJSON));
 			return opts && opts.encoding ? out.toString(opts.encoding) : out;
 		},
 		execFileSync: function(file, args, opts) {
 			var argsJSON = args ? JSON.stringify(args) : '[]';
-			var o = {};
-			if (opts) { o.cwd = opts.cwd; if (opts.env) o.env = opts.env; }
-			var optsJSON = JSON.stringify(o);
+			var optsJSON = JSON.stringify({cwd: opts && opts.cwd, envPairs: spawnEnvPairs(opts)});
 			var out = bufferFromUint8(__go_exec_file_sync(file, argsJSON, optsJSON));
 			return opts && opts.encoding ? out.toString(opts.encoding) : out;
 		},
@@ -730,7 +717,7 @@ func nodeCompatJSSource() string {
 				var input = inputChunks.length ? nodeBufferClass().concat(inputChunks) : undefined;
 				var optsJSON = JSON.stringify({
 					cwd: (opts && opts.cwd) || '',
-					env: (opts && opts.env) || null
+					envPairs: spawnEnvPairs(opts)
 				});
 				var raw = __go_spawn_sync(cmd, argsJSON, optsJSON, input);
 				result = JSON.parse(raw);
@@ -825,38 +812,159 @@ func nodeCompatJSSource() string {
 	objectDefineProperty(p, Symbol.toStringTag, {
 		__proto__: null, value: 'process', writable: true, enumerable: false, configurable: false
 	});
-	// Populate process.env from real environment so spread works.
-	var __envCache = JSON.parse(__go_environ());
-	p.env = new Proxy(__envCache, {
-		get: function(target, name) {
-			if (typeof name !== 'string') return undefined;
-			// Always call __go_getenv for permission-checked access.
-			// The cache is only used for Object.keys/spread.
-			try {
-				var v = __go_getenv(name);
-				if (v !== '') { target[name] = v; return v; }
-			} catch(e) {
-				// Permission denied — remove from cache if present.
-				delete target[name];
-				return undefined;
-			}
-			return undefined;
+	// process.env is Node's (src/node_env_var.cc): an object whose string
+	// keys are the variables of the Runtime's environment (env.go), which
+	// it reads, sets and deletes, with the attributes of a writable,
+	// enumerable and configurable data property. A missing variable falls
+	// through to the object's prototype, whose prototype is
+	// Object.prototype; a Symbol key reads undefined and cannot be set.
+	// Node's interceptors are a Proxy's traps here: inspect formats the
+	// object through them, as Ramune cannot tell a Proxy.
+	var envNative = __go_env;
+	delete globalThis.__go_env;
+	var stringConcatFunction = String.prototype.concat;
+	// envString is ToString of key or value (a Symbol throws TypeError).
+	function envString(value) { return reflectApply(stringConcatFunction, '', [value]); }
+	function envDefineError(message) {
+		var error = new TypeError(message);
+		error.code = 'ERR_INVALID_OBJECT_DEFINE_PROPERTY';
+		return error;
+	}
+	var envDataDescriptorMessage = "'process.env' only accepts a configurable, writable, and enumerable data descriptor";
+	var envConstructor = (0, function () {});
+	var envObject = new Proxy(objectCreate(envConstructor.prototype), {
+		get: function(target, key, receiver) {
+			if (typeof key === 'symbol') return undefined;
+			var value = envNative('get', key);
+			return value !== null ? value : reflectGet(target, key, receiver);
 		},
-		set: function(target, name, value) {
-			target[name] = String(value);
+		set: function(target, key, value, receiver) {
+			// A set on an object that inherits from process.env makes a
+			// property of its own, as V8 does past an interceptor of a
+			// prototype.
+			if (receiver !== envObject) return reflectSet(target, key, value, receiver);
+			envNative('set', envString(key), envString(value));
 			return true;
 		},
-		has: function(target, name) {
-			if (name in target) return true;
-			return __go_getenv(String(name)) !== '';
+		has: function(target, key) {
+			return typeof key === 'string' && envNative('has', key) || reflectHas(target, key);
 		},
-		ownKeys: function(target) {
-			return Object.keys(target);
+		// process.env has no property a delete could keep.
+		deleteProperty: function(target, key) {
+			if (typeof key === 'string') envNative('delete', key);
+			return true;
 		},
-		getOwnPropertyDescriptor: function(target, name) {
-			if (name in target) return { value: target[name], writable: true, enumerable: true, configurable: true };
-			return undefined;
+		ownKeys: function() {
+			return envNative('keys');
+		},
+		getOwnPropertyDescriptor: function(target, key) {
+			if (typeof key === 'string') {
+				var value = envNative('get', key);
+				if (value !== null) return { __proto__: null, value: value, writable: true, enumerable: true, configurable: true };
+			}
+			return reflectGetOwnPropertyDescriptor(target, key);
+		},
+		defineProperty: function(target, key, descriptor) {
+			if (objectHasOwn(descriptor, 'value')) {
+				if (!objectHasOwn(descriptor, 'writable') || !objectHasOwn(descriptor, 'enumerable') ||
+					!objectHasOwn(descriptor, 'configurable') || !descriptor.configurable ||
+					!descriptor.enumerable || !descriptor.writable) {
+					throw envDefineError(envDataDescriptorMessage);
+				}
+				envNative('set', envString(key), envString(descriptor.value));
+				return true;
+			}
+			if (objectHasOwn(descriptor, 'get') || objectHasOwn(descriptor, 'set')) {
+				throw envDefineError("'process.env' does not accept an accessor(getter/setter) descriptor");
+			}
+			throw envDefineError(envDataDescriptorMessage);
+		},
+		// V8 cannot make an object with interceptors non-extensible.
+		preventExtensions: function() {
+			return false;
 		}
+	});
+	p.env = envObject;
+	// getEnvPairs is process_wrap's: the environment of a child process
+	// that gets process.env's, as "name=value" strings, or undefined once
+	// process.env is another object.
+	function getEnvPairs(env) {
+		return env === envObject ? envNative('pairs') : undefined;
+	}
+	// safeGetenv is credentials' (node_credentials.cc): a variable of the
+	// environment process.env reads, even once process.env is another
+	// object, or undefined.
+	function safeGetenv(name) {
+		var value = envNative('get', name);
+		return value === null ? undefined : value;
+	}
+	var envArraySort = Array.prototype.sort;
+	var envStringToUpperCase = String.prototype.toUpperCase;
+	function envUpperCase(text) { return reflectApply(envStringToUpperCase, text, []); }
+	// dedupeWindowsEnvPairs is Node's: Windows' variable names have no
+	// case, so of the pairs whose names differ only in case, the first in
+	// the lexicographic order of the names.
+	function dedupeWindowsEnvPairs(envPairs) {
+		var keyed = [];
+		for (var i = 0; i < envPairs.length; i++) {
+			var eq = stringIndexOf(envPairs[i], '=');
+			keyed[keyed.length] = { key: eq === -1 ? envPairs[i] : stringSlice(envPairs[i], 0, eq), pair: envPairs[i] };
+		}
+		reflectApply(envArraySort, keyed, [function(a, b) { return a.key < b.key ? -1 : a.key > b.key ? 1 : 0; }]);
+		var seen = new Set();
+		var result = [];
+		for (var j = 0; j < keyed.length; j++) {
+			var upper = envUpperCase(keyed[j].key);
+			if (seen.has(upper)) continue;
+			seen.add(upper);
+			result[result.length] = keyed[j].pair;
+		}
+		return result;
+	}
+	// spawnEnvPairs is the environment of a child process, as "name=value"
+	// strings, as Node's normalizeSpawnArguments makes it: process.env's,
+	// or, given options.env (or once process.env is another object, a copy
+	// of it), the variables of that object, inherited ones too, whose
+	// values are not undefined, the values as strings. A name or a string
+	// value with a null byte is ERR_INVALID_ARG_VALUE. On Windows, of the
+	// names that differ only in case, the first in lexicographic order.
+	function spawnEnvPairs(options) {
+		var windows = p.platform === 'win32';
+		var envPairs;
+		if (!options || !options.env) envPairs = getEnvPairs(p.env);
+		if (envPairs !== undefined) return windows ? dedupeWindowsEnvPairs(envPairs) : envPairs;
+		var env = options && options.env || { ...p.env };
+		var envKeys = [];
+		for (var key in env) envKeys[envKeys.length] = key;
+		if (windows) {
+			var seen = new Set();
+			var sorted = reflectApply(envArraySort, envKeys, []);
+			envKeys = [];
+			for (var i = 0; i < sorted.length; i++) {
+				var upper = envUpperCase(sorted[i]);
+				if (seen.has(upper)) continue;
+				seen.add(upper);
+				envKeys[envKeys.length] = sorted[i];
+			}
+		}
+		envPairs = [];
+		for (var j = 0; j < envKeys.length; j++) {
+			var value = env[envKeys[j]];
+			if (value === undefined) continue;
+			spawnNullCheck(envKeys[j], "options.env['" + envKeys[j] + "']");
+			spawnNullCheck(value, "options.env['" + envKeys[j] + "']");
+			envPairs[envPairs.length] = envKeys[j] + '=' + envString(value);
+		}
+		return envPairs;
+	}
+	// spawnNullCheck is Node's validateArgumentNullCheck.
+	function spawnNullCheck(arg, propName) {
+		if (typeof arg === 'string' && stringIndexOf(arg, '\u0000') !== -1) {
+			throw new (nodeModule('internal/errors').codes.ERR_INVALID_ARG_VALUE)(propName, arg, 'must be a string without null bytes');
+		}
+	}
+	objectDefineProperty(ramuneUtilBridge, 'spawnEnvPairs', {
+		__proto__: null, value: spawnEnvPairs, writable: false, enumerable: false, configurable: false
 	});
 	p.cwd = function() { return __go_cwd(); };
 	p.pid = __go_pid();
@@ -2409,18 +2517,23 @@ func nodeCompatJSSource() string {
 		var osModule = {
 			platform: function() { return _platform; },
 			arch: function() { return p.arch; },
-			homedir: function() { return __go_getenv('HOME'); },
-			// tmpdir() is Node's: TMPDIR, TMP or TEMP, or /tmp, without a
-			// trailing slash; on Windows TEMP, TMP or the system's temp, without
-			// a trailing backslash unless it is a drive's root.
+			// homedir() is uv_os_homedir: HOME (USERPROFILE on Windows) of
+			// the process's environment, or the user database's.
+			homedir: function() { return envNative('homedir'); },
+			// tmpdir() is Node's: the first of TMPDIR, TMP and TEMP that is
+			// not empty, without a trailing slash (credentials' getTempDir),
+			// or /tmp; on Windows TEMP, TMP or the system's temp, without a
+			// trailing backslash unless it is a drive's root.
 			tmpdir: function() {
 				var dir;
 				if (_platform === 'win32') {
-					dir = __go_getenv('TEMP') || __go_getenv('TMP') || (__go_getenv('SystemRoot') || __go_getenv('windir')) + '\\temp';
+					var env = p.env;
+					dir = env.TEMP || env.TMP || (env.SystemRoot || env.windir) + '\\temp';
 					if (dir.length > 1 && dir[dir.length - 1] === '\\' && dir[dir.length - 2] !== ':') dir = stringSlice(dir, 0, -1);
 					return dir;
 				}
-				dir = __go_getenv('TMPDIR') || __go_getenv('TMP') || __go_getenv('TEMP') || '/tmp';
+				dir = safeGetenv('TMPDIR') || safeGetenv('TMP') || safeGetenv('TEMP');
+				if (!dir) return '/tmp';
 				if (dir.length > 1 && dir[dir.length - 1] === '/') dir = stringSlice(dir, 0, -1);
 				return dir;
 			},
@@ -2825,8 +2938,6 @@ func nodeCompatJSSource() string {
 	var objectKeys = Object.keys;
 	var objectGetPrototypeOf = Object.getPrototypeOf;
 	var objectPrototype = Object.prototype;
-	var reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
-	var reflectSet = Reflect.set;
 	var arraySlice = uncurryThis(Array.prototype.slice);
 	var arrayPush = uncurryThis(Array.prototype.push);
 	var arrayIndexOf = uncurryThis(Array.prototype.indexOf);
@@ -4248,9 +4359,8 @@ func nodeCompatJSSource() string {
 	// Module._initPaths: the directories bare requests look in last, from
 	// NODE_PATH, the home directory and the runtime's prefix.
 	function initPaths() {
-		var env = p.env;
-		var homeDir = isWindows ? env.USERPROFILE : env.HOME;
-		var nodePath = env.NODE_PATH;
+		var homeDir = isWindows ? p.env.USERPROFILE : safeGetenv('HOME');
+		var nodePath = isWindows ? p.env.NODE_PATH : safeGetenv('NODE_PATH');
 		var execPath = typeof p.execPath === 'string' ? p.execPath : '';
 		var prefixDir = isWindows ? path.resolve(execPath, '..') : path.resolve(execPath, '..', '..');
 		var paths = [path.resolve(prefixDir, 'lib', 'node')];
@@ -4483,7 +4593,6 @@ func nodeCompatJSSource() string {
 	var reflectOwnKeys = Reflect.ownKeys;
 	var reflectDefineProperty = Reflect.defineProperty;
 	var reflectDeleteProperty = Reflect.deleteProperty;
-	var reflectHas = Reflect.has;
 	var symbolToStringTag = Symbol.toStringTag;
 	var arraySort = uncurryThis(Array.prototype.sort);
 	var markModuleNamespace = ramuneUtilBridge.markModuleNamespace;

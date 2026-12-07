@@ -124,6 +124,9 @@ type config struct {
 	location       *string       // the environment's URL (WithLocation)
 	locationHref   string        // its serialization, once resolveLocation checked it
 	worker         *workerSelf   // the worker this Runtime runs (worker.go), or nil
+	// env and procEnv are a worker's process.env and its process's
+	// environment (env.go); a main Runtime makes its own.
+	env, procEnv *envStore
 }
 
 // webPlatform reports whether the runtime gets the web platform layer (DOM

@@ -1098,16 +1098,16 @@ Linux does not need JIT setup.
 |--------|----------|-|--------|----------|
 | path | 100% (Node's own lib/path.js: posix, win32, matchesGlob) | | zlib | 90% (Node's own lib/zlib.js over a Go translation of zlib 1.4; Brotli without custom dictionaries; no zstd, no ZIP API) |
 | fs | 95% (Node's own lib/fs.js and fs/promises over a Go translation of libuv's file system on macOS and Linux; fs.watch over kqueue or inotify; openAsBlob reads the file at once; Windows has a smaller implementation) | | os | 85% (os.constants as Node's, from Node's and libuv's sources for each platform; the constants module) |
-| child_process | 80% | | events | 95% (Node's own lib/events.js) |
+| child_process | 80% (the environment, options.env or process.env, and the lookup of a command in its PATH are Node's) | | events | 95% (Node's own lib/events.js) |
 | crypto | 85% (+ crypto.subtle) | | url | 80% |
 | stream | 95% (Node's own lib/stream.js and internal streams) | | Buffer | 99% (Node's own lib/buffer.js and string_decoder) |
 | http/https | 80% (createServer with streaming response) | | assert | 80% |
 | http2 | 75% (connect, createServer, trailers, multiplexing) | | dns | basic |
 | net/tls | 70% (+ net.createServer) | | readline | 95% (Node's own lib/readline.js and readline/promises) |
-| worker_threads | 90% (Node's Worker and MessagePort API, structured clone, SharedArrayBuffer, Atomics.waitAsync; terminate() stops busy workers; no resource limits) | | querystring | 80% |
+| worker_threads | 90% (Node's Worker and MessagePort API, env option and SHARE_ENV, structured clone, SharedArrayBuffer, Atomics.waitAsync; terminate() stops busy workers; no resource limits) | | querystring | 80% |
 | vm | 70% | | perf_hooks | basic |
 | timers | 95% (Timeout and Immediate objects: ref/unref, hasRef, refresh, close, Symbol.dispose) | | timers/promises | 95% (setTimeout, setImmediate, setInterval async iterator, scheduler, AbortSignal) |
-| util | 90% (Node inspect port, types, promisify with util.promisify.custom, format, debuglog, getSystemErrorName/Message/Map) | | process | 90% (stdin as Node makes it: a terminal's tty.ReadStream, a pipe's or socket's stream, a file's fs.ReadStream, read only while something reads it; signals, exit, exitCode, beforeExit and exit events, uncaughtException, unhandledRejection, env, tty, monotonic hrtime and hrtime.bigint; nextTick runs as a microtask) |
+| util | 90% (Node inspect port, types, promisify with util.promisify.custom, format, debuglog, getSystemErrorName/Message/Map) | | process | 90% (stdin as Node makes it: a terminal's tty.ReadStream, a pipe's or socket's stream, a file's fs.ReadStream, read only while something reads it; signals, exit, exitCode, beforeExit and exit events, uncaughtException, unhandledRejection, env as Node's (a Runtime's writes stay with it, its workers and its child processes), tty, monotonic hrtime and hrtime.bigint; nextTick runs as a microtask) |
 | dgram | 70% (UDP) | | async_hooks | basic (AsyncLocalStorage) |
 | tty | 85% (isatty; ReadStream with setRawMode, in libuv's raw and io modes, restored when the stream closes or the program ends; WriteStream) | | module | Node's Module class and CommonJS loader: require and import() load through Module._load, _resolveFilename, _extensions, wrap and _compile, which scripts can replace (as pirates, module-alias and require-in-the-middle do); builtinModules, createRequire, findPackageJSON, require.main; resolution as Node's loaders do it (exports, imports, conditions, patterns, symbolic links); ESM-to-CJS for require; import() names a CommonJS module's exports as Node's lexer (merve, translated to Go) finds them; no registerHooks or source map API |
 | diagnostics_channel | 95% (Node's own lib/diagnostics_channel.js; no native channels) | | punycode | 100% (Node's own lib/punycode.js) |

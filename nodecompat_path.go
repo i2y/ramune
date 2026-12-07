@@ -1,11 +1,9 @@
 package ramune
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 func goPathJoin(args []any) (any, error) {
@@ -85,31 +83,6 @@ func goPathIsAbsolute(args []any) (any, error) {
 	}
 	p, _ := args[0].(string)
 	return filepath.IsAbs(p), nil
-}
-
-// environJSON is the environment, as a JSON object, without the variables
-// allow rejects.
-func environJSON(allow func(name string) bool) string {
-	env := os.Environ()
-	result := make(map[string]string, len(env))
-	for _, e := range env {
-		if idx := strings.IndexByte(e, '='); idx >= 0 && allow(e[:idx]) {
-			result[e[:idx]] = e[idx+1:]
-		}
-	}
-	out, _ := json.Marshal(result)
-	return string(out)
-}
-
-func goGetenv(args []any) (any, error) {
-	if len(args) < 1 {
-		return "", nil
-	}
-	key, ok := args[0].(string)
-	if !ok {
-		return "", nil
-	}
-	return os.Getenv(key), nil
 }
 
 func goCwd(args []any) (any, error) {

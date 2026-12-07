@@ -78,6 +78,7 @@ type Runtime struct {
 	poolHandleFn       ekuma.Value // __poolHandleFast, once a RuntimePool looks it up
 	customTickMgrs     []TickManager
 	readHandles        *readHandleManager // process.stdin and tty.ReadStream (stdio_read.go)
+	env, procEnv       *envStore          // process.env's environment and the process's (env.go)
 	timeOrigin         time.Time          // shared High Resolution Time origin
 	wasm               *wasmState
 	wasmMgr            *wasmManager
@@ -236,6 +237,7 @@ func newRuntime(opts []Option) (*Runtime, error) {
 	}
 	r.customTickMgrs = cfg.tickManagers
 	r.workerSelf = cfg.worker
+	r.env, r.procEnv = cfg.env, cfg.procEnv
 	r.stdout = cfg.stdout
 	if r.stdout == nil {
 		r.stdout = os.Stdout

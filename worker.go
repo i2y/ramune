@@ -100,6 +100,12 @@ func asWorker(self *workerSelf) Option {
 	return func(c *config) { c.worker = self }
 }
 
+// withWorkerEnv gives a worker's Runtime its process.env, env, and its
+// process's environment, procEnv (env.go).
+func withWorkerEnv(env, procEnv *envStore) Option {
+	return func(c *config) { c.env, c.procEnv = env, procEnv }
+}
+
 func (wm *workerManager) ProcessEvents(*Runtime) {}
 
 // HasActive reports whether a worker keeps the event loop alive: it runs, or
@@ -140,6 +146,12 @@ type workerOptions struct {
 	Code     string `json:"code"`
 	Eval     bool   `json:"eval"`
 	Name     string `json:"name"`
+	// The worker's process.env, from the Worker's env option: its parent's
+	// own with ShareEnv, the variables of Env with OwnEnv, or else a copy
+	// of its parent's.
+	ShareEnv bool        `json:"shareEnv"`
+	OwnEnv   bool        `json:"ownEnv"`
+	Env      [][2]string `json:"env"`
 }
 
 // installWorkerThreads installs the message hub's natives and the
@@ -300,6 +312,18 @@ func (wm *workerManager) create(opts workerOptions, init *hubMessage) any {
 	hub.post(parentEnd, init)
 	hub.release(endpoint, wm.ports)
 
+	// Node makes the worker's environment with the Worker, before it
+	// starts (Worker::New).
+	var env *envStore
+	switch {
+	case opts.ShareEnv:
+		env = wm.parent.env
+	case opts.OwnEnv:
+		env = newMapEnv(opts.Env)
+	default:
+		env = wm.parent.env.clone()
+	}
+
 	// The worker's program runs until the worker stops.
 	ctx, cancel := context.WithCancel(context.Background())
 	self := &workerSelf{
@@ -313,12 +337,12 @@ func (wm *workerManager) create(opts workerOptions, init *hubMessage) any {
 	wm.mu.Lock()
 	wm.workers[self.threadID] = self
 	wm.mu.Unlock()
-	go wm.run(ctx, self, opts)
+	go wm.run(ctx, self, opts, env)
 	return []any{float64(self.threadID), float64(parentEnd)}
 }
 
 // run is a worker's goroutine.
-func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerOptions) {
+func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerOptions, env *envStore) {
 	hub := wm.ports.hub
 	code := 1
 	defer func() {
@@ -344,6 +368,7 @@ func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerO
 	// streams give it to the parent's process.stdout and process.stderr.
 	parent := wm.parent
 	rt, err := newInternal(NodeCompat(), WithFetch(), WithPermissions(parent.perms), asWorker(self),
+		withWorkerEnv(env, parent.procEnv),
 		WithStdout(&workerStdio{hub: hub, end: self.parentEnd, kind: "stdout"}),
 		WithStderr(&workerStdio{hub: hub, end: self.parentEnd, kind: "stderr"}))
 	if err != nil {
@@ -442,7 +467,10 @@ var web = globalThis.__webEvents;
 var queueTask = globalThis.__eventLoop.queueTask;
 var reflectApply = Reflect.apply;
 var objectDefineProperty = Object.defineProperty;
+var objectEntries = Object.entries;
+var objectKeys = Object.keys;
 var objectToString = Object.prototype.toString;
+var stringConcat = String.prototype.concat;
 var MessagePortConstructor = globalThis.MessagePort;
 var MessageChannelConstructor = globalThis.MessageChannel;
 var BroadcastChannelConstructor = globalThis.BroadcastChannel;
@@ -806,6 +834,34 @@ if (!isMainThread) {
 var SHARE_ENV = Symbol.for('nodejs.worker_threads.SHARE_ENV');
 var workerStates = new WeakMap();
 
+// workerEnv is how the Worker's env option makes the worker's process.env
+// (lib/internal/worker.js and Worker::New): the own enumerable entries of an
+// object, the values as strings, without the names that are array indices
+// (KVStore::AssignFromObject reads those as numbers and skips them); a copy
+// of the parent's for undefined or null; the parent's own for SHARE_ENV.
+function workerEnv(env) {
+	if (typeof env === 'object' && env !== null) {
+		var copy = { __proto__: null };
+		var entries = objectEntries(env);
+		for (var i = 0; i < entries.length; i++) {
+			copy[entries[i][0]] = reflectApply(stringConcat, '', [entries[i][1]]);
+		}
+		var keys = objectKeys(copy);
+		var pairs = [];
+		for (var j = 0; j < keys.length; j++) {
+			var index = keys[j] >>> 0;
+			if ('' + index === keys[j] && index !== 4294967295) continue;
+			pairs[pairs.length] = [keys[j], copy[keys[j]]];
+		}
+		return { ownEnv: true, env: pairs };
+	}
+	if (env == null) return {};
+	if (env !== SHARE_ENV) {
+		throw new (errorCodes().ERR_INVALID_ARG_TYPE)('options.env', ['object', 'undefined', 'null', 'worker_threads.SHARE_ENV'], env);
+	}
+	return { shareEnv: true };
+}
+
 function isURL(value) {
 	return value !== null && value !== undefined && typeof value.href === 'string' &&
 		typeof value.protocol === 'string' && value.auth === undefined && value.path === undefined;
@@ -932,10 +988,7 @@ function makeWorkerClass(EventEmitter) {
 				throw new codes.ERR_WORKER_PATH(filename);
 			}
 
-			if (options.env !== undefined && options.env !== null && options.env !== SHARE_ENV &&
-				typeof options.env !== 'object') {
-				throw new codes.ERR_INVALID_ARG_TYPE('options.env', ['object', 'undefined', 'null', 'worker_threads.SHARE_ENV'], options.env);
-			}
+			var env = workerEnv(options.env);
 			var name = 'WorkerThread';
 			if (options.name) {
 				validate.validateString(options.name, 'options.name');
@@ -957,7 +1010,10 @@ function makeWorkerClass(EventEmitter) {
 				filename: isEval ? '' : filename,
 				code: isEval ? filename : '',
 				eval: isEval,
-				name: name
+				name: name,
+				shareEnv: env.shareEnv === true,
+				ownEnv: env.ownEnv === true,
+				env: env.env
 			}), '', start.data, start.ports].concat(start.buffers));
 
 			var Readable = nodeModule('stream').Readable;

@@ -482,4 +482,22 @@ module.exports = [
   () => [typeof Module._stat, typeof Module._readPackage, Module._readPackage(path.join(root, 'none')).exists],
   // getCompileCacheDir without a compile cache.
   () => [Module.getCompileCacheDir(), typeof Module.flushCompileCache()],
+  // Module._initPaths and NODE_PATH.
+  () => {
+    const dir = caseDir('node-path');
+    write(dir, 'global-modules/from-node-path/index.js', 'module.exports = "found through NODE_PATH";');
+    const had = Object.prototype.hasOwnProperty.call(process.env, 'NODE_PATH');
+    const previous = process.env.NODE_PATH;
+    process.env.NODE_PATH = path.join(dir, 'global-modules');
+    try {
+      Module._initPaths();
+      const first = mask(Module.globalPaths[0]);
+      const loaded = require('from-node-path');
+      return [first, loaded];
+    } finally {
+      if (had) process.env.NODE_PATH = previous;
+      else delete process.env.NODE_PATH;
+      Module._initPaths();
+    }
+  },
 ];

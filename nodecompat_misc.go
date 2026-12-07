@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	neturl "net/url"
 	"os"
 	"os/exec"
@@ -118,9 +117,8 @@ func goSpawnSync(payloads *bytePayloadStore, args []any) (any, error) {
 	}
 
 	var opts struct {
-		Cwd   string            `json:"cwd"`
-		Env   map[string]string `json:"env"`
-		Input string            `json:"input"`
+		childOptions
+		Input string `json:"input"`
 	}
 	if len(args) > 2 {
 		if s, ok := args[2].(string); ok && s != "" {
@@ -128,17 +126,7 @@ func goSpawnSync(payloads *bytePayloadStore, args []any) (any, error) {
 		}
 	}
 
-	cmd := exec.Command(command, cmdArgs...)
-	if opts.Cwd != "" {
-		cmd.Dir = opts.Cwd
-	}
-	if opts.Env != nil {
-		env := os.Environ()
-		for k, v := range opts.Env {
-			env = append(env, k+"="+v)
-		}
-		cmd.Env = env
-	}
+	cmd := childCommand(command, cmdArgs, opts.childOptions)
 	if len(args) > 3 {
 		switch input := args[3].(type) {
 		case []byte:
@@ -187,122 +175,25 @@ func goExecSync(args []any) (any, error) {
 		return nil, fmt.Errorf("execSync: command must be string")
 	}
 
-	var opts struct {
-		Cwd string            `json:"cwd"`
-		Env map[string]string `json:"env"`
-	}
+	var opts childOptions
 	if len(args) > 1 {
 		if s, ok := args[1].(string); ok && s != "" {
 			json.Unmarshal([]byte(s), &opts)
 		}
 	}
 
-	cmd := exec.Command("sh", "-c", command)
-	if opts.Cwd != "" {
-		cmd.Dir = opts.Cwd
+	// Node's shell is /bin/sh (lib/child_process.js); Windows keeps sh from
+	// the PATH.
+	shell := "/bin/sh"
+	if goruntime.GOOS == "windows" {
+		shell = "sh"
 	}
-	if len(opts.Env) > 0 {
-		env := make([]string, 0, len(opts.Env))
-		for k, v := range opts.Env {
-			env = append(env, k+"="+v)
-		}
-		cmd.Env = env
-	}
+	cmd := childCommand(shell, []string{"-c", command}, opts)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
 	}
 	return out, nil
-}
-
-// goSpawnAsync implements child_process.spawn with stdin/stdout streaming.
-// args: [command, argsJSON, optionsJSON, inputDataJSON]
-// The process is started, input is written to stdin, and all stdout/stderr
-// is collected. Returns JSON with stdout lines for event replay.
-func goSpawnAsync(args []any) (any, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("spawn: command required")
-	}
-	command, ok := args[0].(string)
-	if !ok {
-		return nil, fmt.Errorf("spawn: command must be string")
-	}
-
-	var cmdArgs []string
-	if len(args) > 1 {
-		if s, ok := args[1].(string); ok && s != "" {
-			json.Unmarshal([]byte(s), &cmdArgs)
-		}
-	}
-
-	var opts struct {
-		Cwd   string            `json:"cwd"`
-		Env   map[string]string `json:"env"`
-		Input string            `json:"input"`
-	}
-	if len(args) > 2 {
-		if s, ok := args[2].(string); ok && s != "" {
-			json.Unmarshal([]byte(s), &opts)
-		}
-	}
-	// Input data (written to stdin).
-	if len(args) > 3 {
-		if s, ok := args[3].(string); ok {
-			opts.Input = s
-		}
-	}
-
-	cmd := exec.Command(command, cmdArgs...)
-	if opts.Cwd != "" {
-		cmd.Dir = opts.Cwd
-	}
-	if opts.Env != nil {
-		env := os.Environ()
-		for k, v := range opts.Env {
-			env = append(env, k+"="+v)
-		}
-		cmd.Env = env
-	}
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-
-	// Write input and close stdin.
-	if opts.Input != "" {
-		io.WriteString(stdin, opts.Input)
-	}
-	stdin.Close()
-
-	// Read all stdout.
-	stdoutBytes, _ := io.ReadAll(stdoutPipe)
-	exitCode := 0
-	if err := cmd.Wait(); err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			exitCode = exitErr.ExitCode()
-		}
-	}
-
-	result := map[string]any{
-		"status": exitCode,
-		"stdout": string(stdoutBytes),
-		"stderr": stderr.String(),
-	}
-	out, _ := json.Marshal(result)
-	return string(out), nil
 }
 
 // goExecFileSync implements child_process.execFileSync.
@@ -322,18 +213,13 @@ func goExecFileSync(args []any) (any, error) {
 			json.Unmarshal([]byte(s), &cmdArgs)
 		}
 	}
-	var opts struct {
-		Cwd string `json:"cwd"`
-	}
+	var opts childOptions
 	if len(args) > 2 {
 		if s, ok := args[2].(string); ok && s != "" {
 			json.Unmarshal([]byte(s), &opts)
 		}
 	}
-	cmd := exec.Command(file, cmdArgs...)
-	if opts.Cwd != "" {
-		cmd.Dir = opts.Cwd
-	}
+	cmd := childCommand(file, cmdArgs, opts)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err

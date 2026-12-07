@@ -231,6 +231,7 @@ type Runtime struct {
 	bunSrv             *bunServerState     // Bun.serve() state
 	customTickMgrs     []TickManager       // user-registered event loop managers
 	readHandles        *readHandleManager  // process.stdin and tty.ReadStream (stdio_read.go)
+	env, procEnv       *envStore           // process.env's environment and the process's (env.go)
 	timeOrigin         time.Time           // shared High Resolution Time origin
 	webcryptoKeys      *webcryptoKeyCache  // parsed CryptoKey material, by material
 	gcConfig           GCConfig            // GC configuration
@@ -348,6 +349,7 @@ func newRuntime(opts []Option) (*Runtime, error) {
 	}
 	rt.customTickMgrs = cfg.tickManagers
 	rt.workerSelf = cfg.worker
+	rt.env, rt.procEnv = cfg.env, cfg.procEnv
 	rt.stdout = cfg.stdout
 	if rt.stdout == nil {
 		rt.stdout = os.Stdout

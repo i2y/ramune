@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -49,18 +48,8 @@ func newProcessManager(payloads *bytePayloadStore) *processManager {
 }
 
 // spawnProcess starts a new async subprocess.
-func (pm *processManager) spawnProcess(command string, args []string, cwd string, env map[string]string) (int, error) {
-	cmd := exec.Command(command, args...)
-	if cwd != "" {
-		cmd.Dir = cwd
-	}
-	if env != nil {
-		cmdEnv := os.Environ()
-		for k, v := range env {
-			cmdEnv = append(cmdEnv, k+"="+v)
-		}
-		cmd.Env = cmdEnv
-	}
+func (pm *processManager) spawnProcess(command string, args []string, opts childOptions) (int, error) {
+	cmd := childCommand(command, args, opts)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -301,17 +290,14 @@ func goAsyncSpawn(pm *processManager) GoFunc {
 			}
 		}
 
-		var opts struct {
-			Cwd string            `json:"cwd"`
-			Env map[string]string `json:"env"`
-		}
+		var opts childOptions
 		if len(args) > 2 {
 			if s, ok := args[2].(string); ok && s != "" {
 				json.Unmarshal([]byte(s), &opts)
 			}
 		}
 
-		id, err := pm.spawnProcess(command, cmdArgs, opts.Cwd, opts.Env)
+		id, err := pm.spawnProcess(command, cmdArgs, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -405,6 +391,7 @@ func asyncSpawnJSSource() string {
 (function() {
 	var requireNode = globalThis.__ramuneUtil.requireNode;
 	var takeBytePayload = globalThis.__ramuneUtil.bytePayloadTake;
+	var spawnEnvPairs = globalThis.__ramuneUtil.spawnEnvPairs;
 	// Override spawn to use async process management.
 	var cp = globalThis.require('child_process');
 	// Node's events module loads on first use, not when the runtime starts.
@@ -440,7 +427,7 @@ func asyncSpawnJSSource() string {
 	var origSpawn = cp.spawn;
 	cp.spawn = function(cmd, args, opts) {
 		var argsJSON = args ? JSON.stringify(args) : '[]';
-		var optsJSON = opts ? JSON.stringify({cwd: opts.cwd || '', env: opts.env || null}) : '{}';
+		var optsJSON = JSON.stringify({cwd: opts && opts.cwd || '', envPairs: spawnEnvPairs(opts)});
 
 		var pid;
 		try {
