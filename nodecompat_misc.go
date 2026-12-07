@@ -49,9 +49,26 @@ func goOsUserInfo(args []any) (any, error) {
 	return string(out), nil
 }
 
-// guessPlatform returns the current OS name (matching Node.js process.platform).
+// guessPlatform returns process.platform: Node's name for the operating
+// system Ramune runs on.
 func guessPlatform() string {
-	return goruntime.GOOS
+	return nodePlatform(goruntime.GOOS)
+}
+
+// nodePlatform is Node's name for the operating system goos names. Node
+// takes it from gyp's OS variable (NODE_PLATFORM in node.gyp), which it
+// renames only where Node prefers another name: Windows is win32 and
+// Solaris sunos (illumos builds as Solaris). Go's names for the others
+// Node runs on (darwin, linux, freebsd, openbsd, netbsd, aix, android) are
+// Node's.
+func nodePlatform(goos string) string {
+	switch goos {
+	case "windows":
+		return "win32"
+	case "solaris", "illumos":
+		return "sunos"
+	}
+	return goos
 }
 
 // guessArch returns the current architecture name (matching Node.js process.arch).
