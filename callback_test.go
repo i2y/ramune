@@ -1373,6 +1373,70 @@ func TestHttpPost(t *testing.T) {
 	}
 }
 
+// TestHttpRequestArguments checks the forms http.request takes, as Node's
+// ClientRequest takes them: a URL string or object (through
+// urlToHttpOptions, credentials included), options assigned over it, and
+// options.auth sent as Basic credentials unless the headers have their own
+// Authorization. The expected requests are what Node v26.14.0 sends.
+func TestHttpRequestArguments(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%s %s auth=%q x=%q", r.Method, r.URL.RequestURI(), r.Header.Get("Authorization"), r.Header.Get("X-Test"))
+	}))
+	defer srv.Close()
+
+	r := sharedNodeCompat(t)
+	v, err := r.EvalAsync(fmt.Sprintf(`
+		(async function() {
+			var http = require('http');
+			var base = '%s';
+			var hostAndPort = base.slice('http://'.length);
+			var port = Number(hostAndPort.split(':')[1]);
+			function send() {
+				var args = Array.prototype.slice.call(arguments);
+				return new Promise(function(resolve, reject) {
+					var req = http.request.apply(http, args.concat(function(res) {
+						var body = '';
+						res.on('data', function(chunk) { body += chunk; });
+						res.on('end', function() { resolve(body); });
+					}));
+					req.on('error', reject);
+					req.end();
+				});
+			}
+			var out = [];
+			out.push(await send(base + '/a?b=1'));
+			out.push(await send(new URL(base + '/u?q=2#h')));
+			out.push(await send(base + '/s', { method: 'POST', headers: { 'x-test': 'o' } }));
+			out.push(await send(new URL(base + '/u2'), { path: '/override?x', method: 'PUT' }));
+			out.push(await send({ hostname: '127.0.0.1', port: port, path: '/opts', method: 'DELETE' }));
+			out.push(await send(new URL('http://user:p%%40ss@' + hostAndPort + '/auth')));
+			out.push(await send({ host: '127.0.0.1', port: port, path: '/authopt', auth: 'a:bé' }));
+			out.push(await send({ host: '127.0.0.1', port: port, path: '/authhdr', auth: 'a:b', headers: { AUTHORIZATION: 'Bearer t' } }));
+			out.push(await send(new URL('http://u@' + hostAndPort + '/useronly')));
+			return out.join('\n');
+		})()
+	`, srv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	got, _ := v.GoString()
+	want := strings.Join([]string{
+		`GET /a?b=1 auth="" x=""`,
+		`GET /u?q=2 auth="" x=""`,
+		`POST /s auth="" x="o"`,
+		`PUT /override?x auth="" x=""`,
+		`DELETE /opts auth="" x=""`,
+		`GET /auth auth="Basic dXNlcjpwQHNz" x=""`,
+		`GET /authopt auth="Basic YTpiw6k=" x=""`,
+		`GET /authhdr auth="Bearer t" x=""`,
+		`GET /useronly auth="Basic dTo=" x=""`,
+	}, "\n")
+	if got != want {
+		t.Fatalf("requests:\n%s\nwant:\n%s", got, want)
+	}
+}
+
 func TestBufferReadWrite(t *testing.T) {
 	r := sharedNodeCompat(t)
 

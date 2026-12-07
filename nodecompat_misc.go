@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,49 +48,6 @@ func goOsUserInfo(args []any) (any, error) {
 		"shell":    shell,
 		"uid":      -1,
 		"gid":      -1,
-	}
-	out, _ := json.Marshal(result)
-	return string(out), nil
-}
-
-// goUrlParse parses a URL and returns JSON with protocol, hostname, host, port,
-// pathname, search, query, hash, href, and auth fields.
-func goUrlParse(args []any) (any, error) {
-	if len(args) < 1 {
-		return "{}", nil
-	}
-	rawURL, _ := args[0].(string)
-	u, err := neturl.Parse(rawURL)
-	if err != nil {
-		return "{}", nil
-	}
-	port := u.Port()
-	hostname := u.Hostname()
-	result := map[string]any{
-		"protocol": u.Scheme + ":",
-		"hostname": hostname,
-		"host":     u.Host,
-		"port":     port,
-		"pathname": u.Path,
-		"search":   "",
-		"query":    u.RawQuery,
-		"hash":     "",
-		"href":     rawURL,
-		"auth":     "",
-	}
-	if u.RawQuery != "" {
-		result["search"] = "?" + u.RawQuery
-	}
-	if u.Fragment != "" {
-		result["hash"] = "#" + u.Fragment
-	}
-	if u.User != nil {
-		pw, _ := u.User.Password()
-		if pw != "" {
-			result["auth"] = u.User.Username() + ":" + pw
-		} else {
-			result["auth"] = u.User.Username()
-		}
 	}
 	out, _ := json.Marshal(result)
 	return string(out), nil

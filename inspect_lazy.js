@@ -1050,6 +1050,11 @@ function buildModuleSupport() {
 		loopTimers: state.loopTimers,
 		// The Go native of nodebinding/signal_wrap.js, signal(op, ...).
 		signal: state.signalNative,
+		// The WHATWG URL constructor at startup, for nodebinding/url.js, and
+		// the Go native of the url and encoding_binding bindings,
+		// nodeURL(op, ...) (goNodeURL in url_node.go).
+		webURL: state.webGlobals.URL,
+		nodeURL: state.nodeURL,
 		// The platform's constants and libuv's errors (nodeConstants in
 		// inspect_shims.js), for binding:uv.
 		nodeConstants: state.nodeConstants,
@@ -1083,6 +1088,8 @@ function buildModuleSupport() {
 		fs_event_wrap: 'binding:fs_event_wrap',
 		signal_wrap: 'binding:signal_wrap',
 		diagnostics_channel: 'binding:diagnostics_channel',
+		url: 'binding:url',
+		encoding_binding: 'binding:encoding_binding',
 	};
 	function internalBinding(name) {
 		if (bindingModules[name] !== undefined) return requireInternal(bindingModules[name]);
@@ -1095,7 +1102,7 @@ function buildModuleSupport() {
 		if (name === 'messaging') return messagingBinding;
 		if (name === 'trace_events') return traceEventsBinding;
 		if (name === 'async_context_frame') return asyncContextFrameBinding;
-		if (name === 'url') return urlBinding;
+		if (name === 'url_pattern') return urlPatternBinding;
 		if (name === 'contextify') return contextifyBinding;
 		if (name === 'timers') return timersBinding;
 		throw new ErrorCtor('Unknown internal binding: ' + name);
@@ -1118,33 +1125,43 @@ function buildModuleSupport() {
 		}
 		return runtimeParts[id];
 	}
-	// Node's internal/url, over the URL class of the web platform, as it was
-	// at startup, and Node's pathToFileURL and fileURLToPath, which the
-	// runtime implements (nodecompat.go).
+	// Node's internal/url. URL and URLSearchParams are the web platform's
+	// constructors as they were at startup; the domain and path conversions
+	// are lib/internal/url.js's functions in the runtime (nodecompat.go),
+	// which its module loader uses too.
+	function internalURLPart(name, args) {
+		var parts = runtimePart('internal/url');
+		if (parts === undefined || typeof parts[name] !== 'function') {
+			throw new ErrorCtor('internal/url.' + name + ' needs the runtime\'s internal/url');
+		}
+		return reflectApply(parts[name], parts, args);
+	}
 	var internalURL = {
 		__proto__: null,
 		get URL() { return web.URL; },
+		get URLSearchParams() { return web.URLSearchParams; },
+		get URLPattern() { return web.URLPattern; },
 		URLParse: function URLParse(input, base) { return web.URL.parse(input, base); },
 		// Node's isURL: whether self is a URL object (and not a legacy
 		// url.parse() result, which has auth and path).
 		isURL: function isURL(self) {
 			return Boolean(self?.href && self.protocol && self.auth === undefined && self.path === undefined);
 		},
-		pathToFileURL: function pathToFileURL(path, options) {
-			var parts = runtimePart('internal/url');
-			if (parts !== undefined) return parts.pathToFileURL(path, options);
-			var resolved = stringConstructor(path);
-			if (resolved[0] !== '/') resolved = '/' + resolved;
-			return { href: 'file://' + encodeFilePath(resolved) };
-		},
-		fileURLToPath: function fileURLToPath(path, options) {
-			var parts = runtimePart('internal/url');
-			if (parts === undefined) throw new ErrorCtor('fileURLToPath needs the runtime\'s internal/url');
-			return parts.fileURLToPath(path, options);
-		},
+		domainToASCII: function domainToASCII(domain) { return internalURLPart('domainToASCII', arguments); },
+		domainToUnicode: function domainToUnicode(domain) { return internalURLPart('domainToUnicode', arguments); },
+		urlToHttpOptions: function urlToHttpOptions(url) { return internalURLPart('urlToHttpOptions', arguments); },
+		pathToFileURL: function pathToFileURL(path, options) { return internalURLPart('pathToFileURL', arguments); },
+		fileURLToPath: function fileURLToPath(path, options) { return internalURLPart('fileURLToPath', arguments); },
+		fileURLToPathBuffer: function fileURLToPathBuffer(path, options) { return internalURLPart('fileURLToPathBuffer', arguments); },
+		// lib/internal/url.js's protocol tables, which lib/url.js reads.
+		unsafeProtocol: new P.SafeSet(['javascript', 'javascript:']),
+		hostlessProtocol: new P.SafeSet(['javascript', 'javascript:']),
+		slashedProtocol: new P.SafeSet([
+			'http', 'http:', 'https', 'https:', 'ftp', 'ftp:', 'gopher', 'gopher:',
+			'file', 'file:', 'ws', 'ws:', 'wss', 'wss:',
+		]),
 		isURLInstance: function isURLInstance(value) {
-			var urlConstructor = globalObject.URL;
-			return typeof urlConstructor === 'function' && value instanceof urlConstructor;
+			return typeof web.URL === 'function' && value instanceof web.URL;
 		},
 		// Node's toPathIfFileURL: the path of a file URL, or the value.
 		toPathIfFileURL: function toPathIfFileURL(fileURLOrPath) {
@@ -1152,12 +1169,10 @@ function buildModuleSupport() {
 			return internalURL.fileURLToPath(fileURLOrPath);
 		},
 	};
-	// internalBinding('url'), for what its JavaScript users read of it.
-	var urlBinding = {
+	// internalBinding('url_pattern') is the web platform's constructor.
+	var urlPatternBinding = {
 		__proto__: null,
-		canParse: function canParse(input, base) {
-			return base === undefined ? web.URL.canParse(input) : web.URL.canParse(input, base);
-		},
+		get URLPattern() { return web.URLPattern; },
 	};
 	// internalBinding('contextify'), which get_format destructures:
 	// containsModuleSyntax, which it calls only for the source of a module,
@@ -1588,6 +1603,8 @@ function buildModuleSupport() {
 		'binding:fs_event_wrap': true,
 		'binding:signal_wrap': true,
 		'binding:diagnostics_channel': true,
+		'binding:url': true,
+		'binding:encoding_binding': true,
 		'diagnostics_channel': true,
 		'punycode': true,
 		'fs': true,
@@ -1614,6 +1631,7 @@ function buildModuleSupport() {
 		'internal/util/parse_args/parse_args': true,
 		'internal/util/parse_args/utils': true,
 		'internal/mime': true,
+		'internal/data_url': true,
 		'internal/util/diff': true,
 		'internal/assert/myers_diff': true,
 		'internal/util/debounce': true,
@@ -1622,6 +1640,7 @@ function buildModuleSupport() {
 		'internal/tty': true,
 		'querystring': true,
 		'internal/querystring': true,
+		'url': true,
 		'binding:dotenv': true,
 		'assert': true,
 		'assert/strict': true,

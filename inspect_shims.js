@@ -599,6 +599,7 @@ function ensureNodeLoader() {
 			zlibNatives: startupZlibNatives,
 			fsNative: startupFsNative,
 			stdioNative: startupStdioNative,
+			nodeURL: startupNodeURL,
 			signalNative: startupSignalNative,
 			loopTimers: startupLoopTimers,
 			nodeConstants: nodeConstants,
@@ -693,6 +694,8 @@ var startupQueueClose;
 // libuv's uv_fs_poll does: schedule, cancel, setKeepAlive and now.
 var startupFsNative;
 var startupStdioNative;
+// The Go native of the url and encoding_binding bindings (url_node.go).
+var startupNodeURL;
 // The Go native of nodebinding/signal_wrap.js (signal_node.go).
 var startupSignalNative;
 var startupLoopTimers;
@@ -719,6 +722,7 @@ var startupWebGlobalNames = [
 	'WritableStreamDefaultWriter', 'WritableStreamDefaultController',
 	'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'TextEncoderStream',
 	'TextDecoderStream', 'CompressionStream', 'DecompressionStream', 'URL',
+	'URLSearchParams', 'URLPattern',
 ];
 var startupWebGlobals = objectCreate(null);
 var startupEventTargetStates;
@@ -786,6 +790,7 @@ function nodeConstants() {
 	return nodeConstantsMade;
 }
 function captureStartupGlobals() {
+	if (typeof utilBridge.nodeURL === 'function') startupNodeURL = utilBridge.nodeURL;
 	delete utilBridge.captureStartupGlobals;
 	// What the install steps registered is final once user code may run.
 	delete utilBridge.whenNodeModuleLoads;

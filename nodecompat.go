@@ -195,7 +195,7 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.registerFuncLocked("__go_os_userinfo", goOsUserInfo); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_url_parse", goUrlParse); err != nil {
+	if err := r.registerFuncLocked("__go_node_url", goNodeURL); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_hrtime", goHrtime); err != nil {
@@ -309,6 +309,7 @@ func nodeCompatJSSource() string {
 	var stringIndexOf = uncurryThis(String.prototype.indexOf);
 	var stringSlice = uncurryThis(String.prototype.slice);
 	var stringReplace = uncurryThis(String.prototype.replace);
+	var stringToLowerCase = uncurryThis(String.prototype.toLowerCase);
 	var ramuneUtilBridge = globalThis.__ramuneUtil;
 	// Node's own modules, which load on first use (inspect_lazy.js).
 	function nodeModule(id) { return ramuneUtilBridge.requireNode(id); }
@@ -2142,9 +2143,10 @@ func nodeCompatJSSource() string {
 
 	// --- url (Node.js module) ---
 
-	// filePathToURL and fileURLToFilePath are Node's pathToFileURL and
-	// fileURLToPath (lib/internal/url.js), for the platform's paths, with
-	// the escapes of node_url.cc's EncodePathChars.
+	// The url module itself is Node's lib/url.js on the lazy internal-module
+	// graph. This section keeps the module loader's file URL helpers and the
+	// parts of lib/internal/url.js they share. filePathToURL and
+	// fileURLToFilePath are those helpers for the platform's paths.
 	var fileURLConstructor = URL;
 	var stringCharCodeAt = uncurryThis(String.prototype.charCodeAt);
 	var stringCodePointAt = uncurryThis(String.prototype.codePointAt);
@@ -2152,6 +2154,14 @@ func nodeCompatJSSource() string {
 	var stringStartsWith = uncurryThis(String.prototype.startsWith);
 	var stringReplaceAll = uncurryThis(String.prototype.replaceAll);
 	var decodeURIComponentFunction = decodeURIComponent;
+	// __go_node_url(op, ...) is what Node's url and encoding_binding
+	// bindings ask of its C++ (url_node.go); the lazy graph's bindings get it
+	// as internalBinding('ramune').nodeURL.
+	var nodeURLNative = globalThis.__go_node_url;
+	delete globalThis.__go_node_url;
+	objectDefineProperty(ramuneUtilBridge, 'nodeURL', {
+		__proto__: null, value: nodeURLNative, writable: false, enumerable: false, configurable: false
+	});
 	var filePathEscapes = {
 		__proto__: null,
 		'\0': '%00', '\t': '%09', '\n': '%0A', '\r': '%0D', ' ': '%20', '"': '%22', '#': '%23', '%': '%25',
@@ -2171,37 +2181,102 @@ func nodeCompatJSSource() string {
 		}
 		return encoded;
 	}
-	function filePathToURL(filePath) {
-		var windows = p.platform === 'win32';
-		var isUNC = windows && stringStartsWith(filePath, '\\\\');
-		var resolved = isUNC ? filePath : path.resolve(filePath);
+	function isURL(self) {
+		return Boolean(self != null && self.href && self.protocol && self.auth === undefined && self.path === undefined);
+	}
+	// templateString(value) is the string a template literal makes of value:
+	// ToString, which throws for a Symbol, where String() does not.
+	function templateString(value) {
+		return typeof value === 'symbol' ? '' + value : String(value);
+	}
+	// domainToASCII and domainToUnicode are lib/internal/url.js's functions.
+	// node_url.cc computes them by setting the hostname of a special-scheme
+	// URL; the native does the same with the WHATWG URL parser of weburl.go.
+	function nodeDomainToASCII(domain) {
+		if (arguments.length < 1) throw new (urlErrors().ERR_MISSING_ARGS)('domain');
+		return nodeURLNative('domainToASCII', templateString(domain));
+	}
+	function nodeDomainToUnicode(domain) {
+		if (arguments.length < 1) throw new (urlErrors().ERR_MISSING_ARGS)('domain');
+		return nodeURLNative('domainToUnicode', templateString(domain));
+	}
+	// urlToHttpOptions is lib/internal/url.js's function of the same name.
+	function nodeURLToHttpOptions(url) {
+		var validators = nodeModule('internal/validators');
+		validators.validateObject(url, 'url', validators.kValidateObjectAllowObjects);
+		var hostname = url.hostname;
+		var pathname = url.pathname;
+		var port = url.port;
+		var username = url.username;
+		var password = url.password;
+		var search = url.search;
+		var options = { __proto__: null };
+		objectAssign(options, url);
+		options.protocol = url.protocol;
+		options.hostname = hostname && hostname[0] === '[' ? stringSlice(hostname, 1, -1) : hostname;
+		options.hash = url.hash;
+		options.search = search;
+		options.pathname = pathname;
+		options.path = templateString(pathname || '') + templateString(search || '');
+		options.href = url.href;
+		if (port !== '') options.port = Number(port);
+		if (username || password) options.auth = decodeURIComponentFunction(username) + ':' + decodeURIComponentFunction(password);
+		return options;
+	}
+	function nodePathModule(windows) {
+		return nodeModule(windows ? 'path/win32' : 'path/posix');
+	}
+	// windowsOption(options) is options?.windows ?? isWindows, as
+	// lib/internal/url.js reads the option.
+	function windowsOption(options) {
+		var windows = options === undefined || options === null ? undefined : options.windows;
+		return windows === undefined || windows === null ? _platform === 'win32' : windows;
+	}
+	// invalidURLError(input, base) is node_url.cc's ThrowInvalidURL: the
+	// TypeError node_errors.h's ERR_INVALID_URL makes, its message without
+	// the code, with the input and the base, when there is one.
+	function invalidURLError(input, base) {
+		var error = new TypeError('Invalid URL');
+		error.code = 'ERR_INVALID_URL';
+		error.input = input;
+		if (base !== undefined) error.base = base;
+		return error;
+	}
+	// pathToFileURL is lib/internal/url.js's function. Where it passes a
+	// private symbol to its own URL constructor, which calls node_url.cc's
+	// PathToFileURL, encodeFilePath is that function's EncodePathChars, and
+	// the native sets a UNC path's hostname as it does, with the hostname
+	// setter of the file URL.
+	function nodePathToFileURL(filepath, options) {
+		var windows = windowsOption(options);
+		var isUNC = windows && stringStartsWith(filepath, '\\\\');
+		var resolved = isUNC ? filepath : nodePathModule(windows).resolve(filepath);
 		if (isUNC || (windows && stringStartsWith(resolved, '\\\\'))) {
 			var isExtendedUNC = stringStartsWith(resolved, '\\\\?\\UNC\\');
 			var prefixLength = isExtendedUNC ? 8 : 2;
 			var hostnameEndIndex = stringIndexOf(resolved, '\\', prefixLength);
 			if (hostnameEndIndex === -1) throw new (urlErrors().ERR_INVALID_ARG_VALUE)('path', resolved, 'Missing UNC resource path');
 			if (hostnameEndIndex === 2) throw new (urlErrors().ERR_INVALID_ARG_VALUE)('path', resolved, 'Empty UNC servername');
-			var uncURL = new fileURLConstructor(encodeFilePath(stringSlice(resolved, hostnameEndIndex), true));
-			uncURL.hostname = stringSlice(resolved, prefixLength, hostnameEndIndex);
-			return uncURL;
+			var hostname = stringSlice(resolved, prefixLength, hostnameEndIndex);
+			var input = stringSlice(resolved, hostnameEndIndex);
+			var href = nodeURLNative('fileHostname', encodeFilePath(input, true), hostname);
+			if (href === null) throw invalidURLError(input);
+			if (href === '') throw invalidURLError(input, hostname);
+			return new fileURLConstructor(href);
 		}
-		// path.resolve strips trailing slashes, which the URL keeps.
-		var last = stringCharCodeAt(filePath, filePath.length - 1);
+		// path.resolve strips trailing slashes, which the URL keeps. As in
+		// Node, the separator compared is the platform's.
+		var last = stringCharCodeAt(filepath, filepath.length - 1);
 		if ((last === 47 || (windows && last === 92)) && resolved[resolved.length - 1] !== path.sep) resolved += '/';
 		return new fileURLConstructor(encodeFilePath(resolved, windows));
 	}
-	function isURL(self) {
-		return Boolean(self != null && self.href && self.protocol && self.auth === undefined && self.path === undefined);
+	function filePathToURL(filePath) {
+		return nodePathToFileURL(filePath);
 	}
-	function fileURLToFilePath(value) {
-		var fileURL = value;
-		if (typeof value === 'string') {
-			fileURL = new fileURLConstructor(value);
-		} else if (!isURL(value)) {
-			throw new (urlErrors().ERR_INVALID_ARG_TYPE)('path', ['string', 'URL'], value);
-		}
-		if (fileURL.protocol !== 'file:') throw new (urlErrors().ERR_INVALID_URL_SCHEME)('file');
-		return p.platform === 'win32' ? pathFromURLWin32(fileURL) : pathFromURLPosix(fileURL);
+	function fileURLOfPath(value) {
+		if (typeof value === 'string') return new fileURLConstructor(value);
+		if (!isURL(value)) throw new (urlErrors().ERR_INVALID_ARG_TYPE)('path', ['string', 'URL'], value);
+		return value;
 	}
 	function pathFromURLWin32(fileURL) {
 		var hostname = fileURL.hostname;
@@ -2216,9 +2291,7 @@ func nodeCompatJSSource() string {
 		}
 		pathname = stringReplaceAll(pathname, '/', '\\');
 		if (stringIncludes(pathname, '%')) pathname = decodeURIComponentFunction(pathname);
-		// A UNC path. (Node also decodes an IDN host from punycode, which
-		// Ramune does not have.)
-		if (hostname !== '') return '\\\\' + hostname + pathname;
+		if (hostname !== '') return '\\\\' + nodeDomainToUnicode(hostname) + pathname;
 		var letter = stringCodePointAt(pathname, 1) | 0x20;
 		if (letter < 97 || letter > 122 || pathname[2] !== ':') {
 			throw new (urlErrors().ERR_INVALID_FILE_URL_PATH)('must be absolute', fileURL);
@@ -2226,7 +2299,7 @@ func nodeCompatJSSource() string {
 		return stringSlice(pathname, 1);
 	}
 	function pathFromURLPosix(fileURL) {
-		if (fileURL.hostname !== '') throw new (urlErrors().ERR_INVALID_FILE_URL_HOST)(p.platform);
+		if (fileURL.hostname !== '') throw new (urlErrors().ERR_INVALID_FILE_URL_HOST)(_platform);
 		var pathname = fileURL.pathname;
 		for (var n = 0; n < pathname.length; n++) {
 			if (pathname[n] === '%') {
@@ -2238,42 +2311,56 @@ func nodeCompatJSSource() string {
 		}
 		return stringIncludes(pathname, '%') ? decodeURIComponentFunction(pathname) : pathname;
 	}
-
-	var url = {
-		parse: function(s) {
-			try {
-				return JSON.parse(__go_url_parse(s));
-			} catch(e) { return {}; }
-		},
-		format: function(obj) {
-			var s = '';
-			if (obj.protocol) s += obj.protocol + '//';
-			if (obj.auth) s += obj.auth + '@';
-			if (obj.hostname) s += obj.hostname;
-			if (obj.port) s += ':' + obj.port;
-			if (obj.pathname) s += obj.pathname;
-			if (obj.search) s += obj.search;
-			if (obj.hash) s += obj.hash;
-			return s;
-		},
-		resolve: function(from, to) {
-			if (to.indexOf('://') !== -1) return to;
-			if (to.charAt(0) === '/') {
-				var parsed = url.parse(from);
-				return (parsed.protocol || '') + '//' + (parsed.host || '') + to;
-			}
-			var base = from.replace(/[^\/]*$/, '');
-			return base + to;
-		},
-		URL: globalThis.URL,
-		URLSearchParams: globalThis.URLSearchParams,
-		fileURLToPath: function fileURLToPath(path) {
-			return fileURLToFilePath(path);
-		},
-		pathToFileURL: function pathToFileURL(filepath) {
-			return filePathToURL(filepath);
+	// fileURLToPath is lib/internal/url.js's function.
+	function nodeFileURLToPath(value, options) {
+		var windows = windowsOption(options);
+		var fileURL = fileURLOfPath(value);
+		if (fileURL.protocol !== 'file:') throw new (urlErrors().ERR_INVALID_URL_SCHEME)('file');
+		return windows ? pathFromURLWin32(fileURL) : pathFromURLPosix(fileURL);
+	}
+	function fileURLToFilePath(value) {
+		return nodeFileURLToPath(value);
+	}
+	var typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype);
+	var typedArrayBuffer = uncurryThis(Object.getOwnPropertyDescriptor(typedArrayPrototype, 'buffer').get);
+	var typedArrayByteOffset = uncurryThis(Object.getOwnPropertyDescriptor(typedArrayPrototype, 'byteOffset').get);
+	var typedArrayByteLength = uncurryThis(Object.getOwnPropertyDescriptor(typedArrayPrototype, 'byteLength').get);
+	// percentDecodeBytes(bytes) is lib/internal/url.js's use of
+	// internal/data_url's percentDecode: a Buffer over the bytes it decodes.
+	function percentDecodeBytes(bytes) {
+		var decoded = nodeModule('internal/data_url').percentDecode(bytes);
+		return nodeBufferClass().from(typedArrayBuffer(decoded), typedArrayByteOffset(decoded), typedArrayByteLength(decoded));
+	}
+	function pathBufferFromURLPosix(fileURL) {
+		if (fileURL.hostname !== '') throw new (urlErrors().ERR_INVALID_FILE_URL_HOST)(_platform);
+		return percentDecodeBytes(nodeBufferClass().from(fileURL.pathname, 'utf8'));
+	}
+	function pathBufferFromURLWin32(fileURL) {
+		var hostname = fileURL.hostname;
+		var pathname = stringReplaceAll(fileURL.pathname, '/', '\\');
+		var decodedPathname = percentDecodeBytes(nodeBufferClass().from(pathname, 'utf8'));
+		var Buffer = nodeBufferClass();
+		if (hostname !== '') {
+			return Buffer.concat([
+				Buffer.from('\\\\', 'ascii'),
+				Buffer.from(nodeDomainToUnicode(hostname), 'utf8'),
+				decodedPathname
+			]);
 		}
-	};
+		var letter = decodedPathname[1] | 0x20;
+		var sep = decodedPathname[2];
+		if (letter < 97 || letter > 122 || sep !== 58) {
+			throw new (urlErrors().ERR_INVALID_FILE_URL_PATH)('must be absolute', fileURL);
+		}
+		return decodedPathname.subarray(1);
+	}
+	// fileURLToPathBuffer is lib/internal/url.js's function.
+	function nodeFileURLToPathBuffer(value, options) {
+		var windows = windowsOption(options);
+		var fileURL = fileURLOfPath(value);
+		if (fileURL.protocol !== 'file:') throw new (urlErrors().ERR_INVALID_URL_SCHEME)('file');
+		return windows ? pathBufferFromURLWin32(fileURL) : pathBufferFromURLPosix(fileURL);
+	}
 
 	// --- Buffer ---
 	// The global Buffer is Node's buffer module's Buffer, loaded through
@@ -2804,6 +2891,7 @@ func nodeCompatJSSource() string {
 		'punycode': true,
 		'util': true,
 		'querystring': true,
+		'url': true,
 		'assert': true,
 		'assert/strict': true
 	};
@@ -2820,7 +2908,6 @@ func nodeCompatJSSource() string {
 	var _modules = {
 		'async_hooks': async_hooks,
 		'child_process': child_process,
-		'url': url,
 		'crypto': crypto,
 		'process': globalThis.process,
 		'tty': {
@@ -2983,9 +3070,21 @@ func nodeCompatJSSource() string {
 				if (data !== undefined && data !== null) this._chunks.push(bytesForWrite(data, encoding));
 				if (cb) this.once('finish', cb);
 				var o = this._opts;
-				var url = (o.protocol || 'http:') + '//' + (o.hostname || o.host || 'localhost') + (o.port ? ':' + o.port : '') + (o.path || o.pathname || '/');
+				// An IPv6 address, which urlToHttpOptions gives without its
+				// brackets, as Node's options take it, is in brackets in a URL.
+				var host = o.hostname || o.host || 'localhost';
+				if (stringIndexOf(host, ':') !== -1 && host[0] !== '[') host = '[' + host + ']';
+				var url = (o.protocol || 'http:') + '//' + host + (o.port ? ':' + o.port : '') + (o.path || o.pathname || '/');
 				var body = this._chunks.length ? nodeBufferClass().concat(this._chunks) : undefined;
-				var optsJSON = JSON.stringify({ method: o.method || 'GET', headers: o.headers || {} });
+				var headers = o.headers || {};
+				// Node's ClientRequest sends options.auth (which
+				// urlToHttpOptions takes from a URL's credentials) as Basic
+				// credentials, unless the headers have an Authorization.
+				if (o.auth && !hasHeaderNamed(headers, 'authorization')) {
+					headers = objectAssign({}, headers);
+					headers.Authorization = 'Basic ' + nodeBufferClass().from(o.auth).toString('base64');
+				}
+				var optsJSON = JSON.stringify({ method: o.method || 'GET', headers: headers });
 				var raw, error;
 				try {
 					raw = JSON.parse(__go_http_request(url, optsJSON, body));
@@ -3001,6 +3100,13 @@ func nodeCompatJSSource() string {
 			abort() {}
 			destroy() {}
 		}
+		function hasHeaderNamed(headers, lowerName) {
+			var names = objectKeys(headers);
+			for (var i = 0; i < names.length; i++) {
+				if (stringToLowerCase(names[i]) === lowerName) return true;
+			}
+			return false;
+		}
 		// A request that failed emits 'error' only; one that got its response
 		// emits 'finish' (it was sent), then 'response', then the body.
 		function emitRequestOutcome(req, raw, error) {
@@ -3015,18 +3121,27 @@ func nodeCompatJSSource() string {
 		}
 
 		var httpModule = {
-			request: function(urlOrOpts, optsOrCb, cb) {
-				var opts, callback;
-				if (typeof urlOrOpts === 'string') {
-					var parsed = JSON.parse(__go_url_parse(urlOrOpts));
-					opts = { protocol: parsed.protocol, hostname: parsed.hostname, port: parsed.port, path: parsed.pathname + (parsed.search || ''), headers: {} };
-					if (typeof optsOrCb === 'function') { callback = optsOrCb; }
-					else if (typeof optsOrCb === 'object') { for (var k in optsOrCb) opts[k] = optsOrCb[k]; callback = cb; }
+			// request(input[, options][, cb]) takes its arguments as Node's
+			// ClientRequest does: a URL string or object becomes options
+			// (urlToHttpOptions), and options are assigned over them.
+			request: function(input, options, cb) {
+				if (typeof input === 'string') {
+					input = nodeURLToHttpOptions(new fileURLConstructor(input));
+				} else if (isURL(input)) {
+					input = nodeURLToHttpOptions(input);
 				} else {
-					opts = urlOrOpts || {};
-					callback = typeof optsOrCb === 'function' ? optsOrCb : cb;
+					cb = options;
+					options = input;
+					input = null;
 				}
-				return new ClientRequest(opts, callback);
+				var opts;
+				if (typeof options === 'function') {
+					cb = options;
+					opts = input || {};
+				} else {
+					opts = objectAssign(input || {}, options);
+				}
+				return new ClientRequest(opts, cb);
 			},
 			get: function(urlOrOpts, optsOrCb, cb) {
 				var req = httpModule.request(urlOrOpts, optsOrCb, cb);
@@ -4037,8 +4152,13 @@ func nodeCompatJSSource() string {
 	ramuneUtilBridge.provideNodeModule('internal/url', function() {
 		return {
 			__proto__: null,
-			pathToFileURL: function pathToFileURL(filepath) { return filePathToURL(filepath); },
-			fileURLToPath: function fileURLToPath(fileURL) { return fileURLToFilePath(fileURL); }
+			domainToASCII: nodeDomainToASCII,
+			domainToUnicode: nodeDomainToUnicode,
+			urlToHttpOptions: nodeURLToHttpOptions,
+			pathToFileURL: nodePathToFileURL,
+			fileURLToPath: nodeFileURLToPath,
+			fileURLToPathBuffer: nodeFileURLToPathBuffer,
+			isURL: isURL
 		};
 	});
 	// The source text of the scripts of the modules the loader compiled, by
