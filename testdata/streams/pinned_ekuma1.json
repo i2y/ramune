@@ -1,12 +1,1 @@
-{
-  "152": {
-    "result": [
-      "sync",
-      "data x",
-      "promise",
-      "tick",
-      "end"
-    ],
-    "reason": "process.nextTick queues a microtask, so the stream's resume tick runs before the promise job queued after it; Node runs its tick queue once the microtask queue has drained"
-  }
-}
+{}

@@ -276,4 +276,86 @@ module.exports = [
       setImmediate(() => p('immediate'));
     }));
   }),
+
+  // 22: the ticks a callback queued run before its microtasks.
+  () => scenario(4, (p) => inTimers(() => {
+    Promise.resolve().then(() => p('promise'));
+    queueMicrotask(() => p('microtask'));
+    process.nextTick(() => p('tick'));
+    setImmediate(() => p('immediate'));
+  })),
+
+  // 23: the ticks a microtask queued run once all the microtasks have.
+  () => scenario(4, (p) => inTimers(() => {
+    Promise.resolve().then(() => {
+      process.nextTick(() => p('tick'));
+      Promise.resolve().then(() => p('promise2'));
+      p('promise1');
+    });
+    setImmediate(() => p('immediate'));
+  })),
+
+  // 24: ticks and microtasks run between two immediates.
+  () => scenario(4, (p) => inCheck(() => {
+    setImmediate(() => {
+      Promise.resolve().then(() => p('promise'));
+      process.nextTick(() => p('tick'));
+      p('i1');
+    });
+    setImmediate(() => p('i2'));
+  })),
+
+  // 25: and between two timers.
+  () => scenario(4, (p) => inCheck(() => {
+    setTimeout(() => {
+      Promise.resolve().then(() => p('promise'));
+      process.nextTick(() => p('tick'));
+      p('t1');
+    }, 1);
+    setTimeout(() => p('t2'), 1);
+    busy(5);
+  })),
+
+  // 26: a tick a tick queued runs before the microtasks.
+  () => scenario(4, (p) => inTimers(() => {
+    process.nextTick(() => {
+      p('tick1');
+      process.nextTick(() => p('tick3'));
+      Promise.resolve().then(() => p('promise'));
+    });
+    process.nextTick(() => p('tick2'));
+  })),
+
+  // 27: a tick's this and arguments.
+  () => scenario(5, (p) => inTimers(() => {
+    process.nextTick(function (a, b) { p([typeof this, a, b, arguments.length]); }, 1, 2);
+    process.nextTick(function () { p([typeof this, arguments.length]); });
+    process.nextTick((...args) => p(['arrow', args.length]), undefined);
+    queueMicrotask(() => p('microtask'));
+    process.nextTick(() => {
+      Promise.resolve().then(() => p('promise from a tick'));
+    });
+  })),
+
+  // 28: in the poll phase, a message's ticks run before its microtasks.
+  () => scenario(5, (p) => {
+    const { port1, port2 } = new MessageChannel();
+    port2.on('message', (m) => {
+      Promise.resolve().then(() => p('promise' + m));
+      process.nextTick(() => p('tick' + m));
+      if (m === 2) port2.close();
+    });
+    inPoll(() => {
+      port1.postMessage(1);
+      port1.postMessage(2);
+      setImmediate(() => p('immediate'));
+    });
+  }),
+
+  // 29: and an fs callback's.
+  () => scenario(3, (p) => inPoll(() => {
+    Promise.resolve().then(() => p('promise'));
+    process.nextTick(() => p('tick'));
+    setImmediate(() => p('immediate'));
+  })),
 ];

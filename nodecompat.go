@@ -1444,18 +1444,20 @@ func nodeCompatJSSource() string {
 		return true;
 	};
 	// process.nextTick(callback[, ...args]) calls callback with args and
-	// an undefined this, as Node's does.
-	var queueMicrotaskFunction = queueMicrotask;
+	// an undefined this, as Node's does: in the event loop's nextTick
+	// queue, which runs before the microtasks (see its queueTick).
+	var eventLoop = globalThis.__eventLoop;
+	var queueTick = eventLoop.queueTick;
 	p.nextTick = function nextTick(callback) {
 		if (typeof callback !== 'function') ramuneUtilBridge.requireNode('internal/validators').validateFunction(callback, 'callback');
 		var count = arguments.length;
 		if (count === 1) {
-			queueMicrotaskFunction(callback);
+			queueTick(callback, undefined);
 			return;
 		}
 		var args = new Array(count - 1);
 		for (var i = 1; i < count; i++) args[i - 1] = arguments[i];
-		queueMicrotaskFunction(function() { reflectApply(callback, undefined, args); });
+		queueTick(callback, args);
 	};
 	// The modules built here keep using it if a script replaces it, as
 	// Node's internals do.
@@ -5572,12 +5574,16 @@ func nodeCompatJSSource() string {
 				} else if (entryKind === 'main') {
 					entryModule.loaded = true;
 				}
+				// The ticks the entry queued run now, before its microtasks.
+				if (!programEnded) eventLoop.afterCallback();
 			},
 			// beforeExit() emits beforeExit, once the event loop has no work
 			// left, and reports whether process had listeners for it.
 			beforeExit: function() {
 				if (programEnded) return false;
-				return emitProcessEvent('beforeExit');
+				var listened = emitProcessEvent('beforeExit');
+				if (!programEnded) eventLoop.afterCallback();
+				return listened;
 			},
 			// exit() emits exit, unless the program is exiting already, and
 			// returns the exit code. An entry with top-level await that has
@@ -5608,6 +5614,7 @@ func nodeCompatJSSource() string {
 				programStopped = null;
 				programInWorker = false;
 				programEnded = false;
+				eventLoop.resetTicks();
 			}
 		},
 		writable: false,

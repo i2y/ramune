@@ -790,14 +790,81 @@ func eventLoopJSSource() string {
 		return false;
 	}
 
+	// Node.js's nextTick queue (process.nextTick, queueTick): the callbacks
+	// it holds run once the callback that queued them returns, before the
+	// microtasks that callback queued, and those the microtasks queue run
+	// once all the microtasks have, before the next callback, as Node.js's
+	// processTicksAndRejections runs after each callback it makes. The loop
+	// drains the queue after each callback runTask runs, and before the
+	// next task, so __loopDrainsTicks is set from the start of a callback of
+	// runTask's until a call of runTask finds nothing to run. A tick queued
+	// while it is not, such as by a script an embedder runs or an event the
+	// Go side delivers, runs in a microtask, in the order of the microtasks.
+	// The queue holds pairs: a callback and its arguments, or undefined.
+	var __ticks = [];
+	var __tickIndex = 0;
+	var __loopDrainsTicks = false;
+	var __tickMicrotaskQueued = false;
+	var reflectApply = Reflect.apply;
+	function queueTick(fn, args) {
+		__ticks.push(fn, args);
+		if (!__loopDrainsTicks && !__tickMicrotaskQueued) {
+			__tickMicrotaskQueued = true;
+			callFunction(promiseThen, callFunction(promiseResolve, PromiseConstructor, undefined), runTicksInMicrotask);
+		}
+	}
+	// runTicksInMicrotask leaves the ticks to the loop once it drains them:
+	// those a microtask queued then wait for all the microtasks.
+	function runTicksInMicrotask() {
+		__tickMicrotaskQueued = false;
+		if (!__loopDrainsTicks) runTicks();
+	}
+	function ticksPending() {
+		return __tickIndex < __ticks.length;
+	}
+	// runTicks runs the ticks queued, and those they queue.
+	function runTicks() {
+		while (__tickIndex < __ticks.length) {
+			var fn = __ticks[__tickIndex];
+			var args = __ticks[__tickIndex + 1];
+			__ticks[__tickIndex] = __ticks[__tickIndex + 1] = undefined;
+			__tickIndex += 2;
+			try {
+				if (args === undefined) fn();
+				else reflectApply(fn, undefined, args);
+			} catch (e) {
+				report(e);
+			}
+		}
+		__ticks = [];
+		__tickIndex = 0;
+	}
+
 	// runTask runs the next task of phase, beginning the phase if it is not
 	// running, and reports whether there was one; for PHASE_TURN, the next
 	// task of the iteration's phases, each begun once the one before has
-	// none left. Steps paused after a callback (see startSteps) go on first,
+	// none left. The ticks the microtasks of the last task queued run
+	// first, as a task of their own; a task's own ticks run once it
+	// returns. Steps paused after a callback (see startSteps) go on first,
 	// whatever the phase: a task's steps run to their end before any other
 	// task. A loop run from inside a task goes on with the phases its
 	// iteration was in.
 	function runTask(phase) {
+		__loopDrainsTicks = true;
+		if (ticksPending()) {
+			runTicks();
+			return true;
+		}
+		if (runTaskOf(phase)) {
+			// A loop the task ran inside itself may have left the flag unset.
+			__loopDrainsTicks = true;
+			runTicks();
+			return true;
+		}
+		__loopDrainsTicks = false;
+		return false;
+	}
+	function runTaskOf(phase) {
 		var paused = pausedSteps();
 		if (paused !== null) {
 			resumeSteps(paused);
@@ -858,11 +925,12 @@ func eventLoopJSSource() string {
 		}
 	}
 
-	// queuedWorkPending reports whether a task is queued for the poll, the
-	// check or the close phase, or has steps left to run. The timers due are
-	// not: the timers keep the event loop alive themselves.
+	// queuedWorkPending reports whether a tick is queued, or a task for the
+	// poll, the check or the close phase, or a task has steps left to run.
+	// The timers due are not: the timers keep the event loop alive
+	// themselves.
 	function queuedWorkPending() {
-		return pausedSteps() !== null || __readySources.length > 0 || __closing.length > 0 ||
+		return pausedSteps() !== null || ticksPending() || __readySources.length > 0 || __closing.length > 0 ||
 			(__checkQueue !== null && __checkIndex < __checkQueue.length) ||
 			(__closeQueue !== null && __closeQueue.length > 0);
 	}
@@ -955,6 +1023,24 @@ func eventLoopJSSource() string {
 		// each callback (see startSteps).
 		queueSteps: function(stepsFunction, source) {
 			queueSourceTask(source || environmentSource, { steps: stepsFunction });
+		},
+		// queueTick(fn, args) queues a tick: fn called with args, an array,
+		// or none when undefined (see __ticks).
+		queueTick: queueTick,
+		// afterCallback runs the ticks a callback the loop did not run
+		// queued, as a program's main script, once it returns; the loop
+		// runs those its microtasks queue. resetTicks makes the ticks queued
+		// from then on run in a microtask, once the program ended.
+		afterCallback: function() {
+			__loopDrainsTicks = true;
+			runTicks();
+		},
+		resetTicks: function() {
+			__loopDrainsTicks = false;
+			if (ticksPending() && !__tickMicrotaskQueued) {
+				__tickMicrotaskQueued = true;
+				callFunction(promiseThen, callFunction(promiseResolve, PromiseConstructor, undefined), runTicksInMicrotask);
+			}
 		},
 		// createSource makes a source of the poll phase's tasks, as libuv's
 		// uv_async_init makes a handle: a pass serves it after every source
