@@ -1,15 +1,24 @@
 package ramune
 
 import (
-	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os/exec"
 	"strings"
 	"sync"
 	"syscall"
 )
+
+// asyncChildOptions are childOptions with the asynchronous spawn protocol's
+// whole argv: args[0] is argv0, as Node's normalizeSpawnArguments makes it.
+type asyncChildOptions struct {
+	Cwd         string   `json:"cwd"`
+	EnvPairs    []string `json:"envPairs"`
+	ArgsAreArgv bool     `json:"argsAreArgv"`
+}
 
 // asyncProcess represents a running subprocess managed by the Runtime.
 type asyncProcess struct {
@@ -34,6 +43,8 @@ type processEvent struct {
 	Data      string
 	PayloadID int
 	Code      int
+	// Errno is libuv's error of a spawn that failed (an "error" event).
+	Errno int
 	// Signal is the name of the signal that ended the process (libuv's
 	// term_signal, as Node's signo_string names it), or "".
 	Signal string
@@ -58,8 +69,11 @@ func newProcessManager(payloads *bytePayloadStore) *processManager {
 
 // spawnProcess starts a new async subprocess: its number in pm, and its
 // process id.
-func (pm *processManager) spawnProcess(command string, args []string, opts childOptions) (int, int, error) {
-	cmd := childCommand(command, args, opts)
+func (pm *processManager) spawnProcess(command string, args []string, opts asyncChildOptions) (int, int, error) {
+	cmd := childCommand(command, args, childOptions{Cwd: opts.Cwd, EnvPairs: opts.EnvPairs})
+	if opts.ArgsAreArgv && len(args) != 0 {
+		cmd.Args = append([]string(nil), args...)
+	}
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -74,9 +88,7 @@ func (pm *processManager) spawnProcess(command string, args []string, opts child
 		return 0, 0, err
 	}
 
-	if err := cmd.Start(); err != nil {
-		return 0, 0, err
-	}
+	startErr := cmd.Start()
 
 	proc := &asyncProcess{
 		cmd:    cmd,
@@ -91,21 +103,46 @@ func (pm *processManager) spawnProcess(command string, args []string, opts child
 	pm.processes[id] = proc
 	pm.mu.Unlock()
 
+	if startErr != nil {
+		// A file that cannot be exec'd is a runtime error of the ChildProcess,
+		// as Node's ChildProcess.spawn reports it: 'error', then 'close' with
+		// the libuv error as its code, not an exception of spawn().
+		errno := childStartErrno(startErr)
+		stdin.Close()
+		stdout.Close()
+		stderr.Close()
+		proc.mu.Lock()
+		proc.exited = true
+		proc.closed = true
+		proc.exitCode = errno
+		proc.events = append(proc.events,
+			processEvent{Kind: "error", Code: errno, Errno: errno},
+			processEvent{Kind: "close", Code: errno},
+		)
+		proc.mu.Unlock()
+		if pm.wakeFn != nil {
+			pm.wakeFn()
+		}
+		return id, 0, nil
+	}
+
 	// The readers close their pipe at the end of the output.
 	var ioWg sync.WaitGroup
 	ioWg.Add(2)
 
-	// Read stdout in background goroutine.
-	go func() {
+	// Read stdout and stderr in background goroutines. The chunks are the
+	// pipe's, not lines: a child that never writes a newline still has its
+	// output read and can be killed once maxBuffer is exceeded.
+	readOutput := func(pipe io.ReadCloser, kind string) {
 		defer ioWg.Done()
-		defer stdout.Close()
-		reader := bufio.NewReader(stdout)
+		defer pipe.Close()
+		buf := make([]byte, 64*1024)
 		for {
-			chunk, err := reader.ReadBytes('\n')
-			if len(chunk) > 0 {
-				payload := append([]byte(nil), chunk...)
+			n, err := pipe.Read(buf)
+			if n > 0 {
+				payload := append([]byte(nil), buf[:n]...)
 				proc.mu.Lock()
-				proc.events = append(proc.events, processEvent{Kind: "stdout", PayloadID: pm.payloads.add(payload)})
+				proc.events = append(proc.events, processEvent{Kind: kind, PayloadID: pm.payloads.add(payload)})
 				proc.mu.Unlock()
 				if pm.wakeFn != nil {
 					pm.wakeFn()
@@ -115,29 +152,9 @@ func (pm *processManager) spawnProcess(command string, args []string, opts child
 				break
 			}
 		}
-	}()
-
-	// Read stderr in background goroutine.
-	go func() {
-		defer ioWg.Done()
-		defer stderr.Close()
-		reader := bufio.NewReader(stderr)
-		for {
-			chunk, err := reader.ReadBytes('\n')
-			if len(chunk) > 0 {
-				payload := append([]byte(nil), chunk...)
-				proc.mu.Lock()
-				proc.events = append(proc.events, processEvent{Kind: "stderr", PayloadID: pm.payloads.add(payload)})
-				proc.mu.Unlock()
-				if pm.wakeFn != nil {
-					pm.wakeFn()
-				}
-			}
-			if err != nil {
-				break
-			}
-		}
-	}()
+	}
+	go readOutput(stdout, "stdout")
+	go readOutput(stderr, "stderr")
 
 	// Reap the process when it exits ("exit"), and end with "close" once
 	// both outputs have ended, as Node's ChildProcess emits them. The
@@ -172,6 +189,23 @@ func (pm *processManager) spawnProcess(command string, args []string, opts child
 	}()
 
 	return id, cmd.Process.Pid, nil
+}
+
+// childStartErrno is the libuv error of exec'ing a child that failed to
+// start. lookCommand reports a missing command and one that may not be
+// executed without their errno; they are uv_spawn's ENOENT and EACCES.
+func childStartErrno(err error) int {
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return uvErrorCode(errno)
+	}
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
+		return uvErrorCode(syscall.ENOENT)
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		return uvErrorCode(syscall.EACCES)
+	}
+	return uvErrorCode(syscall.EINVAL)
 }
 
 // drainEvents returns and clears pending events for a process.
@@ -220,6 +254,22 @@ func (pm *processManager) closeStdin(id int) error {
 		return fmt.Errorf("process %d not found", id)
 	}
 	return proc.stdin.Close()
+}
+
+// closeOutput closes the parent's end of one of the process's output pipes,
+// as destroying the stream of a Node ChildProcess does. Closing it also ends
+// the reader when a descendant keeps its own copy of the pipe open.
+func (pm *processManager) closeOutput(id int, stderr bool) error {
+	pm.mu.Lock()
+	proc, ok := pm.processes[id]
+	pm.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("process %d not found", id)
+	}
+	if stderr {
+		return proc.stderr.Close()
+	}
+	return proc.stdout.Close()
 }
 
 // killProcess is uv_process_kill: it sends the process sig, 0 or libuv's
@@ -297,7 +347,7 @@ func (pm *processManager) processEvents(r *Runtime) {
 		key := itoa(pe.id)
 		evs := make([]map[string]any, len(pe.events))
 		for i, e := range pe.events {
-			evs[i] = map[string]any{"Kind": e.Kind, "Data": e.Data, "PayloadID": e.PayloadID, "Code": e.Code, "Signal": e.Signal}
+			evs[i] = map[string]any{"Kind": e.Kind, "Data": e.Data, "PayloadID": e.PayloadID, "Code": e.Code, "Signal": e.Signal, "Errno": e.Errno}
 		}
 		evMap[key] = evs
 	}
@@ -321,7 +371,7 @@ func goAsyncSpawn(pm *processManager) GoFunc {
 			}
 		}
 
-		var opts childOptions
+		var opts asyncChildOptions
 		if len(args) > 2 {
 			if s, ok := args[2].(string); ok && s != "" {
 				json.Unmarshal([]byte(s), &opts)
@@ -355,6 +405,17 @@ func goAsyncSpawnCloseStdin(pm *processManager) GoFunc {
 		}
 		id, _ := args[0].(float64)
 		return nil, pm.closeStdin(int(id))
+	}
+}
+
+func goAsyncSpawnCloseOutput(pm *processManager) GoFunc {
+	return func(args []any) (any, error) {
+		if len(args) < 2 {
+			return nil, fmt.Errorf("closeOutput: pid and stream required")
+		}
+		id, _ := args[0].(float64)
+		stream, _ := args[1].(string)
+		return nil, pm.closeOutput(int(id), stream == "stderr")
 	}
 }
 
@@ -402,6 +463,9 @@ func (r *Runtime) installAsyncSpawn() error {
 	if err := r.registerFuncLocked("__go_async_spawn_close_stdin", goAsyncSpawnCloseStdin(pm)); err != nil {
 		return err
 	}
+	if err := r.registerFuncLocked("__go_async_spawn_close_output", goAsyncSpawnCloseOutput(pm)); err != nil {
+		return err
+	}
 	if err := r.registerFuncLocked("__go_async_spawn_kill", goAsyncSpawnKill(pm)); err != nil {
 		return err
 	}
@@ -421,79 +485,317 @@ func asyncSpawnJSSource() string {
 	var requireNode = globalThis.__ramuneUtil.requireNode;
 	var takeBytePayload = globalThis.__ramuneUtil.bytePayloadTake;
 	var spawnEnvPairs = globalThis.__ramuneUtil.spawnEnvPairs;
+	var processNextTick = process.nextTick;
 	// Override spawn to use async process management.
 	var cp = globalThis.require('child_process');
 	// Node's events module loads on first use, not when the runtime starts.
 	function newEventEmitter() {
 		return new (requireNode('events'))();
 	}
+	function validators() { return requireNode('internal/validators'); }
+	function errorModule() { return requireNode('internal/errors'); }
+	function internalUtil() { return requireNode('internal/util'); }
+	// uvErrorNumber is internalBinding('uv')'s UV_<name>. Ramune: user code
+	// reaches the requireNode bridge, which does not serve the bindings, so
+	// the number comes from the same constants table the binding serves.
+	function uvErrorNumber(name) {
+		var errors = globalThis.__ramuneUtil.nodeConstants().uv;
+		for (var i = 0; i < errors.length; i++) if (errors[i][1] === name) return errors[i][0];
+		return 0;
+	}
+
+	// validateArgumentNullCheck and validateArgumentsNullCheck are Node's
+	// lib/child_process.js helpers of those names.
+	function validateArgumentNullCheck(arg, propName) {
+		if (typeof arg === 'string' && arg.indexOf('\u0000') !== -1) {
+			throw new (errorModule().codes.ERR_INVALID_ARG_VALUE)(propName, arg, 'must be a string without null bytes');
+		}
+	}
+	function validateArgumentsNullCheck(args, propName) {
+		for (var i = 0; i < args.length; ++i) {
+			validateArgumentNullCheck(args[i], propName + '[' + i + ']');
+		}
+	}
+	function validateTimeout(timeout) {
+		if (timeout != null) {
+			validators().validateInteger(timeout, 'timeout', 0);
+		}
+	}
+	function sanitizeKillSignal(killSignal) {
+		if (typeof killSignal === 'string' || typeof killSignal === 'number') {
+			return internalUtil().convertToValidSignal(killSignal);
+		} else if (killSignal != null) {
+			throw new (errorModule().codes.ERR_INVALID_ARG_TYPE)('options.killSignal', ['string', 'number'], killSignal);
+		}
+	}
+
+	var emittedDEP0190Already = false;
+	// normalizeSpawnArguments is Node v26.14.0's lib/child_process.js
+	// function. Ramune: the z/OS and permission-model variables do not exist,
+	// and the stdio, detached, uid and gid it validates are not implemented by
+	// the asynchronous process backend.
+	function normalizeSpawnArguments(file, args, options) {
+		var validate = validators();
+		var errors = errorModule();
+		validate.validateString(file, 'file');
+		validateArgumentNullCheck(file, 'file');
+
+		if (file.length === 0)
+			throw new errors.codes.ERR_INVALID_ARG_VALUE('file', file, 'cannot be empty');
+
+		if (Array.isArray(args)) {
+			args = args.slice();
+		} else if (args == null) {
+			args = [];
+		} else if (typeof args !== 'object') {
+			throw new errors.codes.ERR_INVALID_ARG_TYPE('args', 'object', args);
+		} else {
+			options = args;
+			args = [];
+		}
+
+		validateArgumentsNullCheck(args, 'args');
+
+		if (options === undefined)
+			options = {};
+		else
+			validate.validateObject(options, 'options');
+
+		options = { __proto__: null, ...options };
+		var cwd = options.cwd;
+
+		// Validate the cwd, if present.
+		if (cwd != null) {
+			cwd = requireNode('internal/fs/utils').getValidatedPath(cwd, 'options.cwd');
+		}
+
+		// Validate detached, if present.
+		if (options.detached != null) {
+			validate.validateBoolean(options.detached, 'options.detached');
+		}
+
+		// Validate the uid, if present.
+		if (options.uid != null) {
+			validate.validateInt32(options.uid, 'options.uid');
+		}
+
+		// Validate the gid, if present.
+		if (options.gid != null) {
+			validate.validateInt32(options.gid, 'options.gid');
+		}
+
+		// Validate the shell, if present.
+		if (options.shell != null &&
+			typeof options.shell !== 'boolean' &&
+			typeof options.shell !== 'string') {
+			throw new errors.codes.ERR_INVALID_ARG_TYPE('options.shell', ['boolean', 'string'], options.shell);
+		}
+
+		// Validate argv0, if present.
+		if (options.argv0 != null) {
+			validate.validateString(options.argv0, 'options.argv0');
+			validateArgumentNullCheck(options.argv0, 'options.argv0');
+		}
+
+		// Validate windowsHide, if present.
+		if (options.windowsHide != null) {
+			validate.validateBoolean(options.windowsHide, 'options.windowsHide');
+		}
+
+		// Validate windowsVerbatimArguments, if present.
+		var windowsVerbatimArguments = options.windowsVerbatimArguments;
+		if (windowsVerbatimArguments != null) {
+			validate.validateBoolean(windowsVerbatimArguments, 'options.windowsVerbatimArguments');
+		}
+
+		if (options.shell) {
+			validateArgumentNullCheck(options.shell, 'options.shell');
+			if (args.length > 0 && !emittedDEP0190Already) {
+				process.emitWarning(
+					'Passing args to a child process with shell option true can lead to security ' +
+					'vulnerabilities, as the arguments are not escaped, only concatenated.',
+					'DeprecationWarning',
+					'DEP0190');
+				emittedDEP0190Already = true;
+			}
+
+			var command = args.length > 0 ? file + ' ' + args.join(' ') : file;
+			// Set the shell, switches, and commands.
+			if (process.platform === 'win32') {
+				if (typeof options.shell === 'string')
+					file = options.shell;
+				else
+					file = process.env.comspec || 'cmd.exe';
+				// '/d /s /c' is used only for cmd.exe.
+				if (/^(?:.*\\)?cmd(?:\.exe)?$/i.exec(file) !== null) {
+					args = ['/d', '/s', '/c', '"' + command + '"'];
+					windowsVerbatimArguments = true;
+				} else {
+					args = ['-c', command];
+				}
+			} else {
+				if (typeof options.shell === 'string')
+					file = options.shell;
+				else if (process.platform === 'android')
+					file = '/system/bin/sh';
+				else
+					file = '/bin/sh';
+				args = ['-c', command];
+			}
+		}
+
+		if (typeof options.argv0 === 'string') {
+			args.unshift(options.argv0);
+		} else {
+			args.unshift(file);
+		}
+
+		// Ramune: spawnEnvPairs is normalizeSpawnArguments' environment pairs
+		// (its process_wrap native does not make them itself here); z/OS's
+		// variables and the permission model's NODE_OPTIONS do not exist.
+		var envPairs = spawnEnvPairs(options);
+
+		return {
+			// Make a shallow copy so we don't clobber the user's options object.
+			__proto__: null,
+			...options,
+			args: args,
+			cwd: cwd,
+			detached: !!options.detached,
+			envPairs: envPairs,
+			file: file,
+			windowsHide: !!options.windowsHide,
+			windowsVerbatimArguments: !!windowsVerbatimArguments,
+		};
+	}
 
 	// A child's stdout or stderr emits Buffers, or strings after
 	// setEncoding, a character split between chunks waiting for the rest.
-	function childOutput() {
+	// Ramune: this is the small EventEmitter stream of the asynchronous
+	// backend rather than a net.Socket; destroy closes the Go pipe so a
+	// descendant cannot keep the ChildProcess's close event open.
+	function childOutput(closeOutput) {
 		var out = newEventEmitter();
 		out._decoder = null;
+		out._closeOutput = closeOutput;
+		out._closeScheduled = false;
+		out.readable = true;
+		out.destroyed = false;
+		out.readableEncoding = null;
 		out.setEncoding = function(encoding) {
 			out._decoder = new (requireNode('string_decoder').StringDecoder)(encoding);
+			out.readableEncoding = internalUtil().normalizeEncoding(encoding);
+			return out;
+		};
+		out.destroy = function() {
+			if (out.destroyed) return out;
+			out.destroyed = true;
+			out.readable = false;
+			if (out._closeOutput !== null) {
+				try { out._closeOutput(); } catch(e) {}
+			}
+			scheduleChildOutputClose(out);
 			return out;
 		};
 		return out;
 	}
+	function scheduleChildOutputClose(out) {
+		if (out._closeScheduled) return;
+		out._closeScheduled = true;
+		processNextTick(function() { out.emit('close'); });
+	}
 	function emitChildOutput(out, u8) {
+		if (out.destroyed) return;
 		var buf = requireNode('buffer').Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
 		if (out._decoder === null) { out.emit('data', buf); return; }
 		var text = out._decoder.write(buf);
 		if (text.length !== 0) out.emit('data', text);
 	}
 	function endChildOutput(out) {
+		if (out.destroyed) return;
 		if (out._decoder !== null) {
 			var rest = out._decoder.end();
 			if (rest.length !== 0) out.emit('data', rest);
 		}
 		out.emit('end');
+		out.destroyed = true;
+		out.readable = false;
+		scheduleChildOutputClose(out);
+	}
+
+	function abortChildProcess(child, killSignal, reason) {
+		if (!child)
+			return;
+		try {
+			if (child.kill(killSignal)) {
+				child.emit('error', new (errorModule().AbortError)(undefined, { cause: reason }));
+			}
+		} catch (err) {
+			child.emit('error', err);
+		}
 	}
 
 	var origSpawn = cp.spawn;
-	cp.spawn = function(cmd, args, opts) {
-		var argsJSON = args ? JSON.stringify(args) : '[]';
-		var optsJSON = JSON.stringify({cwd: opts && opts.cwd || '', envPairs: spawnEnvPairs(opts)});
+	cp.spawn = function spawn(file, args, options) {
+		var normalized = normalizeSpawnArguments(file, args, options);
+		validateTimeout(normalized.timeout);
+		validators().validateAbortSignal(normalized.signal, 'options.signal');
+		var killSignal = sanitizeKillSignal(normalized.killSignal);
 
-		// The process's number in the runtime, and its process id.
+		var optsJSON = JSON.stringify({
+			cwd: normalized.cwd || '',
+			envPairs: normalized.envPairs,
+			argsAreArgv: true
+		});
+
+		// The process's number in the runtime, and its process id. The first
+		// argument of normalized.args is argv0; the Go backend execs
+		// normalized.file and passes the whole vector to it.
 		var id, pid;
 		try {
-			var spawned = __go_async_spawn(cmd, argsJSON, optsJSON);
+			var spawned = __go_async_spawn(normalized.file, JSON.stringify(normalized.args), optsJSON);
 			id = spawned[0];
 			pid = spawned[1];
 		} catch(e) {
 			// The permission policy refuses the command, as Node's
 			// permission model does, at once.
 			if (String(e).indexOf('PermissionDenied') === 0) throw e;
-			// Fall back to deferred sync spawn if async spawn fails.
+			// Fall back to deferred sync spawn if the pipes or the process
+			// object could not be made, as the earlier backend did.
 			if (typeof console !== 'undefined' && console.error) {
-				console.error('[ramune] async spawn failed for ' + cmd + ': ' + String(e) + ', falling back to sync');
+				console.error('[ramune] async spawn failed for ' + normalized.file + ': ' + String(e) + ', falling back to sync');
 			}
-			return origSpawn(cmd, args, opts);
+			return origSpawn(file, args, options);
 		}
 
 		var child = newEventEmitter();
-		child.pid = pid;
+		child.pid = pid === 0 ? undefined : pid;
 		child.killed = false;
 		child.exitCode = null;
 		child.signalCode = null;
-		child.connected = true;
+		child.timedOut = false;
+		child.spawnfile = normalized.file;
+		child.spawnargs = normalized.args.slice();
+		child.connected = false;
 		var exited = false;
 
-		child.stdout = childOutput();
+		child.stdout = childOutput(function() { __go_async_spawn_close_output(id, 'stdout'); });
 		child.stdout.pipe = function(dest) {
 			child.stdout.on('data', function(chunk) { dest.write(chunk); });
 			child.stdout.on('end', function() { dest.end(); });
 			return dest;
 		};
 
-		child.stderr = childOutput();
+		child.stderr = childOutput(function() { __go_async_spawn_close_output(id, 'stderr'); });
+		child.stderr.pipe = function(dest) {
+			child.stderr.on('data', function(chunk) { dest.write(chunk); });
+			child.stderr.on('end', function() { dest.end(); });
+			return dest;
+		};
 
 		child.stdin = newEventEmitter();
 		child.stdin.writable = true;
+		child.stdin.destroyed = false;
 		child.stdin.write = function(data) {
 			try { var B = requireNode('buffer').Buffer; __go_async_spawn_write(id, typeof data === 'string' ? B.from(data) : data); } catch(e) {}
 			return true;
@@ -502,13 +804,22 @@ func asyncSpawnJSSource() string {
 			if (data) child.stdin.write(data);
 			try { __go_async_spawn_close_stdin(id); } catch(e) {}
 		};
+		child.stdin.destroy = function() {
+			if (child.stdin.destroyed) return child.stdin;
+			child.stdin.destroyed = true;
+			child.stdin.writable = false;
+			try { __go_async_spawn_close_stdin(id); } catch(e) {}
+			processNextTick(function() { child.stdin.emit('close'); });
+			return child.stdin;
+		};
+		child.stdio = [child.stdin, child.stdout, child.stderr];
 
 		// ChildProcess.prototype.kill (lib/internal/child_process.js): a
 		// signal Node knows, sent as uv_process_kill sends it, until the
 		// process exits.
 		child.kill = function kill(sig) {
 			var signal = sig === 0 ? sig :
-				requireNode('internal/util').convertToValidSignal(sig === undefined ? 'SIGTERM' : sig);
+				internalUtil().convertToValidSignal(sig === undefined ? 'SIGTERM' : sig);
 			if (!exited) {
 				var err = __go_async_spawn_kill(id, signal);
 				if (err === 0) {
@@ -516,11 +827,10 @@ func asyncSpawnJSSource() string {
 					child.killed = true;
 					return true;
 				}
-				var uv = requireNode('binding:uv');
-				var errors = requireNode('internal/errors');
-				if (err === uv.UV_ESRCH) {
+				var errors = errorModule();
+				if (err === uvErrorNumber('ESRCH')) {
 					/* Already dead. */
-				} else if (err === uv.UV_EINVAL || err === uv.UV_ENOSYS) {
+				} else if (err === uvErrorNumber('EINVAL') || err === uvErrorNumber('ENOSYS')) {
 					/* The underlying platform doesn't support this signal. */
 					throw new errors.ErrnoException(err, 'kill');
 				} else {
@@ -531,16 +841,68 @@ func asyncSpawnJSSource() string {
 			/* Kill didn't succeed. */
 			return false;
 		};
-		child.ref = function() { return child; };
-		child.unref = function() { return child; };
+		child.ref = function() {};
+		child.unref = function() {};
 
-		// Register in process registry for event delivery.
-		__activeProcesses[String(id)] = { child: child, onExit: function() { exited = true; } };
+		// Register in process registry for event delivery. spawnfile and
+		// spawnargs make the ErrnoException of a spawn that failed.
+		__activeProcesses[String(id)] = {
+			child: child,
+			file: normalized.file,
+			spawnargs: normalized.args,
+			onExit: function() {
+				exited = true;
+				if (child.stdin) child.stdin.destroy();
+			}
+		};
+
+		// A process that started emits spawn in the next tick, after the
+		// caller has had the ChildProcess.
+		if (pid !== 0) {
+			processNextTick(function() { child.emit('spawn'); });
+		}
+
+		if (normalized.timeout > 0) {
+			var timeoutId = setTimeout(function() {
+				if (timeoutId) {
+					try {
+						// The child may have exited already, with a descendant keeping
+						// its stdio open: kill() reports whether the signal was sent.
+						child.timedOut = child.kill(killSignal);
+					} catch (err) {
+						child.emit('error', err);
+					}
+					timeoutId = null;
+				}
+			}, normalized.timeout);
+
+			// 'close' always fires after 'exit', or after 'error' on a spawn failure.
+			child.once('close', function() {
+				if (timeoutId) {
+					clearTimeout(timeoutId);
+					timeoutId = null;
+				}
+			});
+		}
+
+		if (normalized.signal) {
+			var signal = normalized.signal;
+			var onAbortListener = function() {
+				abortChildProcess(child, killSignal, signal.reason);
+			};
+			if (signal.aborted) {
+				processNextTick(onAbortListener);
+			} else {
+				var disposable = requireNode('internal/events/abort_listener').addAbortListener(signal, onAbortListener);
+				child.once('exit', function() { disposable[Symbol.dispose](); });
+			}
+		}
+
 		return child;
 	};
 
-	// Registry of active child processes by their number: each child, and
-	// what marks it as exited.
+	// Registry of active child processes by their number: each child, the
+	// file and argv for a spawn error, and what marks it as exited.
 	var __activeProcesses = {};
 
 	// Called by Go during event loop tick to deliver events.
@@ -577,8 +939,14 @@ func asyncSpawnJSSource() string {
 					child.emit('close', child.exitCode, child.signalCode);
 					delete __activeProcesses[key];
 				} else if (ev.Kind === 'error') {
-					child.emit('error', new Error(ev.Data));
-					delete __activeProcesses[key];
+					// A spawn error is onexit of a negative libuv error: no
+					// 'exit', and 'close' reports the error as its code.
+					child.exitCode = ev.Code;
+					entry.onExit();
+					var err = new (errorModule().ErrnoException)(ev.Errno, 'spawn ' + entry.file);
+					err.path = entry.file;
+					err.spawnargs = entry.spawnargs.slice(1);
+					child.emit('error', err);
 				}
 			}
 		}

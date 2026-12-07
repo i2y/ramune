@@ -3,6 +3,7 @@ package ramune_test
 import (
 	"runtime"
 	"testing"
+	"time"
 )
 
 func TestAsyncSpawnStdout(t *testing.T) {
@@ -88,5 +89,75 @@ func TestAsyncSpawnExitCode(t *testing.T) {
 	f, _ := v.Float64()
 	if f != 42.0 {
 		t.Fatalf("expected exit code 42, got %f", f)
+	}
+}
+
+// A file that cannot be exec'd is the ChildProcess's runtime error: 'error'
+// with Node's ErrnoException fields, no 'exit', then 'close' with libuv's
+// error as its code.
+func TestAsyncSpawnErrorEvent(t *testing.T) {
+	r := newNodeCompatOrSkip(t)
+	defer r.Close()
+
+	v, err := r.EvalAsync(`
+		new Promise(function(resolve) {
+			var cp = require('child_process');
+			var child = cp.spawn('ramune-cp-missing-4f871f2d', ['x']);
+			var events = [];
+			child.on('error', function(e) {
+				events.push(['error', e.message, e.code, e.errno, e.syscall, e.path, e.spawnargs]);
+			});
+			child.on('exit', function(code, signal) { events.push(['exit', code, signal]); });
+			child.on('close', function(code, signal) {
+				events.push(['close', code, signal]);
+				resolve(JSON.stringify({ events: events, pidUndefined: child.pid === undefined, exitCode: child.exitCode }));
+			});
+		})
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	want := `{"events":[["error","spawn ramune-cp-missing-4f871f2d ENOENT","ENOENT",-2,"spawn ramune-cp-missing-4f871f2d","ramune-cp-missing-4f871f2d",["x"]],["close",-2,null]],"pidUndefined":true,"exitCode":-2}`
+	if got := v.String(); got != want {
+		t.Fatalf("spawn error events:\n got %s\nwant %s", got, want)
+	}
+}
+
+// exec's timeout destroys the child's output pipes before it kills the
+// shell. The command list keeps the shell separate from its sleep, and the
+// close event then does not wait for the sleep that inherited the pipes, as
+// Node's ChildProcess does not wait for it.
+func TestAsyncSpawnTimeoutClosesOutput(t *testing.T) {
+	r := newNodeCompatOrSkip(t)
+	defer r.Close()
+
+	start := time.Now()
+	v, err := r.EvalAsync(`
+		new Promise(function(resolve) {
+			require('child_process').exec('sleep 5; true', { timeout: 100 }, function(err, stdout, stderr) {
+				resolve(JSON.stringify({
+					signal: err && err.signal,
+					killed: err && err.killed,
+					timedOut: err && err.timedOut,
+					stdout: stdout,
+					stderr: stderr
+				}));
+			});
+		})
+	`)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	want := `{"signal":"SIGTERM","killed":true,"timedOut":true,"stdout":"","stderr":""}`
+	if got := v.String(); got != want {
+		t.Fatalf("timeout result:\n got %s\nwant %s", got, want)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("close waited for the descendant keeping the pipes open: %v", elapsed)
 	}
 }

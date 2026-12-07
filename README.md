@@ -1098,7 +1098,7 @@ Linux does not need JIT setup.
 |--------|----------|-|--------|----------|
 | path | 100% (Node's own lib/path.js: posix, win32, matchesGlob) | | zlib | 90% (Node's own lib/zlib.js over a Go translation of zlib 1.4; Brotli without custom dictionaries; no zstd, no ZIP API) |
 | fs | 95% (Node's own lib/fs.js and fs/promises over a Go translation of libuv's file system on macOS and Linux; fs.watch over kqueue or inotify; openAsBlob reads the file at once; Windows has a smaller implementation) | | os | 85% (os.constants as Node's, from Node's and libuv's sources for each platform; the constants module) |
-| child_process | 80% (the environment, options.env or process.env, and the lookup of a command in its PATH are Node's; kill sends a signal, and exit and close report the one that ended the process) | | events | 95% (Node's own lib/events.js) |
+| child_process | 80% (exec and execFile are Node's; the environment, options.env or process.env, and the lookup of a command in its PATH are Node's; kill sends a signal, and exit and close report the one that ended the process) | | events | 95% (Node's own lib/events.js) |
 | crypto | 85% (+ crypto.subtle) | | url | 80% |
 | stream | 95% (Node's own lib/stream.js and internal streams) | | Buffer | 99% (Node's own lib/buffer.js and string_decoder) |
 | http/https | 80% (createServer with streaming response) | | assert | 95% (Node's own lib/assert.js and assert/strict; the message of a failed assert.ok shows the source of the call in the modules the loader compiles, after the CommonJS compile for ES modules and TypeScript; not in eval code) |

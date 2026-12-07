@@ -671,8 +671,346 @@ func nodeCompatJSSource() string {
 		return fs;
 	}
 
+	// --- child_process exec/execFile ---
+	// These are Node v26.14.0's lib/child_process.js normalizeExecArgs,
+	// exec, customPromiseExecFunction, normalizeExecFileArgs, execFile,
+	// validateTimeout, validateMaxBuffer and sanitizeKillSignal. Ramune:
+	// they are functions of this compatibility script rather than a module,
+	// primordials are the intrinsics captured above, Promise.withResolvers
+	// is the equivalent constructor callback, and the process itself is the
+	// asynchronous spawn that asyncspawn.go installs over child_process.spawn.
+	function cpValidators() { return nodeModule('internal/validators'); }
+	function cpValidateTimeout(timeout) {
+		if (timeout != null) {
+			cpValidators().validateInteger(timeout, 'timeout', 0);
+		}
+	}
+	function cpValidateMaxBuffer(maxBuffer) {
+		if (maxBuffer != null) {
+			cpValidators().validateNumber(maxBuffer, 'options.maxBuffer', 0);
+		}
+	}
+	function cpSanitizeKillSignal(killSignal) {
+		if (typeof killSignal === 'string' || typeof killSignal === 'number') {
+			return nodeModule('internal/util').convertToValidSignal(killSignal);
+		} else if (killSignal != null) {
+			throw new (nodeErrors().codes.ERR_INVALID_ARG_TYPE)('options.killSignal', ['string', 'number'], killSignal);
+		}
+	}
+	function cpNormalizeExecArgs(command, options, callback) {
+		cpValidators().validateString(command, 'command');
+		spawnNullCheck(command, 'command');
+
+		if (typeof options === 'function') {
+			callback = options;
+			options = undefined;
+		}
+
+		// Make a shallow copy so we don't clobber the user's options object.
+		options = { __proto__: null, ...options };
+		options.shell = typeof options.shell === 'string' ? options.shell : true;
+
+		return {
+			file: command,
+			options: options,
+			callback: callback,
+		};
+	}
+	function cpExec(command, options, callback) {
+		var opts = cpNormalizeExecArgs(command, options, callback);
+		return child_process.execFile(opts.file, opts.options, opts.callback);
+	}
+	function cpPromiseWithResolvers() {
+		var resolve, reject;
+		var promise = new Promise(function(res, rej) { resolve = res; reject = rej; });
+		return { promise: promise, resolve: resolve, reject: reject };
+	}
+	// Ramune: internal/util's assignFunctionName, kept local so defining the
+	// custom promisified functions does not load Node's module graph.
+	function cpAssignFunctionName(name, fn) {
+		return objectDefineProperty(fn, 'name', {
+			__proto__: null,
+			writable: false,
+			enumerable: false,
+			configurable: true,
+			value: name,
+		});
+	}
+	function cpCustomPromiseExecFunction(orig) {
+		return cpAssignFunctionName(orig.name, function() {
+			var resolvers = cpPromiseWithResolvers();
+			var args = new Array(arguments.length + 1);
+			for (var i = 0; i < arguments.length; i++) args[i] = arguments[i];
+			args[arguments.length] = function(err, stdout, stderr) {
+				if (err !== null) {
+					err.stdout = stdout;
+					err.stderr = stderr;
+					resolvers.reject(err);
+				} else {
+					resolvers.resolve({ stdout: stdout, stderr: stderr });
+				}
+			};
+			resolvers.promise.child = reflectApply(orig, undefined, args);
+			return resolvers.promise;
+		});
+	}
+	function cpNormalizeExecFileArgs(file, args, options, callback) {
+		if (Array.isArray(args)) {
+			args = args.slice();
+		} else if (args != null && typeof args === 'object') {
+			callback = options;
+			options = args;
+			args = null;
+		} else if (typeof args === 'function') {
+			callback = args;
+			options = null;
+			args = null;
+		}
+
+		if (args == null) args = [];
+
+		if (typeof options === 'function') {
+			callback = options;
+		} else if (options != null) {
+			cpValidators().validateObject(options, 'options');
+		}
+
+		if (options == null) options = {};
+
+		if (callback != null) {
+			cpValidators().validateFunction(callback, 'callback');
+		}
+
+		// Validate argv0, if present.
+		if (options.argv0 != null) {
+			cpValidators().validateString(options.argv0, 'options.argv0');
+			spawnNullCheck(options.argv0, 'options.argv0');
+		}
+
+		return { file: file, args: args, options: options, callback: callback };
+	}
+	function cpExecFile(file, args, options, callback) {
+		var normalized = cpNormalizeExecFileArgs(file, args, options, callback);
+		file = normalized.file;
+		args = normalized.args;
+		options = normalized.options;
+		callback = normalized.callback;
+
+		options = {
+			__proto__: null,
+			encoding: 'utf8',
+			timeout: 0,
+			maxBuffer: 1024 * 1024,
+			killSignal: 'SIGTERM',
+			cwd: null,
+			env: null,
+			shell: false,
+			...options,
+		};
+
+		// Validate the timeout, if present.
+		cpValidateTimeout(options.timeout);
+
+		// Validate maxBuffer, if present.
+		cpValidateMaxBuffer(options.maxBuffer);
+
+		options.killSignal = cpSanitizeKillSignal(options.killSignal);
+
+		var child = child_process.spawn(file, args, {
+			cwd: options.cwd,
+			env: options.env,
+			gid: options.gid,
+			shell: options.shell,
+			signal: options.signal,
+			uid: options.uid,
+			windowsHide: !!options.windowsHide,
+			windowsVerbatimArguments: !!options.windowsVerbatimArguments,
+		});
+		var Buffer = nodeBufferClass();
+
+		var encoding;
+		var _stdout = [];
+		var _stderr = [];
+		if (options.encoding !== 'buffer' && Buffer.isEncoding(options.encoding)) {
+			encoding = options.encoding;
+		} else {
+			encoding = null;
+		}
+		var stdoutLen = 0;
+		var stderrLen = 0;
+		var killed = false;
+		var exited = false;
+		var timeoutId;
+
+		var ex = null;
+
+		var cmd = file;
+
+		function exithandler(code, signal) {
+			if (exited) return;
+			exited = true;
+
+			if (timeoutId) {
+				clearTimeout(timeoutId);
+				timeoutId = null;
+			}
+
+			if (!callback) return;
+
+			// merge chunks
+			var stdout;
+			var stderr;
+			if (encoding || (child.stdout && child.stdout.readableEncoding)) {
+				stdout = _stdout.join('');
+			} else {
+				stdout = Buffer.concat(_stdout);
+			}
+			if (encoding || (child.stderr && child.stderr.readableEncoding)) {
+				stderr = _stderr.join('');
+			} else {
+				stderr = Buffer.concat(_stderr);
+			}
+
+			if (!ex && code === 0 && signal === null) {
+				callback(null, stdout, stderr);
+				return;
+			}
+
+			if (args && args.length)
+				cmd += ' ' + args.join(' ');
+
+			if (!ex) {
+				ex = nodeErrors().genericNodeError('Command failed: ' + cmd + '\n' + stderr, {
+					code: code < 0 ? nodeModule('internal/util').getSystemErrorName(code) : code,
+					killed: child.killed || killed,
+					signal: signal,
+				});
+			}
+
+			ex.cmd = cmd;
+			ex.timedOut = child.timedOut;
+			callback(ex, stdout, stderr);
+		}
+
+		function errorhandler(e) {
+			ex = e;
+
+			if (child.stdout)
+				child.stdout.destroy();
+
+			if (child.stderr)
+				child.stderr.destroy();
+
+			exithandler();
+		}
+
+		function kill() {
+			if (child.stdout)
+				child.stdout.destroy();
+
+			if (child.stderr)
+				child.stderr.destroy();
+
+			killed = true;
+			try {
+				return child.kill(options.killSignal);
+			} catch (e) {
+				ex = e;
+				exithandler();
+			}
+			return false;
+		}
+
+		if (options.timeout > 0) {
+			timeoutId = setTimeout(function delayedKill() {
+				// The child may have exited already, with a descendant keeping its
+				// stdio open: kill() reports whether the signal was actually sent.
+				child.timedOut = kill();
+				timeoutId = null;
+			}, options.timeout);
+		}
+
+		if (child.stdout) {
+			if (encoding)
+				child.stdout.setEncoding(encoding);
+
+			child.stdout.on('data', function onChildStdout(chunk) {
+				// Do not need to count the length
+				if (options.maxBuffer === Infinity) {
+					_stdout.push(chunk);
+					return;
+				}
+				var streamEncoding = child.stdout.readableEncoding;
+				var length = streamEncoding ?
+					Buffer.byteLength(chunk, streamEncoding) :
+					chunk.length;
+				var slice = streamEncoding ?
+					function(buf, start, end) { return stringSlice(buf, start, end); } :
+					function(buf, start, end) { return buf.slice(start, end); };
+				stdoutLen += length;
+
+				if (stdoutLen > options.maxBuffer) {
+					var truncatedLen = options.maxBuffer - (stdoutLen - length);
+					_stdout.push(slice(chunk, 0, truncatedLen));
+
+					ex = new (nodeErrors().codes.ERR_CHILD_PROCESS_STDIO_MAXBUFFER)('stdout');
+					kill();
+				} else {
+					_stdout.push(chunk);
+				}
+			});
+		}
+
+		if (child.stderr) {
+			if (encoding)
+				child.stderr.setEncoding(encoding);
+
+			child.stderr.on('data', function onChildStderr(chunk) {
+				// Do not need to count the length
+				if (options.maxBuffer === Infinity) {
+					_stderr.push(chunk);
+					return;
+				}
+				var streamEncoding = child.stderr.readableEncoding;
+				var length = streamEncoding ?
+					Buffer.byteLength(chunk, streamEncoding) :
+					chunk.length;
+				stderrLen += length;
+
+				if (stderrLen > options.maxBuffer) {
+					var truncatedLen = options.maxBuffer - (stderrLen - length);
+					_stderr.push(chunk.slice(0, truncatedLen));
+
+					ex = new (nodeErrors().codes.ERR_CHILD_PROCESS_STDIO_MAXBUFFER)('stderr');
+					kill();
+				} else {
+					_stderr.push(chunk);
+				}
+			});
+		}
+
+		child.addListener('close', exithandler);
+		child.addListener('error', errorhandler);
+
+		return child;
+	}
+	cpAssignFunctionName('exec', cpExec);
+	cpAssignFunctionName('execFile', cpExecFile);
+	objectDefineProperty(cpExec, symbolFor('nodejs.util.promisify.custom'), {
+		__proto__: null,
+		enumerable: false,
+		value: cpCustomPromiseExecFunction(cpExec),
+	});
+	objectDefineProperty(cpExecFile, symbolFor('nodejs.util.promisify.custom'), {
+		__proto__: null,
+		enumerable: false,
+		value: cpCustomPromiseExecFunction(cpExecFile),
+	});
+
 	// --- child_process ---
 	var child_process = {
+		exec: cpExec,
+		execFile: cpExecFile,
 		spawnSync: function(cmd, args, opts) {
 			var argsJSON = args ? JSON.stringify(args) : '[]';
 			var encoding = opts && opts.encoding;
