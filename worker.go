@@ -468,6 +468,7 @@ const workerThreadsJSSource = `(function() {
 var ramuneUtil = globalThis.__ramuneUtil;
 var web = globalThis.__webEvents;
 var queueTask = globalThis.__eventLoop.queueTask;
+var createTaskSource = globalThis.__eventLoop.createSource;
 var reflectApply = Reflect.apply;
 var objectDefineProperty = Object.defineProperty;
 var objectEntries = Object.entries;
@@ -918,7 +919,7 @@ function workerReceiver(worker, state) {
 			}
 			queueTask(function() {
 				if (!state.exited) worker.emit(type, value);
-			});
+			}, state.source);
 			return;
 		}
 		case 'stdout':
@@ -927,18 +928,18 @@ function workerReceiver(worker, state) {
 			queueTask(function() {
 				var stream = state.stdio[kind];
 				if (!stream.readableEnded) stream.push(chunk);
-			});
+			}, state.source);
 			return;
 		}
 		case 'online':
 			queueTask(function() {
 				state.online = true;
 				worker.emit('online');
-			});
+			}, state.source);
 			return;
 		case 'error': {
 			var error = deserializeError(messaging.deserialize(data, portsJSON, buffers, shared).value);
-			queueTask(function() { worker.emit('error', error); });
+			queueTask(function() { worker.emit('error', error); }, state.source);
 			return;
 		}
 		case 'fail': {
@@ -948,11 +949,11 @@ function workerReceiver(worker, state) {
 				failure.code = description.code;
 				if (description.code === 'MODULE_NOT_FOUND') failure.requireStack = [];
 			}
-			queueTask(function() { worker.emit('error', failure); });
+			queueTask(function() { worker.emit('error', failure); }, state.source);
 			return;
 		}
 		case 'exit':
-			queueTask(function() { workerExited(worker, state, code); });
+			queueTask(function() { workerExited(worker, state, code); }, state.source);
 			return;
 		}
 		// close: the worker's parentPort was closed; its control messages
@@ -1049,7 +1050,10 @@ function makeWorkerClass(EventEmitter) {
 				name: name,
 				online: false,
 				exited: false,
-				stdio: { stdin: null, stdout: stdout, stderr: stderr }
+				stdio: { stdin: null, stdout: stdout, stderr: stderr },
+				// The event loop's source of the worker's events, as the
+				// MessagePort a Node.js Worker gets them through.
+				source: createTaskSource()
 			};
 			workerStates.set(this, state);
 			messaging.setReceiver(state.parentEnd, workerReceiver(this, state));

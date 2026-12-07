@@ -22,10 +22,20 @@ func (r *Runtime) nextDelayLocked() time.Duration {
 	return timerDelay(ms)
 }
 
-// runTaskLocked runs the next task of the event loop's turn and reports
-// whether there was one: see runTasksLocked.
-func (r *Runtime) runTaskLocked() (bool, error) {
-	result, err := r.evalScriptLocked("__eventLoop.runTask()", "Exec")
+// runTaskSources are the calls of __eventLoop.runTask for each phase of the
+// event loop, which the script cache keeps parsed.
+var runTaskSources = [...]string{
+	phaseTimers: "__eventLoop.runTask(0)",
+	phasePoll:   "__eventLoop.runTask(1)",
+	phaseCheck:  "__eventLoop.runTask(2)",
+	phaseClose:  "__eventLoop.runTask(3)",
+	phaseTurn:   "__eventLoop.runTask(4)",
+}
+
+// runTaskLocked runs the next task of a phase of the event loop and reports
+// whether there was one: see runTurnLocked.
+func (r *Runtime) runTaskLocked(phase int) (bool, error) {
+	result, err := r.evalScriptLocked(runTaskSources[phase], "Exec")
 	if err != nil {
 		return false, err
 	}

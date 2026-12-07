@@ -25,11 +25,11 @@ func (r *Runtime) nextDelayLocked() time.Duration {
 	return timerDelay(ms)
 }
 
-// runTaskLocked runs the next task of the event loop's turn and reports
-// whether there was one: see runTasksLocked. It calls __eventLoop.runTask
+// runTaskLocked runs the next task of a phase of the event loop and reports
+// whether there was one: see runTurnLocked. It calls __eventLoop.runTask
 // directly, which the engine does faster than it evaluates a call to it.
 // When the call returns, the engine has run the microtasks the task queued.
-func (r *Runtime) runTaskLocked() (bool, error) {
+func (r *Runtime) runTaskLocked(phase int) (bool, error) {
 	if r.runTaskFn == 0 {
 		fn, err := r.evalScriptLocked("__eventLoop.runTask", "Exec")
 		if err != nil {
@@ -44,7 +44,9 @@ func (r *Runtime) runTaskLocked() (bool, error) {
 	r.drainUnprotectQueue()
 	var exc uintptr
 	fn := r.jsValueToObject(r.ctx, r.runTaskFn, nil)
-	result := r.jsObjectCallAsFunction(r.ctx, fn, 0, 0, nil, &exc)
+	// A small integer is an immediate value, which no collection moves.
+	arg := r.jsValueMakeNumber(r.ctx, float64(phase))
+	result := r.jsObjectCallAsFunction(r.ctx, fn, 0, 1, []uintptr{arg}, &exc)
 	if result == 0 {
 		if exc != 0 {
 			msg, stack := r.getExceptionInfo(exc)

@@ -603,6 +603,7 @@ function ensureNodeLoader() {
 			loopTimers: startupLoopTimers,
 			nodeConstants: nodeConstants,
 			queueTask: startupQueueTask,
+			queueClose: startupQueueClose,
 			transferMarks: startupTransferMarks,
 			webGlobals: startupWebGlobals,
 			eventTargetStates: startupEventTargetStates,
@@ -686,6 +687,7 @@ var startupReadableStreamCancel;
 // completions of asynchronous compression writes run.
 var startupZlibNatives;
 var startupQueueTask;
+var startupQueueClose;
 // The Go native of nodebinding/fs.js (fs_node.go), and the event loop's
 // internal timers, which nodebinding/fs.js's StatWatcher polls with as
 // libuv's uv_fs_poll does: schedule, cancel, setKeepAlive and now.
@@ -855,6 +857,7 @@ function captureStartupGlobals() {
 	}
 	var eventLoop = globalObject.__eventLoop;
 	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.queueTask === 'function') startupQueueTask = eventLoop.queueTask;
+	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.queueClose === 'function') startupQueueClose = eventLoop.queueClose;
 	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.cancelScheduled === 'function') {
 		startupLoopTimers = objectCreate(null);
 		startupLoopTimers.schedule = eventLoop.schedule;

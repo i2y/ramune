@@ -219,10 +219,16 @@ func TestSetImmediate(t *testing.T) {
 	r := newOrSkip(t)
 	defer r.Close()
 
+	// The immediates run in the check phase, which follows the poll phase
+	// and comes before the timers phase: an immediate set by a timer's
+	// callback runs before a timer set there, which waits for the next
+	// timers phase, as in Node.js.
 	if err := r.Exec(`
 		globalThis.order = [];
-		setTimeout(function() { globalThis.order.push('timeout'); }, 0);
-		setImmediate(function() { globalThis.order.push('immediate'); });
+		setTimeout(function() {
+			setTimeout(function() { globalThis.order.push('timeout'); }, 0);
+			setImmediate(function() { globalThis.order.push('immediate'); });
+		}, 0);
 	`); err != nil {
 		t.Fatal(err)
 	}
@@ -237,8 +243,6 @@ func TestSetImmediate(t *testing.T) {
 	}
 	defer v.Close()
 	s, _ := v.GoString()
-	// setImmediate should fire before setTimeout(0) since immediates
-	// are processed first in each tick.
 	if s != `["immediate","timeout"]` {
 		t.Fatalf("got %s, want [\"immediate\",\"timeout\"]", s)
 	}

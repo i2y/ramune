@@ -112,6 +112,12 @@ function createPortEndpoint() {
 	return {
 		entangled: null,
 		queue: [],
+		// The event loop's source of the port's tasks, as a Node.js port's
+		// uv_async_t: the poll phase serves the ports in the order they were
+		// made.
+		source: web.createTaskSource(),
+		// closeQueued is set once the port's close event is queued.
+		closeQueued: false,
 		enabled: false,
 		closed: false,
 		taskScheduled: false,
@@ -842,7 +848,7 @@ class MessagePort extends EventTarget {
 			data: serialized.value,
 			ports: Object.freeze(serialized.transferredPorts.slice())
 		});
-		web.queueSteps(function() { return pumpPortMessage(target); });
+		web.queueSteps(function() { return pumpPortMessage(target); }, target.source);
 	}
 	start() {
 		var state = portStateOf(this);
@@ -850,7 +856,7 @@ class MessagePort extends EventTarget {
 			var endpoint = state.endpoint;
 			endpoint.enabled = true;
 			for (var i = 0; i < endpoint.queue.length; i++) {
-				web.queueSteps(function() { return pumpPortMessage(endpoint); });
+				web.queueSteps(function() { return pumpPortMessage(endpoint); }, endpoint.source);
 			}
 			updateHubRef(endpoint);
 		}
@@ -948,6 +954,11 @@ function* deliverBroadcast(destination, serialized, origin) {
 	yield* web.dispatchSteps(destination, new MessageEvent('message', { data: data, origin: origin }), true);
 }
 
+// The tasks of every channel's messages come from one source, the
+// environment's: HTML queues them on the DOM manipulation task source, so
+// they run in the order they were posted. (Node.js gives each channel a
+// MessagePort of its own, whose messages go in the order the channels were
+// made.)
 function queueBroadcast(destination, serialized, origin) {
 	web.queueSteps(function() { return deliverBroadcast(destination, serialized, origin); });
 }
@@ -1502,21 +1513,21 @@ function receiveHubMessage(endpoint, data, portsJSON, buffers, shared) {
 		return;
 	}
 	endpoint.queue.push(item);
-	web.queueSteps(function() { return pumpPortMessage(endpoint); });
+	web.queueSteps(function() { return pumpPortMessage(endpoint); }, endpoint.source);
 }
 
 // The entangled endpoint of a port's hub endpoint was closed: Node.js closes
-// the port too, and fires close at it after the messages queued for it.
+// the port too, after the messages queued for it, and fires close at it once
+// its handle closed.
 function receiveHubClose(endpoint) {
 	web.queueSteps(function* () {
 		if (endpoint.closed) return;
 		endpoint.closed = true;
-		endpoint.closeEventFired = true;
 		hubEndpoints.delete(endpoint.hubId);
 		hub.close(endpoint.hubId);
 		updateHubRef(endpoint);
-		if (endpoint.owner) yield* web.dispatchSteps(endpoint.owner, new Event('close'), true);
-	});
+		queuePortCloseEvent(endpoint);
+	}, endpoint.source);
 }
 
 // The function the hub delivers each message with: (id, kind, data, ports,
@@ -1573,9 +1584,12 @@ function updateHubRef(endpoint) {
 }
 
 // closeEndpoint is close()'s steps: the port is detached from the port
-// entangled with it, which gets a close event (HTML's disentangle). Node.js
-// fires close at the port that was closed too, first; Node.js's semantics
-// hold once the Node.js compatibility layer attached the hub.
+// entangled with it, which gets a close event in a task (HTML's
+// disentangle). Node.js's semantics hold once the Node.js compatibility
+// layer attached the hub: the port's handle closes, and in the close phase
+// the port fires close; then its entangled port learns of it, closes in its
+// turn of a later poll phase, and fires close in the close phase after that
+// (node_messaging.cc's MessagePort::OnClose and MessagePortData::Disentangle).
 function closeEndpoint(endpoint) {
 	if (endpoint.closed) return;
 	endpoint.closed = true;
@@ -1587,12 +1601,32 @@ function closeEndpoint(endpoint) {
 		hub.close(endpoint.hubId);
 		updateHubRef(endpoint);
 	}
-	if (hub !== null) queueCloseEvent(endpoint);
-	if (other) queueCloseEvent(other);
+	if (hub === null) {
+		if (other) {
+			web.queueSteps(function* () {
+				other.closeEventFired = true;
+				if (other.owner) yield* web.dispatchSteps(other.owner, new Event('close'), true);
+			}, other.source);
+		}
+		return;
+	}
+	queuePortCloseEvent(endpoint, other);
 }
 
-function queueCloseEvent(endpoint) {
-	web.queueSteps(function* () {
+// queuePortCloseEvent queues the close event of endpoint's port for the
+// close phase, where Node.js's port fires it once its handle closed; other,
+// the port that was entangled with it, closes in its turn of the next poll
+// phase.
+function queuePortCloseEvent(endpoint, other) {
+	if (endpoint.closeQueued) return;
+	endpoint.closeQueued = true;
+	web.queueCloseSteps(function* () {
+		if (other) {
+			web.queueSteps(function* () {
+				other.closed = true;
+				queuePortCloseEvent(other, null);
+			}, other.source);
+		}
 		endpoint.closeEventFired = true;
 		if (endpoint.owner) yield* web.dispatchSteps(endpoint.owner, new Event('close'), true);
 	});

@@ -149,7 +149,7 @@ const ekumaHelpersJS = `(() => {
 const scriptName = "<eval>"
 
 // scriptCache keeps the parses of short sources that are evaluated more than
-// once, such as the event loop's "__eventLoop.runTask()". A source is cached
+// once, such as the event loop's "__eventLoop.runTask(4)". A source is cached
 // on its second evaluation, so the sources made for a single use, such as a
 // call with an instance ID in it, do not fill the cache. Evaluating a parsed
 // script again behaves as evaluating its source again.

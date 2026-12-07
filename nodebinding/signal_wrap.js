@@ -39,6 +39,7 @@ const assert = require('internal/assert');
 const ramune = internalBinding('ramune');
 const signal = ramune.signal;
 const queueTask = ramune.queueTask;
+const queueClose = ramune.queueClose;
 
 // HandleWrap's states. uv_signal_init initializes a new Signal.
 const kInitialized = 1;
@@ -99,8 +100,8 @@ class Signal {
   }
 
   // HandleWrap's methods. Closing stops the watch now (SignalWrap::Close,
-  // uv_close) and closes the handle in a later task, which calls the close
-  // callback.
+  // uv_close) and closes the handle in the event loop's close phase, which
+  // calls the close callback.
   close(callback) {
     const state = handleState(this);
     if (state.state !== kInitialized) return;
@@ -109,7 +110,7 @@ class Signal {
     handles.delete(state.id);
     state.state = kClosing;
     if (typeof callback === 'function') state.onclose = callback;
-    queueTask(() => {
+    queueClose(() => {
       state.state = kClosed;
       const onclose = state.onclose;
       state.onclose = undefined;

@@ -1054,6 +1054,9 @@ function buildModuleSupport() {
 		// inspect_shims.js), for binding:uv.
 		nodeConstants: state.nodeConstants,
 		queueTask: state.queueTask,
+		// queueClose(fn) queues the callback of a handle closed for the
+		// event loop's close phase, where libuv runs uv_close's callbacks.
+		queueClose: state.queueClose,
 		// The marks of markAsUntransferable(), which the runtime's structured
 		// serialization keeps and checks: mark(object) and isMarked(object).
 		transferMarks: state.transferMarks,

@@ -42,6 +42,7 @@ const { UV_EINVAL } = internalBinding('uv');
 const ramune = internalBinding('ramune');
 const fs = ramune.fs;
 const queueTask = ramune.queueTask;
+const queueClose = ramune.queueClose;
 const {
   bufferValue,
   encodeName,
@@ -102,8 +103,8 @@ function isAlive(state) {
   return state.state !== kClosed;
 }
 
-// HandleWrap::Close: the watch stops now and the handle closes in a later
-// task, which calls the close callback.
+// HandleWrap::Close: the watch stops now and the handle closes in the event
+// loop's close phase, which calls the close callback.
 function closeHandle(handle, state, callback) {
   if (state.state !== kInitialized) return;
   if (state.id !== 0) {
@@ -112,7 +113,7 @@ function closeHandle(handle, state, callback) {
   }
   state.state = kClosing;
   if (typeof callback === 'function') state.onclose = callback;
-  queueTask(() => {
+  queueClose(() => {
     state.state = kClosed;
     const onclose = state.onclose;
     state.onclose = undefined;

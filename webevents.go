@@ -766,9 +766,10 @@ function runSteps(steps) {
 }
 
 // queueSteps queues a task of the platform's whose steps fire events: see
-// dispatchSteps.
-function queueSteps(stepsFunction) {
-	globalThis.__eventLoop.queueSteps(stepsFunction);
+// dispatchSteps. source is the event loop's source of the task (its
+// createSource), the environment's when undefined.
+function queueSteps(stepsFunction, source) {
+	globalThis.__eventLoop.queueSteps(stepsFunction, source);
 }
 
 class EventTarget {
@@ -1328,6 +1329,12 @@ Object.defineProperty(globalThis, '__webEvents', {
 		dispatchEvent: dispatchEventImpl,
 		dispatchSteps: dispatchSteps,
 		queueSteps: queueSteps,
+		// createTaskSource makes a source of the event loop's poll-phase
+		// tasks, such as a MessagePort's, and queueCloseSteps queues steps
+		// for its close phase (see the event loop's createSource and
+		// queueCloseSteps).
+		createTaskSource: function() { return globalThis.__eventLoop.createSource(); },
+		queueCloseSteps: function(stepsFunction) { globalThis.__eventLoop.queueCloseSteps(stepsFunction); },
 		defineEventHandlerAttribute: defineEventHandlerAttribute,
 		eventTargetStates: eventTargetStates,
 		newEventTargetState: newEventTargetState,

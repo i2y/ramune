@@ -178,6 +178,13 @@ func (r *Runtime) runProgram(ctx context.Context, start func(api *Value) error, 
 		}
 	}
 	for err == nil && !stopping() {
+		// The loop begins with the timers due, as libuv's uv_run does.
+		r.dispatch(func() {
+			err = r.runTimersFirstLocked()
+		})
+		if err != nil || stopping() {
+			break
+		}
 		if err = r.runEventLoop(ctx, time.Time{}); err != nil || stopping() {
 			break
 		}

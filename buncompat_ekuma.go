@@ -160,14 +160,10 @@ func (s *bunServerState) awaitResponse(r *Runtime) (string, bool) {
 	// sleeping between ticks while timers are pending.
 	deadline := time.Now().Add(10 * time.Second)
 	for !settled && time.Now().Before(deadline) {
-		// Drain async I/O managers so their callbacks can fire.
-		if r.procMgr != nil {
-			r.procMgr.processEvents(r)
-		}
-		if r.sockMgr != nil {
-			r.sockMgr.processEvents(r)
-		}
-		r.runTasksLocked()
+		// An iteration of the event loop whose poll phase delivers the
+		// events of processes and sockets only: the server's own requests
+		// wait for the outer loop.
+		r.runTurnLocked(r.pollHandlerEvents)
 		if settled {
 			break
 		}

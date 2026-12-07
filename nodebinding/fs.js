@@ -80,6 +80,7 @@ const { UV_ENOENT, UV_ENOTDIR } = internalBinding('uv');
 const ramune = internalBinding('ramune');
 const fs = ramune.fs;
 const queueTask = ramune.queueTask;
+const queueClose = ramune.queueClose;
 const loopTimers = ramune.loopTimers;
 const {
   kErrorRecord,
@@ -1441,7 +1442,7 @@ class StatWatcher {
     state.handleState = kClosing;
     stopPolling(state);
     if (typeof callback === 'function') state.onclose = callback;
-    queueTask(() => {
+    queueClose(() => {
       state.handleState = kClosed;
       const onclose = state.onclose;
       state.onclose = undefined;

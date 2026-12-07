@@ -35,8 +35,10 @@ func (r *Runtime) Wake() {
 	}
 }
 
-// Tick processes one round of the event loop (immediates + ready timers).
-// Returns true if there are still pending timers or immediates.
+// Tick runs one iteration of the event loop without waiting: the events of
+// the async managers and the tasks queued, the immediates, the callbacks of
+// the handles closed, and the timers due (see runTurnLocked). It returns
+// true if work is left.
 func (r *Runtime) Tick() (bool, error) {
 	if r.closed.Load() {
 		return false, ErrAlreadyClosed
@@ -44,8 +46,7 @@ func (r *Runtime) Tick() (bool, error) {
 	var pending bool
 	var err error
 	r.dispatch(func() {
-		r.tickManagers()
-		if e := r.runTasksLocked(); e != nil {
+		if e := r.runTurnLocked(r.tickManagers); e != nil {
 			err = e
 			return
 		}
@@ -68,28 +69,74 @@ func timerDelay(ms float64) time.Duration {
 	return time.Duration(ms * float64(time.Millisecond))
 }
 
-// runTasksLocked runs a turn of the event loop: the tasks queued before it
-// began, then the timers due. Each task runs in a call into the engine of its
-// own, and the engine runs the microtasks a task queued before that call
-// returns: HTML's event loop performs a microtask checkpoint after every task.
-func (r *Runtime) runTasksLocked() error {
-	// Unref'ed Node timers and immediates do not themselves start an event-loop
-	// turn. Once a turn is running, JavaScript's turnPending keeps it alive;
-	// active async managers also make hasPendingLocked true here, so work they
-	// keep the process alive for still runs.
+// The phases of an iteration of the event loop: see runTurnLocked. The
+// values are those of the event loop's JavaScript (runTask), where
+// phaseTurn is the phases of an iteration after poll's events, in order:
+// poll's tasks, check, close and timers.
+const (
+	phaseTimers = 0
+	phasePoll   = 1
+	phaseCheck  = 2
+	phaseClose  = 3
+	phaseTurn   = 4
+)
+
+// runTurnLocked runs an iteration of the event loop in the phases of
+// libuv's loop, which Node.js runs on: the poll phase, which delivers the
+// events of the async managers (poll) and runs the tasks queued; the check
+// phase, which runs the immediates; the close phase, which runs the
+// callbacks of the handles closed; and the timers phase, which runs the
+// timers due. The loop's wait for events, between iterations, is libuv's
+// poll. Each task runs in a call into the engine of its own, and the engine
+// runs the microtasks a task queued before that call returns: HTML's event
+// loop performs a microtask checkpoint after every task.
+func (r *Runtime) runTurnLocked(poll func()) error {
+	poll()
+	// Unref'ed Node timers and immediates do not themselves start an
+	// iteration. Active async managers make hasPendingLocked true, so work
+	// they keep the process alive for still runs.
 	if !r.hasPendingLocked() {
 		return nil
 	}
+	return r.runPhaseLocked(phaseTurn)
+}
+
+// runTimersFirstLocked runs the timers due, as libuv's uv_run does before
+// its first iteration, if work keeps the event loop alive. A program does
+// so before its loop (runProgram), as Node.js does after the main script;
+// a script an embedder runs does not: a timer due then waits for the tasks
+// the script queued, as a browser's would.
+func (r *Runtime) runTimersFirstLocked() error {
+	if !r.hasPendingLocked() {
+		return nil
+	}
+	return r.runPhaseLocked(phaseTimers)
+}
+
+// runPhaseLocked runs the tasks of a phase of the event loop, or of
+// phaseTurn's phases.
+func (r *Runtime) runPhaseLocked(phase int) error {
 	for {
 		// A worker that is stopping, or a program that ended, runs no more
 		// tasks.
 		if (r.workerSelf != nil && r.workerSelf.halted.Load()) || r.programEnded() {
 			return nil
 		}
-		ran, err := r.runTaskLocked()
+		ran, err := r.runTaskLocked(phase)
 		if err != nil || !ran {
 			return err
 		}
+	}
+}
+
+// pollHandlerEvents delivers the events of child processes and sockets: the
+// poll phase of the iterations an HTTP handler's Promise waits in.
+func (r *Runtime) pollHandlerEvents() {
+	if r.procMgr != nil {
+		r.procMgr.processEvents(r)
+	}
+	if r.sockMgr != nil {
+		r.sockMgr.processEvents(r)
 	}
 }
 
@@ -185,8 +232,7 @@ func (r *Runtime) runEventLoop(ctx context.Context, deadline time.Time) error {
 		var err error
 
 		r.dispatch(func() {
-			r.tickManagers()
-			if e := r.runTasksLocked(); e != nil {
+			if e := r.runTurnLocked(r.tickManagers); e != nil {
 				err = e
 				return
 			}
@@ -290,10 +336,9 @@ func (r *Runtime) evalAsync(ctx context.Context, code, where string) (*Value, er
 		var delay time.Duration
 
 		r.dispatch(func() {
-			r.tickManagers()
 			outcome = r.evalStringLocked(state)
 			if outcome == "pending" {
-				if e := r.runTasksLocked(); e != nil {
+				if e := r.runTurnLocked(r.tickManagers); e != nil {
 					evalErr = e
 					return
 				}
@@ -401,17 +446,10 @@ func eventLoopJSSource() string {
 (function() {
 	var __timers = {};
 	var __nextId = 1;
-	var __immediates = [];
 	// HTML's timer nesting level of the task running: one more than the
 	// level its setTimeout or setInterval was called at, and zero in every
 	// other task.
 	var __timerNestingLevel = 0;
-	// The turn of the event loop running: the tasks queued before it began,
-	// then the timers due once those have run. __turnTasks is null between
-	// turns, and __turnTimers until the timers' part of the turn.
-	var __turnTasks = null;
-	var __turnTimers = null;
-	var __turnIndex = 0;
 	// The tasks running whose steps pause after each callback they invoke,
 	// innermost last: see startSteps.
 	var __stepsStack = [];
@@ -539,6 +577,118 @@ func eventLoopJSSource() string {
 		}
 	}
 
+	// An iteration of the event loop runs in the phases of libuv's loop, on
+	// which Node.js runs (runTurnLocked): the poll phase, which delivers the
+	// events of the Go side's async managers and runs the tasks queued; the
+	// check phase, which runs the immediates; the close phase, which runs
+	// the callbacks of the handles closed; and the timers phase, which runs
+	// the timers due. The Go side calls runTask(PHASE_TURN) until it reports
+	// none, each time in a call into the engine of its own, which runs the
+	// microtasks the task queued before it returns: HTML's event loop
+	// performs a microtask checkpoint after every task, as Node.js does
+	// after every callback.
+	var PHASE_TIMERS = 0;
+	var PHASE_POLL = 1;
+	var PHASE_CHECK = 2;
+	var PHASE_CLOSE = 3;
+	// PHASE_TURN is the phases of an iteration that follow the Go side's
+	// events, in their order; __turnPhase is the index of the one running
+	// in TURN_PHASES, -1 between iterations.
+	var PHASE_TURN = 4;
+	var TURN_PHASES = [PHASE_POLL, PHASE_CHECK, PHASE_CLOSE, PHASE_TIMERS];
+	var __turnPhase = -1;
+
+	// runQueuedTask runs a task of the poll or the close phase: a function,
+	// or steps (see startSteps).
+	function runQueuedTask(task) {
+		if (typeof task === 'function') {
+			try { task(); } catch (e) { report(e); }
+		} else {
+			startSteps(task.steps);
+		}
+	}
+
+	// The tasks of the poll phase come from sources, as libuv's events come
+	// from its handles: the environment's, which the platform's tasks use
+	// unless they name another, and those createSource makes, such as each
+	// MessagePort's. A pass of the poll phase serves the sources that have
+	// tasks in the order they were made, each once, as libuv's uv__async_io
+	// serves its async handles, the thread pool's first. A source runs its
+	// tasks, those queued while it runs included, up to as many as it had
+	// when its turn began or 1000, whichever is more, as Node.js's
+	// MessagePort::OnMessage does; a task queued to a source the pass has
+	// served waits for the next pass.
+	function makeSource(seq) {
+		return { seq: seq, tasks: [], head: 0, ready: false, budget: 0 };
+	}
+	var environmentSource = makeSource(0);
+	var __nextSourceSeq = 1;
+	// The sources that have tasks, by seq. The pass running serves those
+	// after __pollPosition; __pollSource is the one it serves.
+	var __readySources = [];
+	var __pollPosition = -1;
+	var __pollSource = null;
+
+	// readySourceIndex is the index in __readySources of the first source
+	// made after the one numbered seq.
+	function readySourceIndex(seq) {
+		var lo = 0;
+		var hi = __readySources.length;
+		while (lo < hi) {
+			var mid = (lo + hi) >>> 1;
+			if (__readySources[mid].seq <= seq) lo = mid + 1;
+			else hi = mid;
+		}
+		return lo;
+	}
+	function queueSourceTask(source, task) {
+		source.tasks.push(task);
+		if (!source.ready) {
+			source.ready = true;
+			__readySources.splice(readySourceIndex(source.seq), 0, source);
+		}
+	}
+	function runPollTask() {
+		for (;;) {
+			var source = __pollSource;
+			if (source === null) {
+				var next = readySourceIndex(__pollPosition);
+				if (next === __readySources.length) {
+					__pollPosition = -1;
+					return false;
+				}
+				source = __pollSource = __readySources[next];
+				__pollPosition = source.seq;
+				var count = source.tasks.length - source.head;
+				source.budget = count > 1000 ? count : 1000;
+			}
+			if (source.head < source.tasks.length && source.budget > 0) {
+				source.budget--;
+				var task = source.tasks[source.head];
+				source.tasks[source.head++] = undefined;
+				if (source.head === source.tasks.length) {
+					source.tasks = [];
+					source.head = 0;
+				}
+				runQueuedTask(task);
+				return true;
+			}
+			__pollSource = null;
+			if (source.head === source.tasks.length) {
+				source.ready = false;
+				__readySources.splice(readySourceIndex(source.seq - 1), 1);
+			}
+		}
+	}
+
+	// The immediates, which the check phase runs: those queued before it
+	// began, so that an immediate queued by an immediate runs in the next
+	// iteration, as in Node.js.
+	// https://nodejs.org/api/timers.html#setimmediatecallback-args
+	var __immediates = [];
+	var __checkQueue = null;
+	var __checkIndex = 0;
+
 	function createImmediate(fn, args) {
 		var record = {
 			id: __nextId++, fn: fn, args: args, immediate: true,
@@ -557,84 +707,118 @@ func eventLoopJSSource() string {
 			return;
 		}
 		var id = +value | 0;
-		for (var i = 0; i < __immediates.length; i++) {
-			if (__immediates[i].immediate && __immediates[i].id === id) {
-				clearImmediateRecord(__immediates[i]);
-				return;
-			}
-		}
-		if (__turnTasks !== null) {
-			for (var j = 0; j < __turnTasks.length; j++) {
-				if (__turnTasks[j] && __turnTasks[j].immediate && __turnTasks[j].id === id) {
-					clearImmediateRecord(__turnTasks[j]);
+		var queues = [__immediates, __checkQueue];
+		for (var q = 0; q < queues.length; q++) {
+			var queue = queues[q];
+			if (queue === null) continue;
+			for (var i = 0; i < queue.length; i++) {
+				if (queue[i] !== null && queue[i].id === id) {
+					clearImmediateRecord(queue[i]);
 					return;
 				}
 			}
 		}
 	}
-	// queuedWorkKeepsAlive reports whether the task queue itself keeps the
-	// event loop alive. Platform tasks always do; an immediate does only while
-	// it is active and ref'ed. https://nodejs.org/api/timers.html#immediateunref
-	function queuedWorkKeepsAlive() {
+	function runImmediateTask() {
+		if (__checkQueue === null) {
+			if (__immediates.length === 0) return false;
+			__checkQueue = __immediates;
+			__immediates = [];
+			__checkIndex = 0;
+		}
+		while (__checkIndex < __checkQueue.length) {
+			var record = __checkQueue[__checkIndex];
+			__checkQueue[__checkIndex++] = null;
+			record.active = false;
+			if (record.cancelled) continue;
+			try { record.fn.apply(undefined, record.args); } catch (e) { report(e); }
+			return true;
+		}
+		__checkQueue = null;
+		return false;
+	}
+	// immediatesKeepAlive reports whether an immediate keeps the event loop
+	// alive, as one does while it is active and ref'ed.
+	// https://nodejs.org/api/timers.html#immediateunref
+	function immediatesKeepAlive() {
 		for (var i = 0; i < __immediates.length; i++) {
-			var task = __immediates[i];
-			if (!task.immediate) return true;
-			if (task.active && !task.cancelled && task.keepAlive) return true;
+			var record = __immediates[i];
+			if (record.active && !record.cancelled && record.keepAlive) return true;
 		}
 		return false;
 	}
 
-	// runTask runs the next task of the event loop's turn, beginning a turn
-	// if none is running, and reports whether there was one. A turn runs the
-	// tasks queued before it began, in order, then the timers due, the
-	// earliest due first. The Go side calls runTask until it reports none,
-	// each time in a call into the engine of its own, which runs the
-	// microtasks the task queued before it returns: HTML's event loop
-	// performs a microtask checkpoint after every task.
-	function runTask() {
-		var paused = pausedSteps();
-		if (paused !== null) {
-			resumeSteps(paused);
+	// The callbacks of the handles closed, which the close phase runs: those
+	// queued before it began, the last queued first, as libuv runs its
+	// closing handles.
+	var __closing = [];
+	var __closeQueue = null;
+	function runClosingTask() {
+		if (__closeQueue === null) {
+			if (__closing.length === 0) return false;
+			__closeQueue = __closing;
+			__closing = [];
+		}
+		if (__closeQueue.length > 0) {
+			runQueuedTask(__closeQueue.pop());
 			return true;
 		}
-		if (__turnTasks === null) {
-			__turnTasks = __immediates;
-			__immediates = [];
-			__turnTimers = null;
-			__turnIndex = 0;
+		__closeQueue = null;
+		return false;
+	}
+
+	// The timers the timers phase runs: those due when it began.
+	var __timersDue = null;
+	var __timersIndex = 0;
+	function runTimerTask() {
+		if (__timersDue === null) {
+			__timersDue = dueTimers();
+			__timersIndex = 0;
 		}
-		if (__turnTimers === null) {
-			if (__turnIndex < __turnTasks.length) {
-				var task = __turnTasks[__turnIndex];
-				__turnTasks[__turnIndex++] = null;
-				if (typeof task === 'function') {
-					try { task(); } catch (e) { report(e); }
-				} else if (task.immediate) {
-					task.active = false;
-					if (!task.cancelled) {
-						try { task.fn.apply(undefined, task.args); } catch (e) { report(e); }
-					}
-				} else {
-					startSteps(task.steps);
-				}
-				return true;
-			}
-			__turnTimers = dueTimers();
-			__turnIndex = 0;
-		}
-		while (__turnIndex < __turnTimers.length) {
-			var snapshot = __turnTimers[__turnIndex++];
+		while (__timersIndex < __timersDue.length) {
+			var snapshot = __timersDue[__timersIndex++];
 			var t = snapshot.timer;
-			// A timer cleared by an earlier task of the turn does not run.
-			// Neither does a Node timer that task refreshed: the snapshot's
-			// version does not change when refresh moves the timer.
+			// A timer cleared by an earlier callback of the phase does not
+			// run. Neither does a Node timer that callback refreshed: the
+			// snapshot's version does not change when refresh moves the timer.
 			if (__timers[t.id] !== t) continue;
 			if ((t.refreshVersion || 0) !== snapshot.refreshVersion) continue;
 			runTimer(t);
 			return true;
 		}
-		__turnTasks = null;
-		__turnTimers = null;
+		__timersDue = null;
+		return false;
+	}
+
+	// runTask runs the next task of phase, beginning the phase if it is not
+	// running, and reports whether there was one; for PHASE_TURN, the next
+	// task of the iteration's phases, each begun once the one before has
+	// none left. Steps paused after a callback (see startSteps) go on first,
+	// whatever the phase: a task's steps run to their end before any other
+	// task. A loop run from inside a task goes on with the phases its
+	// iteration was in.
+	function runTask(phase) {
+		var paused = pausedSteps();
+		if (paused !== null) {
+			resumeSteps(paused);
+			return true;
+		}
+		if (phase !== PHASE_TURN) return runPhaseTask(phase);
+		if (__turnPhase < 0) __turnPhase = 0;
+		while (__turnPhase < TURN_PHASES.length) {
+			if (runPhaseTask(TURN_PHASES[__turnPhase])) return true;
+			__turnPhase++;
+		}
+		__turnPhase = -1;
+		return false;
+	}
+	function runPhaseTask(phase) {
+		switch (phase) {
+		case PHASE_TIMERS: return runTimerTask();
+		case PHASE_POLL: return runPollTask();
+		case PHASE_CHECK: return runImmediateTask();
+		case PHASE_CLOSE: return runClosingTask();
+		}
 		return false;
 	}
 
@@ -674,10 +858,13 @@ func eventLoopJSSource() string {
 		}
 	}
 
-	// turnPending reports whether the turn running has queued tasks left, or
-	// a task with steps left to run.
-	function turnPending() {
-		return pausedSteps() !== null || __turnTasks !== null && __turnTimers === null && __turnIndex < __turnTasks.length;
+	// queuedWorkPending reports whether a task is queued for the poll, the
+	// check or the close phase, or has steps left to run. The timers due are
+	// not: the timers keep the event loop alive themselves.
+	function queuedWorkPending() {
+		return pausedSteps() !== null || __readySources.length > 0 || __closing.length > 0 ||
+			(__checkQueue !== null && __checkIndex < __checkQueue.length) ||
+			(__closeQueue !== null && __closeQueue.length > 0);
 	}
 
 	// The Promises of the Go calls of EvalAsync: see awaitAsync.
@@ -729,13 +916,14 @@ func eventLoopJSSource() string {
 				return callFunction(objectToString, reason);
 			}
 		},
-		// tick runs a whole turn in one call, without the microtask
-		// checkpoints between its tasks that runTask's caller performs.
+		// tick runs the phases of an iteration that follow the Go side's
+		// events in one call, without the microtask checkpoints between its
+		// tasks that runTask's caller performs.
 		tick: function() {
-			while (runTask()) {}
+			while (runTask(PHASE_TURN)) {}
 		},
 		hasPending: function() {
-			if (queuedWorkKeepsAlive() || turnPending()) return true;
+			if (queuedWorkPending() || immediatesKeepAlive()) return true;
 			var ids = Object.keys(__timers);
 			for (var i = 0; i < ids.length; i++) {
 				if (__timers[ids[i]].keepAlive) return true;
@@ -743,7 +931,7 @@ func eventLoopJSSource() string {
 			return false;
 		},
 		nextDelay: function() {
-			if (__immediates.length > 0 || turnPending()) return 0;
+			if (__immediates.length > 0 || queuedWorkPending()) return 0;
 			var now = monotonicNow();
 			var min = Infinity;
 			var ids = Object.keys(__timers);
@@ -756,16 +944,31 @@ func eventLoopJSSource() string {
 			}
 			return min === Infinity ? -1 : Math.max(0, min);
 		},
-		// queueTask is Ramune's HTML-style task queue. queueing a task keeps the
-		// event loop alive; merely having a disabled MessagePort queue does not.
-		queueTask: function(fn) {
-			__immediates.push(fn);
+		// queueTask queues a task of the platform's for the poll phase, on
+		// source (see createSource) or the environment's. A queued task keeps
+		// the event loop alive; a disabled MessagePort's queue does not.
+		queueTask: function(fn, source) {
+			queueSourceTask(source || environmentSource, fn);
 		},
-		// queueSteps queues a task of the platform's whose steps call back into
-		// script: stepsFunction returns an iterator that pauses after each
-		// callback (see startSteps).
-		queueSteps: function(stepsFunction) {
-			__immediates.push({ steps: stepsFunction });
+		// queueSteps queues a task of the platform's whose steps call back
+		// into script: stepsFunction returns an iterator that pauses after
+		// each callback (see startSteps).
+		queueSteps: function(stepsFunction, source) {
+			queueSourceTask(source || environmentSource, { steps: stepsFunction });
+		},
+		// createSource makes a source of the poll phase's tasks, as libuv's
+		// uv_async_init makes a handle: a pass serves it after every source
+		// made before it.
+		createSource: function() {
+			return makeSource(__nextSourceSeq++);
+		},
+		// queueClose queues the callback of a handle closed for the close
+		// phase, and queueCloseSteps steps.
+		queueClose: function(fn) {
+			__closing.push(fn);
+		},
+		queueCloseSteps: function(stepsFunction) {
+			__closing.push({ steps: stepsFunction });
 		},
 		// schedule is internal. keepAlive=false implements the unref'ed timer
 		// needed by AbortSignal.timeout without making timer objects public.
