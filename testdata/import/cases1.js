@@ -26,6 +26,14 @@ function attempt(load) {
 function requireFailure(e, lines) {
   return { name: e.name, code: e.code, message: mask(e.message.split('\n').slice(0, lines).join('\n')), firstStack: mask(e.requireStack && e.requireStack[0]) };
 }
+// graphLog(run) is what run() fulfills with, and what the modules of fixtures/graph logged
+// while they evaluated for it.
+async function graphLog(run) {
+  const log = require('./fixtures/graph/log.cjs');
+  const start = log.length;
+  const result = await run();
+  return [result, log.slice(start)];
+}
 
 module.exports = [
   // The namespace of a CommonJS module.
@@ -301,4 +309,38 @@ module.exports = [
   // A module with top-level await evaluates once per URL too.
   () => Promise.all([import('./fixtures/url_tla.mjs?x'), import('./fixtures/url_tla.mjs?y'), import('./fixtures/url_tla.mjs?x')])
     .then(([x, y, again]) => [x === again, x === y, x.count, y.count, x.url, y.url, globalThis.__urlAwaitCount]),
+  // The modules an ES module requests evaluate before it, in order: one with top-level await
+  // does not hold up the next, and the module waits for it (ECMA-262's InnerModuleEvaluation).
+  () => graphLog(() => import('./fixtures/graph/uses_tla.mjs').then((ns) => [ns.sum, ns.other])),
+  () => graphLog(() => import('./fixtures/graph/uses_tla_twice.mjs').then((ns) => ns.sum)),
+  // The graph links before any of its modules evaluates: a request that does not resolve, at
+  // any depth, or a module that does not parse fails the import, and nothing evaluates.
+  () => graphLog(() => import('./fixtures/graph/missing_later.mjs').then(() => 'fulfilled', (e) => [e.name, e.code])),
+  () => graphLog(() => import('./fixtures/graph/deep_missing.mjs').then(() => 'fulfilled', (e) => [e.name, e.code])),
+  () => graphLog(() => import('./fixtures/graph/syntax_later.mjs').then(() => 'fulfilled', (e) => e.name)),
+  // The import attributes of static imports are validated as the graph links.
+  () => graphLog(() => import('./fixtures/graph/json_without_type.mjs').then(() => 'fulfilled', (e) => [e.name, e.code])),
+  () => graphLog(() => import('./fixtures/graph/json_with_type.mjs').then((ns) => ns.data)),
+  // The failure of a module with top-level await is that of the modules that wait for it.
+  () => graphLog(() => import('./fixtures/graph/uses_tla_throws.mjs').then(() => 'fulfilled', (e) => [e.name, e.message])),
+  // require does not take a module whose graph has top-level await, and nothing evaluates.
+  () => graphLog(() => {
+    try {
+      require('./fixtures/graph/required.mjs');
+      return 'loaded';
+    } catch (e) {
+      return e.code;
+    }
+  }),
+  // A cycle: the module the cycle comes back from evaluates first.
+  () => graphLog(() => import('./fixtures/graph/cycle_a.mjs').then(async (ns) => [ns.a, (await import('./fixtures/graph/cycle_b.mjs')).readA()])),
+  // After import() evaluated them, require still does not take a module with top-level await,
+  // or one whose graph has one (Node's GetNamespaceSync), and takes the others.
+  () => import('./fixtures/graph/uses_tla.mjs').then(() => ['uses_tla.mjs', 'tla.mjs', 'sync.mjs'].map((file) => {
+    try {
+      return Object.keys(require('./fixtures/graph/' + file));
+    } catch (e) {
+      return e.code;
+    }
+  })),
 ];

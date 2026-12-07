@@ -4503,9 +4503,10 @@ func nodeCompatJSSource() string {
 	// What module.exports was when each module finished loading (Node's
 	// kModuleExport), for import().
 	var moduleLoadExports = new WeakMap();
-	// The modules whose load is for import() ('import') or of the main
-	// module ('main'): an ES module with top-level await evaluates only for
-	// these, and require does not take it.
+	// The modules whose load is for import() ('import'), for a request of an
+	// ES module ('link') or of the main module ('main'): an ES module with
+	// top-level await evaluates only for these, and require does not take
+	// it.
 	var moduleLoadKinds = new WeakMap();
 	// Node's warning for a property module.exports does not have, read
 	// while the module loads in a cycle of requires.
@@ -4758,6 +4759,8 @@ func nodeCompatJSSource() string {
 	// parse. url is the URL of an ES module that is not its file's
 	// (urlModule), or undefined.
 	function compileModuleSource(content, filename, format, url) {
+		var linked = mapGet(linkedCompiles, url !== undefined ? url : filename);
+		if (linked !== undefined && linked[0] === content && linked[1] === format) return linked[2];
 		var compiled = moduleCompileNative(content, filename, format);
 		if (compiled[1] === 'syntax-error') throw moduleSyntaxError(compiled, filename, content, url);
 		return compiled;
@@ -4774,6 +4777,44 @@ func nodeCompatJSSource() string {
 		var async = outFormat === 'module-async';
 		if (async && loadKind === undefined) throw requireAsyncModule(filename, weakMapGet(moduleLastParents, module));
 		var esm = async || outFormat === 'module';
+		// An ES module's requested modules evaluate before it, once its
+		// graph is linked; it waits for those that evaluate asynchronously.
+		var waitFor;
+		if (esm) {
+			var key = url !== undefined ? url : filename;
+			var requests = compiled[2] || [];
+			var linked = mapGet(linkedModules, key);
+			var linkedHere;
+			// A module that compiled to other requests than those linked (its
+			// source changed in between, or a require.extensions hook
+			// changed it) links again.
+			if (linked === undefined || linked[0] !== requests) {
+				linkedHere = [];
+				try {
+					linkModuleGraph(key, filename, requests, async, linkedHere);
+				} catch (error) {
+					unlinkModules(linkedHere);
+					throw error;
+				}
+			}
+			try {
+				// Node's hasAsyncGraph: require does not take a module that
+				// has a module with top-level await in its graph.
+				if (mapGet(linkedAsync, key) === true) {
+					weakMapSet(moduleFormats, module, 'module-async');
+					if (loadKind === undefined) throw requireAsyncModule(filename, weakMapGet(moduleLastParents, module));
+				}
+				// The module's exports are its namespace before it evaluates,
+				// as an ES module's: a module that imports it in a cycle, and
+				// evaluates first, takes them, not a copy (the module's own
+				// first statement marks them, and __importStar copies an
+				// object without the mark).
+				objectDefineProperty(module.exports, '__esModule', { __proto__: null, value: true });
+				waitFor = evaluateModuleRequests(module, requests, mapGet(linkedModules, key)[1]);
+			} finally {
+				if (linkedHere !== undefined) unlinkModules(linkedHere);
+			}
+		}
 		var compiledWrapper = esm ? compileModuleFunction(code, filename, async, url) : wrapSafe(filename, code);
 		// import() finds the export names of a CommonJS module before it
 		// evaluates the module, as Node's createCJSModuleWrap does.
@@ -4782,18 +4823,182 @@ func nodeCompatJSSource() string {
 		var require = esm ? makeImportRequire(module) : makeRequireFunction(module);
 		var exports = module.exports;
 		var thisValue = exports;
-		if (requireDepth === 0) statCache = new resolutionMapConstructor();
-		module[kIsExecuting] = true;
-		var result;
-		try {
-			result = reflectApply(compiledWrapper, thisValue, [exports, require, module, filename, dirname]);
-		} finally {
-			module[kIsExecuting] = false;
-			if (requireDepth === 0) statCache = null;
+		function run() {
+			if (requireDepth === 0) statCache = new resolutionMapConstructor();
+			module[kIsExecuting] = true;
+			try {
+				return reflectApply(compiledWrapper, thisValue, [exports, require, module, filename, dirname]);
+			} finally {
+				module[kIsExecuting] = false;
+				if (requireDepth === 0) statCache = null;
+			}
 		}
+		if (waitFor !== undefined) {
+			// The module evaluates once the modules it waits for have; one
+			// of theirs that fails is its failure.
+			var evaluation = reflectApply(modulePromiseThen, reflectApply(promiseAll, importPromiseConstructor, [waitFor]), [run]);
+			followModuleEvaluation(module, filename, evaluation, loadKind === 'main');
+			return undefined;
+		}
+		var result = run();
 		if (!async) return result;
 		followModuleEvaluation(module, filename, result, loadKind === 'main');
 		return undefined;
+	}
+
+	// --- The module graph of an ES module ---
+	//
+	// The static imports and re-exports of an ES module, its module
+	// requests (importcall.ModuleRequests, which __go_module_compile
+	// returns), are require calls of its CommonJS code (makeImportRequire),
+	// which would load each module where the code reaches it. As ECMA-262's
+	// modules do, the loader instead links the graph of a module it is about
+	// to evaluate: it resolves the requests of the module and of each ES
+	// module they reach that has not begun to evaluate, validates their
+	// import attributes and compiles their sources, so that an error in any
+	// of them fails before any of them evaluates (linkModuleGraph). Then the
+	// requested modules of each module evaluate before the module, as
+	// InnerModuleEvaluation evaluates them: in order and each once, one
+	// whose evaluation has begun (in a cycle) as it is. A module with
+	// top-level await, or one that waits for such a module, evaluates
+	// asynchronously: the modules after it do not wait for it, the module
+	// that requested it does (evaluateModuleRequests).
+
+	// For each module whose graph a linkModuleGraph that has not finished
+	// linked, by its key (linkModuleGraph): its requests and what they
+	// resolved to, [requests, requests resolved], with which it evaluates
+	// without linking again; whether its graph has a module with top-level
+	// await; and what linkModuleGraph compiled of its source, [source,
+	// format, compiled], which compileModuleSource takes when the module
+	// compiles the same.
+	var linkedModules = new Map();
+	var linkedAsync = new Map();
+	var linkedCompiles = new Map();
+	var mapDelete = uncurryThis(Map.prototype.delete);
+	var promiseAll = Promise.all;
+	// For each ES module, by specifier, what each of its requests resolved
+	// to and the ES module it evaluated to, if any: what its require
+	// (makeImportRequire) takes.
+	var requestedModules = new WeakMap();
+	// linkModuleGraph links the graph of the ES module whose key is key: the
+	// module of a file, its path, or that of a URL (data:, or a file's with a
+	// query or a fragment), the URL. requests are the module's, resolved from
+	// referrer, its module.filename; ownAsync is whether the module has
+	// top-level await. It adds the keys it links to added and records, for
+	// each, whether its graph has a module with top-level await
+	// (linkedAsync), which it returns.
+	function linkModuleGraph(key, referrer, requests, ownAsync, added) {
+		var resolved = [];
+		mapSet(linkedModules, key, [requests, resolved]);
+		mapSet(linkedAsync, key, ownAsync);
+		arrayPush(added, key);
+		var async = ownAsync;
+		for (var i = 0; i < requests.length; i++) {
+			var request = resolveImport(referrer, requests[i][0]);
+			if (request.kind === 'data') loadDataURL(request);
+			validateImportAttributes(request.url, request.format, requests[i][1]);
+			resolved[i] = request;
+			if (linkRequestedModule(request, added)) async = true;
+		}
+		mapSet(linkedAsync, key, async);
+		return async;
+	}
+	// linkRequestedModule links the module of request, a request of a
+	// module whose graph is being linked, unless it is not an ES module or
+	// has begun to evaluate, and returns whether its graph has a module with
+	// top-level await.
+	function linkRequestedModule(request, added) {
+		if (request.kind === 'builtin' || request.kind === 'dependency') return false;
+		var key, referrer, source, format, existing;
+		var url;
+		if (request.kind === 'data') {
+			// A JSON module, or one Ramune does not load, which fails here.
+			if (request.format !== 'module') {
+				dataModule(request);
+				return false;
+			}
+			key = url = request.url;
+			referrer = key;
+			existing = mapGet(urlModules, key);
+			format = 'module';
+		} else {
+			if (request.format === 'json' || stringEndsWith(request.path, '.node')) return false;
+			referrer = request.path;
+			if (request.suffix !== '') {
+				key = url = request.url;
+				existing = mapGet(urlModules, key);
+			} else {
+				key = referrer;
+				existing = Module._cache[key];
+			}
+			// A file that a plugin of Ramune.plugin() loads, or a CommonJS
+			// module, has no module requests.
+			var resolvePlugin = globalThis.__bunPluginResolve;
+			if (typeof resolvePlugin === 'function') {
+				var plugin = resolvePlugin(referrer);
+				if (plugin && plugin.callback) return false;
+			}
+			format = fileFormat(referrer);
+			if (format === 'commonjs' || format === 'commonjs-typescript') return false;
+		}
+		if (existing !== undefined) return weakMapGet(moduleFormats, existing) === 'module-async';
+		if (mapGet(linkedModules, key) !== undefined) return mapGet(linkedAsync, key) === true;
+		source = request.kind === 'data' ? dataModuleSource(request) : moduleReadNative(referrer);
+		var compiled = moduleCompileNative(source, referrer, format);
+		if (compiled[1] === 'syntax-error') throw moduleSyntaxError(compiled, referrer, source, url);
+		mapSet(linkedCompiles, key, [source, format, compiled]);
+		if (compiled[1] !== 'module' && compiled[1] !== 'module-async') {
+			arrayPush(added, key);
+			return false;
+		}
+		return linkModuleGraph(key, referrer, compiled[2] || [], compiled[1] === 'module-async', added);
+	}
+	// unlinkModules forgets what a linkModuleGraph recorded for the modules
+	// whose keys are keys, once their modules evaluated or failed.
+	function unlinkModules(keys) {
+		for (var i = 0; i < keys.length; i++) {
+			mapDelete(linkedModules, keys[i]);
+			mapDelete(linkedAsync, keys[i]);
+			mapDelete(linkedCompiles, keys[i]);
+		}
+	}
+	// evaluateModuleRequests evaluates the modules of requests, the
+	// requests of module, an ES module, which resolved to resolved
+	// (linkModuleGraph), in order, and returns the Promises of the
+	// evaluations it has to wait for, or undefined.
+	function evaluateModuleRequests(module, requests, resolved) {
+		var modules = new Map();
+		var waitFor;
+		for (var i = 0; i < requests.length; i++) {
+			var request = resolved[i];
+			var requested = evaluateRequestedModule(request, module);
+			var format = requested === undefined ? undefined : weakMapGet(moduleFormats, requested);
+			mapSet(modules, requests[i][0], [request, format === 'module' || format === 'module-async' ? requested : undefined]);
+			if (requested === undefined) continue;
+			var evaluation = weakMapGet(moduleEvaluations, requested);
+			if (evaluation === undefined) continue;
+			if (waitFor === undefined) waitFor = [];
+			arrayPush(waitFor, evaluation);
+		}
+		weakMapSet(requestedModules, module, modules);
+		return waitFor;
+	}
+	// evaluateRequestedModule evaluates the module of request, a request of
+	// the ES module parent, unless it has begun to, and returns it; or
+	// undefined for a builtin module, a dependency of Ramune.Dependencies or
+	// a JSON or addon file, which parent's require loads.
+	function evaluateRequestedModule(request, parent) {
+		if (request.kind === 'builtin' || request.kind === 'dependency') return undefined;
+		if (request.kind === 'data') {
+			loadDataURL(request);
+			return dataModule(request);
+		}
+		if (request.format === 'json' || stringEndsWith(request.path, '.node')) return undefined;
+		if (request.suffix !== '') {
+			var moduleOfURL = urlModule(request);
+			if (moduleOfURL !== undefined) return moduleOfURL;
+		}
+		return loadModuleForImport(request.path, parent, 'link')[0];
 	}
 	// moduleSyntaxError returns the SyntaxError of content, the source of the
 	// module of the file filename, which does not parse: compiled is what
@@ -4990,7 +5195,10 @@ func nodeCompatJSSource() string {
 		function require(specifier) {
 			validateStringArgument(specifier, 'id');
 			if (specifier === '') throw new (resolutionErrors().ERR_INVALID_ARG_VALUE)('id', specifier, 'must be a non-empty string');
-			var request = resolveImport(module.filename, specifier);
+			var requested = weakMapGet(requestedModules, module);
+			var linked = requested === undefined ? undefined : mapGet(requested, specifier);
+			if (linked !== undefined && linked[1] !== undefined) return linked[1].exports;
+			var request = linked !== undefined ? linked[0] : resolveImport(module.filename, specifier);
 			if (request.kind === 'builtin') return builtinModuleExports(request.id);
 			if (request.kind === 'dependency') return request.exports;
 			if (request.kind === 'data') return dataModuleExports(request);
@@ -5661,22 +5869,10 @@ func nodeCompatJSSource() string {
 			var moduleOfURL = urlModule(request);
 			if (moduleOfURL !== undefined) return esModuleResult(moduleOfURL);
 		}
-		// As Node's createCJSModuleWrap and loadCJSModuleWithModuleLoad: the
-		// module is in the cache before it loads, and import() takes what
-		// Module._load returns (which a replaced Module._load may give
-		// without loading the module).
-		var moduleObj = cjsEmplaceModuleCacheEntry(filename);
-		var exports;
-		var loadedNow = false;
-		if (!moduleObj.loaded && weakMapGet(moduleEvaluations, moduleObj) === undefined) {
-			weakMapSet(moduleLoadKinds, moduleObj, 'import');
-			try {
-				exports = wrapModuleLoad(filename, undefined, false, kShouldSkipModuleHooks);
-			} finally {
-				weakMapDelete(moduleLoadKinds, moduleObj);
-			}
-			loadedNow = true;
-		}
+		var loaded = loadModuleForImport(filename, undefined, 'import');
+		var moduleObj = loaded[0];
+		var exports = loaded[1];
+		var loadedNow = loaded[2];
 		var format = weakMapGet(moduleFormats, moduleObj);
 		if (format === 'module' || format === 'module-async') return esModuleResult(moduleObj);
 		if (loadedNow) {
@@ -5694,6 +5890,28 @@ func nodeCompatJSSource() string {
 		var exportNames = weakMapGet(moduleExportNames, moduleObj);
 		if (exportNames === undefined) exportNames = cjsPreparseModuleExports(filename, true);
 		return commonJSNamespace(exports, exportNames);
+	}
+	// loadModuleForImport loads the module of the file filename, for import()
+	// or an ES module's request (kind, moduleLoadKinds), from the module
+	// parent, unless it has begun to load. As Node's createCJSModuleWrap and
+	// loadCJSModuleWithModuleLoad: the module is in the cache before it
+	// loads, and import() takes what Module._load returns (which a replaced
+	// Module._load may give without loading the module). It returns
+	// [module, exports, whether it loaded now].
+	function loadModuleForImport(filename, parent, kind) {
+		var moduleObj = cjsEmplaceModuleCacheEntry(filename);
+		var exports;
+		var loadedNow = false;
+		if (!moduleObj.loaded && weakMapGet(moduleEvaluations, moduleObj) === undefined) {
+			weakMapSet(moduleLoadKinds, moduleObj, kind);
+			try {
+				exports = wrapModuleLoad(filename, parent, false, kShouldSkipModuleHooks);
+			} finally {
+				weakMapDelete(moduleLoadKinds, moduleObj);
+			}
+			loadedNow = true;
+		}
+		return [moduleObj, exports, loadedNow];
 	}
 	// esModuleResult is the namespace of moduleObj, an ES module, or the
 	// Promise of it while the module evaluates (top-level await).
@@ -5748,7 +5966,7 @@ func nodeCompatJSSource() string {
 		var format = request.format;
 		if (format === 'wasm') throw new (importErrors().ERR_UNKNOWN_MODULE_FORMAT)(format, url);
 		if (format !== 'module' && format !== 'json') throwUnknownModuleFormat(url, format);
-		var source = new (nodeModule('internal/encoding').TextDecoder)().decode(request.source);
+		var source = dataModuleSource(request);
 		module = new Module(url, null);
 		module.filename = url;
 		module.paths = [];
@@ -5777,6 +5995,11 @@ func nodeCompatJSSource() string {
 		}
 		if (weakMapGet(moduleEvaluations, module) === undefined) module.loaded = true;
 		return module;
+	}
+	// dataModuleSource is the source of the module of request, that of a
+	// data: URL with its source (loadDataURL): the URL's body as UTF-8.
+	function dataModuleSource(request) {
+		return new (nodeModule('internal/encoding').TextDecoder)().decode(request.source);
 	}
 	// dataNamespace is the namespace of the module of request, that of a
 	// data: URL, or the Promise of it.

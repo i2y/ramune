@@ -186,7 +186,9 @@ func (r *Runtime) goModuleReadFunc() GoFunc {
 // (internal/importcall). The module of a data: URL has the URL as filename.
 // It returns [code, format], where format is
 // "commonjs", "module" (an ES module) or "module-async" (one with top-level
-// await, which its CommonJS keeps, for an async module wrapper); for a
+// await, which its CommonJS keeps, for an async module wrapper), and for an
+// ES module its module requests as a third element, [specifier,
+// attributes] each (importcall.ModuleRequests); for a
 // source that does not parse, [message, "syntax-error", line, startColumn,
 // endColumn, esm], where the source does not parse (findSyntaxError) and
 // whether it is an ES module.
@@ -256,7 +258,18 @@ func (r *Runtime) goModuleCompileFunc() GoFunc {
 
 		// The code is a function body in the module wrapper, where a
 		// hashbang is not valid syntax.
-		return []any{hashbangToComment(code), outFormat}, nil
+		result := []any{hashbangToComment(code), outFormat}
+		if isESM {
+			// The module requests, which the loader links and evaluates
+			// before the module (linkModuleGraph in nodecompat.go).
+			requests := importcall.ModuleRequests(source, filename)
+			list := make([]any, len(requests))
+			for i, request := range requests {
+				list[i] = []any{request.Specifier, request.Attributes}
+			}
+			result = append(result, list)
+		}
+		return result, nil
 	}
 }
 

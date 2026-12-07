@@ -1283,6 +1283,8 @@ Modules resolve as in Node.js: `require` and `require.resolve` follow Node's Com
 
 An ES module's `import.meta` is the object Node gives it: `url`, `filename`, `dirname`, `main` (true for the program's entry) and `resolve()`. `import()` and static imports also load the modules of `data:` URLs (JavaScript and JSON), as Node's loader does.
 
+The ES modules that `import()` and `require` load link as Node links them: the modules they import, at any depth, are resolved, their import attributes checked (a JSON module needs `with { type: 'json' }`) and their sources parsed before any of them runs. Then each module runs after the modules it imports, in order, and a module with top-level await holds up only the modules that import it. `require` does not take an ES module with top-level await anywhere in its graph (`ERR_REQUIRE_ASYNC_MODULE`).
+
 ## TypeScript-to-Go Transpiler
 
 Ramune ships a built-in TypeScript-to-Go transpiler that converts TS source to idiomatic Go: `number` → `float64`, classes → structs with methods, `Promise<T>` → `*promise.Promise[T]`, generics, enums, discriminated unions. A `go:` prefix lets you import any Go package from TypeScript. Two integration paths with different maturity profiles:
