@@ -669,7 +669,6 @@ Run `make bench` to reproduce.
 - **N-API / Native addons**: Not supported. Packages requiring `.node` native binaries won't work — use pure JS alternatives.
 - **HTTP self-fetch**: Ramune.serve() handlers cannot fetch their own server (same JS context deadlock).
 - **Windows**: JSC backend not available. Use `-tags ekuma` for Windows support.
-- **Linux multi-runtime (JSC)**: On arm64, `CGO_ENABLED=1` and gcc required (cgo signal forwarding for JSC GC). On x86_64, works without cgo.
 - **Multi-worker scaling (JSC)**: Scaling flattens around 4+ workers on macOS due to JSC shared-cache threading constraints.
 - **Ekuma backend**: No JIT, so CPU-bound JS is slower than JSC. No `Intl`: Ramune does not link Ekuma's optional `intl` package, which adds about 9MB. `WebAssembly` runs on wazero's interpreter, tens of times slower than on JSC, without shared memories or `Memory.prototype.toResizableBuffer()`. `ResourceLimits` enforces `MaxExecutionTime` only; memory, stack and GC limits are ignored.
 - **Native module instance lifecycle**: Struct instances returned to JS are not automatically freed when JS GC collects the object. Cleaned up on Runtime.Close().

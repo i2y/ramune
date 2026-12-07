@@ -8,10 +8,11 @@ import (
 	"time"
 )
 
-// JSC's collector thread can finish a collection, and arm the
-// FinalizationRegistry cleanup timer, after the engine thread went idle. The
-// engine thread sleeps in the native run loop, so the cleanup runs without
-// another operation: this test posts none while it waits.
+// A collection during an operation arms JSC's FinalizationRegistry cleanup
+// timer, which the engine thread's native run loop runs once the operation
+// has ended, while the engine thread waits for the next one: this test posts
+// none while it waits. (Only allocation collects, inside the operation:
+// JSC's collection timers are off, jscLoadedLocked.)
 func TestFinalizationRegistryCallbacksRunWhileIdle(t *testing.T) {
 	r, err := New(WithStdout(io.Discard), WithStderr(io.Discard))
 	if err != nil {
@@ -28,18 +29,23 @@ func TestFinalizationRegistryCallbacksRunWhileIdle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// The registered objects die young, and the allocation after them
+	// collects them before the script returns. It keeps each object
+	// reachable for a while, so that the JIT cannot leave it unallocated.
 	if err := r.Exec(`
 		const idleRegistry = new FinalizationRegistry(() => __frNotify());
 		for (let i = 0; i < 3000; i++) idleRegistry.register({ i }, i);
+		let garbage = [];
+		for (let i = 0; i < 200000; i++) {
+			garbage.push({ i, pad: new Array(16) });
+			if (garbage.length === 1000) garbage = [];
+		}
 	`); err != nil {
 		t.Fatal(err)
 	}
-	// JSGarbageCollect only asks for a collection; JSC runs it from a timer,
-	// after a delay it sizes from the heap: about 1 s on macOS, 7 s on Linux.
-	r.dispatch(func() { r.jsGarbageCollect(r.ctx) })
 	select {
 	case <-notified:
-	case <-time.After(30 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("no FinalizationRegistry cleanup callback ran while the runtime was idle")
 	}
 }

@@ -304,9 +304,7 @@ func getSharedHandle(cfg config) (uintptr, error) {
 		sharedHandleDone = true
 		return 0, sharedHandleErr
 	}
-	// On Linux, configure JSC's GC signal to avoid conflict with Go runtime.
-	configureJSCSignal(handle)
-
+	jscLoadedLocked(handle)
 	sharedHandle = handle
 	sharedHandleDone = true
 	return handle, nil

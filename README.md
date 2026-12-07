@@ -127,7 +127,7 @@ go install github.com/i2y/ramune/cmd/ramune@latest
 go install github.com/i2y/ramune/cmd/ramune-toolchain@latest  # for check / fmt / lint / compile / transpile / typegen
 ```
 
-Multi-runtime (RuntimePool, worker_threads) works out of the box on x86_64. On arm64, gcc is required for cgo signal forwarding (`apt install gcc`).
+Multi-runtime (RuntimePool, worker_threads) works out of the box, without cgo.
 
 #### Windows / Zero-dependency (Ekuma backend)
 
@@ -1293,7 +1293,6 @@ Ramune ships a built-in TypeScript-to-Go transpiler that converts TS source to i
 - **N-API / Native addons**: Not supported. Packages that require `.node` native binaries (e.g., `bcrypt`, `sharp`, `better-sqlite3`) will not work. Use pure JS alternatives instead.
 - **HTTP self-fetch**: Ramune.serve() handlers cannot fetch their own server (same JS context deadlock).
 - **Windows**: JSC backend not available. Use `-tags ekuma` for Windows support.
-- **Linux multi-runtime (JSC)**: Architecture-dependent signal handling. On arm64, `CGO_ENABLED=1` and gcc are required for multi-runtime (cgo's signal forwarding is needed for JSC's GC). On x86_64, multi-runtime works without cgo (`CGO_ENABLED=0`).
 - **Multi-worker scaling (JSC)**: Scaling flattens around 3-4 workers on macOS due to JSC JIT contention and purego FFI overhead. Linux (libjavascriptcoregtk) may differ.
 - **Ekuma backend**: No JIT, so CPU-bound JS is slower than JSC (see [Performance](#ekuma-backend-no-jit-pure-go)). No `Intl`: Ramune does not link Ekuma's optional `intl` package, which adds about 9MB. `WebAssembly` runs on wazero's interpreter, tens of times slower than on JSC, and has neither shared memories nor `Memory.prototype.toResizableBuffer()`, which need buffers that share the module's memory and Ekuma cannot make. `ResourceLimits` enforces `MaxExecutionTime` only; memory, stack and GC limits are ignored.
 - **Native module instance lifecycle**: Struct instances returned to JS are not automatically freed when the JS object is garbage collected. Instances are cleaned up when `Runtime.Close()` is called. For long-running servers creating many short-lived struct instances, this may cause increased memory usage.

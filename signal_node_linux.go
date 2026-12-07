@@ -26,10 +26,7 @@ var platformSignoNamesAfterIO = []signalName{{"SIGPOLL", syscall.SIGPOLL}, {"SIG
 // its own handler otherwise.
 func dieBySignal(signum int) {
 	runtime.LockOSThread()
-	// The kernel's struct sigaction, zeroed: SIG_DFL, no flags, an empty
-	// mask. 32 bytes hold it on every architecture.
-	var action [4]uint64
-	syscall.RawSyscall6(syscall.SYS_RT_SIGACTION, uintptr(signum), uintptr(unsafe.Pointer(&action)), 0, kernelSigsetBytes, 0, 0)
+	setSignalDefault(signum)
 	// The kernel's sigset_t, an array of unsigned longs, with signum.
 	const wordBits = uint(unsafe.Sizeof(uint(0)) * 8)
 	var set [kernelSigsetBytes / unsafe.Sizeof(uint(0))]uint
@@ -39,4 +36,14 @@ func dieBySignal(signum int) {
 	// As Go's runtime does when a signal it raises to die does not end the
 	// process, exit.
 	os.Exit(128 + signum)
+}
+
+// setSignalDefault gives signum its default action with rt_sigaction itself:
+// Go's runtime does not uninstall a handler it installed at startup
+// (signal.Reset only stops notifying).
+func setSignalDefault(signum int) {
+	// The kernel's struct sigaction, zeroed: SIG_DFL, no flags, an empty
+	// mask. 32 bytes hold it on every architecture.
+	var action [4]uint64
+	syscall.RawSyscall6(syscall.SYS_RT_SIGACTION, uintptr(signum), uintptr(unsafe.Pointer(&action)), 0, kernelSigsetBytes, 0, 0)
 }

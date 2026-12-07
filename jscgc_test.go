@@ -16,8 +16,12 @@ func TestJSCGCWhileGoCallbackRuns(t *testing.T) {
 	r := newOrSkip(t)
 	defer r.Close()
 
-	if os.Getenv("JSC_useConcurrentGC") != "" {
-		t.Skip("JSC_useConcurrentGC is set in the environment")
+	// The variables Ramune sets for JSC while it initializes (jscgc_jsc*.go).
+	jscVars := []string{"JSC_useConcurrentGC", "JSC_usePollingTraps"}
+	for _, name := range jscVars {
+		if os.Getenv(name) != "" {
+			t.Skipf("%s is set in the environment", name)
+		}
 	}
 
 	var spins int
@@ -42,7 +46,9 @@ func TestJSCGCWhileGoCallbackRuns(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if os.Getenv("JSC_useConcurrentGC") != "" {
-		t.Error("JSC_useConcurrentGC was left in the environment")
+	for _, name := range jscVars {
+		if os.Getenv(name) != "" {
+			t.Errorf("%s was left in the environment", name)
+		}
 	}
 }

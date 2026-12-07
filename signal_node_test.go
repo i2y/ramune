@@ -3,6 +3,9 @@
 package ramune
 
 import (
+	"bufio"
+	"bytes"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -84,11 +87,7 @@ func TestSignalExitOfProgram(t *testing.T) {
 		t.Skipf("runtime unavailable: %v", err)
 	}
 	probe.Close()
-	program := func(path string) *exec.Cmd {
-		cmd := exec.Command(os.Args[0], "-test.run=^$")
-		cmd.Env = append(os.Environ(), "RAMUNE_TEST_SIGNAL_PROGRAM="+path)
-		return cmd
-	}
+	program := signalProgram
 	dir := t.TempDir()
 	write := func(name, code string) string {
 		path := filepath.Join(dir, name)
@@ -156,6 +155,75 @@ func TestSignalExitOfProgram(t *testing.T) {
 	if err != nil || string(out) != "done\n" || time.Since(start) > 10*time.Second {
 		t.Fatalf("a program whose only handle watches SIGINT: %q, %v after %v", out, err, time.Since(start))
 	}
+}
+
+// A program that listens for SIGUSR1 gets the SIGUSR1 it sends itself and
+// one from another process. JavaScriptCore on Linux took SIGUSR1 for its
+// garbage collector and crashed on either; it now gets a signal Ramune
+// chooses (jscgc_jsc_linux.go), and writes nothing to stderr about it: no
+// warning about the handler it replaces, and no error about a JSC_* variable
+// that is not one of its options.
+func TestSignalUSR1ReachesListener(t *testing.T) {
+	probe, err := New(NodeCompat())
+	if err != nil {
+		t.Skipf("runtime unavailable: %v", err)
+	}
+	probe.Close()
+	path := filepath.Join(t.TempDir(), "usr1.js")
+	code := strings.Join([]string{
+		"let count = 0;",
+		"process.on('SIGUSR1', (name) => { console.log('got', name); if (++count === 2) process.exit(0); });",
+		"process.kill(process.pid, 'SIGUSR1');",
+		"setTimeout(() => {}, 20000);",
+	}, "\n")
+	if err := os.WriteFile(path, []byte(code), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := signalProgram(path)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	out := bufio.NewReader(stdout)
+	first, err := out.ReadString('\n')
+	if first != "got SIGUSR1\n" {
+		cmd.Wait()
+		t.Fatalf("the SIGUSR1 the program sent itself: output %q (%v), %v, stderr %q", first, err, cmd.ProcessState, stderr.String())
+	}
+	if err := cmd.Process.Signal(syscall.SIGUSR1); err != nil {
+		t.Fatal(err)
+	}
+	rest, _ := io.ReadAll(out)
+	if err := cmd.Wait(); err != nil || string(rest) != "got SIGUSR1\n" {
+		t.Fatalf("a SIGUSR1 from another process: output %q, %v, stderr %q", rest, err, stderr.String())
+	}
+	if !jscVarsSet() && stderr.Len() != 0 {
+		t.Fatalf("stderr %q", stderr.String())
+	}
+}
+
+// jscVarsSet reports whether the environment has a JSC_* variable, which
+// JavaScriptCore reads as one of its options and may write about to stderr.
+func jscVarsSet() bool {
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "JSC_") {
+			return true
+		}
+	}
+	return false
+}
+
+// signalProgram is a process of the test binary that runs the program at
+// path as the ramune command runs a program (the init function above).
+func signalProgram(path string) *exec.Cmd {
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), "RAMUNE_TEST_SIGNAL_PROGRAM="+path)
+	return cmd
 }
 
 func exitStatus(err error) (syscall.WaitStatus, bool) {
