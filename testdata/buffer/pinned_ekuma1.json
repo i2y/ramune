@@ -7,13 +7,6 @@
     },
     "reason": "Ekuma throws its own RangeError message for the negative byteOffset that Node's fromArrayBuffer passes to the typed array constructor"
   },
-  "48": {
-    "result": [
-      0,
-      0
-    ],
-    "reason": "Ramune emulates SharedArrayBuffer with a proxy store because the engine SharedArrayBuffer cannot be used by the native typed-array constructors"
-  },
   "209": {
     "result": {
       "code": null,

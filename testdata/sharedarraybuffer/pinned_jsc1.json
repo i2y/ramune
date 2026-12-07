@@ -1,0 +1,31 @@
+{
+  "22": {
+    "result": [
+      [
+        "returned",
+        4
+      ],
+      [
+        "returned",
+        {
+          "object": "[object SharedArrayBuffer]",
+          "props": {}
+        }
+      ],
+      [
+        "returned",
+        false
+      ],
+      false
+    ],
+    "reason": "On JavaScriptCore a SharedArrayBuffer is an ArrayBuffer over shared memory with SharedArrayBuffer.prototype (sharedbuf_jsc.go), so ArrayBuffer's own accessors and methods accept it"
+  },
+  "23": {
+    "result": {
+      "error": "RangeError",
+      "code": null,
+      "message": "Growable SharedArrayBuffers are not supported on JavaScriptCore"
+    },
+    "reason": "JavaScriptCore makes no ArrayBuffer over external memory that can grow, so a SharedArrayBuffer with a maxByteLength fails to allocate"
+  }
+}

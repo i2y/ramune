@@ -149,13 +149,19 @@ function requireArguments(count, required, method) {
 }
 
 // An ArrayBuffer has an [[ArrayBufferData]] internal slot that is not shared.
+// NodeCompat's SharedArrayBuffers on JavaScriptCore (sharedbuf_jsc.go) pass
+// ArrayBuffer's brand check; isSharedArrayBuffer (webmessaging.go) tells
+// them apart.
+var platformInternal = globalThis.__ramuneWebInternal;
+var isSharedArrayBuffer = platformInternal && typeof platformInternal.isSharedArrayBuffer === 'function' ?
+	platformInternal.isSharedArrayBuffer : function() { return false; };
 function isArrayBuffer(value) {
 	try {
 		call(arrayBufferByteLength, value);
-		return true;
 	} catch (notArrayBuffer) {
 		return false;
 	}
+	return !isSharedArrayBuffer(value);
 }
 
 function isTypedArray(value) {

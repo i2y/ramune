@@ -170,8 +170,10 @@ func (r *Runtime) installWorkerThreads() error {
 			a, b := hub.pair(ports)
 			return []any{float64(a), float64(b)}, nil
 		},
-		// hub_post(id, kind, data, ports, ...buffers) posts a message on the
-		// endpoint id; hub_postTo puts it in the queue of id itself.
+		// hub_post(id, kind, data, ports, parcel, ...buffers) posts a
+		// message on the endpoint id; hub_postTo puts it in the queue of id
+		// itself. parcel holds the memories of the message's
+		// SharedArrayBuffers (sharedbuf.go), or is 0.
 		"hub_post": func(args []any) (any, error) {
 			hub.post(hubIDArg(args, 0), hubMessageArgs(args))
 			return nil, nil
@@ -215,9 +217,9 @@ func (r *Runtime) installWorkerThreads() error {
 			ports.deliver = fn
 			return nil, nil
 		},
-		// worker_create(options, kind, data, ports, ...buffers) starts a
-		// worker whose first message is the rest of the arguments, and
-		// returns [threadId, the parent's endpoint].
+		// worker_create(options, kind, data, ports, parcel, ...buffers)
+		// starts a worker whose first message is the rest of the arguments,
+		// and returns [threadId, the parent's endpoint].
 		"worker_create": func(args []any) (any, error) {
 			var opts workerOptions
 			s, _ := goFuncArg(args, 0).(string)
@@ -289,7 +291,7 @@ func hubIDArg(args []any, i int) uint64 {
 	return 0
 }
 
-// hubMessageArgs reads (id, kind, data, ports, ...buffers) into a message,
+// hubMessageArgs reads (id, kind, data, ports, parcel, ...buffers) into a message,
 // where ports is a JSON array of endpoint ids.
 func hubMessageArgs(args []any) *hubMessage {
 	m := &hubMessage{}
@@ -298,7 +300,8 @@ func hubMessageArgs(args []any) *hubMessage {
 	if s, _ := goFuncArg(args, 3).(string); s != "" {
 		_ = json.Unmarshal([]byte(s), &m.ports)
 	}
-	for i := 4; i < len(args); i++ {
+	m.shared = takeSABParcel(parcelArg(args, 4))
+	for i := 5; i < len(args); i++ {
 		b, _ := args[i].([]byte)
 		m.buffers = append(m.buffers, b)
 	}
@@ -520,7 +523,7 @@ function errorCodes() { return nodeModule('internal/errors').codes; }
 function validators() { return nodeModule('internal/validators'); }
 
 function postTo(id, kind, message) {
-	reflectApply(hubNatives.postTo, undefined, [id, kind, message.data, message.ports].concat(message.buffers));
+	reflectApply(hubNatives.postTo, undefined, [id, kind, message.data, message.ports, messaging.packShared(message.shared || [])].concat(message.buffers));
 }
 
 // --- MessagePort: Node.js's NodeEventTarget, ref() and unref() ---
@@ -884,13 +887,13 @@ function pipeWithoutWarning(source, destination) {
 }
 
 function workerReceiver(worker, state) {
-	return function receive(kind, data, portsJSON, code, buffers) {
+	return function receive(kind, data, portsJSON, code, buffers, shared) {
 		switch (kind) {
 		case '': {
 			var type = 'message';
 			var value;
 			try {
-				value = messaging.deserialize(data, portsJSON, buffers).value;
+				value = messaging.deserialize(data, portsJSON, buffers, shared).value;
 			} catch (error) {
 				type = 'messageerror';
 				value = error;
@@ -916,7 +919,7 @@ function workerReceiver(worker, state) {
 			});
 			return;
 		case 'error': {
-			var error = deserializeError(messaging.deserialize(data, portsJSON, buffers).value);
+			var error = deserializeError(messaging.deserialize(data, portsJSON, buffers, shared).value);
 			queueTask(function() { worker.emit('error', error); });
 			return;
 		}
@@ -1014,7 +1017,7 @@ function makeWorkerClass(EventEmitter) {
 				shareEnv: env.shareEnv === true,
 				ownEnv: env.ownEnv === true,
 				env: env.env
-			}), '', start.data, start.ports].concat(start.buffers));
+			}), '', start.data, start.ports, messaging.packShared(start.shared)].concat(start.buffers));
 
 			var Readable = nodeModule('stream').Readable;
 			var stdout = new Readable({ read: function() {} });
@@ -1051,7 +1054,7 @@ function makeWorkerClass(EventEmitter) {
 				transfer = transfer.transfer;
 			}
 			var message = messaging.serialize(value, transfer === undefined || transfer === null ? [] : transfer);
-			reflectApply(hubNatives.post, undefined, [state.parentEnd, '', message.data, message.ports].concat(message.buffers));
+			reflectApply(hubNatives.post, undefined, [state.parentEnd, '', message.data, message.ports, messaging.packShared(message.shared)].concat(message.buffers));
 		}
 
 		terminate() {

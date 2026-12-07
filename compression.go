@@ -509,15 +509,19 @@ function toFormat(value, interfaceName) {
 	return format;
 }
 
-// The ArrayBuffer.prototype.byteLength getter accepts exactly the
-// ArrayBuffers that are not shared.
+// The ArrayBuffer.prototype.byteLength getter accepts the ArrayBuffers, and
+// on JavaScriptCore NodeCompat's SharedArrayBuffers (sharedbuf_jsc.go),
+// which isSharedArrayBuffer (webmessaging.go) tells apart.
+var webInternal = globalThis.__ramuneWebInternal;
+var isSharedArrayBuffer = webInternal && typeof webInternal.isSharedArrayBuffer === 'function' ?
+	webInternal.isSharedArrayBuffer : function() { return false; };
 function isArrayBuffer(value) {
 	try {
 		arrayBufferByteLength.call(value);
-		return true;
 	} catch (e) {
 		return false;
 	}
+	return !isSharedArrayBuffer(value);
 }
 
 // A chunk must be a BufferSource: an ArrayBuffer, or a view on one, but not

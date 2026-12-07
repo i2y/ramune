@@ -443,14 +443,19 @@ function streamIsLockedOrDisturbed(stream) {
 // BufferSource conversion with the built-in accessors, kept before user code
 // runs: a BufferSource is an ArrayBuffer or a view on one, not a
 // SharedArrayBuffer. https://webidl.spec.whatwg.org/#BufferSource
+// NodeCompat's SharedArrayBuffers on JavaScriptCore (sharedbuf_jsc.go) pass
+// ArrayBuffer's brand check; isSharedArrayBuffer (webmessaging.go) tells
+// them apart.
 var bufferSourceView = ` + bufferSourceViewJS + `;
+var isSharedArrayBuffer = typeof internal.isSharedArrayBuffer === 'function' ? internal.isSharedArrayBuffer : function() { return false; };
 var arrayBufferByteLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
 var typedArrayName = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
 var typedArrayBuffer = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'buffer').get;
 var dataViewBuffer = Object.getOwnPropertyDescriptor(DataView.prototype, 'buffer').get;
 var isView = ArrayBuffer.isView;
 function isArrayBuffer(value) {
-	try { callFunction(arrayBufferByteLength, value); return true; } catch (e) { return false; }
+	try { callFunction(arrayBufferByteLength, value); } catch (e) { return false; }
+	return !isSharedArrayBuffer(value);
 }
 // The buffer a typed array or a DataView views. The toStringTag accessor
 // returns undefined for anything but a typed array, so telling them apart
@@ -478,6 +483,8 @@ function convertBodyInit(body) {
 		}
 		if (isArrayBuffer(body)) return new BufferSourceBytes(copyBytes(bufferSourceView(body)));
 	}
+	// A SharedArrayBuffer matches none of the union's buffer types, so it
+	// becomes a string, as any other object.
 	return usvString(body);
 }
 // https://fetch.spec.whatwg.org/#concept-bodyinit-extract, given a value

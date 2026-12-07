@@ -472,11 +472,6 @@ const of = (...items) => {
 Buffer.of = of;
 
 ObjectSetPrototypeOf(Buffer, Uint8Array);
-// Ramune: the SharedArrayBuffer compatibility layer may wrap the global typed-array
-// constructor after startup. Preserve that public constructor identity while the
-// class itself still extends the startup intrinsic.
-if (internalBinding('ramune').uint8Array !== undefined)
-  ObjectSetPrototypeOf(Buffer, internalBinding('ramune').uint8Array);
 
 /**
  * Creates a new filled Buffer instance.

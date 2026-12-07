@@ -284,25 +284,25 @@ function isDataView(value) {
 }
 var arrayBufferPrototypeGetByteLength = lazyUncurry(prototypeGetter('ArrayBuffer', 'byteLength'));
 function isArrayBuffer(value) {
-	return tryBrand(arrayBufferPrototypeGetByteLength, value);
+	return tryBrand(arrayBufferPrototypeGetByteLength, value) && !isEmulatedSharedArrayBuffer(value);
 }
 var sharedArrayBufferGetByteLength;
 if (intrinsicCaptures.SharedArrayBuffer !== undefined) {
 	sharedArrayBufferGetByteLength = lazyUncurry(prototypeGetter('SharedArrayBuffer', 'byteLength'));
 }
+// The SharedArrayBuffer that NodeCompat installs on JavaScriptCore
+// (sharedbuf_jsc.go) is an ArrayBuffer to the engine, whose prototype is
+// SharedArrayBuffer.prototype. captureStartupGlobals takes the check that
+// tells one apart, which neither throws nor runs user code.
+var startupIsEmulatedSharedArrayBuffer;
+function isEmulatedSharedArrayBuffer(value) {
+	return startupIsEmulatedSharedArrayBuffer !== undefined && startupIsEmulatedSharedArrayBuffer(value);
+}
 function isSharedArrayBuffer(value) {
 	if (sharedArrayBufferGetByteLength !== undefined && tryBrand(sharedArrayBufferGetByteLength, value)) {
 		return true;
 	}
-	// Ramune's SharedArrayBuffer is a polyfill installed after the console. Its
-	// instances carry their identifier and length as own data properties. Read
-	// the property descriptors (never the values through user-visible getters)
-	// so this stays side-effect free and independent of mutable prototypes.
-	if ((typeof value !== 'object' && typeof value !== 'function') || value === null) return false;
-	var idDescriptor = reflectGetOwnPropertyDescriptor(value, '_sabId');
-	var lengthDescriptor = reflectGetOwnPropertyDescriptor(value, 'byteLength');
-	return idDescriptor !== undefined && lengthDescriptor !== undefined &&
-		typeof idDescriptor.value === 'number' && typeof lengthDescriptor.value === 'number';
+	return isEmulatedSharedArrayBuffer(value);
 }
 function isAnyArrayBuffer(value) {
 	return isArrayBuffer(value) || isSharedArrayBuffer(value);
@@ -584,7 +584,8 @@ function ensureNodeLoader() {
 			compileNodeModule: compileNodeModuleGo,
 			nodeNatives: nodeNativesGo,
 			modules: objectCreate(null),
-			uint8Array: startupUint8Array,
+			sharedArrayBuffer: startupSharedArrayBuffer,
+			sharedArrayBufferByteLength: startupSharedArrayBufferByteLength,
 			webBlob: startupBlob,
 			webFile: startupFile,
 			webResolveObjectURL: startupResolveObjectURL,
@@ -656,14 +657,17 @@ function loadInspectModule() {
 }
 
 // The globals that later install steps define, which the Node modules use
-// as Node's internals use theirs: the typed array constructors (wrapped by
-// the SharedArrayBuffer polyfill), Blob, File, blob URLs, DOMException, atob,
-// btoa and process. captureStartupGlobals runs once, after the last install step and
-// before any user code (captureStartupGlobalsLocked in nodelib.go).
+// as Node's internals use theirs: SharedArrayBuffer, Blob, File, blob URLs,
+// DOMException, atob, btoa and process. captureStartupGlobals runs once,
+// after the last install step and before any user code
+// (captureStartupGlobalsLocked in nodelib.go).
 var startupBlob;
 var startupFile;
 var startupResolveObjectURL;
-var startupUint8Array;
+// The global SharedArrayBuffer and its byteLength accessor, uncurried: the
+// engine's, or the one NodeCompat installs on JavaScriptCore.
+var startupSharedArrayBuffer;
+var startupSharedArrayBufferByteLength;
 var startupDOMException;
 var startupAtob;
 var startupBtoa;
@@ -800,7 +804,14 @@ function captureStartupGlobals() {
 	if (webEvents !== null && typeof webEvents === 'object' && typeof webEvents.reportException === 'function') startupReportException = webEvents.reportException;
 	if (webEvents !== null && typeof webEvents === 'object' && typeof webEvents.markPromiseAsHandled === 'function') startupMarkPromiseAsHandled = webEvents.markPromiseAsHandled;
 	if (webEvents !== null && typeof webEvents === 'object' && typeof webEvents.isAbortSignal === 'function') startupIsAbortSignal = webEvents.isAbortSignal;
-	if (typeof globalObject.Uint8Array === 'function') startupUint8Array = globalObject.Uint8Array;
+	var sharedArrayBufferConstructor = globalObject.SharedArrayBuffer;
+	if (typeof sharedArrayBufferConstructor === 'function') {
+		var sharedArrayBufferByteLength = reflectGetOwnPropertyDescriptor(sharedArrayBufferConstructor.prototype, 'byteLength');
+		if (sharedArrayBufferByteLength !== undefined && typeof sharedArrayBufferByteLength.get === 'function') {
+			startupSharedArrayBuffer = sharedArrayBufferConstructor;
+			startupSharedArrayBufferByteLength = uncurryThis(sharedArrayBufferByteLength.get);
+		}
+	}
 	if (typeof globalObject.Blob === 'function') startupBlob = globalObject.Blob;
 	if (typeof globalObject.File === 'function') startupFile = globalObject.File;
 	if (typeof globalObject.DOMException === 'function') startupDOMException = globalObject.DOMException;
@@ -809,6 +820,9 @@ function captureStartupGlobals() {
 	if (globalObject.console !== null && typeof globalObject.console === 'object') startupConsole = globalObject.console;
 	var webInternal = globalObject.__ramuneWebInternal;
 	if (webInternal && typeof webInternal.isBlob === 'function') startupIsBlob = webInternal.isBlob;
+	if (webInternal && webInternal.sharedMemory && webInternal.sharedMemory.emulated === true) {
+		startupIsEmulatedSharedArrayBuffer = webInternal.sharedMemory.is;
+	}
 	if (webInternal && typeof webInternal.createBlob === 'function') startupCreateBlob = webInternal.createBlob;
 	if (webInternal && webInternal.streams && typeof webInternal.streams.cancel === 'function') startupReadableStreamCancel = webInternal.streams.cancel;
 	if (webInternal && typeof webInternal.cryptoKeySlots === 'function') startupCryptoKeySlots = webInternal.cryptoKeySlots;

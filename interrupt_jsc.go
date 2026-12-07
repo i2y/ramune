@@ -103,6 +103,10 @@ func (r *Runtime) enableInterruptLocked() {
 // ends the same way. Safe to call from any goroutine.
 func (r *Runtime) interruptJS() {
 	r.interrupted.Store(true)
+	// An Atomics.wait waits in Go, where the watchdog does not reach.
+	if m := r.sabMgr; m != nil {
+		m.interrupt()
+	}
 }
 
 // forgetInterruptLocked removes r from the callback's Runtimes. Must be

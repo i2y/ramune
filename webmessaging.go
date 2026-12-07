@@ -201,8 +201,32 @@ function checkCloneable(value) {
 	if (uncloneableObjects.has(value)) throw dataCloneError('Cannot clone object of unsupported type.');
 }
 
+// SharedArrayBuffers are what the step that installs them later
+// (sharedbuf_*.go) gives webInternal.sharedMemory: is(value), clone(buffer),
+// pack(buffers) and unpack(parcel). Without it, an engine's own are cloned
+// as themselves and cannot leave the Runtime.
+var engineSharedArrayBufferByteLength = typeof SharedArrayBuffer === 'function' ?
+	(Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength') || {}).get : undefined;
 function isSharedArrayBuffer(value) {
-	return typeof globalThis.SharedArrayBuffer === 'function' && value instanceof globalThis.SharedArrayBuffer;
+	var shared = webInternal.sharedMemory;
+	if (shared !== undefined) return shared.is(value);
+	if (typeof engineSharedArrayBufferByteLength !== 'function' || typeof value !== 'object' || value === null) return false;
+	try {
+		Reflect.apply(engineSharedArrayBufferByteLength, value, []);
+		return true;
+	} catch (notShared) {
+		return false;
+	}
+}
+// The BufferSource conversions of the other platform objects reject what
+// this tells: a buffer that passes ArrayBuffer's brand check may be one of
+// NodeCompat's SharedArrayBuffers on JavaScriptCore.
+webInternal.isSharedArrayBuffer = isSharedArrayBuffer;
+
+// A SharedArrayBuffer's clone is another SharedArrayBuffer over its memory.
+function cloneSharedArrayBuffer(value) {
+	var shared = webInternal.sharedMemory;
+	return shared !== undefined ? shared.clone(value) : value;
 }
 
 function cloneArrayBufferContents(buffer) {
@@ -404,10 +428,6 @@ function serializeValue(value, memory) {
 	if (type === 'function' || type === 'symbol') throw dataCloneError('The value is not serializable');
 	if (memory.has(value)) return memory.get(value);
 
-	if (isSharedArrayBuffer(value)) {
-		memory.set(value, value);
-		return value;
-	}
 	if (value instanceof ArrayBuffer) {
 		var bufferCopy = cloneArrayBufferContents(value);
 		memory.set(value, bufferCopy);
@@ -440,6 +460,16 @@ function serializeValue(value, memory) {
 			createDataProperty(fastObject, fastObjKey, serializeValue(value[fastObjKey], memory));
 		}
 		return fastObject;
+	}
+	// The brand check of a SharedArrayBuffer throws for every other object,
+	// which made it the most expensive check of the hot path on Ekuma; past
+	// the fast paths, a SharedArrayBuffer whose prototype is Object.prototype
+	// or null clones as an ordinary object, as the fast path clones any object
+	// with internal slots.
+	if (isSharedArrayBuffer(value)) {
+		var sharedClone = cloneSharedArrayBuffer(value);
+		memory.set(value, sharedClone);
+		return sharedClone;
 	}
 
 	var tag = objectToString.call(value);
@@ -613,7 +643,7 @@ class MessagePort extends EventTarget {
 		var endpoint = state.endpoint;
 		if (endpoint.hubId !== 0) {
 			var outgoing = serializeForHub(message, transfer, this);
-			if (!endpoint.closed) hub.post(endpoint.hubId, '', outgoing.data, outgoing.ports, outgoing.buffers);
+			if (!endpoint.closed) hub.post(endpoint.hubId, '', outgoing.data, outgoing.ports, outgoing.shared, outgoing.buffers);
 			return;
 		}
 		var serialized = serializeWithTransfer(message, transfer, this);
@@ -845,12 +875,13 @@ var errorConstructors = {
 };
 
 // The state of one serialization: the objects serialized so far, the
-// buffers, and the transferred ports with their indexes in the message's
-// port list.
+// buffers, the SharedArrayBuffers, and the transferred ports with their
+// indexes in the message's port list.
 function RecordWriter(ports) {
 	this.memory = new Map();
 	this.count = 0;
 	this.buffers = [];
+	this.shared = [];
 	this.ports = ports;
 }
 
@@ -936,11 +967,6 @@ function serializeRecord(value, writer) {
 		remember(writer, value);
 		return ['P', portIndex];
 	}
-	if (isSharedArrayBuffer(value)) {
-		if (value._sabId === undefined) throw dataCloneError('The SharedArrayBuffer cannot be shared with another thread');
-		remember(writer, value);
-		return ['SB', value._sabId, value.byteLength];
-	}
 	if (value instanceof ArrayBuffer) return serializeRecordBuffer(value, writer);
 	if (ArrayBuffer.isView(value)) return serializeRecordView(value, writer);
 	checkCloneable(value);
@@ -956,6 +982,13 @@ function serializeRecord(value, writer) {
 		remember(writer, value);
 		keys = Object.keys(value);
 		return ['O', serializeRecordProperties(value, writer, keys)];
+	}
+	// After the fast paths, as in serializeValue.
+	if (isSharedArrayBuffer(value)) {
+		if (webInternal.sharedMemory === undefined) throw dataCloneError('The SharedArrayBuffer cannot be shared with another thread');
+		remember(writer, value);
+		writer.shared.push(value);
+		return ['SB', writer.shared.length - 1];
 	}
 
 	var tag = objectToString.call(value);
@@ -1028,10 +1061,11 @@ function serializeRecord(value, writer) {
 }
 
 // The state of one deserialization.
-function RecordReader(buffers, ports) {
+function RecordReader(buffers, ports, shared) {
 	this.objects = [];
 	this.buffers = buffers;
 	this.ports = ports;
+	this.shared = shared || [];
 }
 
 function corrupt() {
@@ -1087,9 +1121,8 @@ function deserializeRecord(record, reader) {
 		break;
 	}
 	case 'SB':
-		out = Object.create(globalThis.SharedArrayBuffer.prototype);
-		out._sabId = record[1];
-		out.byteLength = record[2];
+		out = reader.shared[record[1]];
+		if (out === undefined) throw corrupt();
 		break;
 	case 'V': {
 		objects.push(undefined);
@@ -1184,7 +1217,7 @@ function hubIdOf(port) {
 		var item = queued[i];
 		if (item.messageError) continue;
 		var message = serializeForHub(item.data, item.ports, null);
-		hub.postTo(ids[1], '', message.data, message.ports, message.buffers);
+		hub.postTo(ids[1], '', message.data, message.ports, message.shared, message.buffers);
 	}
 	return ids[1];
 }
@@ -1239,13 +1272,25 @@ function serializeForHub(value, transferInput, sourcePort) {
 			hubIds.push(id);
 		}
 	}
-	return { data: data, buffers: writer.buffers, ports: JSON.stringify(hubIds) };
+	return { data: data, buffers: writer.buffers, shared: writer.shared, ports: JSON.stringify(hubIds) };
+}
+
+// packShared gives the natives that post a message the parcel of its
+// SharedArrayBuffers' memories (sharedbuf.go), or 0 when it has none. It
+// runs just before the native, so that nothing can throw in between.
+function packShared(shared) {
+	return shared.length === 0 ? 0 : webInternal.sharedMemory.pack(shared);
+}
+
+// unpackShared is the SharedArrayBuffers of a delivered message's parcel.
+function unpackShared(parcel) {
+	return parcel && webInternal.sharedMemory !== undefined ? webInternal.sharedMemory.unpack(parcel) : [];
 }
 
 // deserializeFromHub is StructuredDeserializeWithTransfer of a message that
 // came through the hub. The Runtime adopts the endpoints the message
 // transfers, even when deserialization throws, so that they get closed then.
-function deserializeFromHub(data, portsJSON, buffers) {
+function deserializeFromHub(data, portsJSON, buffers, shared) {
 	var ids = JSON.parse(portsJSON);
 	var ports = [];
 	for (var i = 0; i < ids.length; i++) {
@@ -1256,7 +1301,7 @@ function deserializeFromHub(data, portsJSON, buffers) {
 	}
 	try {
 		var record = JSON.parse(data);
-		return { value: deserializeRecord(record, new RecordReader(buffers, ports)), ports: ports };
+		return { value: deserializeRecord(record, new RecordReader(buffers, ports, shared)), ports: ports };
 	} catch (e) {
 		for (var pi = 0; pi < ports.length; pi++) ports[pi].close();
 		throw e;
@@ -1266,10 +1311,10 @@ function deserializeFromHub(data, portsJSON, buffers) {
 // The steps of a message that reached a port's endpoint through the hub: the
 // port's task, as for a message posted in this Runtime, which fires
 // messageerror when the message cannot be deserialized.
-function receiveHubMessage(endpoint, data, portsJSON, buffers) {
+function receiveHubMessage(endpoint, data, portsJSON, buffers, shared) {
 	var item;
 	try {
-		var message = deserializeFromHub(data, portsJSON, buffers);
+		var message = deserializeFromHub(data, portsJSON, buffers, shared);
 		item = { data: message.value, ports: Object.freeze(message.ports.slice()) };
 	} catch (e) {
 		item = { data: e, ports: Object.freeze([]), messageError: true };
@@ -1296,19 +1341,22 @@ function receiveHubClose(endpoint) {
 	});
 }
 
-// The function the hub delivers each message with.
-function hubDeliver(id, kind, data, portsJSON, code) {
+// The function the hub delivers each message with: (id, kind, data, ports,
+// code, parcel, ...buffers). The parcel is unpacked at once, while the call
+// that delivers the message holds it.
+function hubDeliver(id, kind, data, portsJSON, code, parcel) {
 	var buffers = [];
-	for (var i = 5; i < arguments.length; i++) buffers.push(arguments[i]);
+	for (var i = 6; i < arguments.length; i++) buffers.push(arguments[i]);
+	var shared = unpackShared(parcel);
 	var receiver = hubReceivers.get(id);
 	if (receiver !== undefined) {
-		receiver(kind, data, portsJSON, code, buffers);
+		receiver(kind, data, portsJSON, code, buffers, shared);
 		return;
 	}
 	var endpoint = hubEndpoints.get(id);
 	if (endpoint === undefined) return;
 	if (kind === 'close') receiveHubClose(endpoint);
-	else receiveHubMessage(endpoint, data, portsJSON, buffers);
+	else receiveHubMessage(endpoint, data, portsJSON, buffers, shared);
 }
 
 // receiveMessageOnPort's steps: the port's next message, taken now.
@@ -1414,11 +1462,11 @@ Object.defineProperty(webInternal, 'takeMessaging', {
 				var apply = Reflect.apply;
 				hub = {
 					pair: natives.pair,
-					post: function(id, kind, data, ports, buffers) {
-						apply(natives.post, undefined, [id, kind, data, ports].concat(buffers));
+					post: function(id, kind, data, ports, shared, buffers) {
+						apply(natives.post, undefined, [id, kind, data, ports, packShared(shared)].concat(buffers));
 					},
-					postTo: function(id, kind, data, ports, buffers) {
-						apply(natives.postTo, undefined, [id, kind, data, ports].concat(buffers));
+					postTo: function(id, kind, data, ports, shared, buffers) {
+						apply(natives.postTo, undefined, [id, kind, data, ports, packShared(shared)].concat(buffers));
 					},
 					release: natives.release,
 					adopt: natives.adopt,
@@ -1428,12 +1476,15 @@ Object.defineProperty(webInternal, 'takeMessaging', {
 				};
 				natives.onDeliver(hubDeliver);
 			},
-			// serialize(value, transfer) → { data, buffers, ports } and
-			// deserialize(data, ports, buffers) → { value, ports }.
+			// serialize(value, transfer) → { data, buffers, shared, ports }
+			// and deserialize(data, ports, buffers, shared) → { value,
+			// ports }; packShared(shared) is the parcel argument of the
+			// natives that post a message.
 			serialize: function(value, transfer) { return serializeForHub(value, transfer, null); },
 			deserialize: deserializeFromHub,
+			packShared: packShared,
 			// The receiver of the messages of a hub endpoint that is not a
-			// port's: receiver(kind, data, ports, code, buffers).
+			// port's: receiver(kind, data, ports, code, buffers, shared).
 			setReceiver: function(id, receiver) { hubReceivers.set(id, receiver); },
 			deleteReceiver: function(id) { hubReceivers.delete(id); },
 			// The port of a hub endpoint this Runtime adopts.

@@ -179,6 +179,12 @@ if (!globalThis.__ramuneWebInternal) {
 }
 var streams = internal.streams;
 if (!streams) throw new Error('Web Streams must be installed before Blob');
+// A BlobPart's BufferSource is neither a SharedArrayBuffer nor a view on one
+// (isSharedArrayBuffer, webmessaging.go). A SharedArrayBuffer matches none of
+// the union's buffer types and becomes a string; a view on one converts to
+// its typed array type, which throws.
+// https://webidl.spec.whatwg.org/#es-union
+var isSharedArrayBuffer = typeof internal.isSharedArrayBuffer === 'function' ? internal.isSharedArrayBuffer : function() { return false; };
 
 var blobStates = new WeakMap();
 var fileStates = new WeakMap();
@@ -209,9 +215,14 @@ function blobPartsToItems(parts) {
 		}
 		if (next.done) break;
 		var part = next.value;
-		if (part instanceof ArrayBuffer) {
+		if (isSharedArrayBuffer(part)) {
+			items.push({ string: usvString(part) });
+		} else if (part instanceof ArrayBuffer) {
 			items.push({ bytes: copyBytes(new Uint8Array(part)) });
 		} else if (ArrayBuffer.isView(part)) {
+			if (isSharedArrayBuffer(part.buffer)) {
+				throw new TypeError("Failed to construct 'Blob': The provided ArrayBufferView value must not be shared.");
+			}
 			items.push({ bytes: bytesFromView(part) });
 		} else if (blobStates.has(part)) {
 			items.push({ bytes: blobStates.get(part).bytes });

@@ -29,8 +29,9 @@ const bufferSourceViewJS = `(function() {
 	var dataViewByteOffset = getter(DataView.prototype, 'byteOffset');
 	var dataViewByteLength = getter(DataView.prototype, 'byteLength');
 	var buffers = [getter(ArrayBuffer.prototype, 'byteLength')];
-	// Only a native SharedArrayBuffer has the accessor; the one NodeCompat
-	// emulates on JavaScriptCore has none.
+	// Only an engine's own SharedArrayBuffer has the accessor; the one
+	// NodeCompat installs on JavaScriptCore (sharedbuf_jsc.go) is an
+	// ArrayBuffer to the built-in accessors.
 	var shared = typeof SharedArrayBuffer === 'function' &&
 		Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength');
 	if (shared && shared.get) buffers.push(shared.get);

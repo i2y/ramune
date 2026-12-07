@@ -15,8 +15,9 @@ import (
 // its queue keeps what was posted to it meanwhile.
 //
 // Messages are serialized records (webmessaging.go's portable
-// serialization): JSON text, the ArrayBuffer contents it refers to, and the
-// endpoints transferred with it. The hub also carries a Worker's control
+// serialization): JSON text, the ArrayBuffer contents it refers to, the
+// memories of the SharedArrayBuffers it carries, and the endpoints
+// transferred with it. The hub also carries a Worker's control
 // messages to its parent (online, error, exit) on the parent's endpoint, so
 // that the parent receives them in order with the worker's messages.
 
@@ -26,6 +27,7 @@ type hubMessage struct {
 	kind    string
 	data    string
 	buffers [][]byte
+	shared  []sharedBlockRef
 	ports   []uint64
 	code    int
 }
@@ -232,9 +234,10 @@ type messagePortManager struct {
 	owned map[uint64]*hubEndpoint
 	ready []*hubEndpoint
 	// deliver is the function of webmessaging.go that receives a message:
-	// deliver(id, kind, data, ports, code, ...buffers), where ports is a
-	// JSON array of endpoint ids. kind "close" tells that the entangled
-	// endpoint was closed.
+	// deliver(id, kind, data, ports, code, parcel, ...buffers), where ports
+	// is a JSON array of endpoint ids and parcel holds the memories of the
+	// message's SharedArrayBuffers for the call (sharedbuf.go), or is 0.
+	// kind "close" tells that the entangled endpoint was closed.
 	deliver *JSFunc
 }
 
@@ -253,8 +256,14 @@ func (pm *messagePortManager) deliverMessage(id uint64, m *hubMessage) error {
 		b, _ := json.Marshal(m.ports)
 		ports = string(b)
 	}
-	args := make([]any, 0, 5+len(m.buffers))
-	args = append(args, float64(id), m.kind, m.data, ports, float64(m.code))
+	var parcel uint64
+	if len(m.shared) != 0 {
+		parcel = putSABParcel(m.shared)
+		// deliver unpacks it at once; what it leaves is dropped.
+		defer takeSABParcel(parcel)
+	}
+	args := make([]any, 0, 6+len(m.buffers))
+	args = append(args, float64(id), m.kind, m.data, ports, float64(m.code), float64(parcel))
 	for _, b := range m.buffers {
 		args = append(args, b)
 	}

@@ -46,8 +46,10 @@ function isObject(value) {
 function rejected(error) {
 	return new PromiseConstructor(function(resolve, reject) { reject(error); });
 }
-// The byteLength getter is the ArrayBuffer brand check: a SharedArrayBuffer,
-// which is no BufferSource, fails it too.
+// The byteLength getter is the ArrayBuffer brand check. NodeCompat's
+// SharedArrayBuffers (sharedbuf_jsc.go) pass it, as they pass the checks of
+// the engine's own WebAssembly.Module and validate, and as V8 takes views on
+// SharedArrayBuffers.
 function isArrayBuffer(value) {
 	try {
 		call(arrayBufferByteLength, value);

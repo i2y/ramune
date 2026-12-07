@@ -948,7 +948,10 @@ function buildModuleSupport() {
 		},
 		isInsideNodeModules: isInsideNodeModules,
 		defineLazyProperties: defineLazyProperties,
-		constructSharedArrayBuffer: function constructSharedArrayBuffer(size) { return new P.SharedArrayBuffer(size); },
+		// The global SharedArrayBuffer at startup: the engine's, or the one
+		// NodeCompat installs on JavaScriptCore, which the snapshot of the
+		// intrinsics predates.
+		constructSharedArrayBuffer: function constructSharedArrayBuffer(size) { return new state.sharedArrayBuffer(size); },
 		// uv_guess_handle's type of fd, as Node numbers it ('UNKNOWN' where
 		// the runtime has no read handles).
 		guessHandleType: function guessHandleType(fd) {
@@ -1017,9 +1020,9 @@ function buildModuleSupport() {
 		__proto__: null,
 		backend: consoleBackend,
 		startupGlobalNames: startupGlobalNames,
-		// The global Uint8Array at startup, which the SharedArrayBuffer
-		// polyfill may have wrapped.
-		uint8Array: state.uint8Array,
+		// The byteLength accessor of the global SharedArrayBuffer at
+		// startup, uncurried (nodebinding/buffer.js).
+		sharedArrayBufferByteLength: state.sharedArrayBufferByteLength,
 		// The global atob and btoa, which the buffer module exports.
 		atob: state.atob,
 		btoa: state.btoa,

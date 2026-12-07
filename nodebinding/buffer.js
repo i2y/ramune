@@ -60,7 +60,6 @@ const {
   MathMin,
   MathTrunc,
   RangeError,
-  SharedArrayBufferPrototypeGetByteLength,
   TypeError,
   TypedArrayPrototypeCopyWithin,
   TypedArrayPrototypeFill,
@@ -190,23 +189,13 @@ function anyBytes(input) {
   return viewBytes(input);
 }
 
-// Ramune's SharedArrayBuffer is a polyfill (sharedbuf.go) whose bytes only the
-// Uint8Array captured at startup can view, one element at a time. The
-// functions that take one only read it, so they read a copy.
+// The global SharedArrayBuffer may be the one NodeCompat installs on
+// JavaScriptCore (sharedbuf_jsc.go), which the primordials predate: its own
+// accessor gives the length. Typed arrays view its bytes as an
+// ArrayBuffer's.
 function sharedBytes(sab) {
-  if (SharedArrayBufferPrototypeGetByteLength !== undefined) {
-    try {
-      const n = SharedArrayBufferPrototypeGetByteLength(sab);
-      return n === 0 ? new Uint8Array(0) : new Uint8Array(sab, 0, n);
-    } catch {
-      // Not an engine SharedArrayBuffer.
-    }
-  }
-  const view = new (internalBinding('ramune').uint8Array)(sab);
-  const n = view.length;
-  const copy = new Uint8Array(n);
-  for (let i = 0; i < n; i++) copy[i] = view[i];
-  return copy;
+  const n = internalBinding('ramune').sharedArrayBufferByteLength(sab);
+  return n === 0 ? new Uint8Array(0) : new Uint8Array(sab, 0, n);
 }
 
 function stringLengthUtf8(input) {

@@ -67,7 +67,7 @@ type Runtime struct {
 	workerSelf         *workerSelf // the worker this Runtime runs, or nil
 	bytePayloads       *bytePayloadStore
 	http2Mgr           *http2Manager
-	waitAsyncCount     atomic.Int32
+	sabMgr             *sharedMemoryManager
 	nativePromiseCount atomic.Int32 // pending Go *promise.Promise[T] -> JS Promise bridges
 	asyncCalls         atomic.Int64 // ids of the EvalAsync calls
 	sqliteMgr          *sqliteManager

@@ -2,7 +2,10 @@ package ramune_test
 
 import (
 	"os"
+	"path/filepath"
+	"strconv"
 	"testing"
+	"time"
 )
 
 func TestSharedArrayBufferBasic(t *testing.T) {
@@ -143,7 +146,7 @@ func TestSharedArrayBufferWorker(t *testing.T) {
 	r := newNodeCompatOrSkip(t)
 	defer r.Close()
 
-	workerFile := "/tmp/ramune_test_sab_worker.js"
+	workerFile := filepath.Join(t.TempDir(), "sab_worker.js")
 	err := os.WriteFile(workerFile, []byte(`
 		var { parentPort, workerData } = require('worker_threads');
 		// workerData contains the SharedArrayBuffer
@@ -155,7 +158,6 @@ func TestSharedArrayBufferWorker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.Remove(workerFile)
 
 	v, err := r.EvalAsync(`
 		new Promise(function(resolve) {
@@ -164,7 +166,7 @@ func TestSharedArrayBufferWorker(t *testing.T) {
 			var view = new Int32Array(sab);
 			Atomics.store(view, 0, 0);
 
-			var w = new Worker('` + workerFile + `', { workerData: sab });
+			var w = new Worker(` + strconv.Quote(workerFile) + `, { workerData: sab });
 			w.on('message', function(msg) {
 				// Worker wrote 42 to shared memory
 				var val = Atomics.load(view, 0);
@@ -229,9 +231,7 @@ func TestAtomicsWaitAsync(t *testing.T) {
 			var result = Atomics.waitAsync(view, 0, 0);
 			if (!result.async) { resolve('not async'); return; }
 
-			result.value.then(function(r) {
-				resolve(r.value);
-			});
+			result.value.then(resolve);
 
 			setTimeout(function() {
 				Atomics.store(view, 0, 1);
@@ -272,9 +272,9 @@ func TestAtomicsNotifyCount(t *testing.T) {
 	}
 }
 
-// The SharedArrayBuffer emulation wraps the typed-array constructors and
-// Atomics. Ordinary typed arrays must keep every native behavior: identity,
-// subclassing, TypeError without new, and Atomics on non-shared buffers.
+// NodeCompat's SharedArrayBuffer replaces Atomics.wait, waitAsync and notify.
+// Typed arrays must keep every native behavior: identity, subclassing,
+// TypeError without new, and Atomics on non-shared buffers.
 func TestTypedArraysKeepNativeBehavior(t *testing.T) {
 	r := newNodeCompatOrSkip(t)
 	defer r.Close()
@@ -308,5 +308,47 @@ func TestTypedArraysKeepNativeBehavior(t *testing.T) {
 	want := "true,true,true,4,true,true,Uint8Array,3,4,true,true,true,true,true,TypeError,true,7,0,5,5,9,[object Atomics],11,12"
 	if got := v.String(); got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+}
+
+// Close ends an Atomics.wait that would wait forever.
+func TestAtomicsWaitEndsAtClose(t *testing.T) {
+	r := newNodeCompatOrSkip(t)
+	waiting := make(chan struct{})
+	if err := r.RegisterFunc("__testWaiting", func([]any) (any, error) {
+		close(waiting)
+		return nil, nil
+	}); err != nil {
+		r.Close()
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := r.Eval(`__testWaiting(); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)`)
+		done <- err
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the script did not start")
+	}
+	time.Sleep(20 * time.Millisecond)
+	closed := make(chan struct{})
+	go func() {
+		r.Close()
+		close(closed)
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Atomics.wait returned normally at Close")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Atomics.wait still waits after Close")
+	}
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not return")
 	}
 }

@@ -188,6 +188,9 @@ type Runtime struct {
 	jsObjectGetArrayBufferByteLength func(uintptr, uintptr, *uintptr) uint64
 	jsValueGetTypedArrayType         func(uintptr, uintptr, *uintptr) int32
 	jsObjectGetTypedArrayBuffer      func(uintptr, uintptr, *uintptr) uintptr
+	// JSObjectMakeArrayBufferWithBytesNoCopy(ctx, bytes, byteLength,
+	// deallocator, deallocatorContext, exception): sharedbuf_jsc.go.
+	jsObjectMakeArrayBufferWithBytesNoCopy func(uintptr, uintptr, uint64, uintptr, uintptr, *uintptr) uintptr
 
 	// --- Private API (optional, nil if unsupported) ---
 	jsGlobalContextSetUnhandledRejectionCallback func(uintptr, uintptr, *uintptr)
@@ -222,7 +225,6 @@ type Runtime struct {
 	workerSelf         *workerSelf         // the worker this Runtime runs, or nil
 	bytePayloads       *bytePayloadStore   // binary event payloads, taken once by JS
 	http2Mgr           *http2Manager       // HTTP/2 session manager
-	waitAsyncCount     atomic.Int32        // pending Atomics.waitAsync operations
 	nativePromiseCount atomic.Int32        // pending Go *promise.Promise[T] -> JS Promise bridges
 	asyncCalls         atomic.Int64        // ids of the EvalAsync calls
 	sqliteMgr          *sqliteManager      // bun:sqlite database manager
@@ -241,6 +243,9 @@ type Runtime struct {
 	stdout             io.Writer           // console.log output
 	stderr             io.Writer           // console.error output
 	poolHandleFn       uintptr             // cached __poolHandleFast JSObjectRef (for RuntimePool)
+
+	// sabMgr runs the Atomics waits on SharedArrayBuffers (sharedbuf_jsc.go).
+	sabMgr *sharedMemoryManager
 
 	// Protected value tracking: values are unprotected on Runtime.Close()
 	// if not explicitly closed. No Go finalizers are used to avoid SIGTRAP
@@ -1220,6 +1225,7 @@ func (r *Runtime) bindTypedArrayFunctions() {
 			r.jsObjectGetArrayBufferByteLength = nil
 			r.jsValueGetTypedArrayType = nil
 			r.jsObjectGetTypedArrayBuffer = nil
+			r.jsObjectMakeArrayBufferWithBytesNoCopy = nil
 		}
 	}()
 
@@ -1231,6 +1237,7 @@ func (r *Runtime) bindTypedArrayFunctions() {
 	purego.RegisterLibFunc(&r.jsObjectGetArrayBufferByteLength, r.handle, "JSObjectGetArrayBufferByteLength")
 	purego.RegisterLibFunc(&r.jsValueGetTypedArrayType, r.handle, "JSValueGetTypedArrayType")
 	purego.RegisterLibFunc(&r.jsObjectGetTypedArrayBuffer, r.handle, "JSObjectGetTypedArrayBuffer")
+	purego.RegisterLibFunc(&r.jsObjectMakeArrayBufferWithBytesNoCopy, r.handle, "JSObjectMakeArrayBufferWithBytesNoCopy")
 }
 
 // bindUnhandledRejectionCallback binds JSGlobalContextSetUnhandledRejectionCallback,
