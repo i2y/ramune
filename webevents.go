@@ -843,6 +843,11 @@ function defineEventHandlerAttribute(prototype, type, propertyName) {
 var abortSignalStates = new WeakMap();
 var abortControllerStates = new WeakMap();
 var abortSignalToken = {};
+var weakMapHas = WeakMap.prototype.has;
+// The brand check of AbortSignal, for Node's internal/abort_controller.
+function isAbortSignal(value) {
+	return callFunction(weakMapHas, abortSignalStates, value);
+}
 
 // Sources and dependents (AbortSignal.any) refer to each other weakly, as in
 // the DOM Standard, so combining a long-lived signal with short-lived ones
@@ -1266,12 +1271,22 @@ function reportException(exception) {
 	}
 }
 
+// The promises marked as handled (Node's markPromiseAsHandled, V8's
+// Promise::MarkAsHandled): their rejections are never reported.
+var handledPromises = new WeakSet();
+var weakSetAdd = WeakSet.prototype.add;
+var weakSetHas = WeakSet.prototype.has;
+function markPromiseAsHandled(promise) {
+	callFunction(weakSetAdd, handledPromises, promise);
+}
+
 // HTML "notify about rejected promises": the engine reports each rejected
 // promise that still has no handler once the microtask queue is empty. The
 // unhandledrejection event fires in a task, and a rejection that no listener
 // cancels is reported to the console. Neither engine tells when a handler is
 // added later, so rejectionhandled is never fired.
 function notifyUnhandledRejection(promise, reason) {
+	if (callFunction(weakSetHas, handledPromises, promise)) return;
 	queueSteps(function* () {
 		var event = new PromiseRejectionEvent('unhandledrejection', {
 			promise: promise,
@@ -1308,6 +1323,8 @@ Object.defineProperty(globalThis, '__webEvents', {
 	value: {
 		reportException: reportException,
 		unhandledRejection: notifyUnhandledRejection,
+		markPromiseAsHandled: markPromiseAsHandled,
+		isAbortSignal: isAbortSignal,
 		dispatchEvent: dispatchEventImpl,
 		dispatchSteps: dispatchSteps,
 		queueSteps: queueSteps,

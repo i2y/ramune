@@ -787,6 +787,20 @@ function createKey(type, extractable, algorithm, usages, material) {
 	return new CryptoKey(keyToken, type, extractable, algorithm, usages, material);
 }
 
+// The internal slots of a CryptoKey, or undefined for any other value, for
+// Node's internal/crypto/keys (util.types.isCryptoKey, and the comparisons
+// of keys in util.isDeepStrictEqual and assert).
+var webInternal = globalThis.__ramuneWebInternal;
+if (!webInternal) {
+	webInternal = {};
+	Object.defineProperty(globalThis, '__ramuneWebInternal', {
+		value: webInternal, writable: false, enumerable: false, configurable: true
+	});
+}
+webInternal.cryptoKeySlots = function(value) {
+	return isCryptoKey(value) ? keySlots(value) : undefined;
+};
+
 web.registerPlatformObjectSerializer(function(value, memory) {
 	if (!isCryptoKey(value)) return undefined;
 	var clone = keyInternals.clone(value);

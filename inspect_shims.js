@@ -605,6 +605,9 @@ function ensureNodeLoader() {
 			webGlobals: startupWebGlobals,
 			eventTargetStates: startupEventTargetStates,
 			reportException: startupReportException,
+			markPromiseAsHandled: startupMarkPromiseAsHandled,
+			cryptoKeySlots: startupCryptoKeySlots,
+			isAbortSignal: startupIsAbortSignal,
 			loadHooks: nodeModuleLoadHooks,
 			publicModules: nodePublicModules,
 			loader: undefined,
@@ -713,6 +716,13 @@ var startupEventTargetStates;
 // The runtime's uncaught-exception path (webevents.go), captured before user
 // code runs for internalBinding('errors').
 var startupReportException;
+// The runtime's mark of a promise whose rejection is never reported
+// (webevents.go), for internalBinding('util').markPromiseAsHandled.
+var startupMarkPromiseAsHandled;
+// The internal slots of a CryptoKey (webcrypto.go), for internal/crypto/keys.
+var startupCryptoKeySlots;
+// The brand check of AbortSignal (webevents.go), for internal/abort_controller.
+var startupIsAbortSignal;
 // The functions the install steps register to run after a Node module
 // first loads (whenNodeModuleLoads), and the modules, or parts of modules,
 // the runtime implements itself that Node's modules require
@@ -785,6 +795,8 @@ function captureStartupGlobals() {
 	var webEvents = globalObject.__webEvents;
 	if (webEvents !== null && typeof webEvents === 'object' && webEvents.eventTargetStates !== undefined) startupEventTargetStates = webEvents.eventTargetStates;
 	if (webEvents !== null && typeof webEvents === 'object' && typeof webEvents.reportException === 'function') startupReportException = webEvents.reportException;
+	if (webEvents !== null && typeof webEvents === 'object' && typeof webEvents.markPromiseAsHandled === 'function') startupMarkPromiseAsHandled = webEvents.markPromiseAsHandled;
+	if (webEvents !== null && typeof webEvents === 'object' && typeof webEvents.isAbortSignal === 'function') startupIsAbortSignal = webEvents.isAbortSignal;
 	if (typeof globalObject.Uint8Array === 'function') startupUint8Array = globalObject.Uint8Array;
 	if (typeof globalObject.Blob === 'function') startupBlob = globalObject.Blob;
 	if (typeof globalObject.File === 'function') startupFile = globalObject.File;
@@ -796,6 +808,7 @@ function captureStartupGlobals() {
 	if (webInternal && typeof webInternal.isBlob === 'function') startupIsBlob = webInternal.isBlob;
 	if (webInternal && typeof webInternal.createBlob === 'function') startupCreateBlob = webInternal.createBlob;
 	if (webInternal && webInternal.streams && typeof webInternal.streams.cancel === 'function') startupReadableStreamCancel = webInternal.streams.cancel;
+	if (webInternal && typeof webInternal.cryptoKeySlots === 'function') startupCryptoKeySlots = webInternal.cryptoKeySlots;
 	if (webInternal && typeof webInternal.markAsUntransferable === 'function') {
 		startupTransferMarks = objectCreate(null);
 		startupTransferMarks.mark = webInternal.markAsUntransferable;
@@ -901,6 +914,12 @@ function makeNodeProcess() {
 		},
 		get pid() {
 			return real === undefined ? 0 : real.pid;
+		},
+		// process.argv as it is when read: util.parseArgs reads a script's
+		// arguments from it, and a script may replace it.
+		get argv() {
+			var argv = real === undefined ? undefined : real.argv;
+			return argv !== null && typeof argv === 'object' ? argv : [];
 		},
 		get release() {
 			var release = real === undefined ? undefined : real.release;

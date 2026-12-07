@@ -542,13 +542,27 @@ function buildModuleSupport() {
 			P.RegExpPrototypeExec(arrayIndexRegExp, key) !== null &&
 			numberConstructor(key) < 4294967295;
 	}
+	// GetOwnNonIndexProperties: the own keys of obj that are not array
+	// indices and that filter, V8's PropertyFilter, takes: ONLY_WRITABLE
+	// (1), ONLY_ENUMERABLE (2), ONLY_CONFIGURABLE (4), SKIP_STRINGS (8),
+	// SKIP_SYMBOLS (16). An accessor property counts as writable, as in V8.
 	function getOwnNonIndexProperties(obj, filter) {
 		var keys = reflectOwnKeys(obj);
 		var out = [];
 		for (var i = 0; i < keys.length; i++) {
 			var key = keys[i];
-			if (isArrayIndexKey(key)) continue;
-			if (filter === 2 && !ObjectPrototypePropertyIsEnumerable(obj, key)) continue;
+			if (typeof key === 'symbol') {
+				if ((filter & 16) !== 0) continue;
+			} else if ((filter & 8) !== 0 || isArrayIndexKey(key)) {
+				continue;
+			}
+			if ((filter & 7) !== 0) {
+				var descriptor = reflectGetOwnPropertyDescriptor(obj, key);
+				if (descriptor === undefined) continue;
+				if ((filter & 1) !== 0 && P.ObjectPrototypeHasOwnProperty(descriptor, 'value') && descriptor.writable !== true) continue;
+				if ((filter & 2) !== 0 && descriptor.enumerable !== true) continue;
+				if ((filter & 4) !== 0 && descriptor.configurable !== true) continue;
+			}
 			P.ArrayPrototypePush(out, key);
 		}
 		return out;
@@ -629,24 +643,167 @@ function buildModuleSupport() {
 		return false;
 	}
 
-	// DefineLazyProperties: target gets, for each key, the named export of the
-	// module source (an id), or the exports of the module source[key].
-	// Ramune: V8's lazy data properties cannot be made from JavaScript, so the
-	// modules are required at once and the properties made with their values,
-	// as Node's properties are once read.
-	function defineLazyProperties(target, source, keys, enumerable) {
-		var isEnumerable = enumerable === undefined || enumerable === true;
-		for (var i = 0; i < keys.length; i++) {
-			var key = keys[i];
-			var value = typeof source === 'string' ? requireInternal(source)[key] : requireInternal(source[key]);
-			P.ObjectDefineProperty(target, key, {
+	// The frames of a stack trace that run JavaScript source at a position,
+	// innermost first, as {name, script, line, column}: the name of the
+	// function ('' for an anonymous one or for top-level code) and the
+	// script's name. JavaScriptCore writes a frame as name@url:line:column,
+	// Ekuma as "    at name (url:line:column)", where name may be
+	// "new Name" (a construction) or "Type.name" (a method called on an
+	// object of the type).
+	function stackCallFrames(stack) {
+		var frames = [];
+		var lines = P.StringPrototypeSplit(stack, '\n');
+		for (var i = 0; i < lines.length; i++) {
+			var line = lines[i];
+			var name;
+			var location;
+			if (consoleBackend === 'ekuma') {
+				if (P.StringPrototypeIndexOf(line, '    at ') !== 0) continue;
+				var text = P.StringPrototypeSlice(line, 7);
+				var open = P.StringPrototypeIndexOf(text, ' (');
+				if (open !== -1 && P.StringPrototypeEndsWith(text, ')')) {
+					name = P.StringPrototypeSlice(text, 0, open);
+					location = P.StringPrototypeSlice(text, open + 2, text.length - 1);
+				} else {
+					name = '';
+					location = text;
+				}
+				if (P.StringPrototypeStartsWith(name, 'new ')) {
+					name = P.StringPrototypeSlice(name, 4);
+				} else {
+					var dot = P.StringPrototypeIndexOf(name, '.');
+					if (dot !== -1) name = P.StringPrototypeSlice(name, dot + 1);
+				}
+				if (name === '<anonymous>') name = '';
+			} else {
+				var sign = P.StringPrototypeIndexOf(line, '@');
+				name = sign === -1 ? '' : P.StringPrototypeSlice(line, 0, sign);
+				location = sign === -1 ? line : P.StringPrototypeSlice(line, sign + 1);
+				if (name === 'global code' || name === 'module code' || name === 'eval code') name = '';
+			}
+			var position = P.RegExpPrototypeExec(stackPositionRegExp, location);
+			if (position === null) continue;
+			var numbers = P.StringPrototypeSplit(P.StringPrototypeSlice(location, position.index + 1), ':');
+			P.ArrayPrototypePush(frames, {
 				__proto__: null,
-				value: value,
-				writable: true,
-				enumerable: isEnumerable,
-				configurable: true,
+				name: name,
+				script: P.StringPrototypeSlice(location, 0, position.index),
+				line: numberConstructor(numbers[0]),
+				column: numberConstructor(numbers[1]),
 			});
 		}
+		return frames;
+	}
+	// The name of the script of this function in stack traces, or undefined
+	// when its frames have no position (JavaScriptCore gives the runtime's
+	// scripts no URL).
+	var supportScriptName = null;
+	function moduleSupportScriptName() {
+		if (supportScriptName === null) {
+			var frames = stackCallFrames(new ErrorCtor().stack);
+			supportScriptName = frames.length > 0 && frames[0].name === 'moduleSupportScriptName' ? frames[0].script : undefined;
+		}
+		return supportScriptName;
+	}
+	// The ids of the scripts that call sites name, in the order they were
+	// first seen: V8 numbers its scripts as it compiles them.
+	var callSiteScriptIds = new P.SafeMap();
+	// GetCallSites: the innermost frames frames of the stack of the caller of
+	// lib/util.js's getCallSites, which calls this. Ekuma's stack traces
+	// hold at most 16 frames.
+	function getCallSites(frames) {
+		var limitDescriptor = reflectGetOwnPropertyDescriptor(ErrorCtor, 'stackTraceLimit');
+		var settable = limitDescriptor !== undefined && limitDescriptor.writable === true;
+		var limit = frames + 8;
+		for (;;) {
+			var stack;
+			if (settable) ErrorCtor.stackTraceLimit = limit;
+			try {
+				stack = new ErrorCtor().stack;
+			} finally {
+				if (settable) ErrorCtor.stackTraceLimit = limitDescriptor.value;
+			}
+			if (typeof stack !== 'string') return [];
+			var callSites = stackCallSites(stack, frames);
+			// JavaScriptCore counts the frames of native functions and of the
+			// runtime's own code against the limit: a stack that reached it
+			// may hold more of the caller's frames.
+			if (!settable || callSites.length === frames || P.StringPrototypeSplit(stack, '\n').length < limit) return callSites;
+			limit *= 2;
+		}
+	}
+	// The call sites of the first frames frames of stack that follow this
+	// script's and lib/util.js's getCallSites, which calls the binding in a
+	// tail position: both engines run strict-mode tail calls in place of the
+	// caller's frame, so util's may be missing.
+	function stackCallSites(stack, frames) {
+		var parsed = stackCallFrames(stack);
+		var ownScript = moduleSupportScriptName();
+		var start = 0;
+		while (start < parsed.length && (parsed[start].script === 'node:util' ||
+			(ownScript !== undefined && parsed[start].script === ownScript))) {
+			start++;
+		}
+		var callSites = [];
+		for (var i = start; i < parsed.length && callSites.length < frames; i++) {
+			var frame = parsed[i];
+			var scriptId = callSiteScriptIds.get(frame.script);
+			if (scriptId === undefined) {
+				scriptId = '' + (callSiteScriptIds.size + 1);
+				callSiteScriptIds.set(frame.script, scriptId);
+			}
+			P.ArrayPrototypePush(callSites, {
+				__proto__: null,
+				functionName: frame.name,
+				scriptId: scriptId,
+				scriptName: frame.script,
+				lineNumber: frame.line,
+				columnNumber: frame.column,
+				column: frame.column,
+			});
+		}
+		return callSites;
+	}
+
+	// DefineLazyProperties (src/node_util.cc): target gets, for each key, a
+	// property whose value is the named export of the module source (an id),
+	// or the exports of the module source[key], required when the property
+	// is first read. Ramune: V8 makes these lazy data properties, which
+	// JavaScript cannot make; they are accessors, as Node's own JavaScript
+	// defineLazyProperties made them before v24 (lib/internal/util.js), that
+	// turn into data properties when first read or written. Written through
+	// an object that inherits it, the property is defined on that object, as
+	// a data property's [[Set]] defines it.
+	function defineLazyProperties(target, source, keys, enumerable) {
+		var isEnumerable = enumerable === undefined || enumerable === true;
+		var descriptors = { __proto__: null };
+		for (var i = 0; i < keys.length; i++) {
+			var key = keys[i];
+			if (typeof source === 'string') {
+				descriptors[key] = lazyPropertyDescriptor(target, key, source, false, isEnumerable);
+			} else {
+				descriptors[key] = lazyPropertyDescriptor(target, key, source[key], true, isEnumerable);
+			}
+		}
+		P.ObjectDefineProperties(target, descriptors);
+	}
+	function lazyPropertyDescriptor(target, key, id, wholeModule, enumerable) {
+		function set(value) {
+			if (this === target) {
+				P.ObjectDefineProperty(target, key, { __proto__: null, value: value, writable: true });
+			} else if ((typeof this === 'object' && this !== null) || typeof this === 'function') {
+				P.ObjectDefineProperty(this, key, { __proto__: null, value: value, writable: true, enumerable: true, configurable: true });
+			}
+		}
+		P.ObjectDefineProperty(set, 'name', { __proto__: null, value: 'set ' + key });
+		function get() {
+			var exports = requireInternal(id);
+			var value = wholeModule ? exports : exports[key];
+			P.ObjectDefineProperty(target, key, { __proto__: null, value: value, writable: true });
+			return value;
+		}
+		P.ObjectDefineProperty(get, 'name', { __proto__: null, value: 'get ' + key });
+		return { __proto__: null, configurable: true, enumerable: enumerable, get: get, set: set };
 	}
 
 	var utilBinding = {
@@ -654,7 +811,11 @@ function buildModuleSupport() {
 		constants: {
 			__proto__: null,
 			ALL_PROPERTIES: 0,
+			ONLY_WRITABLE: 1,
 			ONLY_ENUMERABLE: 2,
+			ONLY_CONFIGURABLE: 4,
+			SKIP_STRINGS: 8,
+			SKIP_SYMBOLS: 16,
 			kPending: 0,
 			kFulfilled: 1,
 			kRejected: 2,
@@ -683,6 +844,22 @@ function buildModuleSupport() {
 			return typeof state.stdioNative === 'function' ? state.stdioNative('guess', fd) : 5;
 		},
 		sleep: function sleep() {},
+		getCallSites: getCallSites,
+		// ParseEnv (src/node_dotenv.cc).
+		parseEnv: function parseEnv(content) {
+			return requireInternal('binding:dotenv').parseEnv(content);
+		},
+		// MarkPromiseAsHandled: the runtime never reports the promise's
+		// rejection (webevents.go).
+		markPromiseAsHandled: function markPromiseAsHandled(promise) {
+			if (typeof state.markPromiseAsHandled === 'function') state.markPromiseAsHandled(promise);
+		},
+	};
+	// internalBinding('timers'), for what its JavaScript users read of it:
+	// uv_now, the event loop's clock in whole milliseconds.
+	var timersBinding = {
+		__proto__: null,
+		getLibuvNow: function getLibuvNow() { return P.MathFloor(state.loopTimers.now()); },
 	};
 
 	var messagingBinding = { __proto__: null, DOMException: state.domException };
@@ -799,6 +976,7 @@ function buildModuleSupport() {
 		if (name === 'async_context_frame') return asyncContextFrameBinding;
 		if (name === 'url') return urlBinding;
 		if (name === 'contextify') return contextifyBinding;
+		if (name === 'timers') return timersBinding;
 		throw new ErrorCtor('Unknown internal binding: ' + name);
 	}
 
@@ -926,6 +1104,8 @@ function buildModuleSupport() {
 		__proto__: null,
 		'--async-context-frame': false,
 		'--diagnostic-dir': '',
+		'--enable-source-maps': false,
+		'--eval': '',
 		'--experimental-addon-modules': true,
 		'--experimental-detect-module': true,
 		'--experimental-import-text': false,
@@ -951,7 +1131,6 @@ function buildModuleSupport() {
 		__proto__: null,
 		namespace: { __proto__: null, isBuildingSnapshot: function isBuildingSnapshot() { return false; }, addDeserializeCallback: function addDeserializeCallback() {} },
 	};
-	var ttyModule = { __proto__: null, getColorDepth: function getColorDepth() { return 1; } };
 	// Blob and File are the web platform's implementations, captured before
 	// user code ran, in place of Node's internal/blob and internal/file.
 	var blobModule = {
@@ -990,6 +1169,59 @@ function buildModuleSupport() {
 				'--allow-net', '--allow-inspector', '--allow-wasi', '--allow-worker', '--allow-openssl-store'];
 		},
 	});
+	// Node's internal/watchdog. Its SigintWatchdog (util.setTraceSigInt)
+	// prints the stack of the JavaScript a SIGINT interrupts, which Ramune
+	// cannot read while the JavaScript runs.
+	class SigintWatchdog {
+		start() {
+			var ERR_FEATURE_UNAVAILABLE_ON_PLATFORM = requireInternal('internal/errors').codes.ERR_FEATURE_UNAVAILABLE_ON_PLATFORM;
+			throw new ERR_FEATURE_UNAVAILABLE_ON_PLATFORM('util.setTraceSigInt');
+		}
+		stop() {}
+	}
+	var watchdogModule = { __proto__: null, SigintWatchdog: SigintWatchdog };
+	// Node's internal/source_map/source_map_cache, of a runtime without
+	// source maps (--enable-source-maps, module.findSourceMap).
+	var sourceMapCacheModule = {
+		__proto__: null,
+		getSourceMapsSupport: function getSourceMapsSupport() {
+			return { __proto__: null, enabled: false, nodeModules: false, generatedCode: false };
+		},
+		findSourceMap: function findSourceMap() { return undefined; },
+		getSourceLine: function getSourceLine() { return undefined; },
+	};
+	// What util.types and Node's comparisons (util.isDeepStrictEqual,
+	// assert) read of internal/crypto/keys: the brand check and the slots of
+	// a CryptoKey (webcrypto.go), whose key handles are equal when their
+	// material is (the raw bytes of a secret key, the PKCS #8 or
+	// SubjectPublicKeyInfo encoding of an asymmetric one). The runtime has no
+	// KeyObject.
+	var cryptoKeyUsages = ['encrypt', 'decrypt', 'sign', 'verify', 'deriveKey', 'deriveBits', 'wrapKey', 'unwrapKey',
+		'encapsulateKey', 'encapsulateBits', 'decapsulateKey', 'decapsulateBits'];
+	function cryptoKeySlots(key) { return state.cryptoKeySlots(key); }
+	var cryptoKeysModule = {
+		__proto__: null,
+		isCryptoKey: function isCryptoKey(value) {
+			return typeof state.cryptoKeySlots === 'function' && state.cryptoKeySlots(value) !== undefined;
+		},
+		isKeyObject: function isKeyObject() { return false; },
+		getCryptoKeyHandle: function getCryptoKeyHandle(key) {
+			var material = cryptoKeySlots(key).material;
+			return { __proto__: null, equals: function equals(other) { return other !== undefined && other.material === material; }, material: material };
+		},
+		getCryptoKeyType: function getCryptoKeyType(key) { return cryptoKeySlots(key).type; },
+		getCryptoKeyExtractable: function getCryptoKeyExtractable(key) { return cryptoKeySlots(key).extractable; },
+		getCryptoKeyAlgorithm: function getCryptoKeyAlgorithm(key) { return key.algorithm; },
+		getCryptoKeyUsagesMask: function getCryptoKeyUsagesMask(key) {
+			var usages = cryptoKeySlots(key).usages;
+			var mask = 0;
+			for (var i = 0; i < usages.length; i++) mask |= 1 << P.ArrayPrototypeIndexOf(cryptoKeyUsages, usages[i]);
+			return mask;
+		},
+		getCryptoKeySecondaryHandle: function getCryptoKeySecondaryHandle() { return undefined; },
+		getCryptoKeySeedData: function getCryptoKeySeedData() { return undefined; },
+	};
+
 	// Node's internal/worker/js_transferable. Ramune's structured
 	// serialization (webmessaging.go) does not take Node's transfer
 	// protocol, so marking an object transferable does nothing.
@@ -1005,7 +1237,47 @@ function buildModuleSupport() {
 	// The web platform's classes and functions as they were at startup, in
 	// place of Node's own implementations of them.
 	var web = state.webGlobals;
-	var abortControllerModule = { __proto__: null, AbortController: web.AbortController, AbortSignal: web.AbortSignal };
+	// Node's internal/abort_controller over the web platform's
+	// AbortController and AbortSignal, with Node's transferableAbortSignal,
+	// transferableAbortController and aborted. Ramune's EventTarget holds
+	// its listeners strongly and has no listener that resists
+	// stopImmediatePropagation, so the listener of aborted is neither weak
+	// (kWeakHandler) nor resistant (kResistStopPropagation).
+	function isAbortSignal(value) {
+		return typeof state.isAbortSignal === 'function' && state.isAbortSignal(value) === true;
+	}
+	var abortControllerModule = {
+		__proto__: null,
+		AbortController: web.AbortController,
+		AbortSignal: web.AbortSignal,
+		transferableAbortSignal: function transferableAbortSignal(signal) {
+			if (!isAbortSignal(signal)) {
+				var ERR_INVALID_ARG_TYPE = requireInternal('internal/errors').codes.ERR_INVALID_ARG_TYPE;
+				throw new ERR_INVALID_ARG_TYPE('signal', 'AbortSignal', signal);
+			}
+			jsTransferableModule.markTransferMode(signal, false, true);
+			return signal;
+		},
+		transferableAbortController: function transferableAbortController() {
+			var controller = new web.AbortController();
+			jsTransferableModule.markTransferMode(controller.signal, false, true);
+			return controller;
+		},
+		aborted: async function aborted(signal, resource) {
+			// converters.AbortSignal (internal/webidl.js).
+			if (!isAbortSignal(signal)) {
+				var error = new typeErrorConstructor('signal is not of type AbortSignal.');
+				P.ObjectDefineProperty(error, 'code', { __proto__: null, value: 'ERR_INVALID_ARG_TYPE', writable: true, enumerable: true, configurable: true });
+				throw error;
+			}
+			var validators = requireInternal('internal/validators');
+			validators.validateObject(resource, 'resource', validators.kValidateObjectAllowObjects);
+			if (signal.aborted) return P.PromiseResolve();
+			var abortPromise = P.PromiseWithResolvers();
+			signal.addEventListener('abort', abortPromise.resolve, { __proto__: null, once: true });
+			return abortPromise.promise;
+		},
+	};
 	var encodingModule = { __proto__: null, TextEncoder: web.TextEncoder, TextDecoder: web.TextDecoder };
 	var taskQueuesModule = { __proto__: null, queueMicrotask: web.queueMicrotask };
 	// Ramune installs no async hooks. owner_symbol is the symbol of
@@ -1214,6 +1486,20 @@ function buildModuleSupport() {
 		'internal/fs/sync_write_stream': true,
 		'internal/deps/minimatch/index': true,
 		'internal/streams/fast-utf8-stream': true,
+		'util': true,
+		'internal/util/comparisons': true,
+		'internal/util/parse_args/parse_args': true,
+		'internal/util/parse_args/utils': true,
+		'internal/mime': true,
+		'internal/util/diff': true,
+		'internal/assert/myers_diff': true,
+		'internal/util/debounce': true,
+		'internal/util/throttle': true,
+		'internal/util/trace_sigint': true,
+		'internal/tty': true,
+		'querystring': true,
+		'internal/querystring': true,
+		'binding:dotenv': true,
 	};
 	var shims = {
 		__proto__: null,
@@ -1221,7 +1507,6 @@ function buildModuleSupport() {
 		'internal/url': internalURL,
 		'internal/options': optionsModule,
 		'internal/v8/startup_snapshot': startupSnapshotModule,
-		'internal/tty': ttyModule,
 		'internal/blob': blobModule,
 		'internal/file': fileModule,
 		// The global console as it was before user code ran, the object
@@ -1243,6 +1528,11 @@ function buildModuleSupport() {
 		},
 		'internal/modules/esm/utils': esmUtilsModule,
 		'internal/modules/package_map': packageMapModule,
+		// What util's debounce and throttle read of internal/timers.
+		'internal/timers': { __proto__: null, TIMEOUT_MAX: 2147483647 },
+		'internal/watchdog': watchdogModule,
+		'internal/source_map/source_map_cache': sourceMapCacheModule,
+		'internal/crypto/keys': cryptoKeysModule,
 	};
 	// The shims built when first required.
 	var shimFactories = {

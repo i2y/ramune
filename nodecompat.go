@@ -295,6 +295,7 @@ func nodeCompatJSSource() string {
 	var objectSetPrototypeOf = Object.setPrototypeOf;
 	var objectHasOwn = Object.hasOwn;
 	var objectCreate = Object.create;
+	var symbolFor = Symbol.for;
 	var reflectGet = Reflect.get;
 	var reflectSet = Reflect.set;
 	var reflectHas = Reflect.has;
@@ -1541,7 +1542,7 @@ func nodeCompatJSSource() string {
 		if (fd >> 0 !== fd || fd < 0) throw new (nodeErrors().codes.ERR_INVALID_FD)(fd);
 		var handle = openReadHandle(fd, true);
 		if (typeof handle === 'number') {
-			var util = builtinModuleExports('util');
+			var util = ramuneUtilBridge.requireNode('internal/util');
 			throw new (nodeErrors().codes.ERR_TTY_INIT_FAILED)({
 				errno: handle,
 				code: util.getSystemErrorName(handle),
@@ -1776,107 +1777,6 @@ func nodeCompatJSSource() string {
 			return filePathToURL(filepath);
 		}
 	};
-
-	// --- util ---
-	// lib/util.js's check of the err of getSystemErrorName and
-	// getSystemErrorMessage.
-	function validateSystemError(err) {
-		nodeModule('internal/validators').validateNumber(err, 'err');
-		if (err >= 0 || !numberIsSafeInteger(err)) {
-			throw new (nodeModule('internal/errors').codes.ERR_OUT_OF_RANGE)('err', 'a negative integer', err);
-		}
-	}
-	var util = {
-		// lib/util.js's, over internalBinding('uv').
-		getSystemErrorMap: function getSystemErrorMap() {
-			return nodeModule('internal/util').getSystemErrorMap();
-		},
-		getSystemErrorName: function getSystemErrorName(err) {
-			validateSystemError(err);
-			return nodeModule('internal/util').getSystemErrorName(err);
-		},
-		getSystemErrorMessage: function getSystemErrorMessage(err) {
-			validateSystemError(err);
-			return nodeModule('internal/util').getSystemErrorMessage(err);
-		},
-		inherits: function(ctor, superCtor) {
-			ctor.prototype = Object.create(superCtor.prototype);
-			ctor.prototype.constructor = ctor;
-		},
-		promisify: function(fn) {
-			if (typeof fn !== 'function') throw new TypeError('The "fn" argument must be of type function');
-			// A function's custom promisified form is the form itself, as
-			// util.promisify specifies. https://nodejs.org/api/util.html#utilpromisifyoriginal
-			var custom = fn[util.promisify.custom];
-			if (typeof custom === 'function') return custom;
-			return function() {
-				var args = Array.prototype.slice.call(arguments);
-				return new Promise(function(resolve, reject) {
-					args.push(function(err, result) { if (err) reject(err); else resolve(result); });
-					fn.apply(null, args);
-				});
-			};
-		},
-		callbackify: function(fn) {
-			return function() {
-				var args = Array.prototype.slice.call(arguments);
-				var cb = args.pop();
-				Promise.resolve(fn.apply(null, args)).then(function(r) { cb(null, r); }, function(e) { cb(e); });
-			};
-		},
-		deprecate: function(fn) { return fn; },
-		debuglog: function(section) {
-			var enabled = (typeof process !== 'undefined' && process.env && process.env.NODE_DEBUG || '').split(',').indexOf(section) >= 0;
-			return function() { if (enabled) console.error.apply(console, [section.toUpperCase() + ':'].concat(Array.prototype.slice.call(arguments))); };
-		},
-		debug: function(section) {
-			return util.debuglog(section);
-		},
-		types: ramuneUtilBridge.types,
-		TextDecoder: typeof TextDecoder !== 'undefined' ? TextDecoder : function() {},
-		TextEncoder: typeof TextEncoder !== 'undefined' ? TextEncoder : function() {}
-	};
-	util.promisify.custom = typeof Symbol.for === 'function' ? Symbol.for('nodejs.util.promisify.custom') : Symbol('nodejs.util.promisify.custom');
-
-	// require('util') installs the inspection exports as ordinary data
-	// properties on this same object the first time user code requires it.
-	// Creating the util object itself must stay cheap and must not evaluate the
-	// inspect module; internal consumers use ramuneUtilBridge.load() instead.
-	// The descriptors have no prototype: user code has run by then.
-	var utilInspectInstalled = false;
-	function ensureUtilInspect() {
-		if (utilInspectInstalled) return;
-		var inspectAPI = ramuneUtilBridge.load();
-		objectDefineProperty(util, 'inspect', {
-			__proto__: null,
-			value: inspectAPI.inspect,
-			writable: true,
-			enumerable: true,
-			configurable: true
-		});
-		objectDefineProperty(util, 'format', {
-			__proto__: null,
-			value: inspectAPI.format,
-			writable: true,
-			enumerable: true,
-			configurable: true
-		});
-		objectDefineProperty(util, 'formatWithOptions', {
-			__proto__: null,
-			value: inspectAPI.formatWithOptions,
-			writable: true,
-			enumerable: true,
-			configurable: true
-		});
-		objectDefineProperty(util, 'stripVTControlCharacters', {
-			__proto__: null,
-			value: inspectAPI.stripVTControlCharacters,
-			writable: true,
-			enumerable: true,
-			configurable: true
-		});
-		utilInspectInstalled = true;
-	}
 
 	// --- Buffer ---
 	// The global Buffer is Node's buffer module's Buffer, loaded through
@@ -2245,8 +2145,8 @@ func nodeCompatJSSource() string {
 	};
 	// Node's custom promisified forms of the callback timers are the
 	// timers/promises functions themselves.
-	globalThis.setTimeout[util.promisify.custom] = timersPromisesSetTimeout;
-	globalThis.setImmediate[util.promisify.custom] = timersPromisesSetImmediate;
+	globalThis.setTimeout[symbolFor('nodejs.util.promisify.custom')] = timersPromisesSetTimeout;
+	globalThis.setImmediate[symbolFor('nodejs.util.promisify.custom')] = timersPromisesSetImmediate;
 
 	// --- async_hooks: AsyncLocalStorage ---
 	function AsyncLocalStorage() {
@@ -2404,7 +2304,9 @@ func nodeCompatJSSource() string {
 		'path/posix': true,
 		'path/win32': true,
 		'diagnostics_channel': true,
-		'punycode': true
+		'punycode': true,
+		'util': true,
+		'querystring': true
 	};
 	objectDefineProperty(ramuneUtilBridge, 'defineBuiltinModule', {
 		__proto__: null, value: defineBuiltinModule, writable: false, enumerable: false, configurable: false
@@ -2420,7 +2322,6 @@ func nodeCompatJSSource() string {
 		'async_hooks': async_hooks,
 		'child_process': child_process,
 		'url': url,
-		'util': util,
 		'crypto': crypto,
 		'process': globalThis.process,
 		'tty': {
@@ -2433,35 +2334,6 @@ func nodeCompatJSSource() string {
 				this.columns = size.columns;
 				this.rows = size.rows;
 				this.getWindowSize = function() { return [this.columns, this.rows]; };
-			}
-		},
-		'querystring': {
-			escape: function(s) { return encodeURIComponent(s); },
-			unescape: function(s) { return decodeURIComponent(s); },
-			stringify: function(obj, sep, eq) {
-				sep = sep || '&'; eq = eq || '=';
-				return Object.keys(obj).map(function(k) {
-					var v = obj[k];
-					if (Array.isArray(v)) return v.map(function(item) { return encodeURIComponent(k) + eq + encodeURIComponent(item); }).join(sep);
-					return encodeURIComponent(k) + eq + encodeURIComponent(v);
-				}).join(sep);
-			},
-			parse: function(s, sep, eq) {
-				sep = sep || '&'; eq = eq || '=';
-				var obj = {};
-				s.split(sep).forEach(function(pair) {
-					var idx = pair.indexOf(eq);
-					if (idx < 0) return;
-					var k = decodeURIComponent(pair.slice(0, idx));
-					var v = decodeURIComponent(pair.slice(idx + eq.length));
-					if (obj[k] !== undefined) {
-						if (!Array.isArray(obj[k])) obj[k] = [obj[k]];
-						obj[k].push(v);
-					} else {
-						obj[k] = v;
-					}
-				});
-				return obj;
 			}
 		},
 		'assert': (function() {
@@ -3699,21 +3571,19 @@ func nodeCompatJSSource() string {
 			canBeRequiredWithoutScheme: canBeRequiredWithoutScheme
 		};
 	});
-	// The public modules Node's modules require, as user code has them:
-	// util, os, and timers, whose functions a script that replaces them on the
-	// module replaces for Node's modules too, as in Node.
-	ramuneUtilBridge.provideNodeModule('util', function() { return builtinModuleExports('util'); });
+	// The public modules Node's modules require, as user code has them: os,
+	// timers and worker_threads, whose functions a script that replaces them
+	// on the module replaces for Node's modules too, as in Node.
 	ramuneUtilBridge.provideNodeModule('timers', function() { return builtinModuleExports('timers'); });
 	ramuneUtilBridge.provideNodeModule('os', function() { return builtinModuleExports('os'); });
+	ramuneUtilBridge.provideNodeModule('worker_threads', function() { return builtinModuleExports('worker_threads'); });
 
 	// builtinModuleExports returns the exports of the builtin module name
 	// (one of Node's own, or one of Ramune's), or undefined if there is
 	// none.
 	function builtinModuleExports(name) {
 		if (nodeLibModules[name] === true) return ramuneUtilBridge.requireNode(name);
-		var builtin = loadBuiltinModule(name);
-		if (builtin && name === 'util') ensureUtilInspect();
-		return builtin;
+		return loadBuiltinModule(name);
 	}
 	// The packages that Dependencies() bundled (bundle.go), which require
 	// and import() give by name before they resolve a file, as they give a

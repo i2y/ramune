@@ -1,0 +1,53 @@
+{
+  "60": {
+    "result": [
+      {
+        "object": "[object Object]",
+        "props": {
+          "value": {
+            "undefined": true
+          }
+        }
+      },
+      {
+        "object": "[object Object]",
+        "props": {
+          "error": {
+            "object": "[object Object]",
+            "props": {
+              "name": "TypeError",
+              "code": "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
+              "message": "The feature util.setTraceSigInt is unavailable on the current platform, which is being used to run Node.js"
+            }
+          }
+        }
+      },
+      {
+        "object": "[object Object]",
+        "props": {
+          "error": {
+            "object": "[object Object]",
+            "props": {
+              "name": "TypeError",
+              "code": "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM",
+              "message": "The feature util.setTraceSigInt is unavailable on the current platform, which is being used to run Node.js"
+            }
+          }
+        }
+      }
+    ],
+    "reason": "util.setTraceSigInt(true) throws ERR_FEATURE_UNAVAILABLE_ON_PLATFORM: Node's SigintWatchdog (src/node_watchdog.cc) prints the stack of the JavaScript a SIGINT interrupts, which the runtime cannot read while the JavaScript runs; setTraceSigInt(false) before a start does nothing, as in Node."
+  },
+  "63": {
+    "result": [
+      false,
+      "undefined",
+      {
+        "undefined": true
+      },
+      true,
+      true
+    ],
+    "reason": "Node defines util's lazily loaded exports with V8's lazy data properties (SetLazyDataProperty), which JavaScript cannot make: Ramune's are accessors, as Node's own JavaScript defineLazyProperties made them before v24, so their descriptor before the first read has get and set; read or written, they become data properties as in Node (case 62)."
+  }
+}

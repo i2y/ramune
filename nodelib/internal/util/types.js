@@ -115,9 +115,8 @@ ObjectDefineProperties(module.exports, {
     configurable: false,
     enumerable: true,
     value: function isKeyObject(obj) {
-      if (!process.versions.openssl) {
-        return false;
-      }
+      // Ramune: Node returns false when it was built without OpenSSL;
+      // Ramune's crypto does not use OpenSSL and is always there.
 
       if (!isKeyObjectFn) {
         ({ isKeyObject: isKeyObjectFn } = require('internal/crypto/keys'));
@@ -131,9 +130,8 @@ ObjectDefineProperties(module.exports, {
     configurable: false,
     enumerable: true,
     value: function isCryptoKey(obj) {
-      if (!process.versions.openssl) {
-        return false;
-      }
+      // Ramune: Node returns false when it was built without OpenSSL;
+      // Ramune's crypto does not use OpenSSL and is always there.
 
       if (!isCryptoKeyFn) {
         ({ isCryptoKey: isCryptoKeyFn } = require('internal/crypto/keys'));
