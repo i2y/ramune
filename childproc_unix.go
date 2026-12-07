@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -68,4 +69,82 @@ func lookCommand(file string, args []string, cwd string, env []string) *exec.Cmd
 	}
 	cmd.Err = &exec.Error{Name: file, Err: failure}
 	return cmd
+}
+
+// dupChildStdioFD duplicates a descriptor a child inherits. The duplicate
+// is closed after Start; the parent's descriptor is never wrapped directly.
+// It is close-on-exec from the start, so a child another goroutine starts
+// meanwhile does not inherit it.
+func dupChildStdioFD(fd int) (int, error) {
+	return unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+}
+
+// clearChildStdioNonblock clears O_NONBLOCK on an inherited standard
+// descriptor, as libuv's child initialization effectively does.
+func clearChildStdioNonblock(fd int) {
+	for {
+		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil || flags&unix.O_NONBLOCK == 0 {
+			return
+		}
+		for {
+			_, setErr := unix.FcntlInt(uintptr(fd), unix.F_SETFL, flags&^unix.O_NONBLOCK)
+			if setErr == unix.EINTR {
+				continue
+			}
+			return
+		}
+	}
+}
+
+// childPipePair makes one pipe connection. The ends are a socket pair, as
+// libuv's Unix pipes are: either end can read and write, even when the stdio
+// flags use only one direction. The result names the ends as a pipe's for
+// platforms whose implementation is directional.
+func childPipePair() (readEnd *os.File, writeEnd *os.File, err error) {
+	// The ends are close-on-exec before any child can be started, as Go's
+	// own descriptors are: ForkLock keeps a fork of another goroutine from
+	// running in between, where SOCK_CLOEXEC is not available. A child that
+	// inherited an end would hold the pipe open, and its reader would never
+	// see the end of the output.
+	syscall.ForkLock.RLock()
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err == nil {
+		unix.CloseOnExec(fds[0])
+		unix.CloseOnExec(fds[1])
+	}
+	syscall.ForkLock.RUnlock()
+	if err != nil {
+		return nil, nil, err
+	}
+	readEnd = os.NewFile(uintptr(fds[0]), "child-pipe-read")
+	writeEnd = os.NewFile(uintptr(fds[1]), "child-pipe-write")
+	if readEnd == nil || writeEnd == nil {
+		if readEnd != nil {
+			_ = readEnd.Close()
+		}
+		if writeEnd != nil {
+			_ = writeEnd.Close()
+		}
+		return nil, nil, syscall.EBADF
+	}
+	return readEnd, writeEnd, nil
+}
+
+// closeChildPipeEnd shuts down a socket pair before closing it. The shutdown
+// makes a blocked read on the same end return even though another process can
+// still hold the peer open; the close itself cannot be relied on to do so.
+func closeChildPipeEnd(file *os.File) error {
+	_ = unix.Shutdown(int(file.Fd()), unix.SHUT_RDWR)
+	return file.Close()
+}
+
+// shutdownChildPipeWrite is the half-close SyncProcessRunner performs after
+// writing input: the child sees EOF, while the parent's handle stays open
+// until the process ends.
+func shutdownChildPipeWrite(file *os.File) error {
+	return unix.Shutdown(int(file.Fd()), unix.SHUT_WR)
 }

@@ -91,7 +91,7 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.registerFuncLocked("__go_path_is_absolute", goPathIsAbsolute); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_spawn_sync", func(args []any) (any, error) {
+	if err := r.registerFuncLocked("__go_spawn_process_sync", func(args []any) (any, error) {
 		if len(args) >= 1 {
 			if cmd, ok := args[0].(string); ok {
 				if err := r.perms.CheckRun(cmd); err != nil {
@@ -99,19 +99,7 @@ func (r *Runtime) installNodeCompat() error {
 				}
 			}
 		}
-		return goSpawnSync(r.bytePayloads, args)
-	}); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_exec_sync", func(args []any) (any, error) {
-		if len(args) >= 1 {
-			if cmd, ok := args[0].(string); ok {
-				if err := r.perms.CheckRun(cmd); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return goExecSync(args)
+		return goSpawnProcessSync(r.bytePayloads, args)
 	}); err != nil {
 		return err
 	}
@@ -124,18 +112,6 @@ func (r *Runtime) installNodeCompat() error {
 			}
 		}
 		return goStat(args)
-	}); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_exec_file_sync", func(args []any) (any, error) {
-		if len(args) >= 1 {
-			if cmd, ok := args[0].(string); ok {
-				if err := r.perms.CheckRun(cmd); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return goExecFileSync(args)
 	}); err != nil {
 		return err
 	}
@@ -1013,35 +989,6 @@ func nodeCompatJSSource() string {
 	var child_process = {
 		exec: cpExec,
 		execFile: cpExecFile,
-		spawnSync: function(cmd, args, opts) {
-			var argsJSON = args ? JSON.stringify(args) : '[]';
-			var encoding = opts && opts.encoding;
-			var input = opts && opts.input !== undefined && opts.input !== null ? bytesForWrite(opts.input, encoding) : undefined;
-			var optsJSON = JSON.stringify({cwd: opts && opts.cwd, envPairs: spawnEnvPairs(opts)});
-			var result = JSON.parse(__go_spawn_sync(cmd, argsJSON, optsJSON, input));
-			var outbuf = bufferFromUint8(bytePayloadTake(result.stdoutPayload));
-			var errbuf = bufferFromUint8(bytePayloadTake(result.stderrPayload));
-			// 'buffer', the default, keeps the Buffers.
-			if (encoding && encoding !== 'buffer') { outbuf = outbuf.toString(encoding); errbuf = errbuf.toString(encoding); }
-			return {
-				status: result.status,
-				stdout: outbuf,
-				stderr: errbuf,
-				error: result.error ? new Error(result.error) : null,
-				output: [null, outbuf, errbuf]
-			};
-		},
-		execSync: function(cmd, opts) {
-			var optsJSON = JSON.stringify({cwd: opts && opts.cwd, envPairs: spawnEnvPairs(opts)});
-			var out = bufferFromUint8(__go_exec_sync(cmd, optsJSON));
-			return opts && opts.encoding ? out.toString(opts.encoding) : out;
-		},
-		execFileSync: function(file, args, opts) {
-			var argsJSON = args ? JSON.stringify(args) : '[]';
-			var optsJSON = JSON.stringify({cwd: opts && opts.cwd, envPairs: spawnEnvPairs(opts)});
-			var out = bufferFromUint8(__go_exec_file_sync(file, argsJSON, optsJSON));
-			return opts && opts.encoding ? out.toString(opts.encoding) : out;
-		},
 		spawn: function(cmd, args, opts) {
 			// Deferred-execution spawn: collects input, runs synchronously when
 			// event listeners are set up. Simulates async spawn for SDKs.
@@ -1057,14 +1004,9 @@ func nodeCompatJSSource() string {
 			function doExec() {
 				if (executed) return;
 				executed = true;
-				var argsJSON = args ? JSON.stringify(args) : '[]';
 				var input = inputChunks.length ? nodeBufferClass().concat(inputChunks) : undefined;
-				var optsJSON = JSON.stringify({
-					cwd: (opts && opts.cwd) || '',
-					envPairs: spawnEnvPairs(opts)
-				});
-				var raw = __go_spawn_sync(cmd, argsJSON, optsJSON, input);
-				result = JSON.parse(raw);
+				var spawnOpts = { ...(opts || {}), input: input, encoding: 'buffer' };
+				result = child_process.spawnSync(cmd, args, spawnOpts);
 			}
 
 			// Split output into line-based chunks for event firing.
@@ -1103,9 +1045,10 @@ func nodeCompatJSSource() string {
 					if (executed) return;
 					doExec();
 					child.exitCode = result.status;
-					emitChildOutput(child.stdout, bytePayloadTake(result.stdoutPayload));
+					if (result.error) child.emit('error', result.error);
+					if (result.stdout) emitChildOutput(child.stdout, result.stdout);
 					endChildOutput(child.stdout);
-					emitChildOutput(child.stderr, bytePayloadTake(result.stderrPayload));
+					if (result.stderr) emitChildOutput(child.stderr, result.stderr);
 					endChildOutput(child.stderr);
 					child.emit('close', result.status);
 					child.emit('exit', result.status);

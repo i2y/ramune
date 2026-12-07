@@ -1,14 +1,10 @@
 package ramune
 
 import (
-	"bytes"
 	"encoding/json"
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
-	"strings"
 )
 
 // goExecPathFunc returns process.execPath: __go_exec_path() is the
@@ -51,136 +47,6 @@ func goOsUserInfo(args []any) (any, error) {
 	}
 	out, _ := json.Marshal(result)
 	return string(out), nil
-}
-
-// goSpawnSync implements child_process.spawnSync.
-// args: [command, argsJSON, optionsJSON, input]
-// Returns JSON: {status, stdoutPayload, stderrPayload, error}.
-func goSpawnSync(payloads *bytePayloadStore, args []any) (any, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("spawnSync: command required")
-	}
-	command, ok := args[0].(string)
-	if !ok {
-		return nil, fmt.Errorf("spawnSync: command must be string")
-	}
-
-	var cmdArgs []string
-	if len(args) > 1 {
-		if s, ok := args[1].(string); ok && s != "" {
-			json.Unmarshal([]byte(s), &cmdArgs)
-		}
-	}
-
-	var opts struct {
-		childOptions
-		Input string `json:"input"`
-	}
-	if len(args) > 2 {
-		if s, ok := args[2].(string); ok && s != "" {
-			json.Unmarshal([]byte(s), &opts)
-		}
-	}
-
-	cmd := childCommand(command, cmdArgs, opts.childOptions)
-	if len(args) > 3 {
-		switch input := args[3].(type) {
-		case []byte:
-			cmd.Stdin = bytes.NewReader(input)
-		case string:
-			cmd.Stdin = strings.NewReader(input)
-		}
-	} else if opts.Input != "" {
-		cmd.Stdin = strings.NewReader(opts.Input)
-	}
-
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
-	exitCode := 0
-	errMsg := ""
-	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			exitCode = exitErr.ExitCode()
-		} else {
-			errMsg = err.Error()
-		}
-	}
-
-	result := map[string]any{
-		"status":        exitCode,
-		"stdoutPayload": payloads.add(stdout.Bytes()),
-		"stderrPayload": payloads.add(stderr.Bytes()),
-		"error":         errMsg,
-	}
-	out, _ := json.Marshal(result)
-	return string(out), nil
-}
-
-// goExecSync implements child_process.execSync.
-// args: [command, optionsJSON]
-// Returns stdout string or error.
-func goExecSync(args []any) (any, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("execSync: command required")
-	}
-	command, ok := args[0].(string)
-	if !ok {
-		return nil, fmt.Errorf("execSync: command must be string")
-	}
-
-	var opts childOptions
-	if len(args) > 1 {
-		if s, ok := args[1].(string); ok && s != "" {
-			json.Unmarshal([]byte(s), &opts)
-		}
-	}
-
-	// Node's shell is /bin/sh (lib/child_process.js); Windows keeps sh from
-	// the PATH.
-	shell := "/bin/sh"
-	if goruntime.GOOS == "windows" {
-		shell = "sh"
-	}
-	cmd := childCommand(shell, []string{"-c", command}, opts)
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// goExecFileSync implements child_process.execFileSync.
-// args: [file, argsJSON, optionsJSON]
-// Returns stdout string or error.
-func goExecFileSync(args []any) (any, error) {
-	if len(args) < 1 {
-		return nil, fmt.Errorf("execFileSync: file required")
-	}
-	file, ok := args[0].(string)
-	if !ok {
-		return nil, fmt.Errorf("execFileSync: file must be string")
-	}
-	var cmdArgs []string
-	if len(args) > 1 {
-		if s, ok := args[1].(string); ok && s != "" {
-			json.Unmarshal([]byte(s), &cmdArgs)
-		}
-	}
-	var opts childOptions
-	if len(args) > 2 {
-		if s, ok := args[2].(string); ok && s != "" {
-			json.Unmarshal([]byte(s), &opts)
-		}
-	}
-	cmd := childCommand(file, cmdArgs, opts)
-	out, err := cmd.Output()
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 // guessPlatform returns the current OS name (matching Node.js process.platform).
