@@ -1216,7 +1216,7 @@ Ramune's Web API implementations are validated against the [Web Platform Tests](
 make test-wpt   # run WPT conformance tests
 ```
 
-The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 54749 (88.4%): it also fails the compression and WebAssembly tests that need shared memories, more WebAssembly tests (JS string builtins, JS promise integration, exception handling's `Tag` and `Exception`, resizable buffers, and imports with an empty module name, which wazero rejects), and the one that needs an immutable global prototype.
+The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 55237 (88.3%): it also fails the compression and WebAssembly tests that need shared memories, more WebAssembly tests (JS string builtins, JS promise integration, exception handling's `Tag` and `Exception`, resizable buffers, and imports with an empty module name, which wazero rejects), and the one that needs an immutable global prototype.
 
 Most of the remaining failures fall into a few groups:
 
@@ -1235,6 +1235,7 @@ Most of the remaining failures fall into a few groups:
 | dom/abort | 35 | 35 | 100% |
 | dom/events | 41 | 41 | 100% |
 | dom (idlharness) | 219 | 219 | 100% |
+| web-locks | 114 | 119 | 95.8% |
 | compression | 328 | 336 | 97.6% |
 | streams | 1404 | 1416 | 99.2% |
 | webmessaging | 53 | 58 | 91.4% |
@@ -1247,6 +1248,9 @@ Most of the remaining failures fall into a few groups:
 | html/webappapis/timers | 10 | 10 | 100% |
 | html/webappapis/microtask-queuing | 6 | 6 | 100% |
 | html/webappapis/structured-clone | 133 | 134 | 99.3% |
+| html/webappapis/scripting | 6 | 9 | 66.7% |
+| html/webappapis/system-state-and-capabilities | 7 | 12 | 58.3% |
+| html/infrastructure/safe-passing-of-structured-data | 133 | 134 | 99.3% |
 | fetch/api/headers | 178 | 286 | 62.2% |
 | fetch/api/request | 296 | 427 | 69.3% |
 | fetch/api/response | 229 | 231 | 99.1% |
@@ -1261,7 +1265,8 @@ Most of the remaining failures fall into a few groups:
 | wasm/jsapi | 1136 | 1198 | 94.8% |
 | wasm/webapi | 281 | 284 | 98.9% |
 | WebCryptoAPI | 29989 | 35967 | 83.4% |
-| **Total** | **54878** | **61993** | **88.5%** |
+| websockets | 227 | 294 | 77.2% |
+| **Total** | **55365** | **62561** | **88.5%** |
 
 WPT checkout is required (`test/wpt/`). See `make test-wpt` output for setup instructions.
 
