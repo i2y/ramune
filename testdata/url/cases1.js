@@ -44,6 +44,10 @@ function attempt(fn) {
     return { error: errorData(error) };
   }
 }
+function maskPlatform(result) {
+  if (result.error) result.error[2] = result.error[2].replace(' on ' + process.platform, ' on <platform>');
+  return result;
+}
 function warningData(warnings) {
   return warnings.map((warning) => [warning.name, warning.code === undefined ? null : warning.code, String(warning.message)]);
 }
@@ -2020,7 +2024,8 @@ module.exports = [
   () => ({
     invalidArguments: [null, undefined, 1, {}, true].map((arg) => attempt(() => url.fileURLToPath(arg))),
     scheme: attempt(() => url.fileURLToPath('https://a/b/c')),
-    hostPosix: attempt(() => url.fileURLToPath(new URL('file://host/a'), { windows: false })),
+    // Node's message names process.platform, which the case masks.
+    hostPosix: maskPlatform(attempt(() => url.fileURLToPath(new URL('file://host/a'), { windows: false }))),
     hostWindows: attempt(() => url.fileURLToPath(new URL('file://host/a'), { windows: true })),
     encodedSlashPosix: attempt(() => url.fileURLToPath('file:///tmp/a%2Fb', { windows: false })),
     encodedSlashWindows: attempt(() => url.fileURLToPath('file:///C:/a%2Fb', { windows: true })),
