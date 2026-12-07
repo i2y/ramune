@@ -300,6 +300,7 @@ func nodeCompatJSSource() string {
 	var objectCreate = Object.create;
 	var symbolFor = Symbol.for;
 	var reflectGet = Reflect.get;
+	var reflectConstruct = Reflect.construct;
 	var reflectSet = Reflect.set;
 	var reflectHas = Reflect.has;
 	var reflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor;
@@ -1888,6 +1889,15 @@ func nodeCompatJSSource() string {
 	function nodeErrors() {
 		return ramuneUtilBridge.requireNode('internal/errors');
 	}
+	// The web platform's objects throw Node's own errors where Node's
+	// JavaScript throws them (nodeErrorOr in weburl_bindings.go).
+	objectDefineProperty(globalThis.__ramuneWebInternal, 'nodeError', {
+		__proto__: null,
+		value: function nodeError(code, args) {
+			return reflectConstruct(nodeErrors().codes[code], args);
+		},
+		writable: false, enumerable: false, configurable: false
+	});
 	function errnoException(err, syscall) {
 		return new (nodeErrors().ErrnoException)(err, syscall);
 	}

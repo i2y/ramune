@@ -2186,4 +2186,95 @@ module.exports = [
     });
     return { urls, paths, buffers, path: options.path };
   },
+  // The errors of URL: node_url.cc's TypeError with code, input and base for
+  // a URL that does not parse; Node's own errors for missing arguments and
+  // the href setter; and the conversion of URL.parse's and URL.canParse's
+  // arguments, which throws for a Symbol.
+  () => {
+    function info(fn) {
+      try {
+        const value = fn();
+        return ['returned', value === null || typeof value !== 'object' ? value : String(value)];
+      } catch (e) {
+        return [e.name, e.code === undefined ? null : e.code, e.message, Object.keys(e), e.input === undefined ? null : e.input,
+          'base' in e ? e.base : null, String(e), e instanceof TypeError, e.constructor === TypeError];
+      }
+    }
+    const setHref = (value) => () => { new URL('http://a.com').href = value; };
+    return [
+      info(() => new URL('bad')),
+      info(() => new URL('bad', 'also bad')),
+      info(() => new URL('http://[', 'http://a.com')),
+      info(() => new URL('bad', undefined)),
+      info(() => new URL('bad', null)),
+      info(() => new URL('bad', { toString() { return 'x:'; } })),
+      info(() => new URL('\ud800')),
+      info(() => new URL()),
+      info(() => new URL(Symbol('s'))),
+      info(() => new URL('http://a', Symbol('s'))),
+      info(setHref('bad')),
+      info(setHref('\ud800bad')),
+      info(setHref(Symbol('s'))),
+      info(() => URL.parse()),
+      info(() => URL.parse('bad')),
+      info(() => URL.parse(undefined)),
+      info(() => URL.parse(Symbol('s'))),
+      info(() => URL.parse('a', Symbol('s'))),
+      info(() => URL.parse('/x', 'http://h').href),
+      info(() => URL.parse('http://h/') instanceof URL),
+      info(() => URL.canParse()),
+      info(() => URL.canParse(Symbol('s'))),
+      info(() => URL.canParse('a', 'http://x')),
+      info(() => URL.canParse(undefined)),
+      info(() => URL.createObjectURL()),
+      info(() => URL.createObjectURL('x')),
+      info(() => URL.revokeObjectURL()),
+      info(() => URL.revokeObjectURL(1)),
+    ];
+  },
+  // The errors of URLSearchParams: Node's own for missing arguments, the
+  // callback, the receiver and the pairs; and the record conversion, which
+  // reads the own enumerable keys, symbols too.
+  () => {
+    function info(fn) {
+      try {
+        const value = fn();
+        return ['returned', value === null || typeof value !== 'object' ? value : String(value)];
+      } catch (e) {
+        return [e.name, e.code === undefined ? null : e.code, e.message, Object.keys(e), String(e)];
+      }
+    }
+    const sp = () => new URLSearchParams('a=1&b=2');
+    const proto = URLSearchParams.prototype;
+    const hidden = Object.defineProperty({ shown: '1' }, 'hidden', { value: '2', enumerable: false });
+    return [
+      info(() => sp().append()),
+      info(() => sp().append('a')),
+      info(() => sp().delete()),
+      info(() => sp().get()),
+      info(() => sp().getAll()),
+      info(() => sp().has()),
+      info(() => sp().set('a')),
+      info(() => sp().forEach()),
+      info(() => sp().forEach(1)),
+      info(() => sp().forEach({})),
+      info(() => proto.append.call({}, 'a', 'b')),
+      info(() => proto.append.call({})),
+      info(() => proto.get.call(null, 'a')),
+      info(() => proto.forEach.call({}, () => {})),
+      info(() => proto.toString.call({})),
+      info(() => new URLSearchParams([[1]])),
+      info(() => new URLSearchParams([[1, 2, 3]])),
+      info(() => new URLSearchParams([1])),
+      info(() => new URLSearchParams([null])),
+      info(() => new URLSearchParams(['ab'])),
+      info(() => new URLSearchParams({ [Symbol.iterator]: 1 })),
+      info(() => new URLSearchParams(Symbol('s'))),
+      info(() => new URLSearchParams({ [Symbol('k')]: 'v' })),
+      info(() => new URLSearchParams(hidden).toString()),
+      info(() => new URLSearchParams({ b: '1', a: '2', 1: '3' }).toString()),
+      info(() => new URLSearchParams(JSON.parse('{"__proto__":"p","b":"2"}')).toString()),
+      info(() => new URLSearchParams({ '\ud800': '1', b: '2', '\ufffd': '3' }).toString()),
+    ];
+  },
 ];

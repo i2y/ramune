@@ -175,3 +175,63 @@ func TestWebURLSearchParamsFollowQuery(t *testing.T) {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }
+
+// Without NodeCompat, URL and URLSearchParams throw the web platform's
+// errors, except that a URL that does not parse is node_url.cc's TypeError
+// with code, input and base, as with NodeCompat. Their arguments convert as
+// Web IDL converts them: URL.parse and URL.canParse throw for a Symbol, and
+// a record's own enumerable keys, symbols too, are read.
+func TestWebURLErrorsWithoutNodeCompat(t *testing.T) {
+	r := webURLTestRuntime(t, true)
+	defer r.Close()
+	v, err := r.Eval(`(function() {
+		function info(fn) {
+			try { var value = fn(); return 'returned ' + String(value); }
+			catch (e) { return [e.name, e.code, e.message, Object.keys(e).join(','), e.input, e.base].join('|'); }
+		}
+		var sp = new URLSearchParams('a=1');
+		return [
+			info(function() { new URL('bad', 'also bad'); }),
+			info(function() { var u = new URL('http://a'); u.href = 'bad'; }),
+			info(function() { new URL(); }),
+			info(function() { return URL.parse(Symbol('s')); }),
+			info(function() { return URL.canParse(Symbol('s')); }),
+			info(function() { return URL.parse('bad'); }),
+			info(function() { return URL.canParse('bad'); }),
+			info(function() { return URL.parse(); }),
+			info(function() { sp.append('a'); }),
+			info(function() { sp.forEach(); }),
+			info(function() { sp.forEach(1); }),
+			info(function() { URLSearchParams.prototype.get.call({}); }),
+			info(function() { new URLSearchParams([[1]]); }),
+			info(function() { var o = {}; o[Symbol('k')] = 'v'; new URLSearchParams(o); }),
+			info(function() { return URL.createObjectURL('x'); }),
+			info(function() { URL.revokeObjectURL(); }),
+		].join('\n');
+	})()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	want := strings.Join([]string{
+		"TypeError|ERR_INVALID_URL|Invalid URL|code,input,base|bad|also bad",
+		"TypeError|ERR_INVALID_URL|Invalid URL|code,input|bad|",
+		"TypeError||URL requires at least 1 argument, but only 0 present|||",
+		"TypeError||Cannot convert a Symbol value to a string|||",
+		"TypeError||Cannot convert a Symbol value to a string|||",
+		"returned null",
+		"returned false",
+		"TypeError||parse requires at least 1 argument, but only 0 present|||",
+		"TypeError||append requires at least 2 arguments, but only 1 present|||",
+		"TypeError||forEach requires at least 1 argument, but only 0 present|||",
+		"TypeError||callback is not a function|||",
+		"TypeError||Illegal invocation|||",
+		"TypeError||Each query pair must contain exactly two items|||",
+		"TypeError||Cannot convert a Symbol value to a string|||",
+		"TypeError||Failed to execute 'createObjectURL' on 'URL': parameter 1 is not of type 'Blob'.|||",
+		"TypeError||Failed to execute 'revokeObjectURL' on 'URL': 1 argument required, but only 0 present.|||",
+	}, "\n")
+	if got := v.String(); got != want {
+		t.Fatalf("errors:\n%s\nwant:\n%s", got, want)
+	}
+}

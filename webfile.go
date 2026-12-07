@@ -651,17 +651,23 @@ function resolveBlobURL(url) {
 	return entry === undefined ? null : entry;
 }
 
+// With NodeCompat, URL.createObjectURL and URL.revokeObjectURL throw the
+// errors of Node's (internal.nodeErrorOr, weburl_bindings.go): Node's
+// createObjectURL counts no arguments, it validates the Blob.
 function createObjectURL(obj) {
-	if (arguments.length === 0) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': 1 argument required, but only 0 present.");
 	// (Blob or MediaSource) obj: a Runtime has no MediaSource.
-	if (!blobStates.has(obj)) throw new TypeError("Failed to execute 'createObjectURL' on 'URL': parameter 1 is not of type 'Blob'.");
+	if (!blobStates.has(obj)) {
+		throw internal.nodeErrorOr('ERR_INVALID_ARG_TYPE', ['obj', 'Blob', obj], arguments.length === 0 ?
+			new TypeError("Failed to execute 'createObjectURL' on 'URL': 1 argument required, but only 0 present.") :
+			new TypeError("Failed to execute 'createObjectURL' on 'URL': parameter 1 is not of type 'Blob'."));
+	}
 	var url = generateBlobURL();
 	blobURLStore.set(url, { object: obj });
 	return url;
 }
 
 function revokeObjectURL(url) {
-	if (arguments.length === 0) throw new TypeError("Failed to execute 'revokeObjectURL' on 'URL': 1 argument required, but only 0 present.");
+	if (arguments.length === 0) throw internal.nodeErrorOr('ERR_MISSING_ARGS', ['url'], new TypeError("Failed to execute 'revokeObjectURL' on 'URL': 1 argument required, but only 0 present."));
 	var urlRecord = internal.parseURL(webIDLString(url), null);
 	if (urlRecord === null || urlRecord.scheme !== 'blob') return;
 	if (resolveBlobURL(urlRecord) === null) return;

@@ -32,7 +32,7 @@
             "props": {
               "error": [
                 "TypeError",
-                null,
+                "ERR_INVALID_URL",
                 "Invalid URL"
               ]
             }
@@ -70,7 +70,7 @@
             "props": {
               "error": [
                 "TypeError",
-                null,
+                "ERR_INVALID_URL",
                 "Invalid URL"
               ]
             }
@@ -108,7 +108,7 @@
             "props": {
               "error": [
                 "TypeError",
-                null,
+                "ERR_INVALID_URL",
                 "Invalid URL"
               ]
             }
@@ -146,7 +146,7 @@
             "props": {
               "error": [
                 "TypeError",
-                null,
+                "ERR_INVALID_URL",
                 "Invalid URL"
               ]
             }
@@ -184,7 +184,7 @@
             "props": {
               "error": [
                 "TypeError",
-                null,
+                "ERR_INVALID_URL",
                 "Invalid URL"
               ]
             }
@@ -222,7 +222,7 @@
             "props": {
               "error": [
                 "TypeError",
-                null,
+                "ERR_INVALID_URL",
                 "Invalid URL"
               ]
             }
@@ -260,7 +260,7 @@
             "props": {
               "error": [
                 "TypeError",
-                null,
+                "ERR_INVALID_URL",
                 "Invalid URL"
               ]
             }

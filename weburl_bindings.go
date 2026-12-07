@@ -29,6 +29,31 @@ var goParse = __go_whatwg_url_parse, goSet = __go_whatwg_url_set, goFormParse = 
 var stringToWellFormed = String.prototype.toWellFormed;
 
 function typeError(message) { return new TypeError(message); }
+// nodeErrorOr(code, args, fallback) is the error Node's own JavaScript
+// throws, new codes[code](...args) of its internal/errors, once NodeCompat
+// gives it (webInternal.nodeError, nodecompat.go); without NodeCompat it is
+// fallback, the error of the web platform's API.
+function nodeErrorOr(code, args, fallback) {
+	var internal = globalThis.__ramuneWebInternal;
+	var make = internal === undefined ? undefined : internal.nodeError;
+	return typeof make === 'function' ? make(code, args) : fallback;
+}
+// missingArguments(name, length, count, names) is the error of an operation
+// called with count arguments where it requires length: Node's
+// ERR_MISSING_ARGS for names, or the web platform's TypeError.
+function missingArguments(name, length, count, names) {
+	return nodeErrorOr('ERR_MISSING_ARGS', names, typeError(name + ' requires at least ' + length + ' argument' + (length > 1 ? 's' : '') + ', but only ' + count + ' present'));
+}
+// invalidURL(input, base) is what node_url.cc's ThrowInvalidURL throws
+// where a URL does not parse: a TypeError with Node's code, the input, and
+// the base when there is one.
+function invalidURL(input, base) {
+	var error = typeError('Invalid URL');
+	error.code = 'ERR_INVALID_URL';
+	error.input = input;
+	if (base !== undefined) error.base = base;
+	return error;
+}
 function webidlString(value) {
 	if (typeof value === 'symbol') throw typeError('Cannot convert a Symbol value to a string');
 	return String(value);
@@ -57,14 +82,15 @@ function setFunctionName(fn, name) {
 }
 // A WebIDL operation: enumerable, writable and configurable, named after the
 // operation, with length = the number of required arguments, and a TypeError
-// when it is called with fewer arguments than that.
-function hideMethod(obj, name, fn, length) {
+// when it is called with fewer arguments than that (missingArguments, for
+// the arguments argNames names, as Node's ERR_MISSING_ARGS names them). An
+// operation of an interface takes a brand check, which comes first.
+function hideMethod(obj, name, fn, length, argNames, brand) {
 	var method = fn;
 	if (length > 0) {
 		method = function() {
-			if (arguments.length < length) {
-				throw typeError(name + ' requires at least ' + length + ' argument' + (length > 1 ? 's' : '') + ', but only ' + arguments.length + ' present');
-			}
+			if (brand !== undefined) brand(this);
+			if (arguments.length < length) throw missingArguments(name, length, arguments.length, argNames);
 			return fn.apply(this, arguments);
 		};
 	}
@@ -93,7 +119,7 @@ function formEncode(value) {
 	}).replace(/%20/g, '+');
 }
 function spBrand(self) {
-	if (!self || typeof self !== 'object' || !self[LIST]) throw typeError('Illegal invocation');
+	if (!self || typeof self !== 'object' || !self[LIST]) throw nodeErrorOr('ERR_INVALID_THIS', ['URLSearchParams'], typeError('Illegal invocation'));
 	if (self[LIST][PENDING] !== undefined) parsePending(self[LIST]);
 	return self;
 }
@@ -182,26 +208,29 @@ function URLSearchParams(init) {
 	hide(this, OWNER, null);
 	var list = this[LIST], self = this;
 	function addPair(name, value) { list.push([usv(name), usv(value)]); }
+	function invalidTuple(message) {
+		return nodeErrorOr('ERR_INVALID_TUPLE', ['Each query pair', '[name, value]'], typeError(message));
+	}
 	function pairValues(pair) {
-		if (!pair || (typeof pair !== 'object' && typeof pair !== 'function') || typeof Symbol === 'undefined') throw typeError('Each query pair must be an iterable [name, value] tuple');
+		if (!pair || (typeof pair !== 'object' && typeof pair !== 'function') || typeof Symbol === 'undefined') throw invalidTuple('Each query pair must be an iterable [name, value] tuple');
 		var method = pair[Symbol.iterator];
-		if (typeof method !== 'function') throw typeError('Each query pair must be an iterable [name, value] tuple');
+		if (typeof method !== 'function') throw invalidTuple('Each query pair must be an iterable [name, value] tuple');
 		var iterator = method.call(pair), values = [], step;
 		while (true) {
 			step = iterator.next();
 			if (!step || typeof step !== 'object') throw typeError('Invalid iterator result');
 			if (step.done) break;
 			values.push(step.value);
-			if (values.length > 2) throw typeError('Each query pair must contain exactly two items');
+			if (values.length > 2) throw invalidTuple('Each query pair must contain exactly two items');
 		}
-		if (values.length !== 2) throw typeError('Each query pair must contain exactly two items');
+		if (values.length !== 2) throw invalidTuple('Each query pair must contain exactly two items');
 		return values;
 	}
 	if (init !== undefined) {
 		if ((typeof init === 'object' && init !== null) || typeof init === 'function') {
 			var iteratorMethod = typeof Symbol === 'undefined' ? undefined : init[Symbol.iterator];
 			if (iteratorMethod !== undefined && iteratorMethod !== null) {
-				if (typeof iteratorMethod !== 'function') throw typeError('Symbol.iterator is not callable');
+				if (typeof iteratorMethod !== 'function') throw nodeErrorOr('ERR_ARG_NOT_ITERABLE', ['Query pairs'], typeError('Symbol.iterator is not callable'));
 				var iterator = iteratorMethod.call(init);
 				while (true) {
 					var next = iterator.next();
@@ -211,8 +240,15 @@ function URLSearchParams(init) {
 					addPair(pair[0], pair[1]);
 				}
 			} else {
-				var converted = {}, keys = Object.keys(init), i, key;
+				// record<USVString, USVString>: the own enumerable keys,
+				// symbols too, whose conversion to a string throws. Keys
+				// that convert to the same string keep the first one's
+				// place and the last one's value; a key named __proto__ is
+				// a key like any other.
+				var converted = Object.create(null), keys = Reflect.ownKeys(init), i, key, desc;
 				for (i = 0; i < keys.length; i++) {
+					desc = Reflect.getOwnPropertyDescriptor(init, keys[i]);
+					if (desc === undefined || !desc.enumerable) continue;
 					key = usv(keys[i]);
 					converted[key] = usv(init[keys[i]]);
 				}
@@ -231,7 +267,7 @@ hideMethod(URLSearchParams.prototype, 'append', function(name, value) {
 	var self = spBrand(this);
 	self[LIST].push([usv(name), usv(value)]);
 	afterMutation(self);
-}, 2);
+}, 2, ['name', 'value'], spBrand);
 hideMethod(URLSearchParams.prototype, 'delete', function(name, value) {
 	var self = spBrand(this), n = usv(name), list = self[LIST], hasValue = value !== undefined, v;
 	if (hasValue) v = usv(value);
@@ -240,23 +276,23 @@ hideMethod(URLSearchParams.prototype, 'delete', function(name, value) {
 		else i++;
 	}
 	afterMutation(self);
-}, 1);
+}, 1, ['name'], spBrand);
 hideMethod(URLSearchParams.prototype, 'get', function(name) {
 	var self = spBrand(this), n = usv(name), list = self[LIST];
 	for (var i = 0; i < list.length; i++) if (list[i][0] === n) return list[i][1];
 	return null;
-}, 1);
+}, 1, ['name'], spBrand);
 hideMethod(URLSearchParams.prototype, 'getAll', function(name) {
 	var self = spBrand(this), n = usv(name), list = self[LIST], out = [];
 	for (var i = 0; i < list.length; i++) if (list[i][0] === n) out.push(list[i][1]);
 	return out;
-}, 1);
+}, 1, ['name'], spBrand);
 hideMethod(URLSearchParams.prototype, 'has', function(name, value) {
 	var self = spBrand(this), n = usv(name), list = self[LIST], hasValue = value !== undefined, v;
 	if (hasValue) v = usv(value);
 	for (var i = 0; i < list.length; i++) if (list[i][0] === n && (!hasValue || list[i][1] === v)) return true;
 	return false;
-}, 1);
+}, 1, ['name'], spBrand);
 hideMethod(URLSearchParams.prototype, 'set', function(name, value) {
 	var self = spBrand(this), n = usv(name), v = usv(value), list = self[LIST], found = false;
 	for (var i = 0; i < list.length;) {
@@ -267,7 +303,7 @@ hideMethod(URLSearchParams.prototype, 'set', function(name, value) {
 	}
 	if (!found) list.push([n, v]);
 	afterMutation(self);
-}, 2);
+}, 2, ['name', 'value'], spBrand);
 hideMethod(URLSearchParams.prototype, 'sort', function() {
 	var self = spBrand(this), list = self[LIST], decorated = [], i;
 	for (i = 0; i < list.length; i++) decorated.push({ pair: list[i], index: i });
@@ -281,14 +317,20 @@ hideMethod(URLSearchParams.prototype, 'sort', function() {
 	for (i = 0; i < decorated.length; i++) list.push(decorated[i].pair);
 	afterMutation(self);
 }, 0);
-hideMethod(URLSearchParams.prototype, 'forEach', function(callback, thisArg) {
+// Node's forEach counts no arguments: it validates the callback.
+function urlSearchParamsForEach(callback, thisArg) {
 	var self = spBrand(this);
-	if (typeof callback !== 'function') throw typeError('callback is not a function');
+	if (typeof callback !== 'function') {
+		throw nodeErrorOr('ERR_INVALID_ARG_TYPE', ['callback', 'Function', callback],
+			arguments.length < 1 ? missingArguments('forEach', 1, 0, ['callback']) : typeError('callback is not a function'));
+	}
 	for (var i = 0; i < self[LIST].length; i++) {
 		var pair = self[LIST][i];
 		callback.call(thisArg, pair[1], pair[0], self);
 	}
-}, 1);
+}
+hideMethod(URLSearchParams.prototype, 'forEach', urlSearchParamsForEach, 0);
+Object.defineProperty(urlSearchParamsForEach, 'length', { value: 1, configurable: true });
 hideMethod(URLSearchParams.prototype, 'toString', function() {
 	var self = spBrand(this), list = self[LIST], out = [];
 	for (var i = 0; i < list.length; i++) out.push(formEncode(list[i][0]) + '=' + formEncode(list[i][1]));
@@ -340,20 +382,30 @@ function installRecord(self, rec) {
 	var params = self[PARAMS];
 	if (params) deferPairs(params, rec.query);
 }
-function makeURL(input, base, hasBase) {
-	var encoded = goParse(input, base, hasBase);
-	if (!encoded) throw typeError('Invalid URL');
+// parseURLArguments(url, base) is the URL record of the constructor's
+// arguments, converted as Web IDL converts them, or null where they are not
+// a URL; it throws invalidURL's error for that with throwing.
+function parseURLArguments(url, base, throwing) {
+	var input = usv(url), hasBase = base !== undefined, baseInput = hasBase ? usv(base) : '';
+	var encoded = goParse(input, baseInput, hasBase);
+	if (!encoded) {
+		if (throwing) throw invalidURL(input, hasBase ? baseInput : undefined);
+		return null;
+	}
 	return decodeRecord(encoded);
+}
+function initURL(self, rec) {
+	hide(self, RECORD, rec);
+	var params = new URLSearchParams();
+	hide(params, OWNER, self);
+	deferPairs(params, rec.query);
+	hide(self, PARAMS, params);
+	return self;
 }
 function URL(url, base) {
 	if (!(this instanceof URL)) throw typeError('Constructor URL requires new');
-	var input = usv(url), hasBase = base !== undefined, baseInput = hasBase ? usv(base) : '';
-	var rec = makeURL(input, baseInput, hasBase);
-	hide(this, RECORD, rec);
-	var params = new URLSearchParams();
-	hide(params, OWNER, this);
-	deferPairs(params, rec.query);
-	hide(this, PARAMS, params);
+	if (arguments.length === 0) throw missingArguments('URL', 1, 0, ['url']);
+	initURL(this, parseURLArguments(url, base, true));
 }
 function mutate(self, property, value) {
 	var rec = urlBrand(self)[RECORD];
@@ -365,8 +417,12 @@ hideAccessor(URL.prototype, 'href', function() {
 	return urlBrand(this)[RECORD].href;
 }, function(value) {
 	var self = urlBrand(this);
-	var rec = makeURL(usv(value), '', false);
-	installRecord(self, rec);
+	// Node's href setter throws its ERR_INVALID_URL with the string it was
+	// given, before the conversion to a USV string.
+	var input = webidlString(value);
+	var encoded = goParse(usv(input), '', false);
+	if (!encoded) throw nodeErrorOr('ERR_INVALID_URL', [input], invalidURL(input));
+	installRecord(self, decodeRecord(encoded));
 });
 hideAccessor(URL.prototype, 'origin', function() { return urlBrand(this)[RECORD].origin; });
 hideAccessor(URL.prototype, 'protocol', function() { return urlBrand(this)[RECORD].scheme + ':'; }, function(value) { mutate(this, 'protocol', value); });
@@ -398,10 +454,14 @@ hideAccessor(URL.prototype, 'searchParams', function() { return urlBrand(this)[P
 hideMethod(URL.prototype, 'toString', function() { return urlBrand(this)[RECORD].href; }, 0);
 hideMethod(URL.prototype, 'toJSON', function() { return urlBrand(this)[RECORD].href; }, 0);
 
+// URL.parse and URL.canParse convert their arguments as the constructor
+// does, which throws for a Symbol; only a failure to parse is null or false.
+var URLPrototype = URL.prototype;
 function urlParseStatic(url, base) {
-	try { return new URL(url, base); } catch (e) { return null; }
+	var rec = parseURLArguments(url, base, false);
+	return rec === null ? null : initURL(Object.create(URLPrototype), rec);
 }
-hideMethod(URL, 'parse', urlParseStatic, 1);
+hideMethod(URL, 'parse', urlParseStatic, 1, ['url']);
 
 // The polyfills installed later (fetch's Request and Response) parse URLs
 // through this: the URL record for the USV strings input and base (or no
@@ -414,14 +474,17 @@ if (!webInternal) {
 		value: webInternal, writable: false, enumerable: false, configurable: true
 	});
 }
+// The platform objects installed later (webfile.go) throw Node's errors as
+// this file does.
+webInternal.nodeErrorOr = nodeErrorOr;
 webInternal.parseURL = function(input, base) {
 	var encoded = base === null || base === undefined ? goParse(input, '', false) : goParse(input, base, true);
 	return encoded ? decodeRecord(encoded) : null;
 };
 // installLocation (location.go) adds creationURL and environmentOrigin.
 hideMethod(URL, 'canParse', function(url, base) {
-	try { new URL(url, base); return true; } catch (e) { return false; }
-}, 1);
+	return parseURLArguments(url, base, false) !== null;
+}, 1, ['url']);
 
 function finishConstructor(ctor, name, length) {
 	try { Object.defineProperty(ctor, 'name', { value: name, configurable: true }); } catch (e) {}
