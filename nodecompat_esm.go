@@ -22,7 +22,7 @@ func isESMSource(filename, source string) bool {
 	if strings.HasSuffix(filename, ".mjs") {
 		return true
 	}
-	if strings.HasSuffix(filename, ".cjs") {
+	if strings.HasSuffix(filename, ".cjs") || strings.HasSuffix(filename, ".cts") {
 		return false
 	}
 	// Walk parent directories for package.json "type": "module".
@@ -44,7 +44,8 @@ func isESMSource(filename, source string) bool {
 		}
 		dir = parent
 	}
-	return esmImportRe.MatchString(source)
+	// Node's module syntax detection takes import.meta too.
+	return esmImportRe.MatchString(source) || importcall.UsesImportMeta(source, filename)
 }
 
 // transformSource runs tsgo's TS->JS emit on source. When commonJS is
@@ -141,9 +142,9 @@ func (r *Runtime) goModuleCompileFunc() GoFunc {
 			isTS = true
 		case "typescript":
 			isTS = true
-			isESM = esmImportRe.MatchString(source)
+			isESM = esmImportRe.MatchString(source) || importcall.UsesImportMeta(source, filename)
 		default:
-			isESM = esmImportRe.MatchString(source)
+			isESM = esmImportRe.MatchString(source) || importcall.UsesImportMeta(source, filename)
 		}
 		outFormat := "commonjs"
 		if isESM {
@@ -154,8 +155,14 @@ func (r *Runtime) goModuleCompileFunc() GoFunc {
 		}
 
 		// import() calls are rewritten before tsgo, whose CommonJS emit would
-		// make them require() calls.
-		code := importcall.Rewrite(source, filename)
+		// make them require() calls, and so is an ES module's import.meta,
+		// which the module's wrapper binds (compileModuleFunction).
+		var code string
+		if isESM {
+			code = importcall.RewriteModule(source, filename, "")
+		} else {
+			code = importcall.Rewrite(source, filename)
+		}
 		// One tsgo pass covers both TS type-stripping and ESM->CJS conversion.
 		if isTS || isESM {
 			var err error

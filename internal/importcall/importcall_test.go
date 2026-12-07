@@ -96,3 +96,115 @@ func TestRewrite(t *testing.T) {
 		})
 	}
 }
+
+func TestRewriteModule(t *testing.T) {
+	tests := []struct {
+		name          string
+		fileName      string
+		metaArguments string
+		source        string
+		want          string
+	}{
+		{
+			name:     "import.meta and import()",
+			fileName: "main.mjs",
+			source:   "console.log(import.meta.url, await import('./y.js'));\n",
+			want:     "console.log(__ramuneMeta().url, await __ramuneImport('./y.js'));\n",
+		},
+		{
+			name:          "arguments",
+			fileName:      "main.mjs",
+			metaArguments: `"/a/main.mjs", true`,
+			source:        "export const here = import.meta;\n",
+			want:          "export const here = __ramuneMeta(\"/a/main.mjs\", true);\n",
+		},
+		{
+			name:     "only import.meta, not text that looks like it",
+			fileName: "main.mjs",
+			source:   "const s = 'import.meta'; // import.meta\nconst t = `${import.meta.dirname}/import.meta`;\n/* import.meta */ obj.import.meta;\n",
+			want:     "const s = 'import.meta'; // import.meta\nconst t = `${__ramuneMeta().dirname}/import.meta`;\n/* import.meta */ obj.import.meta;\n",
+		},
+		{
+			name:     "white space and comments inside",
+			fileName: "main.mjs",
+			source:   "import /* a */ . /* b */ meta.url;\nimport\n.meta;\n",
+			want:     "__ramuneMeta().url;\n__ramuneMeta();\n",
+		},
+		{
+			name:     "an argument of import()",
+			fileName: "main.mjs",
+			source:   "import(new URL('./a.js', import.meta.url).href);\n",
+			want:     "__ramuneImport(new URL('./a.js', __ramuneMeta().url).href);\n",
+		},
+		{
+			name:     "new.target stays",
+			fileName: "main.mjs",
+			source:   "function F() { return new.target; }\nimport.meta.resolve('x');\n",
+			want:     "function F() { return new.target; }\n__ramuneMeta().resolve('x');\n",
+		},
+		{
+			name:     "TypeScript",
+			fileName: "main.mts",
+			source:   "const u: string = import.meta.url as string;\ntype T = typeof import('./t.js');\n",
+			want:     "const u: string = __ramuneMeta().url as string;\ntype T = typeof import('./t.js');\n",
+		},
+		{
+			name:     "a source that names the meta binding keeps its import.meta",
+			fileName: "main.mjs",
+			source:   "var __ramuneMeta = 1;\nimport.meta.url;\nimport('./a.js');\n",
+			want:     "var __ramuneMeta = 1;\nimport.meta.url;\n__ramuneImport('./a.js');\n",
+		},
+		{
+			name:     "a source that names the import binding keeps its import() calls",
+			fileName: "main.mjs",
+			source:   "var __ramuneImport = 1;\nimport.meta.url;\nimport('./a.js');\n",
+			want:     "var __ramuneImport = 1;\n__ramuneMeta().url;\nimport('./a.js');\n",
+		},
+		{
+			name:     "a source that does not parse stays",
+			fileName: "main.mjs",
+			source:   "import.meta.url;\nlet = = 1;\n",
+			want:     "import.meta.url;\nlet = = 1;\n",
+		},
+		{
+			name:     "non-ASCII text before import.meta",
+			fileName: "main.mjs",
+			source:   "const s = 'ラムネ 🍶';\nimport.meta.url;\n",
+			want:     "const s = 'ラムネ 🍶';\n__ramuneMeta().url;\n",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := RewriteModule(tt.source, tt.fileName, tt.metaArguments); got != tt.want {
+				t.Fatalf("RewriteModule(%q) =\n%q\nwant\n%q", tt.source, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRewriteMeta(t *testing.T) {
+	source := "const u = import.meta.url;\nconst m = await import('./a.js');\n"
+	want := "const u = __ramuneMeta(\"/a/b.mjs\").url;\nconst m = await import('./a.js');\n"
+	if got := RewriteMeta(source, "b.mjs", `"/a/b.mjs"`); got != want {
+		t.Fatalf("RewriteMeta(%q) =\n%q\nwant\n%q", source, got, want)
+	}
+	// Rewrite leaves import.meta, which only an ES module has.
+	if got := Rewrite(source, "b.mjs"); got != "const u = import.meta.url;\nconst m = await __ramuneImport('./a.js');\n" {
+		t.Fatalf("Rewrite(%q) = %q", source, got)
+	}
+}
+
+func TestUsesImportMeta(t *testing.T) {
+	for source, want := range map[string]bool{
+		"console.log(import.meta.url);\n":         true,
+		"import /* c */ .meta;\n":                 true,
+		"const s = 'import.meta'; // import.meta": false,
+		"import('./a.js');\n":                     false,
+		"new.target;\n":                           false,
+		"import.meta.url;\nlet = = 1;\n":          false,
+	} {
+		if got := UsesImportMeta(source, "main.js"); got != want {
+			t.Errorf("UsesImportMeta(%q) = %v, want %v", source, got, want)
+		}
+	}
+}

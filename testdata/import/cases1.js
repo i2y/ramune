@@ -157,4 +157,44 @@ module.exports = [
   () => import('./fixtures/lexer_unresolved.js').then((ns) => keys(ns)),
   // A CommonJS TypeScript module is lexed without its types.
   () => import('./fixtures/lexer_typed.ts').then((ns) => [keys(ns), ns.t]),
+  // import.meta of an ES module: an object without a prototype, made once, whose keys
+  // are dirname, filename, main, resolve and url.
+  () => import('./fixtures/meta.mjs').then((ns) => {
+    const meta = ns.meta;
+    const descriptors = Reflect.ownKeys(meta).map((key) => {
+      const d = Object.getOwnPropertyDescriptor(meta, key);
+      return [String(key), typeof d.value, d.writable, d.enumerable, d.configurable];
+    });
+    return [descriptors, Object.getPrototypeOf(meta), Object.isExtensible(meta), ns.again() === meta, mask(meta.url), mask(meta.filename), mask(meta.dirname),
+      meta.main, meta.resolve.name, meta.resolve.length, meta.resolve === meta.resolve];
+  }),
+  // import.meta.resolve resolves as the module's import would, without loading anything,
+  // and gives the URL of a module it does not find; its second argument changes nothing.
+  () => import('./fixtures/meta.mjs').then(({ meta }) => {
+    const specifiers = ['./cjs.js', './missing.js', '../fixtures/', './dir', 'fs', 'node:path', 'node:nope', 'https://example.com/a.js',
+      'data:text/javascript,1', './cjs.js?q#h', 'file:///abs/x.mjs'];
+    return specifiers.map((specifier) => mask(meta.resolve(specifier))).concat(mask(meta.resolve('./cjs.js', 'file:///elsewhere/')));
+  }),
+  // It takes its specifier as a string.
+  () => import('./fixtures/meta.mjs').then(({ meta }) => {
+    const calls = [() => meta.resolve('nonexistent-package-for-import-meta'), () => meta.resolve(), () => meta.resolve(Symbol('s')),
+      () => meta.resolve({ toString() { return './cjs.js'; } })];
+    return calls.map((call) => {
+      try {
+        return mask(call());
+      } catch (e) {
+        return failure(e);
+      }
+    });
+  }),
+  // Each module has its own import.meta, and a module import() loads is not the main one.
+  () => import('./fixtures/meta_static.mjs').then((ns) => [mask(ns.meta.url), mask(ns.imported.url), ns.meta === ns.imported, ns.meta.main, ns.imported.main]),
+  // A TypeScript ES module's.
+  () => import('./fixtures/meta_typed.mts').then((ns) => [mask(ns.url), mask(ns.filename), mask(ns.dirname), ns.main]),
+  // import.meta is module syntax: a file whose format nothing else decides is an ES module.
+  () => import('./fixtures/meta_detect.js').then((ns) => [keys(ns), mask(globalThis.__metaDetectURL)]),
+  // require of an ES module.
+  () => mask(require('./fixtures/meta.mjs').meta.url),
+  // A CommonJS module has none.
+  () => import('./fixtures/meta_commonjs.cjs').then(() => 'fulfilled', (e) => e.name),
 ];

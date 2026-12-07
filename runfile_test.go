@@ -173,3 +173,57 @@ throw new Error("sync esm throw boom");
 `,
 	}, "sync esm throw boom")
 }
+
+// runFileImportMeta runs the entry of files with RunFile and returns
+// globalThis.__result with the real path of the fixtures' directory, which
+// is also in their file URLs, masked as <dir>.
+func runFileImportMeta(t *testing.T, entryName string, files map[string]string) string {
+	t.Helper()
+	rt := newRunFileRuntime(t)
+	defer rt.Close()
+	dir := writeRunFileFixtures(t, files)
+	if err := ramune.RunFile(rt, filepath.Join(dir, entryName), ramune.RunFileOptions{}); err != nil {
+		t.Fatalf("RunFile(%s): %v", entryName, err)
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.ReplaceAll(evalRunFileString(t, rt, "globalThis.__result"), real, "<dir>")
+}
+
+// TestRunFileImportMeta checks import.meta of a program's ES modules as
+// Node v26 gives it: an object without a prototype whose url, filename and
+// dirname are the module's, whose resolve resolves from the module, and
+// whose main is true for the entry only. Each module has its own.
+func TestRunFileImportMeta(t *testing.T) {
+	sibling := "export const meta = import.meta;\n"
+	for _, c := range []struct {
+		name, entry, source, want string
+	}{
+		{"module", "entry.mjs", `import { meta as sibling } from "./sibling.mjs";
+const meta = import.meta;
+globalThis.__result = JSON.stringify([Reflect.ownKeys(meta), Object.getPrototypeOf(meta), meta.url, meta.filename, meta.dirname, meta.main,
+  meta.resolve("./sibling.mjs"), import.meta === meta, sibling.url, sibling.main, sibling === meta]);
+`, `[["dirname","filename","main","resolve","url"],null,"file://<dir>/entry.mjs","<dir>/entry.mjs","<dir>",true,"file://<dir>/sibling.mjs",true,"file://<dir>/sibling.mjs",false,false]`},
+		// The bundle of an entry with top-level await is an ES module.
+		{"awaits", "tla.mjs", `import { meta as sibling } from "./sibling.mjs";
+await Promise.resolve();
+globalThis.__result = JSON.stringify([import.meta.url, import.meta.main, sibling.url, sibling.main]);
+`, `["file://<dir>/tla.mjs",true,"file://<dir>/sibling.mjs",false]`},
+		{"typescript", "typed.mts", `const meta: ImportMeta = import.meta;
+(globalThis as any).__result = JSON.stringify([meta.url, meta.filename, meta.dirname, meta.main]);
+`, `["file://<dir>/typed.mts","<dir>/typed.mts","<dir>",true]`},
+		// import.meta is module syntax: a file whose format nothing else
+		// decides is an ES module.
+		{"detected", "detect.js", `globalThis.__result = JSON.stringify([import.meta.url, import.meta.main]);
+`, `["file://<dir>/detect.js",true]`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got := runFileImportMeta(t, c.entry, map[string]string{c.entry: c.source, "sibling.mjs": sibling})
+			if got != c.want {
+				t.Errorf("got  %s\nwant %s", got, c.want)
+			}
+		})
+	}
+}

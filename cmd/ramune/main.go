@@ -467,10 +467,17 @@ func runCmd(args []string) {
 	}
 
 	// Transpile TypeScript if needed. Its import() calls call the program's
-	// import function (internal/importcall); they are rewritten before
-	// tsgo, whose CommonJS emit would make them require() calls.
+	// import function, and an ES module's import.meta its import.meta
+	// function (internal/importcall); they are rewritten before tsgo, whose
+	// CommonJS emit would make import() calls require() calls.
 	if isTypeScript(filename) {
-		code, err = transformTypeScript(filename, []byte(importcall.Rewrite(string(code), filename)))
+		var rewritten string
+		if isTypeScriptModule(filename, code) {
+			rewritten = importcall.RewriteModule(string(code), filename, importcall.MetaArguments(filename, true))
+		} else {
+			rewritten = importcall.Rewrite(string(code), filename)
+		}
+		code, err = transformTypeScript(filename, []byte(rewritten))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
@@ -601,8 +608,6 @@ func runCmd(args []string) {
 		kind = runmain.Module
 		if filename == "-" {
 			name = "[stdin]"
-		} else {
-			rt.Exec(fmt.Sprintf(`globalThis.import_meta_url = "file://%s";`, filename))
 		}
 	} else if filename == "-" {
 		kind = runmain.Stdin
@@ -1057,9 +1062,12 @@ func transformTypeScript(filename string, code []byte) ([]byte, error) {
 
 // isESM detects if the code uses ESM syntax.
 func isESM(filename string, code []byte) bool {
-	// .mjs files are always ESM
+	// .mjs files are always ESM, and .cjs and .cts files CommonJS.
 	if strings.HasSuffix(filename, ".mjs") {
 		return true
+	}
+	if strings.HasSuffix(filename, ".cjs") || strings.HasSuffix(filename, ".cts") {
+		return false
 	}
 	// Check for package.json "type": "module"
 	if filename != "-" {
@@ -1076,10 +1084,37 @@ func isESM(filename string, code []byte) bool {
 			dir = filepath.Dir(dir)
 		}
 	}
-	// Check for import/export keywords
+	// Check for import/export keywords, and import.meta, which Node's
+	// module syntax detection takes too.
 	src := string(code)
 	importRe := regexp.MustCompile(`(?m)^\s*(import\s+|export\s+(default\s+|const\s+|function\s+|class\s+|let\s+|var\s+|\{))`)
-	return importRe.MatchString(src)
+	return importRe.MatchString(src) || importcall.UsesImportMeta(src, filename)
+}
+
+// isTypeScriptModule reports whether the TypeScript file filename, of code,
+// is an ES module: a .mts file, or one that is not a .cts file and that the
+// package's type or its syntax makes one (isESM).
+func isTypeScriptModule(filename string, code []byte) bool {
+	switch filepath.Ext(filename) {
+	case ".mts":
+		return true
+	case ".cts":
+		return false
+	}
+	return isESM(filename, code)
+}
+
+// esmEntryMeta returns the file whose module is the program's entry, an
+// ES module, as its import.meta function takes it, and whether it is the
+// main entry: the file absPath, or for the source on standard input
+// (filename "-"), which has no file, the empty path, for which the function
+// gives the URL Node gives it, and false (node - detects module syntax in
+// its input, which does not make the main entry).
+func esmEntryMeta(filename, absPath string) (name string, main bool) {
+	if filename != "-" {
+		return absPath, true
+	}
+	return "", false
 }
 
 // bundleESM uses esbuild Build API with bundling to resolve ESM imports.
@@ -1111,6 +1146,9 @@ func bundleESM(filename string, code []byte) ([]byte, bool, error) {
 
 	external := append(ramune.NodeBuiltins, "bun:sqlite", "native:*")
 
+	// Each module of the bundle has its own import.meta, the entry's that
+	// of the program's entry.
+	metaName, metaMain := esmEntryMeta(filename, absPath)
 	buildOptions := api.BuildOptions{
 		EntryPoints: []string{entryPoint},
 		Bundle:      true,
@@ -1121,6 +1159,7 @@ func bundleESM(filename string, code []byte) ([]byte, bool, error) {
 		LogLevel:    api.LogLevelSilent,
 		MainFields:  []string{"module", "main"},
 		Conditions:  []string{"import", "node", "default"},
+		Plugins:     []api.Plugin{importcall.MetaPlugin(entryPoint, metaName, metaMain)},
 	}
 	result := api.Build(buildOptions)
 	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
@@ -1214,8 +1253,16 @@ func transformESM(filename string, code []byte) ([]byte, error) {
 		out = regexp.MustCompile(`(?m)^export\s*\{[^}]*\};?\s*$`).ReplaceAllString(out, "")
 
 		// The code runs in an async function (top-level await). Its import()
-		// calls call the program's import function (internal/importcall).
-		result.OutputFiles = []api.OutputFile{{Contents: []byte(importcall.Rewrite(out, "bundle.js"))}}
+		// calls call the program's import function, and its import.meta
+		// the program's import.meta function (internal/importcall).
+		absFile := filename
+		if filename != "-" {
+			if abs, err := filepath.Abs(filename); err == nil {
+				absFile = abs
+			}
+		}
+		metaName, metaMain := esmEntryMeta(filename, absFile)
+		result.OutputFiles = []api.OutputFile{{Contents: []byte(importcall.RewriteModule(out, "bundle.js", importcall.MetaArguments(metaName, metaMain)))}}
 	}
 
 	if len(result.Errors) > 0 {

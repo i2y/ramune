@@ -4391,18 +4391,19 @@ func nodeCompatJSSource() string {
 	// of the file filename, in Node's module wrapper, and returns the
 	// module's function: an async function for a module with top-level
 	// await. The module's import() calls (internal/importcall) call its
-	// import function, whose referrer is the file.
+	// import function, whose referrer is the file, and an ES module's
+	// import.meta is a call of its import.meta function.
 	function compileModuleFunction(code, filename, async) {
 		var body = 'return ' + (async ? 'async ' : '') + 'function (exports, require, module, __filename, __dirname) {' + code + '\n};';
-		var outer = compileFunctionNative('(function (__IMPORT_BINDING__) { ' + body + ' })', filename);
+		var outer = compileFunctionNative('(function (__IMPORT_BINDING__, __IMPORT_META_BINDING__) { ' + body + ' })', filename);
 		if (typeof outer !== 'function') {
 			// It does not compile as a script: the Function constructor
 			// throws its SyntaxError.
-			outer = new functionConstructor('__IMPORT_BINDING__', body);
+			outer = new functionConstructor('__IMPORT_BINDING__', '__IMPORT_META_BINDING__', body);
 		} else {
 			mapSet(compiledScripts, filename, outer);
 		}
-		return outer(importFunction(filename));
+		return outer(importFunction(filename), moduleImportMeta(filename));
 	}
 	// The scripts of the modules the loader compiled, by name, whose source
 	// lines internalBinding('errors') reads as V8 reads a script's
@@ -5263,6 +5264,92 @@ func nodeCompatJSSource() string {
 			return importModule(referrer, specifier, options);
 		};
 	}
+
+	// --- import.meta ---
+	//
+	// An ES module reads import.meta through a function that its code calls
+	// in place of each import.meta (internal/importcall) and that the
+	// module's wrapper, or a program's entry function, binds. It returns
+	// the module's import.meta object, which it makes on first use, as
+	// Node's DefaultImportMetaObjectInitializer (src/module_wrap.cc) makes
+	// it: an object with no prototype, whose keys are in alphabetical
+	// order, dirname and filename for the module of a file URL, then main,
+	// resolve and url. Node makes dirname, filename and resolve lazy data
+	// properties, which JavaScript cannot make; here they are data
+	// properties that hold their values, which reads do not tell apart.
+	var stringLastIndexOf = uncurryThis(String.prototype.lastIndexOf);
+	function createImportMeta(url, isMain) {
+		var meta = { __proto__: null };
+		if (stringStartsWith(url, 'file:')) {
+			// PathHelpersLazyGetter: the path of the URL, and its part
+			// before the last separator.
+			var filename = fileURLToFilePath(new fileURLConstructor(url));
+			meta.dirname = stringSlice(filename, 0, stringLastIndexOf(filename, path.sep));
+			meta.filename = filename;
+		}
+		meta.main = isMain === true;
+		meta.resolve = importMetaResolve(url);
+		meta.url = url;
+		return meta;
+	}
+	// importMetaResolve returns import.meta.resolve of the module of
+	// moduleURL: Node's createImportMetaResolve
+	// (lib/internal/modules/esm/loader.js) and the ModuleLoader's
+	// resolveSync. Without --experimental-import-meta-resolve, which Ramune
+	// does not have, the parent URL is the module's whatever the second
+	// argument is. It resolves as Node's ESM resolution does
+	// (defaultResolve of resolve.js), without what resolveImport adds, and
+	// gives the URL of a module it does not find.
+	function importMetaResolve(moduleURL) {
+		return function resolve(specifier, parentURL) {
+			// The template literal of resolveSync, and V8's message for a
+			// Symbol.
+			if (typeof specifier === 'symbol') throw new typeErrorConstructor('Cannot convert a Symbol value to a string');
+			var request = reflectApply(stringConcatFunction, '', [specifier]);
+			var url;
+			try {
+				url = esmResolver().defaultResolve(request, { __proto__: null, parentURL: moduleURL }).url;
+				return url;
+			} catch (error) {
+				var code = error === null || error === undefined ? undefined : error.code;
+				if (code === 'ERR_UNSUPPORTED_DIR_IMPORT' || code === 'ERR_MODULE_NOT_FOUND') {
+					url = error.url;
+					if (url) return url;
+				}
+				throw error;
+			}
+		};
+	}
+	// moduleImportMeta returns the import.meta function of the ES module of
+	// the file filename, which the loader compiled: the module's
+	// import.meta object, whose main is false, as for every module but a
+	// program's entry.
+	function moduleImportMeta(filename) {
+		var meta;
+		return function() {
+			if (meta === undefined) meta = createImportMeta(filePathToURL(filename).href, false);
+			return meta;
+		};
+	}
+	// programImportMeta returns the import.meta function of a program's
+	// entry function (runfile.go's entrySource). The files of the entry's
+	// bundle call it with their path and, the entry's, with true as well
+	// (importcall.MetaArguments), and it returns the import.meta object of
+	// the module of the file. The code on standard input, which has no file,
+	// calls it with an empty path: its URL is the one Node's
+	// getEvalModuleUrl (lib/internal/process/execution.js) gives it.
+	function programImportMeta() {
+		var metas = new Map();
+		return function(filename, isMain) {
+			var meta = mapGet(metas, filename);
+			if (meta === undefined) {
+				var url = filename === '' ? filePathToURL(tryGetCwd()).href + '/[eval1]' : filePathToURL(filename).href;
+				meta = createImportMeta(url, isMain === true);
+				mapSet(metas, filename, meta);
+			}
+			return meta;
+		};
+	}
 	// importModule is import(specifier, options) in the module or script
 	// referrer: what the call evaluates throws into the Promise it returns,
 	// and the module loads in a later job.
@@ -5815,11 +5902,12 @@ func nodeCompatJSSource() string {
 			},
 			// runEntry(entry, shape) runs the entry: a script for shape
 			// 'script'; for 'function' a function, or the source of a
-			// function expression, of the entry's import function
-			// (internal/importcall), which returns the function that runs
-			// the entry, called with module.exports as this for the main
-			// module; for 'async' one that returns the Promise of an entry
-			// with top-level await. What it throws is uncaught.
+			// function expression, of the entry's import function and its
+			// import.meta function (internal/importcall), which returns the
+			// function that runs the entry, called with module.exports as
+			// this for the main module; for 'async' one that returns the
+			// Promise of an entry with top-level await. What it throws is
+			// uncaught.
 			runEntry: function(entry, shape) {
 				var result = entry;
 				// The main module runs as _compile runs a module.
@@ -5841,7 +5929,7 @@ func nodeCompatJSSource() string {
 						mapSet(compiledScripts, entryName, entry);
 					}
 					if (shape !== 'script') {
-						var entryFunction = result(importFunction(programReferrer()));
+						var entryFunction = result(importFunction(programReferrer()), programImportMeta());
 						result = reflectApply(entryFunction, main ? entryModule.exports : undefined, []);
 					}
 				} catch (error) {
@@ -5912,5 +6000,6 @@ func nodeCompatJSSource() string {
 	src = strings.Replace(src, "__ARCH__", guessArch(), 1)
 	src = strings.Replace(src, "__USER_AGENT__", userAgent, 1)
 	src = strings.ReplaceAll(src, "__IMPORT_BINDING__", importcall.Binding)
+	src = strings.ReplaceAll(src, "__IMPORT_META_BINDING__", importcall.MetaBinding)
 	return src
 }

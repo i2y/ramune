@@ -107,8 +107,15 @@ func compileRunFile(abs string, source []byte) (code string, asyncEntry, esm boo
 	compiled := source
 	if isTypeScriptFile(abs) {
 		// Before tsgo, whose CommonJS emit would make import() calls
-		// require() calls.
-		compiled, err = transformTypeScriptForRun(abs, []byte(importcall.Rewrite(string(compiled), abs)))
+		// require() calls, and keep import.meta, which only an ES module
+		// has.
+		var rewritten string
+		if isTypeScriptModule(abs, string(compiled)) {
+			rewritten = importcall.RewriteModule(string(compiled), abs, importcall.MetaArguments(abs, true))
+		} else {
+			rewritten = importcall.Rewrite(string(compiled), abs)
+		}
+		compiled, err = transformTypeScriptForRun(abs, []byte(rewritten))
 		if err != nil {
 			return "", false, false, err
 		}
@@ -135,17 +142,31 @@ func hashbangToComment(code string) string {
 // entrySource returns the entry script that runs code, the compiled code
 // of a program's entry, and its shape (ramuneUtil.program.runEntry): a
 // function expression of the entry's import function, which code's import()
-// calls call (internal/importcall), that returns the function that runs
-// code and, when code has top-level await (async), returns its Promise. The
-// functions keep the code's declarations out of the global scope, and the
-// first line is the code's, so line numbers stay the code's.
+// calls call, and of its import.meta function, which the import.meta of its
+// ES modules calls (internal/importcall), that returns the function that
+// runs code and, when code has top-level await (async), returns its
+// Promise. The functions keep the code's declarations out of the global
+// scope, and the first line is the code's, so line numbers stay the code's.
 func entrySource(code string, async bool) (entry, shape string) {
 	code = hashbangToComment(code)
 	function, shape := "function () {", entryFunction
 	if async {
 		function, shape = "async function () {", entryAsync
 	}
-	return "(function (" + importcall.Binding + ") { return " + function + code + "\n}; })", shape
+	return "(function (" + importcall.Binding + ", " + importcall.MetaBinding + ") { return " + function + code + "\n}; })", shape
+}
+
+// isTypeScriptModule reports whether the TypeScript file filename, of
+// source, is an ES module: a .mts file, or one that is not a .cts file and
+// that the package's type or its syntax makes one (isESMSource).
+func isTypeScriptModule(filename, source string) bool {
+	switch filepath.Ext(filename) {
+	case ".mts":
+		return true
+	case ".cts":
+		return false
+	}
+	return isESMSource(filename, source)
 }
 
 // setRunGlobals installs __filename / __dirname / process.argv on rt
@@ -213,6 +234,9 @@ func bundleESMForRun(filename string, code []byte) ([]byte, bool, error) {
 		LogLevel:    esbuild.LogLevelSilent,
 		MainFields:  []string{"module", "main"},
 		Conditions:  []string{"import", "node", "default"},
+		// Each module of the bundle has its own import.meta, the entry's
+		// that of the program's entry.
+		Plugins: []esbuild.Plugin{importcall.MetaPlugin(filename, filename, true)},
 	}
 	result := esbuild.Build(buildOptions)
 	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {

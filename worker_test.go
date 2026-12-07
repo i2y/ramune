@@ -164,3 +164,42 @@ func TestWorkerFileURL(t *testing.T) {
 		t.Fatalf("the worker's __filename is %q, want %q", got, want)
 	}
 }
+
+// TestWorkerImportMeta checks import.meta of a Worker's ES module, which,
+// as in Node, is the main module of the worker's thread.
+func TestWorkerImportMeta(t *testing.T) {
+	rt, err := ramune.New(ramune.NodeCompat())
+	if err != nil {
+		t.Skipf("engine not available: %v", err)
+	}
+	defer rt.Close()
+
+	workerFile := filepath.Join(t.TempDir(), "worker_meta.mjs")
+	if err := os.WriteFile(workerFile, []byte(`import { parentPort } from 'node:worker_threads';
+parentPort.postMessage(JSON.stringify([import.meta.url, import.meta.filename, import.meta.main]));
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	quoted, _ := json.Marshal(workerFile)
+	v, err := rt.EvalAsync(`
+		new Promise(function(resolve, reject) {
+			var { Worker } = require('worker_threads');
+			var w = new Worker(` + string(quoted) + `);
+			w.on('message', function(msg) { w.terminate(); resolve(msg); });
+			w.on('error', reject);
+		})
+	`)
+	if err != nil {
+		t.Fatalf("EvalAsync failed: %v", err)
+	}
+	defer v.Close()
+	got, _ := v.GoString()
+	real, err := filepath.EvalSymlinks(workerFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := json.Marshal([]any{"file://" + real, real, true})
+	if got != string(want) {
+		t.Fatalf("the worker's import.meta gives %s, want %s", got, want)
+	}
+}
