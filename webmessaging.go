@@ -34,6 +34,18 @@ function dataCloneError(message) {
 	return web.dataCloneError(message || 'The object could not be cloned.');
 }
 
+// codedTypeError is the TypeError of a Node.js error code, as Node.js's
+// MessagePort, BroadcastChannel and structuredClone throw them.
+function codedTypeError(code, message) {
+	var error = new TypeError(message);
+	error.code = code;
+	return error;
+}
+
+function invalidArgTypeError(message) {
+	return codedTypeError('ERR_INVALID_ARG_TYPE', message);
+}
+
 // --- MessageEvent ---
 
 var messageEventStates = new WeakMap();
@@ -50,7 +62,7 @@ function convertPorts(value) {
 
 class MessageEvent extends Event {
 	constructor(type, eventInitDict) {
-		if (arguments.length === 0) throw new TypeError("Failed to construct 'MessageEvent': 1 argument required");
+		if (arguments.length === 0) throw new TypeError('MessageEvent constructor: 1 argument required, but 0 found.');
 		super(type, eventInitDict);
 		var init = dictionaryObject(eventInitDict);
 		messageEventStates.set(this, {
@@ -69,7 +81,7 @@ class MessageEvent extends Event {
 	get ports() { return messageEventStateOf(this).ports; }
 	get userActivation() { return messageEventStateOf(this).userActivation; }
 	initMessageEvent(type, bubbles, cancelable, data, origin, lastEventId, source, ports) {
-		if (arguments.length === 0) throw new TypeError("Failed to execute 'initMessageEvent': 1 argument required");
+		if (arguments.length === 0) throw new TypeError('MessageEvent.initMessageEvent: 1 argument required, but 0 found.');
 		this.initEvent(type, bubbles, cancelable);
 		var state = messageEventStateOf(this);
 		state.data = data === undefined ? null : data;
@@ -120,7 +132,7 @@ function createPortEndpoint() {
 
 function portStateOf(object) {
 	var state = portStates.get(object);
-	if (!state) throw new TypeError('MessagePort operation called on an incompatible object');
+	if (!state) throw new TypeError('Illegal invocation');
 	return state;
 }
 
@@ -157,7 +169,7 @@ function* pumpPortMessage(endpoint) {
 }
 
 function transferArrayBuffer(buffer) {
-	if (isDetached(buffer)) throw dataCloneError('ArrayBuffer is already detached');
+	if (isDetached(buffer)) throw dataCloneError('Cannot transfer object of unsupported type.');
 	try {
 		if (typeof buffer.transfer === 'function') {
 			var moved = buffer.transfer();
@@ -165,7 +177,7 @@ function transferArrayBuffer(buffer) {
 			return moved;
 		}
 	} catch (_) {}
-	throw dataCloneError('ArrayBuffer could not be transferred');
+	throw dataCloneError('Cannot transfer object of unsupported type.');
 }
 
 // commitPortTransfer detaches port and gives its endpoint to clone, the port
@@ -173,7 +185,7 @@ function transferArrayBuffer(buffer) {
 function commitPortTransfer(port, clone) {
 	var state = portStates.get(port);
 	if (!state || state.transferred || state.endpoint.closed) {
-		throw dataCloneError('MessagePort is detached');
+		throw dataCloneError('MessagePort in transfer list is already detached');
 	}
 	state.transferred = true;
 	state.endpoint.owner = clone;
@@ -199,6 +211,86 @@ function checkTransferable(item) {
 
 function checkCloneable(value) {
 	if (uncloneableObjects.has(value)) throw dataCloneError('Cannot clone object of unsupported type.');
+}
+
+// V8's detail string for a value its serializer cannot clone: a function's
+// source, a symbol's description, or #<ConstructorName> for an object.
+function detailObjectName(value) {
+	if (value === globalThis) return 'Object';
+	if (typeof Promise === 'function' && value instanceof Promise) return 'Promise';
+	if (typeof WeakMap === 'function' && value instanceof WeakMap) return 'WeakMap';
+	if (typeof WeakSet === 'function' && value instanceof WeakSet) return 'WeakSet';
+	if (typeof WeakRef === 'function' && value instanceof WeakRef) return 'WeakRef';
+	if (typeof FinalizationRegistry === 'function' && value instanceof FinalizationRegistry) return 'FinalizationRegistry';
+	var tag = '';
+	try { tag = objectToString.call(value); } catch (_) {}
+	if (tag.substring(0, 8) === '[object ' && tag.charAt(tag.length - 1) === ']') {
+		var tagName = tag.substring(8, tag.length - 1);
+		if (tagName !== 'Object') return tagName;
+	}
+	try {
+		var proto = Object.getPrototypeOf(value);
+		while (proto) {
+			var constructor = proto.constructor;
+			if (constructor && typeof constructor.name === 'string' && constructor.name !== '') return constructor.name;
+			proto = Object.getPrototypeOf(proto);
+		}
+	} catch (_) {}
+	return 'Object';
+}
+
+function uncloneableDetail(value) {
+	if (typeof value === 'function') {
+		try {
+			var source = Function.prototype.toString.call(value);
+			var open = source.indexOf('{');
+			var close = source.lastIndexOf('}');
+			if (open >= 0 && close > open &&
+				source.substring(open + 1, close).replace(/\s+/g, '') === '[nativecode]') {
+				// JavaScriptCore prints native functions over several lines;
+				// V8, which Ekuma already follows, uses one line.
+				return source.replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
+			}
+			return source;
+		} catch (_) {}
+	} else if (typeof value === 'symbol') {
+		try { return Symbol.prototype.toString.call(value); } catch (_) {}
+	}
+	return '#<' + detailObjectName(value) + '>';
+}
+
+function throwUncloneable(value) {
+	throw dataCloneError(uncloneableDetail(value) + ' could not be cloned.');
+}
+
+function usesDetailCloneError(value) {
+	return value === globalThis ||
+		(typeof Promise === 'function' && value instanceof Promise) ||
+		(typeof WeakMap === 'function' && value instanceof WeakMap) ||
+		(typeof WeakSet === 'function' && value instanceof WeakSet) ||
+		(typeof WeakRef === 'function' && value instanceof WeakRef) ||
+		(typeof FinalizationRegistry === 'function' && value instanceof FinalizationRegistry);
+}
+
+function needsTransferObject(value) {
+	if (portStates.has(value)) return true;
+	if (messageChannelStates !== undefined && messageChannelStates.has(value)) return true;
+	var streamNames = ['ReadableStream', 'WritableStream', 'TransformStream'];
+	for (var i = 0; i < streamNames.length; i++) {
+		var ctor = globalThis[streamNames[i]];
+		if (typeof ctor === 'function') {
+			try { if (value instanceof ctor) return true; } catch (_) {}
+		}
+	}
+	return false;
+}
+
+function throwPlatformCloneError(value) {
+	if (needsTransferObject(value)) {
+		throw dataCloneError('Object that needs transfer was found in message but not listed in transferList');
+	}
+	if (usesDetailCloneError(value)) throwUncloneable(value);
+	throw dataCloneError('Cannot clone object of unsupported type.');
 }
 
 // SharedArrayBuffers are what the step that installs them later
@@ -230,7 +322,7 @@ function cloneSharedArrayBuffer(value) {
 }
 
 function cloneArrayBufferContents(buffer) {
-	if (isDetached(buffer)) throw dataCloneError('ArrayBuffer is detached');
+	if (isDetached(buffer)) throw dataCloneError('An ArrayBuffer is detached and could not be cloned.');
 	var length = buffer.byteLength;
 	var copy;
 	if (buffer.resizable) copy = new ArrayBuffer(length, { maxByteLength: buffer.maxByteLength });
@@ -275,6 +367,8 @@ function isKnownPlatformObject(value) {
 	if (typeof Promise === 'function' && value instanceof Promise) return true;
 	if (typeof WeakMap === 'function' && value instanceof WeakMap) return true;
 	if (typeof WeakSet === 'function' && value instanceof WeakSet) return true;
+	if (typeof WeakRef === 'function' && value instanceof WeakRef) return true;
+	if (typeof FinalizationRegistry === 'function' && value instanceof FinalizationRegistry) return true;
 	if (portStates.has(value)) return true;
 	if (typeof Event === 'function' && value instanceof Event) return true;
 	if (typeof EventTarget === 'function' && value instanceof EventTarget) return true;
@@ -360,6 +454,22 @@ var arrayBufferResizable = intrinsicGetter(ArrayBuffer.prototype, 'resizable');
 var arrayBufferMaxByteLength = intrinsicGetter(ArrayBuffer.prototype, 'maxByteLength');
 var arrayBufferResize = ArrayBuffer.prototype.resize;
 
+// A transfer list entry is an ArrayBuffer only when it has ArrayBuffer's
+// internal slots. instanceof alone accepts an object or a proxy that merely
+// has ArrayBuffer.prototype in its chain, which Node.js rejects as invalid.
+function hasArrayBufferSlots(value) {
+	try {
+		arrayBufferByteLength.call(value);
+		return true;
+	} catch (_) {
+		return false;
+	}
+}
+
+function isNonSharedArrayBuffer(value) {
+	return hasArrayBufferSlots(value) && !isSharedArrayBuffer(value);
+}
+
 function viewInBounds(view, isDataView) {
 	try {
 		if (isDataView) dataViewGetUint8.call(view, 0);
@@ -406,8 +516,9 @@ function tracksLength(view, isDataView, buffer, byteOffset, byteLength, elementS
 function serializeView(value, memory) {
 	var name = typedArrayName.call(value);
 	var isDataView = name === undefined;
-	if (!viewInBounds(value, isDataView)) throw dataCloneError('ArrayBufferView is out of bounds');
 	var source = isDataView ? dataViewBuffer.call(value) : typedArrayBuffer.call(value);
+	if (isDetached(source)) throw dataCloneError('An ArrayBuffer is detached and could not be cloned.');
+	if (!viewInBounds(value, isDataView)) throw dataCloneError('ArrayBufferView is out of bounds');
 	var byteOffset = isDataView ? dataViewByteOffset.call(value) : typedArrayByteOffset.call(value);
 	var byteLength = isDataView ? dataViewByteLength.call(value) : typedArrayByteLength.call(value);
 	var Ctor = isDataView ? DataView : typedArrayConstructors[name];
@@ -425,16 +536,21 @@ function serializeView(value, memory) {
 function serializeValue(value, memory) {
 	var type = typeof value;
 	if (value === null || type === 'undefined' || type === 'boolean' || type === 'number' || type === 'string' || type === 'bigint') return value;
-	if (type === 'function' || type === 'symbol') throw dataCloneError('The value is not serializable');
+	if (type === 'function' || type === 'symbol') throwUncloneable(value);
 	if (memory.has(value)) return memory.get(value);
 
-	if (value instanceof ArrayBuffer) {
+	// instanceof keeps ArrayBuffer's brand check, whose exception is costly,
+	// off the other objects, as the classes below are told by instanceof too;
+	// the brand check then tells an ArrayBuffer from an object that only
+	// inherits from ArrayBuffer.prototype, which clones as an ordinary object.
+	if (value instanceof ArrayBuffer && isNonSharedArrayBuffer(value)) {
 		var bufferCopy = cloneArrayBufferContents(value);
 		memory.set(value, bufferCopy);
 		return bufferCopy;
 	}
 	if (ArrayBuffer.isView(value)) return serializeView(value, memory);
 	checkCloneable(value);
+	if (value === globalThis) throwPlatformCloneError(value);
 
 	// Hot-path: plain objects and arrays are the common case in libraries.
 	// Any object whose immediate prototype is Object.prototype (or which has
@@ -532,7 +648,7 @@ function serializeValue(value, memory) {
 		});
 		return setCopy;
 	}
-	if (isKnownPlatformObject(value)) throw dataCloneError('The object is not serializable');
+	if (isKnownPlatformObject(value)) throwPlatformCloneError(value);
 
 	// Class instances and other ordinary objects serialize as plain objects.
 	var objectCopy = {};
@@ -550,26 +666,85 @@ function convertTransferList(value, operation) {
 	return sequenceOf(value, operation);
 }
 
-function serializeWithTransfer(value, transferInput, sourcePort) {
-	var transfer = convertTransferList(transferInput, 'transfer list');
-	var seen = new Set();
-	var i;
-	for (i = 0; i < transfer.length; i++) {
+function isObjectValue(value) {
+	return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+// iterateTransfer reads value through the iterator protocol, as the WebIDL
+// conversion of a sequence does, and returns undefined when value is not an
+// object or its iterator protocol has the wrong shape. Exceptions of user
+// code, such as a throwing next(), propagate.
+function iterateTransfer(value) {
+	if (!isObjectValue(value)) return undefined;
+	var method = value[Symbol.iterator];
+	if (typeof method !== 'function') return undefined;
+	var iterator = method.call(value);
+	if (!isObjectValue(iterator)) return undefined;
+	var next = iterator.next;
+	if (typeof next !== 'function') return undefined;
+	var result = [];
+	for (;;) {
+		var step = next.call(iterator);
+		if (!isObjectValue(step)) return undefined;
+		if (step.done) return result;
+		result.push(step.value);
+	}
+}
+
+// readTransferIterable is ReadIterable of Node.js's node_messaging.cc, which
+// reads the transfer list of postMessage: an Array by its length and
+// indices, another object through its iterator.
+function readTransferIterable(value) {
+	if (!Array.isArray(value)) return iterateTransfer(value);
+	var length = value.length;
+	var result = [];
+	for (var i = 0; i < length; i++) result.push(value[i]);
+	return result;
+}
+
+function convertStructuredCloneTransfer(value) {
+	var transfer = iterateTransfer(value);
+	if (transfer === undefined) {
+		throw invalidArgTypeError("Failed to execute 'structuredClone': transfer in Options cannot be converted to sequence.");
+	}
+	for (var i = 0; i < transfer.length; i++) {
 		var item = transfer[i];
-		if ((typeof item !== 'object' && typeof item !== 'function') || item === null) throw dataCloneError('Transfer list item is not transferable');
-		if (seen.has(item)) throw dataCloneError('Transfer list contains a duplicate object');
-		seen.add(item);
-		checkTransferable(item);
-		if (sourcePort && item === sourcePort) throw dataCloneError('The source port cannot be transferred');
-		if (item instanceof ArrayBuffer && !isSharedArrayBuffer(item)) {
-			if (isDetached(item)) throw dataCloneError('ArrayBuffer is already detached');
-		} else if (portStates.has(item)) {
-			var state = portStates.get(item);
-			if (state.transferred || state.endpoint.closed) throw dataCloneError('MessagePort is detached');
-		} else {
-			throw dataCloneError('Object is not transferable');
+		if ((typeof item !== 'object' && typeof item !== 'function') || item === null) {
+			throw invalidArgTypeError("Failed to execute 'structuredClone': transfer in Options[" + i + '] is not an object.');
 		}
 	}
+	return transfer;
+}
+
+function validateTransferList(transfer, sourcePort) {
+	var seen = new Set();
+	var ports = new Map();
+	for (var i = 0; i < transfer.length; i++) {
+		var item = transfer[i];
+		checkTransferable(item);
+		var duplicateType = null;
+		if (isNonSharedArrayBuffer(item)) {
+			if (isDetached(item)) throw dataCloneError('Cannot transfer object of unsupported type.');
+			duplicateType = 'ArrayBuffer';
+		} else if (portStates.has(item)) {
+			if (sourcePort && item === sourcePort) throw dataCloneError('Transfer list contains source port');
+			var state = portStates.get(item);
+			if (state.transferred || state.endpoint.closed) throw dataCloneError('MessagePort in transfer list is already detached');
+			duplicateType = 'MessagePort';
+		} else {
+			throw dataCloneError('Found invalid value in transferList.');
+		}
+		if (seen.has(item)) throw dataCloneError('Transfer list contains duplicate ' + duplicateType);
+		seen.add(item);
+		if (duplicateType === 'MessagePort') ports.set(item, ports.size);
+	}
+	return ports;
+}
+
+function serializeWithTransfer(value, transferInput, sourcePort) {
+	var transfer = convertTransferList(transferInput, 'transfer list');
+	validateTransferList(transfer, sourcePort);
+	var i;
 
 	// As StructuredSerializeWithTransfer does, serialize first and transfer
 	// afterwards, so that serialization, the getters it calls included, sees
@@ -590,7 +765,7 @@ function serializeWithTransfer(value, transferInput, sourcePort) {
 	var serialized = serializeValue(value, memory);
 	for (i = 0; i < transfer.length; i++) {
 		var transferable = transfer[i];
-		if (transferable instanceof ArrayBuffer && !isSharedArrayBuffer(transferable)) transferArrayBuffer(transferable);
+		if (isNonSharedArrayBuffer(transferable)) transferArrayBuffer(transferable);
 		else commitPortTransfer(transferable, memory.get(transferable));
 	}
 	return {
@@ -599,15 +774,19 @@ function serializeWithTransfer(value, transferInput, sourcePort) {
 	};
 }
 
+// transferArgument is the transfer list of postMessage's second argument,
+// read as Node.js's MessagePort reads it: the argument when it is an
+// iterable, otherwise the transfer member of the options object it is.
 function transferArgument(value) {
-	if (value === undefined) return [];
-	if ((typeof value === 'object' || typeof value === 'function') && value !== null &&
-		!Array.isArray(value) && typeof value[Symbol.iterator] !== 'function') {
-		// The WebIDL union (sequence<object> or StructuredSerializeOptions)
-		// treats a non-iterable object as the options dictionary.
-		return value.transfer === undefined ? [] : convertTransferList(value.transfer, 'postMessage transfer');
-	}
-	return convertTransferList(value, 'postMessage transfer');
+	if (value === undefined || value === null) return [];
+	if (!isObjectValue(value)) throw invalidArgTypeError('Optional transferList argument must be an iterable');
+	var transfer = readTransferIterable(value);
+	if (transfer !== undefined) return transfer;
+	var option = value.transfer;
+	if (option === undefined) return [];
+	transfer = readTransferIterable(option);
+	if (transfer === undefined) throw invalidArgTypeError('Optional options.transfer argument must be an iterable');
+	return transfer;
 }
 
 // --- MessagePort / MessageChannel ---
@@ -615,7 +794,7 @@ function transferArgument(value) {
 class MessagePort extends EventTarget {
 	constructor(token, endpoint) {
 		super();
-		if (token !== messagePortToken) throw new TypeError('Illegal constructor');
+		if (token !== messagePortToken) throw codedTypeError('ERR_CONSTRUCT_CALL_INVALID', 'Constructor cannot be called');
 		portStates.set(this, {
 			endpoint: endpoint,
 			transferred: false
@@ -636,17 +815,20 @@ class MessagePort extends EventTarget {
 		});
 	}
 	postMessage(message, transferOrOptions) {
-		if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage': 1 argument required");
 		var state = portStateOf(this);
-		if (state.transferred) return;
+		if (arguments.length === 0) throw codedTypeError('ERR_MISSING_ARGS', 'Not enough arguments to MessagePort.postMessage');
 		var transfer = transferArgument(transferOrOptions);
 		var endpoint = state.endpoint;
+		// Node.js serializes and transfers even when this port is closed or
+		// was itself transferred, then drops the message: the errors still
+		// surface, and a valid transfer list is still detached.
 		if (endpoint.hubId !== 0) {
 			var outgoing = serializeForHub(message, transfer, this);
-			if (!endpoint.closed) hub.post(endpoint.hubId, '', outgoing.data, outgoing.ports, outgoing.shared, outgoing.buffers);
+			if (!state.transferred && !endpoint.closed) hub.post(endpoint.hubId, '', outgoing.data, outgoing.ports, outgoing.shared, outgoing.buffers);
 			return;
 		}
 		var serialized = serializeWithTransfer(message, transfer, this);
+		if (state.transferred) return;
 		var target = endpoint.entangled;
 		if (!target || endpoint.closed) return;
 		target.queue.push({
@@ -735,9 +917,9 @@ defineGlobal('MessageChannel', MessageChannel);
 var broadcastChannels = [];
 var broadcastChannelStates = new WeakMap();
 
-function broadcastChannelStateOf(object, operation) {
+function broadcastChannelStateOf(object) {
 	var state = broadcastChannelStates.get(object);
-	if (!state) throw new TypeError("Failed to execute '" + operation + "' on 'BroadcastChannel': Illegal invocation");
+	if (!state) throw codedTypeError('ERR_INVALID_THIS', 'Value of "this" must be of type BroadcastChannel');
 	return state;
 }
 
@@ -765,17 +947,17 @@ function queueBroadcast(destination, serialized, origin) {
 
 class BroadcastChannel extends EventTarget {
 	constructor(name) {
-		if (arguments.length === 0) throw new TypeError("Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.");
+		if (arguments.length === 0) throw codedTypeError('ERR_MISSING_ARGS', 'The "name" argument must be specified');
 		name = webIDLString(name);
 		super();
 		broadcastChannelStates.set(this, { name: name, closed: false });
 		broadcastChannels.push(this);
 	}
-	get name() { return broadcastChannelStateOf(this, 'name').name; }
+	get name() { return broadcastChannelStateOf(this).name; }
 	postMessage(message) {
-		var state = broadcastChannelStateOf(this, 'postMessage');
-		if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.");
-		if (state.closed) throw web.invalidStateError("Failed to execute 'postMessage' on 'BroadcastChannel': Channel is closed");
+		var state = broadcastChannelStateOf(this);
+		if (arguments.length === 0) throw codedTypeError('ERR_MISSING_ARGS', 'The "message" argument must be specified');
+		if (state.closed) throw web.invalidStateError('BroadcastChannel is closed.');
 		// The message is serialized once, and each destination deserializes it
 		// in its own task: a clone of the clone, which only holds what the
 		// serialization kept.
@@ -791,7 +973,7 @@ class BroadcastChannel extends EventTarget {
 		}
 	}
 	close() {
-		var state = broadcastChannelStateOf(this, 'close');
+		var state = broadcastChannelStateOf(this);
 		if (state.closed) return;
 		state.closed = true;
 		var i = broadcastChannels.indexOf(this);
@@ -815,12 +997,16 @@ defineGlobal('BroadcastChannel', BroadcastChannel);
 // --- structuredClone ---
 
 defineGlobal('structuredClone', Object.defineProperty(function structuredClone(value, options) {
-	if (arguments.length === 0) throw new TypeError("Failed to execute 'structuredClone': 1 argument required");
+	// Node.js's message, which its ERR_MISSING_ARGS wraps once more.
+	if (arguments.length === 0) throw codedTypeError('ERR_MISSING_ARGS', 'The "The value argument must be specified" argument must be specified');
 	var transfer;
 	if (options === undefined || options === null) transfer = [];
 	else {
+		if (typeof options !== 'object' && typeof options !== 'function') {
+			throw invalidArgTypeError("Failed to execute 'structuredClone': Options cannot be converted to a dictionary");
+		}
 		var dict = dictionaryObject(options);
-		transfer = dict.transfer === undefined ? [] : convertTransferList(dict.transfer, 'structuredClone transfer');
+		transfer = dict.transfer === undefined ? [] : convertStructuredCloneTransfer(dict.transfer);
 	}
 	return serializeWithTransfer(value, transfer, null).value;
 }, 'length', { value: 1, configurable: true }));
@@ -902,8 +1088,9 @@ function serializeRecordProperties(value, writer, keys) {
 function serializeRecordView(value, writer) {
 	var name = typedArrayName.call(value);
 	var isDataView = name === undefined;
-	if (!viewInBounds(value, isDataView)) throw dataCloneError('ArrayBufferView is out of bounds');
 	var source = isDataView ? dataViewBuffer.call(value) : typedArrayBuffer.call(value);
+	if (isDetached(source)) throw dataCloneError('An ArrayBuffer is detached and could not be cloned.');
+	if (!viewInBounds(value, isDataView)) throw dataCloneError('ArrayBufferView is out of bounds');
 	var byteOffset = isDataView ? dataViewByteOffset.call(value) : typedArrayByteOffset.call(value);
 	var byteLength = isDataView ? dataViewByteLength.call(value) : typedArrayByteLength.call(value);
 	var elementSize = isDataView ? 1 : typedArrayConstructors[name].BYTES_PER_ELEMENT;
@@ -915,7 +1102,7 @@ function serializeRecordView(value, writer) {
 }
 
 function serializeRecordBuffer(value, writer) {
-	if (isDetached(value)) throw dataCloneError('ArrayBuffer is detached');
+	if (isDetached(value)) throw dataCloneError('An ArrayBuffer is detached and could not be cloned.');
 	remember(writer, value);
 	var length = arrayBufferByteLength.call(value);
 	var bytes = new Uint8Array(length);
@@ -958,7 +1145,7 @@ function serializeRecord(value, writer) {
 	if (type === 'undefined') return ['u'];
 	if (type === 'number') return encodeNumber(value);
 	if (type === 'bigint') return ['i', BigInt.prototype.toString.call(value)];
-	if (type === 'function' || type === 'symbol') throw dataCloneError('The value is not serializable');
+	if (type === 'function' || type === 'symbol') throwUncloneable(value);
 	var index = writer.memory.get(value);
 	if (index !== undefined) return ['r', index];
 
@@ -967,9 +1154,11 @@ function serializeRecord(value, writer) {
 		remember(writer, value);
 		return ['P', portIndex];
 	}
-	if (value instanceof ArrayBuffer) return serializeRecordBuffer(value, writer);
+	// As in serializeValue.
+	if (value instanceof ArrayBuffer && isNonSharedArrayBuffer(value)) return serializeRecordBuffer(value, writer);
 	if (ArrayBuffer.isView(value)) return serializeRecordView(value, writer);
 	checkCloneable(value);
+	if (value === globalThis) throwPlatformCloneError(value);
 
 	var keys;
 	if (Array.isArray(value)) {
@@ -1052,7 +1241,7 @@ function serializeRecord(value, writer) {
 		for (var si = 0; si < setEntries.length; si++) setEntries[si] = serializeRecord(setEntries[si], writer);
 		return ['T', setEntries];
 	}
-	if (isKnownPlatformObject(value)) throw dataCloneError('The object is not serializable');
+	if (isKnownPlatformObject(value)) throwPlatformCloneError(value);
 
 	// Class instances and other ordinary objects serialize as plain objects.
 	remember(writer, value);
@@ -1234,33 +1423,15 @@ function attachHubEndpoint(endpoint, id) {
 // the hub ids of the transferred ports.
 function serializeForHub(value, transferInput, sourcePort) {
 	var transfer = convertTransferList(transferInput, 'transfer list');
-	var seen = new Set();
-	var ports = new Map();
+	var ports = validateTransferList(transfer, sourcePort);
 	var i;
-	for (i = 0; i < transfer.length; i++) {
-		var item = transfer[i];
-		if ((typeof item !== 'object' && typeof item !== 'function') || item === null) throw dataCloneError('Transfer list item is not transferable');
-		if (seen.has(item)) throw dataCloneError('Transfer list contains a duplicate object');
-		seen.add(item);
-		checkTransferable(item);
-		if (sourcePort && item === sourcePort) throw dataCloneError('The source port cannot be transferred');
-		if (item instanceof ArrayBuffer && !isSharedArrayBuffer(item)) {
-			if (isDetached(item)) throw dataCloneError('ArrayBuffer is already detached');
-		} else if (portStates.has(item)) {
-			var state = portStates.get(item);
-			if (state.transferred || state.endpoint.closed) throw dataCloneError('MessagePort is detached');
-			ports.set(item, ports.size);
-		} else {
-			throw dataCloneError('Object is not transferable');
-		}
-	}
 	var writer = new RecordWriter(ports);
 	var record = serializeRecord(value, writer);
 	var data = JSON.stringify(record);
 	var hubIds = [];
 	for (i = 0; i < transfer.length; i++) {
 		var transferable = transfer[i];
-		if (transferable instanceof ArrayBuffer && !isSharedArrayBuffer(transferable)) {
+		if (isNonSharedArrayBuffer(transferable)) {
 			transferArrayBuffer(transferable);
 		} else {
 			var id = hubIdOf(transferable);
@@ -1441,7 +1612,7 @@ Object.defineProperty(web, 'isMessagePort', {
 	return value !== null && value !== undefined && untransferableObjects.has(value);
 }], ['markAsUncloneable', function markAsUncloneable(value) {
 	if ((typeof value === 'object' || typeof value === 'function') && value !== null &&
-		!(value instanceof ArrayBuffer) && !ArrayBuffer.isView(value) && !isSharedArrayBuffer(value)) {
+		!hasArrayBufferSlots(value) && !ArrayBuffer.isView(value) && !isSharedArrayBuffer(value)) {
 		uncloneableObjects.add(value);
 	}
 }]].forEach(function(pair) {
@@ -1481,6 +1652,7 @@ Object.defineProperty(webInternal, 'takeMessaging', {
 			// ports }; packShared(shared) is the parcel argument of the
 			// natives that post a message.
 			serialize: function(value, transfer) { return serializeForHub(value, transfer, null); },
+			transferArgument: transferArgument,
 			deserialize: deserializeFromHub,
 			packShared: packShared,
 			// The receiver of the messages of a hub endpoint that is not a

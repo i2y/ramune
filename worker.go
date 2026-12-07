@@ -474,6 +474,8 @@ var objectEntries = Object.entries;
 var objectKeys = Object.keys;
 var objectToString = Object.prototype.toString;
 var stringConcat = String.prototype.concat;
+var arrayPrototypeValues = Array.prototype.values;
+var arrayIteratorNext = Object.getPrototypeOf(reflectApply(arrayPrototypeValues, [], [])).next;
 var MessagePortConstructor = globalThis.MessagePort;
 var MessageChannelConstructor = globalThis.MessageChannel;
 var BroadcastChannelConstructor = globalThis.BroadcastChannel;
@@ -870,6 +872,22 @@ function isURL(value) {
 		typeof value.protocol === 'string' && value.auth === undefined && value.path === undefined;
 }
 
+// workerConstructorTransferList is the transfer list of the Worker
+// constructor: Node.js appends ...new SafeArrayIterator(options.transferList)
+// to it (lib/internal/worker.js), an array iterator over the option, which
+// reads it as an array-like object (a string's characters, nothing of an
+// object without a length) and ignores a falsy option.
+function workerConstructorTransferList(value) {
+	var result = [];
+	if (!value) return result;
+	var iterator = reflectApply(arrayPrototypeValues, value, []);
+	for (;;) {
+		var step = reflectApply(arrayIteratorNext, iterator, []);
+		if (step.done) return result;
+		result[result.length] = step.value;
+	}
+}
+
 function workerStateOf(worker) {
 	var state = workerStates.get(worker);
 	if (state === undefined) throw new TypeError('Illegal invocation');
@@ -1007,7 +1025,7 @@ function makeWorkerClass(EventEmitter) {
 				filename: isEval ? null : filename,
 				workerData: options.workerData,
 				environmentData: environmentData
-			}, options.transferList ? options.transferList : []);
+			}, workerConstructorTransferList(options.transferList));
 
 			var created = reflectApply(workerNatives.create, undefined, [JSON.stringify({
 				filename: isEval ? '' : filename,
@@ -1047,13 +1065,14 @@ function makeWorkerClass(EventEmitter) {
 		postMessage(value, transferList) {
 			var state = workerStateOf(this);
 			if (state.exited) return;
-			if (arguments.length === 0) throw new TypeError("Failed to execute 'postMessage': 1 argument required");
-			var transfer = transferList;
-			if (transfer !== null && typeof transfer === 'object' && !Array.isArray(transfer) &&
-				typeof transfer[Symbol.iterator] !== 'function') {
-				transfer = transfer.transfer;
+			if (arguments.length === 0) {
+				// The error of the MessagePort Node.js posts through.
+				var error = new TypeError('Not enough arguments to MessagePort.postMessage');
+				error.code = 'ERR_MISSING_ARGS';
+				throw error;
 			}
-			var message = messaging.serialize(value, transfer === undefined || transfer === null ? [] : transfer);
+			var transfer = messaging.transferArgument(transferList);
+			var message = messaging.serialize(value, transfer);
 			reflectApply(hubNatives.post, undefined, [state.parentEnd, '', message.data, message.ports, messaging.packShared(message.shared)].concat(message.buffers));
 		}
 
