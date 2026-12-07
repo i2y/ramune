@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"runtime"
 	"sync/atomic"
+	"unicode/utf16"
+	"unicode/utf8"
+	"unsafe"
 )
 
 // Value wraps a JavaScriptCore JSValueRef with lifecycle management.
@@ -497,7 +500,9 @@ func (r *Runtime) jsValueToGoString(ptr uintptr) string {
 	return r.jsStringToGo(jsStr)
 }
 
-// jsStringToGo converts a JSStringRef to a Go string.
+// jsStringToGo converts a JSStringRef to a Go string, a lone surrogate to
+// U+FFFD, as Node's Utf8Value and the Encoding Standard's UTF-8 encoder
+// convert a JavaScript string.
 func (r *Runtime) jsStringToGo(jsStr uintptr) string {
 	size := r.jsStringGetMaximumUTF8CStringSize(jsStr)
 	if size == 0 {
@@ -505,8 +510,48 @@ func (r *Runtime) jsStringToGo(jsStr uintptr) string {
 	}
 	buf := make([]byte, size)
 	written := r.jsStringGetUTF8CString(jsStr, buf, size)
+	var s string
 	if written > 0 {
-		return string(buf[:written-1]) // exclude null terminator
+		s = string(buf[:written-1]) // exclude null terminator
 	}
-	return ""
+	// JSC converts well-formed UTF-16 only: it stops at a lone surrogate,
+	// so the result holds fewer UTF-16 code units than the string.
+	if n := int(r.jsStringGetLength(jsStr)); !(len(s) == n && isASCII(s)) && utf16Units(s) != n {
+		return r.jsStringToGoUTF16(jsStr, n)
+	}
+	return s
+}
+
+// jsStringToGoUTF16 converts the n UTF-16 code units of a JSStringRef, a
+// lone surrogate to U+FFFD.
+func (r *Runtime) jsStringToGoUTF16(jsStr uintptr, n int) string {
+	ptr := r.jsStringGetCharactersPtr(jsStr)
+	if ptr == 0 || n == 0 {
+		return ""
+	}
+	units := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), n)
+	return string(utf16.Decode(units))
+}
+
+// isASCII reports whether s is ASCII only.
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+// utf16Units is the number of UTF-16 code units of the UTF-8 string s.
+func utf16Units(s string) int {
+	n := 0
+	for _, c := range s {
+		if c >= 0x10000 {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
 }

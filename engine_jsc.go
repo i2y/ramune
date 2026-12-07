@@ -133,6 +133,8 @@ type Runtime struct {
 	jsStringRelease                   func(uintptr)
 	jsStringGetMaximumUTF8CStringSize func(uintptr) uint64
 	jsStringGetUTF8CString            func(uintptr, []byte, uint64) uint64
+	jsStringGetLength                 func(uintptr) uint64
+	jsStringGetCharactersPtr          func(uintptr) uintptr
 
 	// --- Value type checking ---
 	jsValueGetType     func(uintptr, uintptr) int32
@@ -1154,6 +1156,8 @@ func (r *Runtime) bindFunctions() (err error) {
 	purego.RegisterLibFunc(&r.jsStringRelease, r.handle, "JSStringRelease")
 	purego.RegisterLibFunc(&r.jsStringGetMaximumUTF8CStringSize, r.handle, "JSStringGetMaximumUTF8CStringSize")
 	purego.RegisterLibFunc(&r.jsStringGetUTF8CString, r.handle, "JSStringGetUTF8CString")
+	purego.RegisterLibFunc(&r.jsStringGetLength, r.handle, "JSStringGetLength")
+	purego.RegisterLibFunc(&r.jsStringGetCharactersPtr, r.handle, "JSStringGetCharactersPtr")
 
 	// Value type checking
 	purego.RegisterLibFunc(&r.jsValueGetType, r.handle, "JSValueGetType")

@@ -2241,3 +2241,45 @@ func TestGoStringsReachJSWhole(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, "3,0,true,true,3")
 	}
 }
+
+// Strings from JavaScript reach Go whole, a lone surrogate as U+FFFD, as
+// Node's Utf8Value and the Encoding Standard's UTF-8 encoder convert them.
+func TestJSStringsReachGoWhole(t *testing.T) {
+	r := newOrSkip(t)
+	defer r.Close()
+
+	var args []string
+	if err := r.RegisterFunc("take", func(a []any) (any, error) {
+		s, _ := a[0].(string)
+		args = append(args, s)
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct{ js, want string }{
+		{`'a\ud800b'`, "a�b"},
+		{`'\udc00'`, "�"},
+		{`'é\ud83d'`, "é�"},
+		{`'\ude00\ud83d'`, "��"},
+		{`'😀\ud83d'`, "\U0001F600�"},
+		{`'€'.repeat(1000) + '\ud800' + 'x'.repeat(1000)`, strings.Repeat("€", 1000) + "�" + strings.Repeat("x", 1000)},
+		{`'😀éx'`, "\U0001F600éx"},
+	}
+	for _, c := range cases {
+		v, err := r.Eval(c.js)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := v.GoString()
+		v.Close()
+		if got != c.want {
+			t.Errorf("%s: GoString %q, want %q", c.js, got, c.want)
+		}
+		if _, err := r.Eval("take(" + c.js + ")"); err != nil {
+			t.Fatal(err)
+		}
+		if got := args[len(args)-1]; got != c.want {
+			t.Errorf("%s: GoFunc argument %q, want %q", c.js, got, c.want)
+		}
+	}
+}
