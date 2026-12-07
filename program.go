@@ -63,6 +63,12 @@ func init() {
 			return 1, fmt.Errorf("ramune: runmain: unknown kind %d", kind)
 		}
 		exitCode, _, err := r.runProgram(context.Background(), start, filename, entry, shape)
+		// The ramune command exits once the program ends. As Node does when
+		// the process exits (ResetStdio), the terminal gets back its mode
+		// and standard input its blocking mode, after the program's read
+		// handles close.
+		r.closeReadHandles()
+		resetStdio()
 		return exitCode, err
 	}
 }

@@ -160,6 +160,9 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.installFsLocked(); err != nil {
 		return err
 	}
+	if err := r.installReadHandlesLocked(); err != nil {
+		return err
+	}
 	if err := r.registerFuncLocked("__go_process_exit", func(args []any) (any, error) {
 		code := 0
 		if len(args) > 0 {
@@ -167,6 +170,9 @@ func (r *Runtime) installNodeCompat() error {
 				code = int(c)
 			}
 		}
+		// Node resets the terminal's mode and standard input's blocking
+		// mode as the process exits (ResetStdio).
+		resetStdio()
 		os.Exit(code)
 		return nil, nil
 	}); err != nil {
@@ -1251,17 +1257,281 @@ func nodeCompatJSSource() string {
 	}
 	defineStdio('stdout', function() { return makeStdioWriteStream(1, __go_stdout_raw); });
 	defineStdio('stderr', function() { return makeStdioWriteStream(2, __go_stderr_raw); });
-	defineStdio('stdin', function() {
-		var stream = new (nodeStream().Readable)({ read: function() {} });
-		stream.fd = 0;
-		if (__go_tty_isatty(0)) {
-			stream.isTTY = true;
-			stream.isRaw = false;
-			stream.setRawMode = function(mode) { this.isRaw = !!mode; return this; };
+
+	// --- Read handles: process.stdin and tty.ReadStream ---
+	// A read handle reads a file descriptor as libuv's stream handles do
+	// (stdio_read.go): readStart and readStop, ref and unref, close, and
+	// for a terminal setRawMode (uv_tty_set_mode). Its stream, a Socket,
+	// is a Duplex that reads as Node's net.Socket does over a pipe or a
+	// TTY handle (lib/net.js, and onStreamRead in
+	// lib/internal/stream_base_commons.js); Ramune has no Node net.Socket
+	// for it to be one.
+	// captureStartupGlobals takes __go_stdio off the global object
+	// (inspect_shims.js).
+	var stdioNative = __go_stdio;
+	var kUVEOF = -4095;
+	var readHandleStreams = new Map();
+	var readHandleStreamGet = uncurryThis(Map.prototype.get);
+	var readHandleStreamSet = uncurryThis(Map.prototype.set);
+	var readHandleStreamDelete = uncurryThis(Map.prototype.delete);
+	stdioNative('onRead', function onRead(id, nread, data) {
+		var stream = readHandleStreamGet(readHandleStreams, id);
+		if (stream !== undefined) onHandleRead(stream, nread, data);
+	});
+	function nodeErrors() {
+		return ramuneUtilBridge.requireNode('internal/errors');
+	}
+	function errnoException(err, syscall) {
+		return new (nodeErrors().ErrnoException)(err, syscall);
+	}
+	// ReadHandle is the handle object, as Node's Pipe and TTY are.
+	function ReadHandle(id, fd) {
+		this.id = id;
+		this.fd = fd;
+		this.reading = false;
+	}
+	ReadHandle.prototype.readStart = function() { return stdioNative('readStart', this.id); };
+	ReadHandle.prototype.readStop = function() { return stdioNative('readStop', this.id); };
+	ReadHandle.prototype.ref = function() { stdioNative('ref', this.id, true); };
+	ReadHandle.prototype.unref = function() { stdioNative('ref', this.id, false); };
+	ReadHandle.prototype.hasRef = function() { return stdioNative('hasRef', this.id); };
+	ReadHandle.prototype.setRawMode = function(mode) { return stdioNative('setMode', this.id, mode); };
+	ReadHandle.prototype.close = function() {
+		readHandleStreamDelete(readHandleStreams, this.id);
+		stdioNative('close', this.id);
+	};
+	// openReadHandle opens a handle that reads fd: a terminal's for tty, as
+	// uv_tty_init makes one. It returns the handle, or libuv's error code.
+	function openReadHandle(fd, tty) {
+		var id = stdioNative('open', fd, tty === true);
+		if (id < 0) return id;
+		return new ReadHandle(id, fd);
+	}
+
+	// onHandleRead is onStreamRead: a chunk goes to the stream, and a chunk
+	// the stream cannot take stops the handle; the end of the file ends
+	// the stream, and an error destroys it.
+	function onHandleRead(stream, nread, data) {
+		var handle = stream._handle;
+		if (nread > 0 && !stream.destroyed) {
+			if (!stream.push(bufferFromUint8(data))) {
+				handle.reading = false;
+				if (!stream.destroyed) {
+					var err = handle.readStop();
+					if (err) stream.destroy(errnoException(err, 'read'));
+				}
+			}
+			return;
 		}
-		stream.ref = function() { return this; };
-		stream.unref = function() { return this; };
-		return stream;
+		if (nread === 0 || stream.destroyed) return;
+		if (nread !== kUVEOF) {
+			stream.destroy(errnoException(nread, 'read'));
+			return;
+		}
+		// Push a null to signal the end of data.
+		stream.push(null);
+		stream.read(0);
+	}
+
+	// Socket(options) is the stream of options.handle as Node's net.Socket
+	// makes it (lib/net.js): a Duplex that reads the handle once something
+	// reads the stream (manualStart), and emits 'close' once the handle has
+	// closed. Ramune's net.Socket is not Node's, so the stream of a handle
+	// is a Socket of its own.
+	var socketPrototypeReady = false;
+	function setUpSocketPrototypes() {
+		if (socketPrototypeReady) return;
+		socketPrototypeReady = true;
+		var Duplex = nodeStream().Duplex;
+		objectSetPrototypeOf(Socket.prototype, Duplex.prototype);
+		objectSetPrototypeOf(Socket, Duplex);
+		objectSetPrototypeOf(TTYReadStream.prototype, Socket.prototype);
+		objectSetPrototypeOf(TTYReadStream, Socket);
+	}
+	function Socket(options) {
+		setUpSocketPrototypes();
+		if (!(this instanceof Socket)) return new Socket(options);
+		this.connecting = false;
+		this._hadError = false;
+		this._handle = null;
+		this._parent = null;
+		this._host = null;
+		options = objectAssign({}, options);
+		// Default to *not* allowing half open sockets.
+		options.allowHalfOpen = Boolean(options.allowHalfOpen);
+		// For backwards compat do not emit close on destroy.
+		options.emitClose = false;
+		options.autoDestroy = true;
+		// Handle strings directly.
+		options.decodeStrings = false;
+		nodeStream().Duplex.call(this, options);
+		this._handle = options.handle;
+		readHandleStreamSet(readHandleStreams, options.handle.id, this);
+		this.on('end', onReadableStreamEnd);
+	}
+	function onReadableStreamEnd() {
+		if (!this.allowHalfOpen) {
+			this.write = writeAfterFIN;
+		}
+	}
+	function writeAfterFIN(chunk, encoding, cb) {
+		if (typeof encoding === 'function') {
+			cb = encoding;
+			encoding = null;
+		}
+		var er = new (nodeErrors().codes.ERR_STREAM_WRITE_AFTER_END)();
+		if (typeof cb === 'function') {
+			p.nextTick(cb, er);
+		}
+		this.destroy(er);
+		return false;
+	}
+	// tryReadStart starts the handle; _read starts it until the stream has
+	// enough (lib/net.js).
+	function tryReadStart(socket) {
+		socket._handle.reading = true;
+		var err = socket._handle.readStart();
+		if (err) socket.destroy(errnoException(err, 'read'));
+	}
+	Socket.prototype._read = function(n) {
+		if (this._handle && !this._handle.reading) tryReadStart(this);
+	};
+	Socket.prototype._destroy = function(exception, cb) {
+		this.connecting = false;
+		var handle = this._handle;
+		if (handle) {
+			var isException = exception ? true : false;
+			var socket = this;
+			handle.reading = false;
+			handle.close();
+			// libuv runs a handle's close callback in the event loop's
+			// close phase.
+			__nodeTimers.setImmediate(function() {
+				socket.emit('close', isException);
+			});
+			this._handle = null;
+			cb(exception);
+		} else {
+			cb(exception);
+			var self = this;
+			p.nextTick(function() { self.emit('close'); });
+		}
+	};
+	Socket.prototype.ref = function() {
+		if (this._handle) this._handle.ref();
+		return this;
+	};
+	Socket.prototype.unref = function() {
+		if (this._handle) this._handle.unref();
+		return this;
+	};
+
+	// tty.ReadStream (lib/tty.js): the stream of a terminal's handle.
+	function TTYReadStream(fd, options) {
+		setUpSocketPrototypes();
+		if (!(this instanceof TTYReadStream)) return new TTYReadStream(fd, options);
+		if (fd >> 0 !== fd || fd < 0) throw new (nodeErrors().codes.ERR_INVALID_FD)(fd);
+		var handle = openReadHandle(fd, true);
+		if (typeof handle === 'number') {
+			var util = builtinModuleExports('util');
+			throw new (nodeErrors().codes.ERR_TTY_INIT_FAILED)({
+				errno: handle,
+				code: util.getSystemErrorName(handle),
+				message: util.getSystemErrorMessage(handle),
+				syscall: 'uv_tty_init'
+			});
+		}
+		Socket.call(this, objectAssign({ readableHighWaterMark: 0, handle: handle, manualStart: true }, options));
+		this.isRaw = false;
+		this.rawMode = false;
+		this.isTTY = true;
+	}
+	objectDefineProperty(TTYReadStream, 'name', { __proto__: null, value: 'ReadStream', configurable: true });
+	// The modes of uv_tty_set_mode.
+	var UV_TTY_MODE_NORMAL = 0;
+	var UV_TTY_MODE_IO = 2;
+	var UV_TTY_MODE_RAW_VT = 3;
+	TTYReadStream.prototype.setRawMode = function(mode) {
+		var rawMode;
+		if (mode === 'io' || mode === 'raw') {
+			rawMode = mode;
+		} else if (typeof mode === 'string') {
+			throw new (nodeErrors().codes.ERR_INVALID_ARG_VALUE)('mode', mode, "must be true, false, 'raw', or 'io'");
+		} else {
+			rawMode = mode ? 'raw' : false;
+		}
+		var ttyMode = UV_TTY_MODE_NORMAL;
+		if (rawMode === 'io') {
+			ttyMode = UV_TTY_MODE_IO;
+		} else if (rawMode === 'raw') {
+			ttyMode = UV_TTY_MODE_RAW_VT;
+		}
+		var err = this._handle ? this._handle.setRawMode(ttyMode) : undefined;
+		if (err) {
+			this.emit('error', errnoException(err, 'setRawMode'));
+			return this;
+		}
+		this.isRaw = rawMode !== false;
+		this.rawMode = rawMode;
+		return this;
+	};
+	// tty.isatty (lib/tty.js).
+	var numberIsInteger = Number.isInteger;
+	function ttyIsatty(fd) {
+		return numberIsInteger(fd) && fd >= 0 && fd <= 2147483647 && __go_tty_isatty(fd);
+	}
+
+	// process.stdin, as Node's getStdin makes it
+	// (lib/internal/bootstrap/switches/is_main_thread.js): a terminal's
+	// tty.ReadStream, an fs.ReadStream of a file, the Socket of a pipe or
+	// socket, and otherwise a stream that has ended. A worker's has ended,
+	// as Node's has without the Worker's stdin option.
+	var handleTypes = ['TCP', 'TTY', 'UDP', 'FILE', 'PIPE', 'UNKNOWN'];
+	defineStdio('stdin', function() {
+		var fd = stdioNative('stdinFd');
+		var stdin;
+		var type = programInWorker ? 'UNKNOWN' : handleTypes[stdioNative('guess', fd)];
+		if (type === 'FILE' && !nodeFsPorted) type = 'PIPE';
+		switch (type) {
+		case 'TTY':
+			stdin = new TTYReadStream(fd);
+			break;
+		case 'FILE':
+			stdin = new (builtinModuleExports('fs').ReadStream)(null, { fd: fd, autoClose: false });
+			break;
+		case 'PIPE':
+		case 'TCP':
+			// net.Socket({ fd }) opens the descriptor's handle, and throws
+			// what the open fails with.
+			var handle = openReadHandle(fd, false);
+			if (typeof handle === 'number') throw errnoException(handle, 'open');
+			stdin = new Socket({ handle: handle, readable: true, writable: false, manualStart: true });
+			// Make sure the stdin can't be .end()-ed.
+			stdin._writableState.ended = true;
+			break;
+		default:
+			stdin = new (nodeStream().Readable)({ read: function() {} });
+			stdin.push(null);
+		}
+
+		// For supporting legacy API we put the FD here.
+		stdin.fd = fd;
+
+		// If the user calls stdin.pause(), then we need to stop reading
+		// once the stream implementation does so (one nextTick later),
+		// so that the process can close down.
+		stdin.on('pause', function() {
+			p.nextTick(onpause);
+		});
+		function onpause() {
+			if (!stdin._handle) return;
+			if (stdin._handle.reading && !stdin.readableFlowing) {
+				stdin._readableState.reading = false;
+				stdin._handle.reading = false;
+				stdin._handle.readStop();
+			}
+		}
+		return stdin;
 	});
 
 	// --- url (Node.js module) ---
@@ -2046,13 +2316,8 @@ func nodeCompatJSSource() string {
 		'crypto': crypto,
 		'process': globalThis.process,
 		'tty': {
-			isatty: function(fd) { return __go_tty_isatty(typeof fd === 'number' ? fd : 0); },
-			ReadStream: function(fd) {
-				this.fd = fd;
-				this.isTTY = __go_tty_isatty(fd);
-				this.isRaw = false;
-				this.setRawMode = function(mode) { this.isRaw = !!mode; return this; };
-			},
+			isatty: ttyIsatty,
+			ReadStream: TTYReadStream,
 			WriteStream: function(fd) {
 				this.fd = fd;
 				this.isTTY = __go_tty_isatty(fd);

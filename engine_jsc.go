@@ -228,6 +228,7 @@ type Runtime struct {
 	fetchMgr           *fetchManager       // streaming fetch request manager
 	bunSrv             *bunServerState     // Bun.serve() state
 	customTickMgrs     []TickManager       // user-registered event loop managers
+	readHandles        *readHandleManager  // process.stdin and tty.ReadStream (stdio_read.go)
 	timeOrigin         time.Time           // shared High Resolution Time origin
 	webcryptoKeys      *webcryptoKeyCache  // parsed CryptoKey material, by material
 	gcConfig           GCConfig            // GC configuration

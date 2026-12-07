@@ -597,6 +597,7 @@ function ensureNodeLoader() {
 			readableStreamCancel: startupReadableStreamCancel,
 			zlibNatives: startupZlibNatives,
 			fsNative: startupFsNative,
+			stdioNative: startupStdioNative,
 			loopTimers: startupLoopTimers,
 			nodeConstants: nodeConstants,
 			queueTask: startupQueueTask,
@@ -681,6 +682,7 @@ var startupQueueTask;
 // internal timers, which nodebinding/fs.js's StatWatcher polls with as
 // libuv's uv_fs_poll does: schedule, cancel, setKeepAlive and now.
 var startupFsNative;
+var startupStdioNative;
 var startupLoopTimers;
 // The marks of markAsUntransferable(), which the structured serialization of
 // the web platform layer (webmessaging.go) keeps and checks.
@@ -810,6 +812,12 @@ function captureStartupGlobals() {
 	if (typeof globalObject.__go_fs === 'function') {
 		startupFsNative = globalObject.__go_fs;
 		delete globalObject.__go_fs;
+	}
+	// The native of the read handles (stdio_read.go), whose guess(fd) is
+	// uv_guess_handle.
+	if (typeof globalObject.__go_stdio === 'function') {
+		startupStdioNative = globalObject.__go_stdio;
+		delete globalObject.__go_stdio;
 	}
 	var eventLoop = globalObject.__eventLoop;
 	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.queueTask === 'function') startupQueueTask = eventLoop.queueTask;

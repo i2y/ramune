@@ -77,7 +77,8 @@ type Runtime struct {
 	bunSrv             *bunServerState
 	poolHandleFn       ekuma.Value // __poolHandleFast, once a RuntimePool looks it up
 	customTickMgrs     []TickManager
-	timeOrigin         time.Time // shared High Resolution Time origin
+	readHandles        *readHandleManager // process.stdin and tty.ReadStream (stdio_read.go)
+	timeOrigin         time.Time          // shared High Resolution Time origin
 	wasm               *wasmState
 	wasmMgr            *wasmManager
 	webcryptoKeys      *webcryptoKeyCache // parsed CryptoKey material, by material

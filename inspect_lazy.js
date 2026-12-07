@@ -677,7 +677,11 @@ function buildModuleSupport() {
 		isInsideNodeModules: isInsideNodeModules,
 		defineLazyProperties: defineLazyProperties,
 		constructSharedArrayBuffer: function constructSharedArrayBuffer(size) { return new P.SharedArrayBuffer(size); },
-		guessHandleType: function guessHandleType() { return 5; },
+		// uv_guess_handle's type of fd, as Node numbers it ('UNKNOWN' where
+		// the runtime has no read handles).
+		guessHandleType: function guessHandleType(fd) {
+			return typeof state.stdioNative === 'function' ? state.stdioNative('guess', fd) : 5;
+		},
 		sleep: function sleep() {},
 	};
 
