@@ -671,6 +671,16 @@ func (r *Runtime) installFetch() error {
 			for _, h := range opts.Headers {
 				req.Header.Add(h[0], h[1])
 			}
+			// The fetch standard's defaults for headers the script did not
+			// set: Accept in fetch's step 12, Accept-Language in step 13
+			// (a user agent should send one; "*" as node and deno do), and
+			// in HTTP-network-or-cache fetch the default User-Agent value,
+			// which HTML makes navigator.userAgent's. Go's transport would
+			// otherwise send its own User-Agent and no Accept.
+			// https://fetch.spec.whatwg.org/#fetching
+			setDefaultHeader(req.Header, "Accept", "*/*")
+			setDefaultHeader(req.Header, "Accept-Language", "*")
+			setDefaultHeader(req.Header, "User-Agent", userAgent)
 			// Go's transport asks for gzip and decodes it when the request
 			// names no Accept-Encoding, but then hides the encoded bytes the
 			// resource entry measures. Fetch asks for gzip under the same
@@ -813,6 +823,14 @@ func (r *Runtime) installFetch() error {
 
 // urlAddress is the host and port a request to u connects to: the port of
 // u, or the default port of its scheme.
+// setDefaultHeader sets name, given in canonical form, to value unless the
+// request's headers already have that name.
+func setDefaultHeader(h http.Header, name, value string) {
+	if _, ok := h[name]; !ok {
+		h.Set(name, value)
+	}
+}
+
 func urlAddress(u *url.URL) string {
 	port := u.Port()
 	if port == "" {

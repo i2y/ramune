@@ -98,6 +98,39 @@ func TestFetchHeaders(t *testing.T) {
 	}
 }
 
+// TestFetchDefaultHeaders checks the headers the fetch standard adds to a
+// request whose script did not set them, and that the script's own win.
+func TestFetchDefaultHeaders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%q|%q|%q", r.Header.Values("Accept"), r.Header.Values("Accept-Language"), r.Header.Values("User-Agent"))
+	}))
+	defer srv.Close()
+
+	r, err := ramune.New(ramune.WithFetch())
+	if err != nil {
+		t.Skipf("JSC not available: %v", err)
+	}
+	defer r.Close()
+
+	for _, tc := range []struct{ init, want string }{
+		{`undefined`, `["*/*"]|["*"]|["Ramune"]`},
+		{`{headers: {Accept: 'text/plain', 'user-agent': 'mine', 'Accept-Language': 'ja'}}`, `["text/plain"]|["ja"]|["mine"]`},
+	} {
+		v, err := r.EvalAsync(fmt.Sprintf(`fetch('%s', %s).then(function(r) { return r.text(); })`, srv.URL, tc.init))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := v.GoString()
+		v.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s != tc.want {
+			t.Errorf("fetch(url, %s): server got %s, want %s", tc.init, s, tc.want)
+		}
+	}
+}
+
 func TestFetchResponseHeaders(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Server", "ramune-test")
