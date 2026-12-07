@@ -254,6 +254,9 @@ func (r *Runtime) installNodeCompat() error {
 func nodeCompatJSSource() string {
 	src := `
 (function() {
+	// Strict, as Node's lib is: its functions have no own arguments and caller
+	// properties, and a detached method gets undefined as this.
+	'use strict';
 	var reflectApply = Reflect.apply;
 	var functionBind = Function.prototype.bind;
 	var uncurryThis = reflectApply(functionBind, functionBind, [Function.prototype.call]);
