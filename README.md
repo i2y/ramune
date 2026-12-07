@@ -906,12 +906,12 @@ Ramune provides tunable GC settings for high-throughput HTTP servers:
 
 ```go
 rt, _ := ramune.New(ramune.NodeCompat(), ramune.WithGC(ramune.GCConfig{
-    GCInterval: 2000,   // manual JSC GC every N requests
+    GCInterval: 2000,   // full JSC GC every N requests (default 0: none)
     GCPercent:  100,    // Go GC target % (GOGC)
 }))
 ```
 
-For most use cases (CLI, scripting, SDK), defaults work fine.
+JavaScriptCore collects as scripts allocate, and a Runtime that has been idle for a while (a second or more) collects too. `GCInterval` adds a full collection every N requests, trading CPU for a smaller JavaScript heap. For most use cases (CLI, scripting, SDK), defaults work fine.
 
 ### Permissions (Library API)
 

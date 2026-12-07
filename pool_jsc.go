@@ -13,9 +13,6 @@ import (
 func (p *RuntimePool) workerLoop(rt *Runtime, ch <-chan poolHTTPReq) {
 	var gcCounter int
 	interval := rt.gcConfig.GCInterval
-	if interval <= 0 {
-		interval = 2000
-	}
 
 	batch := make([]poolHTTPReq, 0, 256)
 	resps := make([]httpResponse, 0, 256)
@@ -47,10 +44,12 @@ func (p *RuntimePool) workerLoop(rt *Runtime, ch <-chan poolHTTPReq) {
 			for i, r := range batch {
 				resps[i] = p.handleRequest(rt, r)
 			}
-			gcCounter += len(batch)
-			if gcCounter >= interval {
-				gcCounter = 0
-				rt.jsGarbageCollect(rt.ctx)
+			if interval > 0 {
+				gcCounter += len(batch)
+				if gcCounter >= interval {
+					gcCounter = 0
+					rt.collectGarbageLocked()
+				}
 			}
 		})
 

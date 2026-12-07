@@ -9,8 +9,9 @@ import (
 
 // JavaScriptCore schedules deferred work on the native run loop of the thread
 // that created the VM: FinalizationRegistry cleanup and the other
-// DeferredWorkTimer tasks, the garbage collector's timers and the incremental
-// sweeper. Its collector thread can arm those timers from another thread.
+// DeferredWorkTimer tasks, and the incremental sweeper. (Its collection
+// timers are off: see idleCollectMinDelay.) Its collector thread can arm
+// those timers from another thread.
 // runloop_jsc_darwin.go runs the CFRunLoop, runloop_jsc_linux.go the
 // thread-default GLib main context.
 //
@@ -31,17 +32,36 @@ const runLoopInterval = 4 * time.Millisecond
 // coming due while it runs.
 const maxRunLoopPasses = 16
 
+// JavaScriptCore's collection timers, which ask for a collection some time
+// after a program allocated so that its garbage goes once it stops, are off
+// (jscLoadedLocked). The engine thread does their job itself: once it has
+// been idle for idleCollectDelay after operations ran, it runs a full
+// collection (onWake).
+//
+// The delay is idleCollectMinDelay, or idleCollectDelayFactor times the
+// thread's last idle collection if that is longer, so that idle collections
+// take at most about 5% of the thread's time, the share JavaScriptCore allows
+// its timers' collections (collectionTimerMaxPercentCPU).
+const (
+	idleCollectMinDelay    = time.Second
+	idleCollectDelayFactor = 20
+)
+
 // runLoopState is the part of jscRunLoop that does not depend on the platform.
 type runLoopState struct {
 	sleeping atomic.Bool // the engine thread is in, or about to enter, wait
 
 	// Used only on the engine thread.
-	running    bool      // start succeeded and stop was not called
-	nativeIdle bool      // an interval passed without operations: sleep in the run loop when idle
-	busy       bool      // operations ran since the waker's last task
-	woke       bool      // the operation that just ran was the waker's task
-	lastRun    time.Time // when the run loop last ran
-	task       func()
+	running      bool          // start succeeded and stop was not called
+	nativeIdle   bool          // an interval passed without operations: sleep in the run loop when idle
+	busy         bool          // operations ran since the waker's last task
+	woke         bool          // the operation that just ran was the waker's task
+	lastRun      time.Time     // when the run loop last ran
+	task         func()        // the waker's task, onWake
+	dirty        bool          // operations ran since the last idle collection
+	idleSince    time.Time     // when nativeIdle was last set
+	collectDelay time.Duration // how long the thread must be idle before it collects
+	collect      func()        // runs a collection on the engine thread
 
 	// Shared with the waker goroutine.
 	wakeAt atomic.Int64  // UnixNano when the waker sends its task; 0 for none
@@ -49,13 +69,17 @@ type runLoopState struct {
 }
 
 // startWaker starts the waker goroutine. The engine thread calls it after
-// start, before it receives from callCh.
-func (l *jscRunLoop) startWaker(callCh chan<- func(), stopCh <-chan struct{}) {
+// start, before it receives from callCh. collect runs a collection on the
+// engine thread once it has been idle for a while.
+func (l *jscRunLoop) startWaker(callCh chan<- func(), stopCh <-chan struct{}, collect func()) {
 	if !l.running {
 		return
 	}
 	l.kick = make(chan struct{}, 1)
 	l.task = l.onWake
+	l.collect = collect
+	l.collectDelay = idleCollectMinDelay
+	l.dirty = true // setting up the Runtime allocated
 	l.lastRun = time.Now()
 	go l.waker(callCh, stopCh)
 	l.requestWake(l.lastRun.Add(runLoopInterval))
@@ -71,6 +95,7 @@ func (l *jscRunLoop) afterWork() {
 		return
 	}
 	l.busy = true
+	l.dirty = true
 	if l.nativeIdle {
 		l.nativeIdle = false
 		l.requestWake(l.lastRun.Add(runLoopInterval))
@@ -79,6 +104,8 @@ func (l *jscRunLoop) afterWork() {
 
 // onWake is the waker's task. It runs the run loop's due work, and lets the
 // engine thread sleep in the run loop if no operation ran since the last task.
+// Once the thread has slept there for collectDelay, with operations run since
+// its last idle collection, it collects.
 func (l *jscRunLoop) onWake() {
 	if !l.running {
 		return
@@ -86,11 +113,25 @@ func (l *jscRunLoop) onWake() {
 	l.woke = true
 	l.runDue()
 	l.lastRun = time.Now()
-	if l.busy {
+	switch {
+	case l.busy:
 		l.busy = false
 		l.requestWake(l.lastRun.Add(runLoopInterval))
-	} else {
+	case !l.nativeIdle:
 		l.nativeIdle = true
+		l.idleSince = l.lastRun
+		if l.dirty {
+			l.requestWake(l.idleSince.Add(l.collectDelay))
+		}
+	case l.dirty:
+		if at := l.idleSince.Add(l.collectDelay); l.lastRun.Before(at) {
+			l.requestWake(at)
+			return
+		}
+		l.dirty = false
+		start := time.Now()
+		l.collect()
+		l.collectDelay = max(idleCollectMinDelay, idleCollectDelayFactor*time.Since(start))
 	}
 }
 

@@ -124,12 +124,30 @@ func restoreJSCOptionsEnv() {
 //
 // Without the timers, JavaScriptCore collects when allocation calls for it,
 // on the engine thread inside the API call that allocates, and the collector
-// thread never suspends the engine thread. Nothing collects while a Runtime
-// is idle; JSGarbageCollect only tells the next collection that memory was
-// abandoned.
+// thread never suspends the engine thread. What the timers were for, a
+// collection once a program stops allocating, the engine thread does itself
+// when it has been idle for a while (runloop_jsc.go), with
+// collectGarbageLocked.
 func jscLoadedLocked(handle uintptr) {
 	if disable, err := purego.Dlsym(handle, "JSDisableGCTimer"); err == nil {
 		purego.SyscallN(disable)
 	}
 	platformJSCLoadedLocked(handle)
+}
+
+// collectGarbageLocked runs a full collection to completion on the engine
+// thread, which must be the calling thread, before it returns
+// (JSSynchronousGarbageCollectForDebugging). Like the collections that
+// allocation calls for, it scans the engine thread's stack from inside the
+// call and suspends no thread. It runs for GCConfig.GCInterval and when a
+// Runtime is idle. JSGarbageCollect only tells the next collection that
+// memory was abandoned, so that it comes sooner; without the synchronous
+// function, which is in the private API that the macOS and WebKitGTK
+// libraries export, that is all collectGarbageLocked can do.
+func (r *Runtime) collectGarbageLocked() {
+	if r.jsCollectGarbageSync != nil {
+		r.jsCollectGarbageSync(r.ctx)
+		return
+	}
+	r.jsGarbageCollect(r.ctx)
 }

@@ -24,11 +24,6 @@ func (s *bunServerState) processRequests(r *Runtime) {
 		return
 	}
 
-	interval := s.rt.gcConfig.GCInterval
-	if interval <= 0 {
-		interval = 2000
-	}
-
 	processed := 0
 	for i := 0; i < 256; i++ {
 		select {
@@ -41,11 +36,13 @@ func (s *bunServerState) processRequests(r *Runtime) {
 		}
 	}
 done:
-	// Run JSC GC periodically to collect JS objects created by frameworks.
-	s.gcCounter += processed
-	if s.gcCounter >= interval {
-		s.gcCounter = 0
-		r.jsGarbageCollect(r.ctx)
+	// A full collection every GCConfig.GCInterval requests.
+	if interval := s.rt.gcConfig.GCInterval; interval > 0 {
+		s.gcCounter += processed
+		if s.gcCounter >= interval {
+			s.gcCounter = 0
+			r.collectGarbageLocked()
+		}
 	}
 }
 

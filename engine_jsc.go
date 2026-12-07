@@ -125,7 +125,8 @@ type Runtime struct {
 	jsEvaluateScript func(uintptr, uintptr, uintptr, uintptr, int32, *uintptr) uintptr
 
 	// --- GC ---
-	jsGarbageCollect func(uintptr)
+	jsGarbageCollect     func(uintptr)
+	jsCollectGarbageSync func(uintptr) // JSSynchronousGarbageCollectForDebugging; nil without it (collectGarbageLocked)
 
 	// --- String ---
 	jsStringCreateWithUTF8CString     func(string) uintptr // use jsStringCreate
@@ -715,7 +716,8 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 		}
 	}
 
-	// Clean up initialization artifacts.
+	// Tell JSC that initialization left garbage behind, so that its next
+	// collection comes sooner (a hint: see collectGarbageLocked).
 	r.jsGarbageCollect(r.ctx)
 
 	// Signal successful initialization.
@@ -723,7 +725,7 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 
 	// Main dispatch loop: run the operations sent to callCh, and let the run
 	// loop's waker task in among them (runloop_jsc.go).
-	r.runLoop.startWaker(r.callCh, r.stopCh)
+	r.runLoop.startWaker(r.callCh, r.stopCh, r.collectGarbageLocked)
 	for {
 		select {
 		case fn := <-r.callCh:
@@ -842,8 +844,6 @@ func (r *Runtime) Close() error {
 				r.bunSrv.releaseCachedRefs(r)
 			}
 			r.forgetInterruptLocked()
-			// Flush GC synchronously before releasing the context.
-			r.jsGarbageCollect(r.ctx)
 			r.jsGlobalContextRelease(r.ctx)
 			if r.group != 0 {
 				r.jsContextGroupRelease(r.group)
@@ -1149,6 +1149,9 @@ func (r *Runtime) bindFunctions() (err error) {
 
 	// GC
 	purego.RegisterLibFunc(&r.jsGarbageCollect, r.handle, "JSGarbageCollect")
+	if sym, err := purego.Dlsym(r.handle, "JSSynchronousGarbageCollectForDebugging"); err == nil {
+		purego.RegisterFunc(&r.jsCollectGarbageSync, sym)
+	}
 
 	// String
 	purego.RegisterLibFunc(&r.jsStringCreateWithUTF8CString, r.handle, "JSStringCreateWithUTF8CString")

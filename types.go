@@ -25,9 +25,14 @@ type CallbackContext struct {
 
 // GCConfig configures garbage collection behavior for a Runtime.
 type GCConfig struct {
-	// GCInterval is the number of HTTP requests between manual JSC GC cycles.
-	// Lower values use more CPU but prevent JS memory growth.
-	// Default: 2000. Set to 0 to disable manual JSC GC.
+	// GCInterval is the number of HTTP requests a JavaScriptCore Runtime
+	// serves (Ramune.serve, RuntimePool) between two full garbage
+	// collections, each run on the Runtime's thread between requests.
+	// JavaScriptCore collects on its own as scripts allocate, and the Runtime
+	// collects once it has been idle for a while (a second or more); a lower
+	// interval keeps the JavaScript heap smaller for more CPU.
+	// Default: 0, no collections besides those.
+	// The Ekuma backend ignores it: Go's garbage collector owns its values.
 	GCInterval int
 
 	// GCPercent sets the Go GC target percentage (same as GOGC env var).
@@ -38,8 +43,7 @@ type GCConfig struct {
 // DefaultGCConfig returns the default GC configuration.
 func DefaultGCConfig() GCConfig {
 	return GCConfig{
-		GCInterval: 2000,
-		GCPercent:  100,
+		GCPercent: 100,
 	}
 }
 
