@@ -71,6 +71,7 @@ jobs:
           go test -count=1 -timeout 120s ./cmd/ramune
           go test -count=1 -timeout 300s ./cmd/ramune-toolchain
           go test -count=1 -timeout 120s ./internal/zlib
+          go test -count=1 -timeout 120s ./internal/nodeos
         env:
           CGO_ENABLED: "0"
 
