@@ -23,7 +23,8 @@ func readTestdata(t *testing.T, dir, name string) []byte {
 // runNodeCorpus runs the cases in testdata/<dir>/<corpus> with the harness
 // testdata/buffer/run.js and compares each result with Node's, which
 // `node run.js <corpus>` wrote to <nodeJSON>, or with the result <pinnedJSON>
-// gives, with its reason, for a case where Ramune differs.
+// gives, with its reason, for a case where Ramune differs. The cases
+// engineCorpusSkips names do not run.
 // corpusSkipReason is the reason of a case whose result is
 // { corpusSkip: reason }: a case that cannot give the fixture's result where
 // it runs (as root, for example). The harness writes a plain object as
@@ -55,7 +56,15 @@ func runNodeCorpus(t *testing.T, dir, corpus, nodeJSON, pinnedJSON string) {
 	defer r.Close()
 	// The harness exits once its output is written, which inside a test
 	// would end the test binary.
-	if err := r.Exec("process.exit = function() {}; process.argv[2] = " + strconv.Quote(casesPath) + ";"); err != nil {
+	setup := "process.exit = function() {}; process.argv[2] = " + strconv.Quote(casesPath) + ";"
+	if skips := engineCorpusSkips(dir, corpus); len(skips) != 0 {
+		b, err := json.Marshal(skips)
+		if err != nil {
+			t.Fatal(err)
+		}
+		setup += " process.argv[3] = " + strconv.Quote(string(b)) + ";"
+	}
+	if err := r.Exec(setup); err != nil {
 		t.Fatalf("set corpus path: %v", err)
 	}
 	if err := r.Exec(string(readTestdata(t, "buffer", "run.js"))); err != nil {

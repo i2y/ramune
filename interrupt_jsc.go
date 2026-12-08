@@ -19,6 +19,12 @@ import (
 // gets a short limit and a callback that answers whether interruptJS was
 // called, and sets the limit again when it was not.
 //
+// The limit counts the time of one script execution, from an outermost entry
+// into the VM. JavaScriptCore 2.52 and later run a microtask checkpoint as one
+// execution (WebKit a69a3f603c9a); earlier versions enter the VM anew for each
+// microtask, so JavaScript that runs microtasks only never reaches the limit
+// and cannot be interrupted there.
+//
 // Setting a limit takes the VM's lock, so it cannot be done from another
 // thread while JavaScript runs; and with a limit set, every entry into the VM
 // from Go starts a timer (about 0.1 µs more per call on an M4 Max).

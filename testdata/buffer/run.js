@@ -5,6 +5,9 @@
 'use strict';
 const path = require('path');
 const cases = require(path.resolve(process.argv[2]));
+// Cases the engine under test cannot run, by index, with the reason: the Go
+// tests pass them as process.argv[3] (runNodeCorpus); node runs every case.
+const skips = process.argv[3] === undefined ? {} : JSON.parse(process.argv[3]);
 const HEX = '0123456789abcdef';
 const TIMEOUT = Symbol('timeout');
 function hex(u8) { let s = ''; for (let i = 0; i < u8.length; i++) s += HEX[u8[i] >> 4] + HEX[u8[i] & 15]; return s; }
@@ -38,6 +41,10 @@ function serError(e) {
   const out = [];
   for (const c of cases) {
     if (process.env.BUFDIFF_PROGRESS) process.stderr.write('case ' + out.length + '\n');
+    if (Object.prototype.hasOwnProperty.call(skips, out.length)) {
+      out.push(ser({ corpusSkip: skips[out.length] }, 0));
+      continue;
+    }
     let r;
     try {
       let v = c();
