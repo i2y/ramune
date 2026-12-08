@@ -144,10 +144,14 @@ function consoleColors(which) {
 	var p = globalThis.process;
 	var tty = streamIsTTY(which);
 	if (!p || !p.env) return tty;
+	// Every read of process.env asks the runtime (env.go), so FORCE_COLOR is
+	// read once, and NODE_DISABLE_COLORS and NO_COLOR only where they decide.
 	var env = p.env;
+	var force = env.FORCE_COLOR;
+	if (!tty && force === undefined) return false;
 	if (env.NODE_DISABLE_COLORS || env.NO_COLOR) return false;
-	if (env.FORCE_COLOR !== undefined && env.FORCE_COLOR !== '0' && env.FORCE_COLOR !== 'false') return true;
-	if (env.FORCE_COLOR === '0' || env.FORCE_COLOR === 'false') return false;
+	if (force !== undefined && force !== '0' && force !== 'false') return true;
+	if (force === '0' || force === 'false') return false;
 	return tty;
 }
 function writeLine(stream, text) {
@@ -420,17 +424,25 @@ function primitiveConsoleText(value) {
 	return null;
 }
 function fastLog(stream, args) {
-	// Fast path for output with no group indentation and no colors whose
-	// arguments are all primitives, unless the first one is a format string.
+	// Fast path for output with no group indentation whose arguments are all
+	// primitives, printed without colors (strings print the same with them),
+	// unless the first one is a format string.
 	// It prints what Logger and Formatter print without loading the inspection
 	// module: without colors, inspect() of a primitive is primitiveConsoleText.
-	if (groupStack.length !== 0 || consoleColors(stream)) return false;
+	if (groupStack.length !== 0) return false;
 	var count = args.length;
 	if (count > 1 && typeof args[0] === 'string' && stringIndexOf(args[0], '%') !== -1) return false;
 	var text = '';
+	var colors;
 	for (var i = 0; i < count; i++) {
 		var part = primitiveConsoleText(args[i]);
 		if (part === null) return false;
+		// Colors change the text of the primitives other than strings only,
+		// so output of strings does not ask whether there are colors.
+		if (typeof args[i] !== 'string') {
+			if (colors === undefined) colors = consoleColors(stream);
+			if (colors) return false;
+		}
 		text = i === 0 ? part : text + ' ' + part;
 	}
 	writeLine(stream, text);

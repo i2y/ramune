@@ -477,6 +477,41 @@ func TestConsoleTrace(t *testing.T) {
 	}
 }
 
+// console.log reads process.env, which asks the runtime on every read, only
+// where colors change the output: not for strings, and for a stream that is
+// not a terminal only FORCE_COLOR. FORCE_COLOR colors the other primitives.
+func TestConsoleColorsReadEnvOnlyWhereTheyMatter(t *testing.T) {
+	r, stdout, _ := consoleCaptureRuntime(t, true)
+	v, err := r.Eval(`(function() {
+		var real = process.env;
+		var reads = [];
+		process.env = new Proxy(real, { get: function(target, key) { reads.push(String(key)); return target[key]; } });
+		try {
+			console.log('strings', 'only');
+			var afterStrings = reads.length;
+			console.log('mixed', 1);
+			return JSON.stringify([afterStrings, reads]);
+		} finally {
+			process.env = real;
+		}
+	})()`)
+	if err != nil {
+		t.Fatalf("Eval: %v", err)
+	}
+	defer v.Close()
+	if got := v.String(); got != `[0,["FORCE_COLOR"]]` {
+		t.Fatalf("env reads = %s", got)
+	}
+	if err := r.Exec(`process.env.FORCE_COLOR = '1'; console.log('a', 1, 'b'); console.log('plain', 'strings');
+		process.env.FORCE_COLOR = '0'; console.log('c', 2); delete process.env.FORCE_COLOR;`); err != nil {
+		t.Fatalf("Exec: %v", err)
+	}
+	want := "strings only\nmixed 1\na \x1b[33m1\x1b[39m b\nplain strings\nc 2\n"
+	if stdout.String() != want {
+		t.Fatalf("output = %q, want %q", stdout.String(), want)
+	}
+}
+
 // The frames of console.trace's caller stay whatever its name, trace too.
 func TestConsoleTraceKeepsCallerNamedTrace(t *testing.T) {
 	_, stderr := execConsoleScript(t, `function trace() { console.trace('x'); }
