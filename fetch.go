@@ -727,6 +727,8 @@ func (r *Runtime) installFetch() error {
 			if err != nil {
 				if timeout := fetchTimeoutCause(ctx); timeout != nil {
 					err = timeout
+				} else {
+					err = timers.attemptsError(err)
 				}
 				fail(err)
 				return
@@ -969,9 +971,28 @@ func fetchJSSource() string {
 	class HeadersTimeoutError extends Error {}
 	class BodyTimeoutError extends Error {}
 
+	// lib/internal/errors.js's NodeAggregateError, the error of a connection
+	// to a host each of whose addresses failed: an AggregateError of their
+	// errors, whose code is the first one's.
+	class NodeAggregateError extends AggregateError {
+		constructor(errors, message) {
+			super(errors, message);
+			this.code = errors[0]?.code;
+		}
+		get ['constructor']() {
+			return AggregateError;
+		}
+	}
+
 	// The cause Go describes (fetchCause): an Error, or one of undici's
 	// errors, with the own properties Node's have.
 	function __fetchCause(description) {
+		if (description.class === 'AggregateError') {
+			var errors = [];
+			var list = description.errors || [];
+			for (var k = 0; k < list.length; k++) errors.push(__fetchCause(list[k]));
+			return new NodeAggregateError(errors);
+		}
 		var Class = Error;
 		switch (description.class) {
 		case 'SocketError': Class = SocketError; break;

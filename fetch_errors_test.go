@@ -304,3 +304,73 @@ func TestFetchTimeouts(t *testing.T) {
 		}
 	}
 }
+
+// TestFetchConnectAttempts checks that a fetch of a host that resolves to
+// more than one address, each of which refuses the connection, rejects with
+// Node's AggregateError of the attempts' errors (lib/net.js's
+// internalConnectMultiple).
+func TestFetchConnectAttempts(t *testing.T) {
+	addrs, err := net.LookupHost("localhost")
+	distinct := map[string]bool{}
+	for _, a := range addrs {
+		distinct[a] = true
+	}
+	if err != nil || len(distinct) < 2 {
+		t.Skipf("localhost resolves to %v (%v)", addrs, err)
+	}
+	refusedErrno, ok := uvErrorValue("ECONNREFUSED")
+	if !ok {
+		t.Skip("no libuv error table for this platform")
+	}
+	r, err := New(WithFetch())
+	if err != nil {
+		t.Skipf("runtime unavailable: %v", err)
+	}
+	defer r.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+
+	v, err := r.EvalAsync(fmt.Sprintf(`fetch('http://localhost:%d/').then(function() { return '"resolved"'; }, function(e) {
+		var cause = e.cause;
+		return JSON.stringify([e.message, cause instanceof AggregateError, cause.constructor === AggregateError, cause.name,
+			Object.prototype.hasOwnProperty.call(cause, 'message'), cause.message, cause.code, Object.keys(cause),
+			cause.errors.map(function(x) { return [x.message, x.errno, x.code, x.syscall, x.address, x.port, Object.keys(x)]; })]);
+	})`, port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	got, _ := v.GoString()
+	var parts []json.RawMessage
+	if err := json.Unmarshal([]byte(got), &parts); err != nil || len(parts) != 9 {
+		t.Fatalf("got %s", got)
+	}
+	head, _ := json.Marshal(parts[:8])
+	if want := `["fetch failed",true,true,"AggregateError",false,"","ECONNREFUSED",["code"]]`; string(head) != want {
+		t.Errorf("the cause is %s, want %s", head, want)
+	}
+	var attempts [][]any
+	if err := json.Unmarshal(parts[8], &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if len(attempts) != len(distinct) {
+		t.Errorf("%d attempts, want one for each of %v", len(attempts), addrs)
+	}
+	for _, attempt := range attempts {
+		address, _ := attempt[4].(string)
+		if !distinct[address] {
+			t.Errorf("an attempt at %v", attempt)
+			continue
+		}
+		delete(distinct, address)
+		entry, _ := json.Marshal(attempt)
+		want := fmt.Sprintf(`["connect ECONNREFUSED %s:%d",%d,"ECONNREFUSED","connect","%s",%d,["errno","code","syscall","address","port"]]`, address, port, refusedErrno, address, port)
+		if string(entry) != want {
+			t.Errorf("attempt %s, want %s", entry, want)
+		}
+	}
+}

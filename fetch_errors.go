@@ -39,6 +39,8 @@ type fetchCause struct {
 	// Message is the message the cause is constructed with, if any.
 	Message string   `json:"message,omitempty"`
 	Props   [][2]any `json:"props,omitempty"`
+	// Errors are an AggregateError's errors.
+	Errors []*fetchCause `json:"errors,omitempty"`
 }
 
 // newFetchCause is the cause for err, the error fetching a response, or
@@ -57,6 +59,16 @@ func newFetchCause(err error) *fetchCause {
 		if errors.Is(err, own) {
 			return &fetchCause{Message: own.Error()}
 		}
+	}
+	var attempts *fetchConnectError
+	if errors.As(err, &attempts) {
+		// lib/internal/errors.js's NodeAggregateError of the attempts'
+		// errors, whose code is the first one's.
+		cause := &fetchCause{Class: "AggregateError"}
+		for _, attempt := range attempts.attempts {
+			cause.Errors = append(cause.Errors, newFetchCause(attempt))
+		}
+		return cause
 	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
@@ -169,6 +181,19 @@ func uvErrorValue(name string) (int, bool) {
 	return 0, false
 }
 
+// fetchConnectError is the error of a connection to a host that resolved
+// to more than one address, each of which failed: lib/net.js's
+// internalConnectMultiple fails with a NodeAggregateError of the attempts'
+// errors, in the order they ended.
+type fetchConnectError struct {
+	err      error
+	attempts []error
+}
+
+func (e *fetchConnectError) Error() string { return e.err.Error() }
+
+func (e *fetchConnectError) Unwrap() error { return e.err }
+
 // fetchBodyError is an error reading a response body: the body's stream
 // errors with a TypeError whose cause is undici's for it.
 type fetchBodyError struct {
@@ -242,6 +267,9 @@ type fetchTimers struct {
 	host, port string
 	addresses  int
 	attempted  []string
+	// The errors of the connection attempts that failed, in the order
+	// they ended.
+	failed []error
 }
 
 // arm stops the running timer and starts one that cancels the fetch with
@@ -282,6 +310,22 @@ func (t *fetchTimers) connectError(d time.Duration) error {
 	return &fetchTimeoutError{class: "ConnectTimeoutError", code: "UND_ERR_CONNECT_TIMEOUT", message: message}
 }
 
+// attemptsError is err, the error a round trip failed with, or, when the
+// host resolved to more than one address and connecting to each failed,
+// a fetchConnectError of the attempts' errors.
+func (t *fetchTimers) attemptsError(err error) error {
+	var opErr *net.OpError
+	if !errors.As(err, &opErr) || opErr.Op != "dial" {
+		return err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.addresses < 2 || len(t.failed) == 0 {
+		return err
+	}
+	return &fetchConnectError{err: err, attempts: append([]error(nil), t.failed...)}
+}
+
 // trace has the hooks that run the timers: getting a connection (dialing,
 // resolving and the TLS handshake, or taking an idle one) may take the
 // connect timeout, and once the request is written, its response's head
@@ -294,7 +338,7 @@ func (t *fetchTimers) trace() *httptrace.ClientTrace {
 				host = hostPort
 			}
 			t.mu.Lock()
-			t.host, t.port, t.addresses, t.attempted = host, port, 0, nil
+			t.host, t.port, t.addresses, t.attempted, t.failed = host, port, 0, nil, nil
 			t.mu.Unlock()
 			d := t.connectTimeout
 			t.arm(d, func() error { return t.connectError(d) })
@@ -315,6 +359,13 @@ func (t *fetchTimers) trace() *httptrace.ClientTrace {
 			t.mu.Lock()
 			t.attempted = append(t.attempted, addr)
 			t.mu.Unlock()
+		},
+		ConnectDone: func(network, addr string, err error) {
+			if err != nil {
+				t.mu.Lock()
+				t.failed = append(t.failed, err)
+				t.mu.Unlock()
+			}
 		},
 		GotConn: func(httptrace.GotConnInfo) { t.disarm() },
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
