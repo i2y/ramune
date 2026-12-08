@@ -8,12 +8,11 @@
 $ ramune run app.ts
 ```
 
-`ramune app.ts` と書いても同じです。ファイル名が `.js`、`.mjs`、`.ts`、`.tsx` で終わっていれば、`run` は省けます。`.cjs` のファイルは `ramune run app.cjs` と書きます。
+`ramune app.ts` と書いても同じです。ファイル名が `.js`、`.mjs`、`.ts`、`.tsx` で終わっていれば、`run` は省けます。`.cjs`、`.mts`、`.cts` のファイルは `ramune run app.cjs` のように書きます。
 
 `.tsx` ファイルの JSX は、Ramune のターミナル UI のコンポーネント向けにコンパイルされます。「[ターミナル UI](../apps/tui.md)」を参照してください。
 
-!!! note "TypeScript のエントリは `.ts` か `.tsx` にする"
-    Ramune が型を取り除くのは、エントリが `.ts` か `.tsx` のときです。`.cts` のエントリと、`import` も `export` もない `.mts` のエントリは、型が残ったまま実行され、`SyntaxError` で失敗します。エントリが import や require で読み込むモジュールなら、これらのどの拡張子でもかまいません。
+Ramune は、TypeScript のエントリ（`.ts`、`.tsx`、`.mts`、`.cts`）の型をすべて取り除きます。Node.js と同じく、`.cts` のファイルは CommonJS、`.mts` のファイルは ES モジュールとして扱います。
 
 ### スクリプトに引数を渡す {#pass-arguments-to-your-script}
 
@@ -198,7 +197,7 @@ $ GREETING=shell ramune run env.ts
 shell 8080
 ```
 
-- すでに設定されている変数が優先されます。シェルの環境変数は両方のファイルより優先され、`.env` は `.env.local` より優先されます（Ramune は `.env` を先に読むため）。
+- すでに設定されている変数が優先されます。シェルの環境変数は両方のファイルより優先され、`.env.local` は `.env` より優先されます（Bun と同じく、Ramune は `.env.local` を先に読むため）。
 - `--env-file <file>` を指定すると、2 つのファイルの代わりにそのファイルを読み込みます（`ramune run --env-file .env.production app.ts`）。読めないファイルを指定すると警告が表示されますが、プログラムはそのまま動きます。
 - 各行は `NAME=value` の形です。`#` で始まる行はコメントです。値を囲む対の引用符は、1 組だけ取り除かれます。
 
@@ -227,9 +226,6 @@ ramune run --check app.ts
 ```
 
 `--check` は、組み込みの TypeScript 7.0 コンパイラで `.ts` か `.tsx` のエントリを型検査し、エラーがなかったときだけ実行します。`ramune-toolchain` が必要です（「[ツールチェーンのバイナリ](../install.md#the-toolchain-binary)」を参照）。
-
-!!! warning "0.24.0 の既知の問題"
-    型検査器が TypeScript の標準ライブラリを読み込みません。そのため、正しいコードにも `Cannot find name 'console'` や `Property 'map' does not exist on type '{}'` のようなエラーを報告し、`--check` はそのコードを実行しません。「[型検査、整形、リント](check-fmt-lint.md#type-check)」を参照してください。
 
 ## `--workers` で HTTP の処理を複数のコアに分ける {#serve-http-on-several-cores-with---workers}
 

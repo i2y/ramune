@@ -29,7 +29,7 @@ $ ./myapp
 
 モジュールの名前はファイル名から決まります。`math.ts` は `native:math` になり、エクスポートした関数の名前はそのままです。エントリの `app.js` は JavaScript のまま動きます（TypeScript でもかまいません）。
 
-オプションはエントリファイルの前に書いてください。`ramune compile` は、最初のファイル名より後ろをすべて無視します。また、`ramune compile` は Go のプログラムをビルドするので、`ramune-toolchain` と Go 1.27.1 以降が必要です（「[ツールチェーンのバイナリ](../install.md#the-toolchain-binary)」を参照）。
+`ramune compile` は Go のプログラムをビルドするので、`ramune-toolchain` と Go 1.27.1 以降が必要です（「[ツールチェーンのバイナリ](../install.md#the-toolchain-binary)」を参照）。
 
 !!! note "コンパイルしたバイナリの中だけで使える"
     `native:` のモジュールは、`ramune compile` がビルドしたバイナリの中にだけあります。`ramune run app.js` では `Cannot find module 'native:math'` というエラーになります。

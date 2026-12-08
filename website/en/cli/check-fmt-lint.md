@@ -29,23 +29,6 @@ $ ramune check ok.ts
 - It always uses strict mode and compiles `.tsx` JSX for Ramune's [terminal UI components](../apps/tui.md). It does not read `tsconfig.json`.
 - Errors go to standard error as `file(line,column): error TScode: message`, and the exit status is 1.
 
-!!! warning "Known issue in 0.24.0"
-    The checker does not load TypeScript's standard library. Every use of a built-in, such as `console`, `Promise`, `Map` or an array method, is reported as an error, so correct code fails:
-
-    ```ts title="app.ts"
-    const names: string[] = ["a", "b"];
-    console.log(names.map((n) => n.toUpperCase()));
-    ```
-
-    ```console
-    $ ramune check app.ts
-    /Users/you/project/app.ts(2,1): error TS2584: Cannot find name 'console'. Do you need to change your target library? Try changing the 'lib' compiler option to include 'dom'.
-    /Users/you/project/app.ts(2,19): error TS2339: Property 'map' does not exist on type '{}'.
-    /Users/you/project/app.ts(2,24): error TS7006: Parameter 'n' implicitly has an 'any' type.
-    ```
-
-    Until this is fixed, treat errors about built-in names as false alarms, and keep `--check` out of `ramune run` commands, since it stops the run on any error.
-
 ## Format
 
 ```bash

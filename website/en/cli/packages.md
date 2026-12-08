@@ -87,7 +87,7 @@ $ ramune remove lodash
 
 Commit it, so every machine and CI run installs the same versions.
 
-!!! warning "Known issue in 0.24.0: resolve again after adding a package"
+!!! warning "Known issue in 0.24.1: resolve again after adding a package"
     Once `ramune.lock` exists, `ramune install` installs only what it lists, and `ramune add` does not add the new package to it, so the new package is not installed. After you add a package (with `ramune add` or by editing `package.json`), delete `ramune.lock` and run `ramune install`: it resolves every package again and writes a new lock file.
 
 ## Use a package without installing it
@@ -125,8 +125,6 @@ $ cat dist/main.js
 | `--format=esm`, `cjs` or `iife` | Sets the module format of the output. |
 | `--platform=browser` or `node` | Builds for browsers (the default) or for Node.js, where Node.js built-in modules stay external. |
 | `--sourcemap` | Writes a linked source map next to each output file. |
-
-Options go before the entry files: `ramune build main.ts --bundle` takes `--bundle` for an entry file and fails with `Could not resolve "--bundle"`.
 
 A bundle built for Node.js runs on Ramune too:
 

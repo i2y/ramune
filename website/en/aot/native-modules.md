@@ -29,7 +29,7 @@ $ ./myapp
 
 The module takes its name from the file: `math.ts` becomes `native:math`, and its exported functions keep their names. `app.js`, the entry, stays JavaScript (it can also be TypeScript).
 
-Put options before the entry file: `ramune compile` ignores everything after the first file name. `ramune compile` builds a Go program, so it needs `ramune-toolchain` and Go 1.27.1 or later (see [The toolchain binary](../install.md#the-toolchain-binary)).
+`ramune compile` builds a Go program, so it needs `ramune-toolchain` and Go 1.27.1 or later (see [The toolchain binary](../install.md#the-toolchain-binary)).
 
 !!! note "Only in compiled binaries"
     `native:` modules exist inside the binary that `ramune compile` builds. `ramune run app.js` reports `Cannot find module 'native:math'`.

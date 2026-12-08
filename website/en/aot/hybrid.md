@@ -38,9 +38,6 @@ fib(30) = 832040
 - The picker reads every TypeScript file your entry imports, directly or through other files (not `.d.ts` files, not `node_modules`). A kernel in `lib/math.ts` moves to Go too, and calls between files work.
 - Add `--tags jsc` to build the binary on JavaScriptCore instead of Ekuma.
 
-!!! tip "Options go before the file"
-    `ramune compile` reads options up to the first file name and ignores what follows it. Write `ramune compile --hybrid -o app app.ts`, not `ramune compile app.ts --hybrid -o app`.
-
 `ramune compile` builds a Go program, so it needs `ramune-toolchain` next to `ramune` and Go 1.27.1 or later on your `PATH` (see [The toolchain binary](../install.md#the-toolchain-binary)).
 
 ## Read the report

@@ -9,7 +9,7 @@ Ramune's commands use Go's `flag` package:
 - `-flag` and `--flag` are equivalent.
 - A non-boolean flag accepts `--flag=value` or `--flag value`.
 - A boolean flag accepts `--flag` or `--flag=true`, not `--flag true`.
-- Flag parsing stops at the first positional argument. Put flags before file names, packages, or patterns.
+- Flags may come before or after file names, packages, or patterns, except on `ramune run` and `ramune <file>`, which read flags only up to the file name and pass the rest to the script. `--` ends the flags.
 
 `check`, `fmt`, `lint`, `compile`, `transpile`, and `typegen` are handed from `ramune` to the companion `ramune-toolchain` binary. Keep that binary next to `ramune` or on `PATH`; otherwise these commands cannot start.
 
@@ -133,11 +133,12 @@ ramune repl -p lodash --location https://example.com/app/
 ramune test [options] [pattern]
 ```
 
-Finds and runs test files below `pattern` (`.` by default), skipping `node_modules`. File names ending in `.test.js`, `.test.ts`, `.spec.js`, `.spec.ts`, `_test.js`, or `_test.ts` are included. The runner provides `describe`, `test`, `it`, `expect`, lifecycle hooks, `jest.fn()`, and `jest.spyOn()`, and it reports passed, failed, skipped, and todo tests.
+Finds and runs test files below `pattern` (`.` by default), skipping `node_modules`. File names ending in `.test`, `_test`, `.spec`, or `_spec` followed by `.js`, `.ts`, or `.tsx` are included. The runner provides `describe`, `test`, `it`, `expect`, lifecycle hooks, `jest.fn()`, and `jest.spyOn()`, waits for async tests, and reports passed, failed, skipped, and todo tests. See [Test](../cli/test.md).
 
 | Flag | Argument | Default | Meaning |
 |------|----------|---------|---------|
 | `-p` | package spec | none | npm package to include in each test runtime. Repeatable. |
+| `--timeout` | milliseconds | `5000` | Default time limit of each test and hook. `0` means none. |
 
 ```ts title="math.test.ts"
 describe("math", () => {

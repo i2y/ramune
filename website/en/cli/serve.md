@@ -118,7 +118,6 @@ $ curl http://localhost:3000/
 
 !!! note "Differences from D1"
     - The methods return their results directly, not Promises. `await` works on them as shown, but `.then()` does not.
-    - `.first()` appends `LIMIT 1` to your SQL, so the statement must not end with its own `LIMIT` or a `;`.
     - `batch()` and `raw()` are not implemented, and `.all()` has no `meta`.
 
 ### Where the data lives
@@ -227,7 +226,7 @@ export default {
 
 `cron` takes the five standard fields (minute, hour, day of month, month, day of week, in local time) as numbers, with `*`, lists (`1,15`), ranges (`1-5`) and steps (`*/15`). `event` holds `cron` and `scheduledTime` (milliseconds since the epoch). Errors thrown by `scheduled` are logged.
 
-!!! warning "Known issue in 0.24.0: schedules need traffic"
+!!! warning "Known issue in 0.24.1: schedules need traffic"
     `ramune serve` checks schedules only while it handles a request that waits for a timer or I/O. On an idle server, a `scheduled` handler does not run on time: it runs during the next such request, or not at all.
 
 ## Configure with ramune.toml
@@ -279,8 +278,6 @@ prefix = "RAMUNE_SECRET_"
 | `--env-file <file>` | `.env`, `.env.local` | Where environment variables come from. |
 | `-p <package>` | | An npm package to load; repeatable. |
 | `--sandbox`, `--allow-*` | | Permissions; see [Sandbox untrusted code](sandbox.md). |
-
-Options go before the entry file.
 
 ## Use several cores
 

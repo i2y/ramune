@@ -127,7 +127,7 @@ color: green
 dist: 5
 ```
 
-`ramune transpile` runs in `ramune-toolchain`, and building the output needs Go (see [The toolchain binary](../install.md#the-toolchain-binary)). Put options before the file names.
+`ramune transpile` runs in `ramune-toolchain`, and building the output needs Go (see [The toolchain binary](../install.md#the-toolchain-binary)).
 
 ## Transpile several files
 

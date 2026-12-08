@@ -194,8 +194,8 @@ ramune typegen go:fmt go:net/http          # generate .d.ts for Go packages
 ramune skills install                      # install the Agent Skill
 ```
 
-!!! tip "Options go before the file"
-    Ramune's commands read options only up to the first file name. Write `ramune compile -o app app.ts`, not `ramune compile app.ts -o app`: words after the file go to your script (`ramune run`) or are ignored.
+!!! tip "Options of `ramune run` go before the file"
+    `ramune run` (and `ramune app.ts`) reads its own options only up to the file name: the words after it go to your script, in `process.argv`. The other commands take options before or after their file names, so `ramune compile app.ts -o app` and `ramune compile -o app app.ts` are the same.
 
 ## Where to go next
 

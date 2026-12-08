@@ -56,7 +56,6 @@ Hello from /hello
 
 - **トップレベルの `await`** は使えません。バンドルが CommonJS だからです。esbuild が `Top-level await is currently not supported with the "cjs" output format` と表示し、バイナリは起動時に失敗します。そのコードは `async` 関数で包んでください。
 - **`.env` ファイル**は、バイナリは読みません。環境変数は、バイナリを動かす場所で設定してください。
-- **オプションはエントリファイルより前に書きます。** `ramune compile main.ts -o hello` では、`-o hello` が無視されます。
 
 ## ほかのプラットフォーム向けにクロスコンパイルする {#cross-compile-for-another-platform}
 

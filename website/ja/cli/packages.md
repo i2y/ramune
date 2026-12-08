@@ -87,7 +87,7 @@ $ ramune remove lodash
 
 このファイルをコミットしておけば、どのマシンでも、どの CI の実行でも、同じバージョンがインストールされます。
 
-!!! warning "0.24.0 の既知の問題：パッケージを追加したら解決し直す"
+!!! warning "0.24.1 の既知の問題：パッケージを追加したら解決し直す"
     `ramune.lock` ができると、`ramune install` はそこにあるものしかインストールしません。そのうえ `ramune add` は新しいパッケージをロックファイルに加えないので、新しいパッケージはインストールされません。パッケージを追加したら（`ramune add` を使った場合も、`package.json` を編集した場合も）、`ramune.lock` を削除して `ramune install` を実行してください。すべてのパッケージを解決し直し、新しいロックファイルを書き出します。
 
 ## インストールせずにパッケージを使う {#use-a-package-without-installing-it}
@@ -125,8 +125,6 @@ $ cat dist/main.js
 | `--format=esm`、`cjs`、`iife` のどれか | 出力のモジュール形式を決める |
 | `--platform=browser` か `node` | ブラウザ向け（既定）か Node.js 向けにビルドする。Node.js 向けでは、Node.js の組み込みモジュールはバンドルせず、外部のまま残す |
 | `--sourcemap` | 出力ファイルごとに、リンクしたソースマップを隣に書き出す |
-
-オプションはエントリファイルより前に書きます。`ramune build main.ts --bundle` と書くと、`--bundle` をエントリファイルとして扱い、`Could not resolve "--bundle"` で失敗します。
 
 Node.js 向けにビルドしたバンドルは、Ramune でも動きます。
 

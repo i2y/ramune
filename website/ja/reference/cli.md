@@ -9,7 +9,7 @@ Ramune のコマンドは、Go の `flag` パッケージで引数を解析し�
 - `-flag` と `--flag` は同じ意味です。
 - 真偽値でないフラグは、`--flag=value` とも `--flag value` とも書けます。
 - 真偽値のフラグは `--flag` か `--flag=true` と書きます。`--flag true` とは書けません。
-- フラグの解析は、最初の位置引数で止まります。フラグは、ファイル名、パッケージ、パターンより前に置いてください。
+- フラグは、ファイル名、パッケージ、パターンの前にも後ろにも書けます。例外は `ramune run` と `ramune <file>` で、フラグとして読むのはファイル名の手前までです。残りはスクリプトに渡ります。`--` より後ろは、フラグとして扱いません。
 
 `check`、`fmt`、`lint`、`compile`、`transpile`、`typegen` は、`ramune` から付属の `ramune-toolchain` バイナリに引き渡されます。このバイナリは `ramune` と同じディレクトリか、`PATH` の通った場所に置いてください。見つからないと、これらのコマンドは起動できません。
 
@@ -133,11 +133,12 @@ ramune repl -p lodash --location https://example.com/app/
 ramune test [options] [pattern]
 ```
 
-`pattern`（既定は `.`）以下のテストファイルを探して実行します。`node_modules` は飛ばします。対象は、名前が `.test.js`、`.test.ts`、`.spec.js`、`.spec.ts`、`_test.js`、`_test.ts` で終わるファイルです。ランナーは `describe`、`test`、`it`、`expect`、ライフサイクルのフック、`jest.fn()`、`jest.spyOn()` を用意し、成功、失敗、スキップ、todo のテストを報告します。
+`pattern`（既定は `.`）以下のテストファイルを探して実行します。`node_modules` は飛ばします。対象は、名前が `.test`、`_test`、`.spec`、`_spec` のどれかと、それに続く `.js`、`.ts`、`.tsx` で終わるファイルです。ランナーは `describe`、`test`、`it`、`expect`、ライフサイクルのフック、`jest.fn()`、`jest.spyOn()` を用意し、非同期のテストの完了を待ち、成功、失敗、スキップ、todo のテストを報告します。「[テストする](../cli/test.md)」を参照してください。
 
 | フラグ | 引数 | 既定値 | 意味 |
 |--------|------|--------|------|
 | `-p` | package spec | none | 各テストのランタイムに読み込む npm パッケージ。繰り返し指定できる |
+| `--timeout` | ミリ秒 | `5000` | 各テストとフックの制限時間の既定値。`0` なら制限なし |
 
 ```ts title="math.test.ts"
 describe("math", () => {

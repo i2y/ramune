@@ -127,7 +127,7 @@ color: green
 dist: 5
 ```
 
-`ramune transpile` は `ramune-toolchain` の中で動きます。出力をビルドするには Go が必要です（「[ツールチェーンのバイナリ](../install.md#the-toolchain-binary)」を参照）。オプションはファイル名より前に書いてください。
+`ramune transpile` は `ramune-toolchain` の中で動きます。出力をビルドするには Go が必要です（「[ツールチェーンのバイナリ](../install.md#the-toolchain-binary)」を参照）。
 
 ## 複数のファイルをトランスパイルする {#transpile-several-files}
 

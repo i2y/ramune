@@ -184,8 +184,8 @@ ramune typegen go:fmt go:net/http          # Go のパッケージの .d.ts を�
 ramune skills install                      # Agent Skill をインストールする
 ```
 
-!!! tip "オプションはファイル名より前に書く"
-    Ramune のコマンドがオプションを読むのは、最初のファイル名の手前までです。`ramune compile app.ts -o app` ではなく、`ramune compile -o app app.ts` と書いてください。ファイル名より後ろの語は、スクリプトに渡されるか（`ramune run`）、無視されます。
+!!! tip "`ramune run` のオプションはファイル名より前に書く"
+    `ramune run`（と `ramune app.ts`）が自分のオプションとして読むのは、ファイル名の手前までです。ファイル名より後ろの語は、`process.argv` に入ってスクリプトに渡ります。ほかのコマンドは、オプションがファイル名の前でも後ろでもかまいません。`ramune compile app.ts -o app` と `ramune compile -o app app.ts` は同じ意味です。
 
 ## 次に読むページ {#where-to-go-next}
 

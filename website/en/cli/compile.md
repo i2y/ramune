@@ -56,7 +56,6 @@ Copy `myserver` to the server (`scp ./myserver prod:`) and start it there.
 
 - **Top-level `await`** is not supported: the bundle is CommonJS. esbuild prints `Top-level await is currently not supported with the "cjs" output format`, and the binary fails when it starts. Wrap that code in an `async` function.
 - **`.env` files** are not read by the binary. Set environment variables where it runs.
-- **Options go before the entry file.** `ramune compile main.ts -o hello` ignores `-o hello`.
 
 ## Cross-compile for another platform
 

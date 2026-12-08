@@ -29,23 +29,6 @@ $ ramune check ok.ts
 - 検査は常に strict モードで行い、`.tsx` の JSX は Ramune の[ターミナル UI のコンポーネント](../apps/tui.md)向けにコンパイルします。`tsconfig.json` は読みません。
 - エラーは `file(line,column): error TScode: message` の形で標準エラー出力に書き出され、終了ステータスは 1 になります。
 
-!!! warning "0.24.0 の既知の問題"
-    型検査器が TypeScript の標準ライブラリを読み込みません。そのため、`console`、`Promise`、`Map`、配列のメソッドといった組み込みのものを使うと、どれもエラーとして報告され、正しいコードでも検査に通りません。
-
-    ```ts title="app.ts"
-    const names: string[] = ["a", "b"];
-    console.log(names.map((n) => n.toUpperCase()));
-    ```
-
-    ```console
-    $ ramune check app.ts
-    /Users/you/project/app.ts(2,1): error TS2584: Cannot find name 'console'. Do you need to change your target library? Try changing the 'lib' compiler option to include 'dom'.
-    /Users/you/project/app.ts(2,19): error TS2339: Property 'map' does not exist on type '{}'.
-    /Users/you/project/app.ts(2,24): error TS7006: Parameter 'n' implicitly has an 'any' type.
-    ```
-
-    修正されるまでは、組み込みの名前についてのエラーは誤検知として扱ってください。また、`--check` はエラーが 1 つでもあると実行を止めるので、`ramune run` のコマンドには付けないでください。
-
 ## 整形する {#format}
 
 ```bash

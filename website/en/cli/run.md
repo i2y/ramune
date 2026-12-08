@@ -8,12 +8,11 @@
 $ ramune run app.ts
 ```
 
-`ramune app.ts` does the same: a file name ending in `.js`, `.mjs`, `.ts` or `.tsx` is enough. For a `.cjs` file, write `ramune run app.cjs`.
+`ramune app.ts` does the same: a file name ending in `.js`, `.mjs`, `.ts` or `.tsx` is enough. For a `.cjs`, `.mts` or `.cts` file, write `ramune run app.cjs`.
 
 `.tsx` files compile their JSX for Ramune's terminal UI components; see [Terminal UIs](../apps/tui.md).
 
-!!! note "Name TypeScript entries `.ts` or `.tsx`"
-    Ramune removes the types of a `.ts` or `.tsx` entry. A `.cts` entry, or an `.mts` entry without `import` or `export`, keeps its types and fails with a `SyntaxError`. Modules that your entry imports or requires can use any of these extensions.
+Ramune removes the types of every TypeScript entry: `.ts`, `.tsx`, `.mts` and `.cts`. A `.cts` file is CommonJS, and an `.mts` file an ES module, as in Node.js.
 
 ### Pass arguments to your script
 
@@ -198,7 +197,7 @@ $ GREETING=shell ramune run env.ts
 shell 8080
 ```
 
-- A variable that is already set wins: your shell's environment wins over both files, and `.env` wins over `.env.local` (Ramune reads `.env` first).
+- A variable that is already set wins: your shell's environment wins over both files, and `.env.local` wins over `.env` (Ramune reads `.env.local` first, as Bun does).
 - `--env-file <file>` reads that file instead of both: `ramune run --env-file .env.production app.ts`. A file it cannot read prints a warning, and the program still runs.
 - Each line is `NAME=value`. Lines starting with `#` are comments, and one pair of matching quotes around a value is removed.
 
@@ -227,9 +226,6 @@ ramune run --check app.ts
 ```
 
 `--check` type-checks a `.ts` or `.tsx` entry with the built-in TypeScript 7.0 compiler and runs it only if there are no errors. It needs `ramune-toolchain` (see [The toolchain binary](../install.md#the-toolchain-binary)).
-
-!!! warning "Known issue in 0.24.0"
-    The type checker does not load TypeScript's standard library, so it reports errors such as `Cannot find name 'console'` and `Property 'map' does not exist on type '{}'` for correct code, and `--check` then refuses to run it. See [Type-check, format and lint](check-fmt-lint.md#type-check).
 
 ## Serve HTTP on several cores with --workers
 

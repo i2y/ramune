@@ -38,9 +38,6 @@ fib(30) = 832040
 - ピッカーは、エントリが直接または別のファイルを通して import する TypeScript のファイルを、すべて読みます（`.d.ts` ファイルと `node_modules` は除きます）。`lib/math.ts` に置いた計算処理の関数も Go に移り、ファイルをまたぐ呼び出しも動きます。
 - JavaScriptCore でバイナリをビルドするには `--tags jsc` を付けます（既定は Ekuma）。
 
-!!! tip "オプションはファイル名の前に書く"
-    `ramune compile` は、最初のファイル名までをオプションとして読み、その後ろは無視します。`ramune compile app.ts --hybrid -o app` ではなく、`ramune compile --hybrid -o app app.ts` と書いてください。
-
 `ramune compile` は Go のプログラムをビルドします。そのため、`ramune` と同じディレクトリに `ramune-toolchain` が、`PATH` に Go 1.27.1 以降が必要です（「[ツールチェーンのバイナリ](../install.md#the-toolchain-binary)」を参照）。
 
 ## レポートを読む {#read-the-report}
