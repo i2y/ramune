@@ -642,10 +642,10 @@ func streamBridgeJSSource() string {
 	}
 
 	// The ReadableStreams of go2js streams, by stream ID: each one's record
-	// ({streamId, controller, options, ended}). A record is held weakly, so
-	// that a stream nobody can read any more is collected and its Go side
-	// then cancelled (__streamRegistry), and strongly (__streamPulling)
-	// while Go owes it the data a read pulled.
+	// ({streamId, controller, options, ended, delivering, pullWaiting}). A
+	// record is held weakly, so that a stream nobody can read any more is
+	// collected and its Go side then cancelled (__streamRegistry), and
+	// strongly (__streamPulling) while Go owes it the data a read pulled.
 	var __streamReadables = {};
 	var __streamPulling = {};
 	// Chunks that arrive before their stream's ReadableStream exists.
@@ -695,12 +695,46 @@ func streamBridgeJSSource() string {
 		}
 	}
 
+	// Pull a stream's data from Go: the chunks Go read ahead, or null when
+	// Go is to deliver the next ones as it reads them, holding the record
+	// strongly until it does.
+	function __streamPull(record) {
+		__streamPulling[record.streamId] = record;
+		var ready = __go_stream_pull(record.streamId);
+		if (!ready) return null;
+		var chunks = JSON.parse(ready);
+		__streamMarkTiming(chunks);
+		return chunks;
+	}
+
 	// Deliver chunks to a stream, answering its pull: the data Go read,
-	// then the end or an error. A byte stream whose close is requested
-	// with bytes still queued closes once they are read; until then it
-	// stays readable, and its options' end is not told.
+	// then the end or an error. An enqueue can answer a read whose steps
+	// read again at once, as Response's consuming methods' do, and that
+	// read pulls: a pull while chunks are being delivered waits until
+	// they are all enqueued, so that the newer chunks it takes from Go
+	// come after them.
 	function __streamDeliver(record, chunks) {
-		delete __streamPulling[record.streamId];
+		record.delivering = true;
+		try {
+			while (chunks) {
+				delete __streamPulling[record.streamId];
+				if (__streamEnqueue(record, chunks)) return;
+				chunks = null;
+				if (record.pullWaiting) {
+					record.pullWaiting = false;
+					if (record.streamId in __streamReadables) chunks = __streamPull(record);
+				}
+			}
+		} finally {
+			record.delivering = false;
+		}
+	}
+
+	// Enqueue chunks to a stream's controller; true when they ended it. A
+	// byte stream whose close is requested with bytes still queued closes
+	// once they are read; until then it stays readable, and its options'
+	// end is not told.
+	function __streamEnqueue(record, chunks) {
 		var controller = record.controller;
 		for (var i = 0; i < chunks.length; i++) {
 			var chunk = chunks[i];
@@ -708,7 +742,7 @@ func streamBridgeJSSource() string {
 				__streamForget(record.streamId);
 				try { controller.error(__streamReadError(record, chunk)); } catch(e) {}
 				__streamEnded(record);
-				return;
+				return true;
 			}
 			if (chunk.done) {
 				__streamForget(record.streamId);
@@ -717,12 +751,13 @@ func streamBridgeJSSource() string {
 				var drained = controller.desiredSize === 0;
 				try { controller.close(); } catch(e) {}
 				if (drained) __streamEnded(record);
-				return;
+				return true;
 			}
 			if (chunk.data) {
 				try { controller.enqueue(__b64toBytes(chunk.data)); } catch(e) {}
 			}
 		}
+		return false;
 	}
 
 	// Error a go2js stream's ReadableStream that is still readable with
@@ -788,7 +823,7 @@ func streamBridgeJSSource() string {
 	// end(), called once when the stream stops being readable: it closed,
 	// errored or was cancelled.
 	globalThis.__streamCreateReadable = function(streamId, options) {
-		var record = { streamId: streamId, controller: null, options: options || null, ended: false };
+		var record = { streamId: streamId, controller: null, options: options || null, ended: false, delivering: false, pullWaiting: false };
 		var stream = new ReadableStream({
 			type: 'bytes',
 			start: function(controller) {
@@ -805,12 +840,12 @@ func streamBridgeJSSource() string {
 			// deliver the next data it reads.
 			pull: function() {
 				if (!(streamId in __streamReadables)) return;
-				__streamPulling[streamId] = record;
-				var ready = __go_stream_pull(streamId);
-				if (!ready) return;
-				var chunks = JSON.parse(ready);
-				__streamMarkTiming(chunks);
-				__streamDeliver(record, chunks);
+				if (record.delivering) {
+					record.pullWaiting = true;
+					return;
+				}
+				var chunks = __streamPull(record);
+				if (chunks) __streamDeliver(record, chunks);
 			},
 			cancel: function(reason) {
 				__streamForget(streamId);

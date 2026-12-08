@@ -2,6 +2,7 @@ package ramune
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -132,5 +133,68 @@ func TestFetchBodyBYOB(t *testing.T) {
 	defer v.Close()
 	if got, _ := v.GoString(); got != fmt.Sprintf("[%d,true,true]", len(body)) {
 		t.Errorf("got %s", got)
+	}
+}
+
+// burstReader returns its data in bursts of reads after pauses: the script
+// has read everything and waits for more data when a burst begins.
+type burstReader struct {
+	data  []byte
+	reads int
+}
+
+func (b *burstReader) Read(p []byte) (int, error) {
+	if len(b.data) == 0 {
+		return 0, io.EOF
+	}
+	if b.reads%16 == 0 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	b.reads++
+	n := copy(p, b.data)
+	b.data = b.data[n:]
+	return n, nil
+}
+
+// TestStreamBridgeReadAllKeepsOrder checks that a go2js stream read to its
+// end at once keeps its chunks in order. Response's arrayBuffer reads the
+// next chunk from inside the enqueue that delivers one, so its read pulls
+// while a batch of chunks is still being delivered: the event loop delivers
+// a batch when the script waits for data and the reader reads several
+// chunks before the loop runs, here while a timer keeps the script busy.
+func TestStreamBridgeReadAllKeepsOrder(t *testing.T) {
+	r, err := New(WithFetch())
+	if err != nil {
+		t.Skipf("runtime unavailable: %v", err)
+	}
+	defer r.Close()
+	data := make([]byte, 4<<20)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	for round := 0; round < 3; round++ {
+		id := r.streamMgr.createGoToJS(&burstReader{data: data})
+		v, err := r.EvalAsync(fmt.Sprintf(`(function() {
+			var busy = setInterval(function() {
+				var until = Date.now() + 2;
+				while (Date.now() < until) {}
+			}, 1);
+			return new Response(__streamCreateReadable(%d)).arrayBuffer().then(function(buffer) {
+				clearInterval(busy);
+				var view = new Uint8Array(buffer);
+				for (var i = 0; i < view.length; i++) {
+					if (view[i] !== i %% 251) return 'byte ' + i + ' is ' + view[i] + ' of ' + view.length;
+				}
+				return 'ok ' + view.length;
+			});
+		})()`, id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := v.GoString()
+		v.Close()
+		if want := fmt.Sprintf("ok %d", len(data)); got != want {
+			t.Fatalf("round %d: %s, want %s", round, got, want)
+		}
 	}
 }
