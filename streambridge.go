@@ -44,13 +44,27 @@ type managedStream struct {
 	// report to the terminal chunk, where delivery can record it before the
 	// close or error settles script promises.
 	terminalValue func() any
+	// go2js: finished is set once the terminal chunk is queued; cancelled
+	// once the script cancelled the stream, whose data is then no longer
+	// delivered, only the terminal value.
+	finished  bool
+	cancelled bool
 }
 
 type streamChunk struct {
-	Data   string `json:"data"`           // base64-encoded binary data
-	Done   bool   `json:"done,omitempty"` // true when stream ended
-	Err    string `json:"err,omitempty"`  // error message
-	Timing any    `json:"timing,omitempty"`
+	Data string `json:"data"`           // base64-encoded binary data
+	Done bool   `json:"done,omitempty"` // true when stream ended
+	Err  string `json:"err,omitempty"`  // error message
+	// The code and errno of an error that has them (streamCodedError).
+	ErrCode string `json:"errCode,omitempty"`
+	Errno   int    `json:"errno,omitempty"`
+	Timing  any    `json:"timing,omitempty"`
+}
+
+// streamCodedError is an error a script sees with a code and an errno, as
+// Node's errors carry them: a zlib error of a fetch body's decoder.
+type streamCodedError interface {
+	streamErrorCode() (code string, errno int)
 }
 
 func newStreamManager() *streamManager {
@@ -95,25 +109,6 @@ func (sm *streamManager) createGoToJSWithTerminal(reader io.Reader, terminalValu
 		}()
 		buf := make([]byte, 32768) // 32KB chunks
 		for {
-			select {
-			case <-ctx.Done():
-				s.mu.Lock()
-				if !s.closed {
-					s.closed = true
-					chunk := streamChunk{Done: true}
-					if s.terminalValue != nil {
-						chunk.Timing = s.terminalValue()
-					}
-					s.chunks = append(s.chunks, chunk)
-				}
-				s.mu.Unlock()
-				if sm.wakeFn != nil {
-					sm.wakeFn()
-				}
-				return
-			default:
-			}
-
 			// Backpressure: wait if too many chunks are buffered.
 			for {
 				s.mu.Lock()
@@ -125,8 +120,14 @@ func (sm *streamManager) createGoToJSWithTerminal(reader io.Reader, terminalValu
 				select {
 				case <-s.drain:
 				case <-ctx.Done():
-					return
 				}
+				if ctx.Err() != nil {
+					break
+				}
+			}
+			if ctx.Err() != nil {
+				sm.finishGoToJS(s, nil)
+				return
 			}
 
 			n, err := reader.Read(buf)
@@ -140,22 +141,10 @@ func (sm *streamManager) createGoToJSWithTerminal(reader io.Reader, terminalValu
 				}
 			}
 			if err != nil {
-				s.mu.Lock()
-				s.closed = true
-				chunk := streamChunk{Done: true}
-				if err != io.EOF {
-					chunk.Done = false
-					chunk.Err = err.Error()
-					s.err = err
+				if err == io.EOF {
+					err = nil
 				}
-				if s.terminalValue != nil {
-					chunk.Timing = s.terminalValue()
-				}
-				s.chunks = append(s.chunks, chunk)
-				s.mu.Unlock()
-				if sm.wakeFn != nil {
-					sm.wakeFn()
-				}
+				sm.finishGoToJS(s, err)
 				return
 			}
 		}
@@ -269,12 +258,57 @@ func (sm *streamManager) closeStream(id int) {
 	s.mu.Unlock()
 }
 
-// cancelStream cancels a stream in either direction.
+// finishGoToJS queues a go2js stream's terminal chunk, with its terminal
+// value, once: the end of its data, or err.
+func (sm *streamManager) finishGoToJS(s *managedStream, err error) {
+	s.mu.Lock()
+	if s.finished {
+		s.mu.Unlock()
+		return
+	}
+	s.finished = true
+	s.closed = true
+	chunk := streamChunk{Done: true}
+	if err != nil {
+		chunk.Done = false
+		chunk.Err = err.Error()
+		var coded streamCodedError
+		if errors.As(err, &coded) {
+			chunk.ErrCode, chunk.Errno = coded.streamErrorCode()
+		}
+		s.err = err
+	}
+	if s.terminalValue != nil {
+		chunk.Timing = s.terminalValue()
+	}
+	s.chunks = append(s.chunks, chunk)
+	s.mu.Unlock()
+	if sm.wakeFn != nil {
+		sm.wakeFn()
+	}
+}
+
+// cancelStream cancels a stream in either direction. A go2js stream the
+// script cancelled delivers no more data. One without a terminal value
+// leaves the manager at once, so the event loop no longer waits for it;
+// one with a terminal value stays until its reader ends, to deliver that.
 func (sm *streamManager) cancelStream(id int) {
 	sm.mu.Lock()
 	s, ok := sm.streams[id]
+	if ok && s.direction == "go2js" && s.terminalValue == nil {
+		delete(sm.streams, id)
+	}
 	sm.mu.Unlock()
 	if !ok {
+		return
+	}
+	if s.direction == "go2js" {
+		s.mu.Lock()
+		s.cancelled = true
+		s.mu.Unlock()
+		if s.cancel != nil {
+			s.cancel()
+		}
 		return
 	}
 	if s.cancel != nil {
@@ -327,7 +361,6 @@ func (sm *streamManager) processEvents(r *Runtime) {
 	type idChunks struct {
 		id     int
 		chunks []streamChunk
-		closed bool
 	}
 	var all []idChunks
 
@@ -337,8 +370,14 @@ func (sm *streamManager) processEvents(r *Runtime) {
 		}
 		s.mu.Lock()
 		if len(s.chunks) > 0 {
-			all = append(all, idChunks{id: id, chunks: s.chunks, closed: s.closed})
+			chunks := s.chunks
 			s.chunks = nil
+			if s.cancelled {
+				chunks = terminalValuesOnly(chunks)
+			}
+			if len(chunks) > 0 {
+				all = append(all, idChunks{id: id, chunks: chunks})
+			}
 			// Signal backpressure relief.
 			if s.drain != nil {
 				select {
@@ -347,14 +386,11 @@ func (sm *streamManager) processEvents(r *Runtime) {
 				}
 			}
 		}
-		s.mu.Unlock()
-	}
-
-	// Remove closed go2js streams.
-	for _, ic := range all {
-		if ic.closed {
-			delete(sm.streams, ic.id)
+		// A finished stream's chunks are all taken now.
+		if s.finished {
+			delete(sm.streams, id)
 		}
+		s.mu.Unlock()
 	}
 	sm.mu.Unlock()
 
@@ -368,6 +404,18 @@ func (sm *streamManager) processEvents(r *Runtime) {
 	}
 	data, _ := json.Marshal(evMap)
 	r.execLocked("if(typeof __streamDeliverChunks==='function')__streamDeliverChunks(" + string(data) + ")")
+}
+
+// terminalValuesOnly is what a cancelled go2js stream still delivers of
+// chunks: the terminal value, without data or the end.
+func terminalValuesOnly(chunks []streamChunk) []streamChunk {
+	var out []streamChunk
+	for _, c := range chunks {
+		if c.Timing != nil {
+			out = append(out, streamChunk{Timing: c.Timing})
+		}
+	}
+	return out
 }
 
 func (sm *streamManager) hasActive() bool {
@@ -501,41 +549,89 @@ func streamBridgeJSSource() string {
 		return bytes;
 	}
 
-	// Registry: maps stream ID to ReadableStream controller.
-	var __streamControllers = {};
-	// Buffer for chunks that arrive before controller is registered.
+	// The records of go2js streams' ReadableStreams that Go still delivers
+	// chunks to, by stream ID.
+	var __streamReadables = {};
+	// Chunks that arrive before their stream's ReadableStream exists.
 	var __streamBuffered = {};
+	// The record of each ReadableStream __streamCreateReadable made:
+	// {streamId, controller, options, closePending, ended}.
+	var __streamRecords = new WeakMap();
 
-	// Register a go2js stream's ReadableStream controller for chunk delivery.
-	globalThis.__streamRegisterController = function(streamId, controller) {
-		__streamControllers[streamId] = controller;
-		// Deliver any buffered chunks.
-		var buf = __streamBuffered[streamId];
-		if (buf) {
-			delete __streamBuffered[streamId];
-			for (var i = 0; i < buf.length; i++) {
-				var chunk = buf[i];
-				if (chunk.err) {
-					try { controller.error(new Error(chunk.err)); } catch(e) {}
-					delete __streamControllers[streamId];
-					return;
-				}
-				if (chunk.done) {
-					try { controller.close(); } catch(e) {}
-					delete __streamControllers[streamId];
-					return;
-				}
-				if (chunk.data) {
-					try { controller.enqueue(__b64toBytes(chunk.data)); } catch(e) {}
-				}
+	// The error a failed read errors the stream with: the options' error
+	// for it, or an Error with the Go error's message.
+	function __streamReadError(record, chunk) {
+		var options = record.options;
+		if (options && typeof options.error === 'function') return options.error(chunk);
+		return new Error(chunk.err);
+	}
+
+	// Deliver nothing more from Go to a stream.
+	function __streamForget(streamId) {
+		delete __streamReadables[streamId];
+		delete __streamBuffered[streamId];
+	}
+
+	// The stream stopped being readable: it closed, errored or was
+	// cancelled. Tell its options' end, once.
+	function __streamEnded(record) {
+		if (record.ended) return;
+		record.ended = true;
+		record.closePending = false;
+		var options = record.options;
+		if (options && typeof options.end === 'function') options.end();
+	}
+
+	// Close a stream whose queue is empty.
+	function __streamClose(record) {
+		try { record.controller.close(); } catch(e) {}
+		__streamEnded(record);
+	}
+
+	// Deliver chunks to a stream. After the last one the stream closes once
+	// its queue is empty: at once, or when the reader takes the last queued
+	// chunk (pull). Until then it stays readable, as a stream whose close was
+	// requested does, and its record knows when it stops being readable.
+	function __streamDeliver(record, chunks) {
+		var controller = record.controller;
+		for (var i = 0; i < chunks.length; i++) {
+			var chunk = chunks[i];
+			if (chunk.err) {
+				__streamForget(record.streamId);
+				try { controller.error(__streamReadError(record, chunk)); } catch(e) {}
+				__streamEnded(record);
+				return;
+			}
+			if (chunk.done) {
+				__streamForget(record.streamId);
+				// desiredSize is the high-water mark, 1, less the queued chunks.
+				if (controller.desiredSize > 0) __streamClose(record);
+				else record.closePending = true;
+				return;
+			}
+			if (chunk.data) {
+				try { controller.enqueue(__b64toBytes(chunk.data)); } catch(e) {}
 			}
 		}
+	}
+
+	// Error a go2js stream's ReadableStream that is still readable with
+	// reason, and stop its Go side: the fetch standard's "error a
+	// ReadableStream" for a response body that fetch's abort steps error.
+	globalThis.__streamAbort = function(stream, reason) {
+		var record = __streamRecords.get(stream);
+		if (!record || record.ended) return;
+		__streamForget(record.streamId);
+		try { record.controller.error(reason); } catch(e) {}
+		__streamEnded(record);
+		__go_stream_cancel(record.streamId);
 	};
 
-	// Unregister a stream controller.
-	globalThis.__streamUnregisterController = function(streamId) {
-		delete __streamControllers[streamId];
-		delete __streamBuffered[streamId];
+	// Discard a go2js stream no ReadableStream will read: its buffered
+	// chunks, and its Go side.
+	globalThis.__streamDiscard = function(streamId) {
+		__streamForget(streamId);
+		__go_stream_cancel(streamId);
 	};
 
 	// Deliver chunks from Go to JS ReadableStream controllers.
@@ -550,44 +646,53 @@ func streamBridgeJSSource() string {
 					delete terminal.timing;
 				}
 			}
-			var controller = __streamControllers[id];
-			if (!controller) {
-				// Buffer chunks for later delivery when controller is registered.
-				if (!__streamBuffered[id]) __streamBuffered[id] = [];
-				__streamBuffered[id] = __streamBuffered[id].concat(eventsMap[id]);
+			var record = __streamReadables[id];
+			if (!record) {
+				// Buffer chunks until the stream's ReadableStream exists. A
+				// cancelled stream's chunks carry only its terminal value.
+				var chunks = eventsMap[id];
+				for (var k = 0; k < chunks.length; k++) {
+					var chunk = chunks[k];
+					if (!chunk.data && !chunk.done && !chunk.err) continue;
+					if (!__streamBuffered[id]) __streamBuffered[id] = [];
+					__streamBuffered[id].push(chunk);
+				}
 				continue;
 			}
-			var chunks = eventsMap[id];
-			for (var i = 0; i < chunks.length; i++) {
-				var chunk = chunks[i];
-				if (chunk.err) {
-					try { controller.error(new Error(chunk.err)); } catch(e) {}
-					delete __streamControllers[id];
-					break;
-				}
-				if (chunk.done) {
-					try { controller.close(); } catch(e) {}
-					delete __streamControllers[id];
-					break;
-				}
-				if (chunk.data) {
-					try { controller.enqueue(__b64toBytes(chunk.data)); } catch(e) {}
-				}
-			}
+			__streamDeliver(record, eventsMap[id]);
 		}
 	};
 
-	// Create a ReadableStream backed by a go2js managed stream.
-	globalThis.__streamCreateReadable = function(streamId) {
-		return new ReadableStream({
+	// Create a ReadableStream backed by a go2js managed stream. options may
+	// give error(chunk), the error a failed read errors the stream with;
+	// cancel(reason), called when the script cancels the stream; and end(),
+	// called once when the stream stops being readable: it closed, errored
+	// or was cancelled.
+	globalThis.__streamCreateReadable = function(streamId, options) {
+		var record = { streamId: streamId, controller: null, options: options || null, closePending: false, ended: false };
+		var stream = new ReadableStream({
 			start: function(controller) {
-				__streamRegisterController(streamId, controller);
+				record.controller = controller;
+				__streamReadables[streamId] = record;
+				var buf = __streamBuffered[streamId];
+				if (buf) {
+					delete __streamBuffered[streamId];
+					__streamDeliver(record, buf);
+				}
 			},
-			cancel: function() {
-				__streamUnregisterController(streamId);
+			pull: function() {
+				if (record.closePending) __streamClose(record);
+			},
+			cancel: function(reason) {
+				__streamForget(streamId);
+				__streamEnded(record);
+				var options = record.options;
+				if (options && typeof options.cancel === 'function') options.cancel(reason);
 				__go_stream_cancel(streamId);
 			}
 		});
+		__streamRecords.set(stream, record);
+		return stream;
 	};
 
 	// Pump a JS ReadableStream into a js2go managed stream.

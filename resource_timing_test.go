@@ -130,8 +130,8 @@ func TestResourceTimingGzipSizes(t *testing.T) {
 	_, _ = zw.Write(plain)
 	_ = zw.Close()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
-			http.Error(w, "gzip not requested", 400)
+		if r.Header.Get("Accept-Encoding") != "gzip, deflate" {
+			http.Error(w, "unexpected Accept-Encoding "+r.Header.Get("Accept-Encoding"), 400)
 			return
 		}
 		w.Header().Set("Content-Encoding", "gzip")
@@ -146,10 +146,10 @@ func TestResourceTimingGzipSizes(t *testing.T) {
 		try {
 			performance.clearResourceTimings();
 			var response = await fetch('%s/gzip');
-			// fetch decodes the gzip it asked for, and drops the headers that
-			// describe the encoded body, as Go's transport does.
-			if (response.headers.get('content-encoding') !== null) fail('content-encoding ' + response.headers.get('content-encoding'));
-			if (response.headers.get('content-length') !== null) fail('content-length ' + response.headers.get('content-length'));
+			if (response.status !== 200) fail('status ' + response.status + ': ' + await response.text());
+			// fetch decodes the body; the headers stay as they arrived.
+			if (response.headers.get('content-encoding') !== 'gzip') fail('content-encoding ' + response.headers.get('content-encoding'));
+			if (response.headers.get('content-length') !== '%d') fail('content-length ' + response.headers.get('content-length'));
 			var text = await response.text();
 			if (text.length !== %d) fail('decoded body length '+text.length);
 			await new Promise(function(resolve){setTimeout(resolve,0)});
@@ -158,7 +158,7 @@ func TestResourceTimingGzipSizes(t *testing.T) {
 			return JSON.stringify({entry:e});
 			function fail(m){throw new Error(m)}
 		} catch (err) { return 'ERROR:' + (err && err.message || err); }
-	})()`, srv.URL, len(plain)))
+	})()`, srv.URL, compressed.Len(), len(plain)))
 	entry := out["entry"].(map[string]any)
 	if got, want := num(entry["encodedBodySize"]), float64(compressed.Len()); got != want {
 		t.Errorf("encodedBodySize = %v, want %v", got, want)
@@ -174,10 +174,10 @@ func TestResourceTimingGzipSizes(t *testing.T) {
 	}
 }
 
-// A request that names its own Accept-Encoding gets the body as the server
-// encoded it, with the headers that describe it: fetch decodes only the gzip
-// it asks for itself. The entry measures the bytes as they are, and reports
-// the coding left in the body as one fetch did not remove.
+// A request that names its own Accept-Encoding sends it as it is, and still
+// gets the body decoded: fetch removes the codings it supports from every
+// body (handle content codings), whoever asked for them. A coding it does not
+// support stays in the body, and the entry reports it as "@unknown".
 func TestResourceTimingExplicitAcceptEncoding(t *testing.T) {
 	plain := []byte(strings.Repeat("compressible plaintext ", 30))
 	var compressed bytes.Buffer
@@ -185,11 +185,17 @@ func TestResourceTimingExplicitAcceptEncoding(t *testing.T) {
 	_, _ = zw.Write(plain)
 	_ = zw.Close()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Accept-Encoding") != "gzip, br" {
+		if r.Header.Get("Accept-Encoding") != "gzip, compress" {
 			http.Error(w, "unexpected Accept-Encoding "+r.Header.Get("Accept-Encoding"), 400)
 			return
 		}
-		w.Header().Set("Content-Encoding", "gzip")
+		if r.URL.Path == "/compress" {
+			// A coding fetch does not support; the bytes are gzip's, to
+			// show that fetch leaves them alone.
+			w.Header().Set("Content-Encoding", "compress")
+		} else {
+			w.Header().Set("Content-Encoding", "gzip")
+		}
 		w.Write(compressed.Bytes())
 	}))
 	defer srv.Close()
@@ -199,28 +205,41 @@ func TestResourceTimingExplicitAcceptEncoding(t *testing.T) {
 	out := evalResourceScript(t, r, fmt.Sprintf(`(async function(){
 		try {
 			performance.clearResourceTimings();
-			var response = await fetch('%s/', { headers: { 'accept-encoding': 'gzip, br' } });
+			var init = { headers: { 'accept-encoding': 'gzip, compress' } };
+			var response = await fetch('%s/gzip', init);
 			if (response.status !== 200) fail('status ' + response.status + ': ' + await response.text());
 			if (response.headers.get('content-encoding') !== 'gzip') fail('content-encoding ' + response.headers.get('content-encoding'));
-			if (response.headers.get('content-length') !== '%d') fail('content-length ' + response.headers.get('content-length'));
+			var text = await response.text();
+			if (text.length !== %d) fail('decoded body length ' + text.length);
+			response = await fetch('%s/compress', init);
+			if (response.status !== 200) fail('status ' + response.status + ': ' + await response.text());
 			var body = new Uint8Array(await response.arrayBuffer());
-			if (body.length !== %d || body[0] !== 0x1f || body[1] !== 0x8b) fail('the body is not the gzip stream');
+			if (body.length !== %d || body[0] !== 0x1f || body[1] !== 0x8b) fail('the body is not the bytes sent');
 			await new Promise(function(resolve){setTimeout(resolve,0)});
-			var e = performance.getEntriesByType('resource')[0];
-			if (!e) fail('no entry');
-			return JSON.stringify({entry:e});
+			var entries = performance.getEntriesByType('resource');
+			if (entries.length !== 2) fail(entries.length + ' entries');
+			return JSON.stringify({gzip:entries[0], compress:entries[1]});
 			function fail(m){throw new Error(m)}
 		} catch (err) { return 'ERROR:' + (err && err.message || err); }
-	})()`, srv.URL, compressed.Len(), compressed.Len()))
-	entry := out["entry"].(map[string]any)
-	if got, want := num(entry["encodedBodySize"]), float64(compressed.Len()); got != want {
-		t.Errorf("encodedBodySize = %v, want %v", got, want)
-	}
-	if got, want := num(entry["decodedBodySize"]), float64(compressed.Len()); got != want {
-		t.Errorf("decodedBodySize = %v, want %v", got, want)
-	}
-	if got := entry["contentEncoding"]; got != "@unknown" {
-		t.Errorf("contentEncoding = %#v", got)
+	})()`, srv.URL, len(plain), srv.URL, compressed.Len()))
+	for _, c := range []struct {
+		name     string
+		decoded  int
+		encoding string
+	}{
+		{"gzip", len(plain), "gzip"},
+		{"compress", compressed.Len(), "@unknown"},
+	} {
+		entry := out[c.name].(map[string]any)
+		if got, want := num(entry["encodedBodySize"]), float64(compressed.Len()); got != want {
+			t.Errorf("%s: encodedBodySize = %v, want %v", c.name, got, want)
+		}
+		if got, want := num(entry["decodedBodySize"]), float64(c.decoded); got != want {
+			t.Errorf("%s: decodedBodySize = %v, want %v", c.name, got, want)
+		}
+		if got := entry["contentEncoding"]; got != c.encoding {
+			t.Errorf("%s: contentEncoding = %#v, want %q", c.name, got, c.encoding)
+		}
 	}
 }
 

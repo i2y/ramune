@@ -2,7 +2,6 @@ package ramune
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -42,19 +41,6 @@ type fetchRequest struct {
 	id       int
 	cancel   context.CancelFunc
 	streamID int
-}
-
-// fetchBody is the body of a fetch response: closing it, which the go2js
-// stream does when the body ends or is cancelled, ends the request's context.
-type fetchBody struct {
-	io.ReadCloser
-	done func()
-}
-
-func (b *fetchBody) Close() error {
-	err := b.ReadCloser.Close()
-	b.done()
-	return err
 }
 
 type fetchEvent struct {
@@ -366,27 +352,6 @@ func (r *countingFetchBodyReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// lazyGzipReader reads a gzip body, whose header it reads on the first
-// Read rather than when the response arrives, as Go's transport does.
-type lazyGzipReader struct {
-	source io.Reader
-	reader *gzip.Reader
-	err    error
-}
-
-func (d *lazyGzipReader) Read(p []byte) (int, error) {
-	if d.err != nil {
-		return 0, d.err
-	}
-	if d.reader == nil {
-		d.reader, d.err = gzip.NewReader(d.source)
-		if d.err != nil {
-			return 0, d.err
-		}
-	}
-	return d.reader.Read(p)
-}
-
 // timedFetchBody counts the decoded bytes the response stream delivers and
 // reports the end of the body, normally or because reading failed or was
 // canceled, exactly once.
@@ -430,30 +395,27 @@ func contentCodings(values []string) []string {
 	return out
 }
 
-// filteredContentEncoding is the content encoding of response body info: the
-// coding fetch removed from the body. decoded says whether it removed one
-// (it removes gzip it asked for, as Go's transport does); a coding left in
-// the body is "@unknown", as one the user agent does not support is.
+// filteredContentEncoding is the content encoding of response body info,
+// given the response's codings: none, "multiple", the one coding when fetch
+// removes it from bodies, or "@unknown".
 // https://fetch.spec.whatwg.org/#response-body-info
-func filteredContentEncoding(codings []string, decoded bool) string {
+func filteredContentEncoding(codings []string) string {
 	switch {
 	case len(codings) == 0:
 		return ""
 	case len(codings) > 1:
 		return "multiple"
-	case decoded:
+	case fetchCodingSupported(codings[0]):
 		return codings[0]
 	}
 	return "@unknown"
 }
 
-// wrapFetchResponseBody counts the encoded bytes of a response body before
-// fetch decodes it, when decodeGzip says to, and the decoded bytes after.
-func wrapFetchResponseBody(raw io.ReadCloser, decodeGzip bool, timing *fetchTimingInfo, done func()) io.ReadCloser {
+// wrapFetchResponseBody counts the encoded bytes of a response body, removes
+// the codings decoders lists, and counts the decoded bytes.
+func wrapFetchResponseBody(raw io.ReadCloser, decoders []string, timing *fetchTimingInfo, done func()) io.ReadCloser {
 	var body io.Reader = &countingFetchBodyReader{reader: raw, add: timing.addEncoded}
-	if decodeGzip {
-		body = &lazyGzipReader{source: body}
-	}
+	body = decodeFetchBody(body, decoders)
 	return &timedFetchBody{reader: body, closer: raw, timing: timing, done: done}
 }
 
@@ -557,6 +519,7 @@ func (r *Runtime) installFetch() error {
 			Method   string      `json:"method"`
 			Headers  [][2]string `json:"headers"`
 			Redirect string      `json:"redirect"`
+			Cache    string      `json:"cache"`
 			Timeout  float64     `json:"timeout"`
 			// The id of a js2go stream the script pumps the body into.
 			BodyStream int `json:"bodyStream"`
@@ -681,14 +644,23 @@ func (r *Runtime) installFetch() error {
 			setDefaultHeader(req.Header, "Accept", "*/*")
 			setDefaultHeader(req.Header, "Accept-Language", "*")
 			setDefaultHeader(req.Header, "User-Agent", userAgent)
-			// Go's transport asks for gzip and decodes it when the request
-			// names no Accept-Encoding, but then hides the encoded bytes the
-			// resource entry measures. Fetch asks for gzip under the same
-			// conditions itself, and decodes what Go would have decoded.
-			addedGzip := req.Header.Get("Accept-Encoding") == "" && req.Header.Get("Range") == "" && req.Method != "HEAD"
-			if addedGzip {
-				req.Header.Set("Accept-Encoding", "gzip")
+			setFetchCacheHeaders(req.Header, opts.Cache)
+			// HTTP-network-or-cache fetch: a Range request asks for the
+			// identity coding, since a part of an encoded body cannot be
+			// decoded; any other request without Accept-Encoding gets the
+			// codings fetch decodes. Go's transport then neither asks for
+			// gzip nor decodes the body itself.
+			if _, ok := req.Header["Range"]; ok {
+				if values := req.Header.Values("Accept-Encoding"); len(values) != 0 {
+					req.Header.Set("Accept-Encoding", strings.Join(values, ", ")+", identity")
+				} else {
+					req.Header.Set("Accept-Encoding", "identity")
+				}
 			}
+			setDefaultHeader(req.Header, "Accept-Encoding", fetchAcceptEncoding(req.URL.Scheme))
+			// Ramune keeps no HTTP cache: HTTP-network-or-cache fetch then
+			// makes every request a no-store one after the header steps above,
+			// so even an only-if-cached request goes to the network.
 
 			client := &http.Client{}
 
@@ -729,13 +701,15 @@ func (r *Runtime) installFetch() error {
 				tlsProtocol = resp.TLS.NegotiatedProtocol
 			}
 			timing.noteFinalResponse(time.Now(), resp.Proto, tlsProtocol)
-			codings := contentCodings(resp.Header.Values("Content-Encoding"))
-			decodeGzip := addedGzip && strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip")
-			contentEncoding := filteredContentEncoding(codings, decodeGzip)
-			if decodeGzip {
-				resp.Header.Del("Content-Encoding")
-				resp.Header.Del("Content-Length")
+			// The body loses its content codings; the headers keep them, as
+			// they arrived.
+			decoders, err := fetchBodyDecoders(opts.Method, resp.StatusCode, resp.Header)
+			if err != nil {
+				resp.Body.Close()
+				fail(err)
+				return
 			}
+			contentEncoding := filteredContentEncoding(contentCodings(resp.Header.Values("Content-Encoding")))
 			contentTypeHeader := resp.Header.Get("Content-Type")
 			serverTiming := append([]string(nil), resp.Header.Values("Server-Timing")...)
 
@@ -746,20 +720,12 @@ func (r *Runtime) installFetch() error {
 			fm.mu.Lock()
 			fm.bodies[reqID] = cancel
 			fm.mu.Unlock()
-			responseBody := io.ReadCloser(&fetchBody{ReadCloser: resp.Body, done: func() {
+			responseBody := wrapFetchResponseBody(resp.Body, decoders, timing, func() {
 				cancel()
 				fm.mu.Lock()
 				delete(fm.bodies, reqID)
 				fm.mu.Unlock()
-			}})
-			if reportable {
-				responseBody = wrapFetchResponseBody(resp.Body, decodeGzip, timing, func() {
-					cancel()
-					fm.mu.Lock()
-					delete(fm.bodies, reqID)
-					fm.mu.Unlock()
-				})
-			}
+			})
 			var terminalValue func() any
 			if reportable {
 				terminalValue = func() any {
@@ -828,6 +794,30 @@ func (r *Runtime) installFetch() error {
 func setDefaultHeader(h http.Header, name, value string) {
 	if _, ok := h[name]; !ok {
 		h.Set(name, value)
+	}
+}
+
+// setFetchCacheHeaders adds the headers HTTP-network-or-cache fetch adds for
+// a request's cache mode: a conditional request in the default mode is a
+// no-store one, no-cache asks for revalidation with Cache-Control: max-age=0,
+// and no-store and reload ask caches on the way not to answer, with Pragma
+// and Cache-Control: no-cache. Headers the script set stay.
+// https://fetch.spec.whatwg.org/#http-network-or-cache-fetch
+func setFetchCacheHeaders(h http.Header, mode string) {
+	if mode == "default" {
+		for _, name := range []string{"If-Modified-Since", "If-None-Match", "If-Unmodified-Since", "If-Match", "If-Range"} {
+			if _, ok := h[name]; ok {
+				mode = "no-store"
+				break
+			}
+		}
+	}
+	switch mode {
+	case "no-cache":
+		setDefaultHeader(h, "Cache-Control", "max-age=0")
+	case "no-store", "reload":
+		setDefaultHeader(h, "Pragma", "no-cache")
+		setDefaultHeader(h, "Cache-Control", "no-cache")
 	}
 }
 
@@ -937,6 +927,62 @@ func fetchJSSource() string {
 		return pending;
 	}
 
+	// The error a response body that fails to arrive or to decode errors
+	// with: the fetch standard's TypeError, with undici's message and the
+	// failure (a zlib error with its code and errno) as its cause.
+	// https://fetch.spec.whatwg.org/#http-network-fetch
+	function __fetchBodyError(chunk) {
+		var cause = new Error(chunk.err);
+		if (chunk.errCode) {
+			cause.errno = chunk.errno;
+			cause.code = chunk.errCode;
+		}
+		return new TypeError('terminated', { cause: cause });
+	}
+
+	// A response body nobody can read any more is collected, and the abort
+	// steps of its fetch go with it.
+	var __fetchBodyRegistry = new FinalizationRegistry(function(held) {
+		held.signal.removeEventListener('abort', held.onAbort);
+	});
+
+	// Resolve a fetch with its response. While the body is readable,
+	// fetch()'s abort steps stay: aborting the request's signal stops the
+	// request and errors the body with the signal's reason. They hold the
+	// body weakly, as undici holds the response.
+	// https://fetch.spec.whatwg.org/#fetch-method
+	function __fetchRespond(internal, ev, pending) {
+		var signal = pending.signal;
+		var bodyRef = null;
+		var onAbort = function() {
+			__go_fetch_abort(ev.id);
+			var body = bodyRef.deref();
+			if (body !== undefined) __streamAbort(body, signal.reason);
+		};
+		var held = { signal: signal, onAbort: onAbort };
+		var ended = false;
+		// The body is a ReadableStream backed by the go2js stream.
+		var bodyStream = __streamCreateReadable(ev.streamId, {
+			error: __fetchBodyError,
+			// Cancelling the body aborts the fetch (its cancelAlgorithm).
+			cancel: function() { __go_fetch_abort(ev.id); },
+			end: function() {
+				ended = true;
+				signal.removeEventListener('abort', onAbort);
+				__fetchBodyRegistry.unregister(held);
+			}
+		});
+		var resp = internal.createFetchResponse(bodyStream, ev.status, ev.statusText || '', ev.headers || [], ev.url || '', !!ev.redirected);
+		if (resp.body !== bodyStream) {
+			try { bodyStream.cancel(); } catch (e) {}
+		} else if (!ended) {
+			bodyRef = new WeakRef(bodyStream);
+			signal.addEventListener('abort', onAbort);
+			__fetchBodyRegistry.register(bodyStream, held, held);
+		}
+		pending.resolve(resp);
+	}
+
 	// Deliver response heads and errors from Go. A network error carries the
 	// resource timing report of its fetch; a response's report comes with the
 	// last chunk of its body (__streamDeliverChunks).
@@ -945,19 +991,17 @@ func fetchJSSource() string {
 		for (var i = 0; i < events.length; i++) {
 			var ev = events[i];
 			var pending = __fetchSettle(ev.id);
-			if (!pending) continue;
+			if (!pending) {
+				// The fetch was aborted before its response arrived.
+				if (ev.streamId) __streamDiscard(ev.streamId);
+				continue;
+			}
 			if (ev.err) {
 				pending.reject(new TypeError(ev.err));
 				if (ev.timing && typeof internal.markResourceTiming === 'function') internal.markResourceTiming(ev.timing);
 				continue;
 			}
-			// The body is a ReadableStream backed by the go2js stream.
-			var bodyStream = __streamCreateReadable(ev.streamId);
-			var resp = internal.createFetchResponse(bodyStream, ev.status, ev.statusText || '', ev.headers || [], ev.url || '', !!ev.redirected);
-			if (resp.body !== bodyStream) {
-				try { bodyStream.cancel(); } catch (e) {}
-			}
-			pending.resolve(resp);
+			__fetchRespond(internal, ev, pending);
 		}
 	};
 
@@ -998,6 +1042,7 @@ func fetchJSSource() string {
 			method: request.method,
 			headers: internal.headerPairs(request),
 			redirect: request.redirect,
+			cache: request.cache,
 			timeout: timeout,
 			bodyStream: bodyStream,
 			bodyFile: bodyFile

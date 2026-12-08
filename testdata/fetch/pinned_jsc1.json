@@ -1,0 +1,29 @@
+{
+  "0": {
+    "result": [
+      "accept",
+      "accept-encoding",
+      "accept-language"
+    ],
+    "reason": "Ramune sends no Sec-Fetch-Mode: the Fetch Metadata headers are a user agent's, and only for potentially trustworthy URLs; undici always sends Sec-Fetch-Mode alone"
+  },
+  "18": {
+    "result": [
+      200,
+      "zstd",
+      "20",
+      "(µ/ý \u000bY\u0000\u0000hello, zstd"
+    ],
+    "reason": "Ramune has no zstd decoder (Go's standard library has none, and Ramune adds no dependency for one), so it neither offers nor removes zstd; node's fetch removes it"
+  },
+  "22": {
+    "result": [
+      "fetch rejected",
+      [
+        "TypeError",
+        "too many content-encodings in response: 6, maximum allowed is 5"
+      ]
+    ],
+    "reason": "fetch's network errors are TypeErrors with the error's own message; undici's are TypeError('fetch failed') with the error as its cause"
+  }
+}
