@@ -181,3 +181,40 @@ export default {
 		t.Error("the other database was created")
 	}
 }
+
+// first() runs the statement as written: one with its own LIMIT, a trailing
+// comment or RETURNING works, and it gives the first row.
+func TestEnvDBFirstRunsTheStatementAsWritten(t *testing.T) {
+	rt := newTestRuntime(t)
+	db := filepath.Join(t.TempDir(), "wk.db")
+
+	const module = `
+export default {
+  async fetch(_req, env) {
+    env.DB.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)");
+    const id = env.DB.prepare("INSERT INTO items (name) VALUES (?) RETURNING id").bind("alpha").first("id");
+    env.DB.prepare("INSERT INTO items (name) VALUES (?)").bind("beta").run();
+    const limited = env.DB.prepare("SELECT name FROM items ORDER BY id DESC LIMIT 2").first("name");
+    const commented = env.DB.prepare("SELECT name FROM items ORDER BY id -- oldest first").first();
+    const none = env.DB.prepare("SELECT name FROM items WHERE id = ?").bind(99).first();
+    return Response.json({ id, limited, commented, none });
+  },
+};
+`
+	handler, err := workers.Register(rt, "first.ts", module, workers.WithSQLite(db))
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	resp, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if got, want := string(body), `{"id":1,"limited":"beta","commented":{"name":"alpha"},"none":null}`; got != want {
+		t.Fatalf("body = %s, want %s", got, want)
+	}
+}

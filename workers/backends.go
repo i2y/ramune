@@ -574,8 +574,12 @@ const dbBuilderJS = `
 					all: function() {
 						return __env_db_exec(_sql, _params, true);
 					},
+					// D1's first() runs the statement as written (a
+					// LIMIT 1 appended would break one with its own
+					// LIMIT, a trailing comment or RETURNING) and takes
+					// the first row.
 					first: function(colName) {
-						var r = __env_db_exec(_sql + " LIMIT 1", _params, true);
+						var r = __env_db_exec(_sql, _params, true);
 						var row = r && r.results && r.results[0];
 						if (!row) return null;
 						return colName ? row[colName] : row;
