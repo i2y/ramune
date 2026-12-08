@@ -51,11 +51,11 @@ func serveCmd(args []string) {
 	fs.DurationVar(&waitUntilTimeout, "wait-until-timeout", 30*time.Second, "ctx.waitUntil promise timeout (0 = wait indefinitely)")
 	fs.StringVar(&envFile, "env-file", "", "load environment variables from file (default: .env, .env.local)")
 	fs.BoolVar(&sandbox, "sandbox", false, "deny all permissions by default")
-	fs.StringVar(&allowRead, "allow-read", "", "allow file read (comma-separated paths, or empty for all)")
-	fs.StringVar(&allowWrite, "allow-write", "", "allow file write (comma-separated paths)")
-	fs.StringVar(&allowNet, "allow-net", "", "allow network access (comma-separated hosts)")
-	fs.StringVar(&allowEnv, "allow-env", "", "allow env access (comma-separated vars)")
-	fs.StringVar(&allowRun, "allow-run", "", "allow subprocess execution (comma-separated cmds)")
+	fs.StringVar(&allowRead, "allow-read", "", "allow file read (comma-separated paths, or true for all)")
+	fs.StringVar(&allowWrite, "allow-write", "", "allow file write (comma-separated paths, or true for all)")
+	fs.StringVar(&allowNet, "allow-net", "", "allow network access (comma-separated hosts, or true for all)")
+	fs.StringVar(&allowEnv, "allow-env", "", "allow env access (comma-separated vars, or true for all)")
+	fs.StringVar(&allowRun, "allow-run", "", "allow subprocess execution (comma-separated cmds, or true for all)")
 	cliflag.Parse(fs, args)
 
 	if fs.NArg() < 1 {

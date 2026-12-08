@@ -305,11 +305,11 @@ func runCmd(args []string) {
 	fs.StringVar(&dockerNetwork, "docker-network", "", "Docker network for sandbox")
 	fs.IntVar(&dockerMemory, "docker-memory", 0, "memory limit in MB for sandbox")
 	fs.BoolVar(&dockerNoNet, "docker-no-network", false, "disable network in sandbox")
-	fs.StringVar(&allowRead, "allow-read", "", "allow file read (comma-separated paths, or empty for all)")
-	fs.StringVar(&allowWrite, "allow-write", "", "allow file write (comma-separated paths)")
-	fs.StringVar(&allowNet, "allow-net", "", "allow network access (comma-separated hosts)")
-	fs.StringVar(&allowEnv, "allow-env", "", "allow env access (comma-separated vars)")
-	fs.StringVar(&allowRun, "allow-run", "", "allow subprocess execution (comma-separated cmds)")
+	fs.StringVar(&allowRead, "allow-read", "", "allow file read (comma-separated paths, or true for all)")
+	fs.StringVar(&allowWrite, "allow-write", "", "allow file write (comma-separated paths, or true for all)")
+	fs.StringVar(&allowNet, "allow-net", "", "allow network access (comma-separated hosts, or true for all)")
+	fs.StringVar(&allowEnv, "allow-env", "", "allow env access (comma-separated vars, or true for all)")
+	fs.StringVar(&allowRun, "allow-run", "", "allow subprocess execution (comma-separated cmds, or true for all)")
 	var envFile string
 	fs.StringVar(&envFile, "env-file", "", "load environment variables from file (default: .env, .env.local)")
 	var location string
@@ -731,7 +731,7 @@ func replCmd(args []string) {
 	}
 	defer rl.Close()
 
-	fmt.Println(lipgloss.NewStyle().Bold(true).Render("ramune REPL") + " (JavaScriptCore + TypeScript)")
+	fmt.Println(lipgloss.NewStyle().Bold(true).Render("ramune REPL") + " (" + backendName + " + TypeScript)")
 	fmt.Println(nullStyle.Render("Type .help for commands, .exit or Ctrl+D to quit"))
 	fmt.Println()
 
