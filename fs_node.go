@@ -527,11 +527,18 @@ func (m *nodeFsManager) call(op string, a fsArgs) (any, error) {
 		writeRestricted := p != nil && !(p.Write == PermGranted && len(p.WritePaths) == 0)
 		return jsArray{readRestricted, writeRestricted}, nil
 	case "checkPermission":
+		path := a.path(1)
+		// With a third argument, path is the target of the symbolic link
+		// it names, which the file system resolves below the link's
+		// directory.
+		if len(a) > 2 {
+			path = symlinkTargetPath(path, a.path(2))
+		}
 		var err error
 		if goFuncStringArg(a, 0) == "read" {
-			err = m.r.perms.CheckRead(a.path(1))
+			err = m.r.perms.CheckRead(path)
 		} else {
-			err = m.r.perms.CheckWrite(a.path(1))
+			err = m.r.perms.CheckWrite(path)
 		}
 		if err != nil {
 			return err.Error(), nil

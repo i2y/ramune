@@ -324,10 +324,12 @@ function symlink(target, path, flags, req) {
   const argc = arguments.length;
   assert(argc >= 3);
   target = bufferValue(target);
-  // To avoid bypass the symlink target should be allowed to read and write.
-  throwIfDenied(kRead, target);
-  throwIfDenied(kWrite, target);
   path = bufferValue(path);
+  // To avoid bypass the symlink target should be allowed to read and write.
+  // Ramune: a relative target is checked below the link's directory, where
+  // the file system resolves it, not below the working directory.
+  throwIfDenied(kRead, target, path);
+  throwIfDenied(kWrite, target, path);
   throwIfDenied(kWrite, path);
   assert(isInt32(flags));
   if (argc > 3) {  // symlink(target, path, flags, req)

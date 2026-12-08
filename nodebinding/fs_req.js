@@ -318,17 +318,20 @@ const kRead = 'read';
 const kWrite = 'write';
 const { 0: restrictsRead, 1: restrictsWrite } = fs('permissions');
 
-// permission::CreateAccessDeniedError, with the runtime's message.
-function deniedError(scope, path) {
+// permission::CreateAccessDeniedError, with the runtime's message. Ramune:
+// when link is given, path is the target of that symbolic link, which is
+// checked as the file system resolves it, below the link's directory.
+function deniedError(scope, path, link) {
   if (scope === kRead ? !restrictsRead : !restrictsWrite) return undefined;
-  const message = fs('checkPermission', scope, path);
+  const message = link === undefined ?
+    fs('checkPermission', scope, path) : fs('checkPermission', scope, path, link);
   if (message === '') return undefined;
   return accessDenied(message, scope === kRead ? 'FileSystemRead' : 'FileSystemWrite', path);
 }
 
 // THROW_IF_INSUFFICIENT_PERMISSIONS.
-function throwIfDenied(scope, path) {
-  const error = deniedError(scope, path);
+function throwIfDenied(scope, path, link) {
+  const error = deniedError(scope, path, link);
   if (error !== undefined) throw error;
 }
 
