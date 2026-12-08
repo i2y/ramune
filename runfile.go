@@ -233,12 +233,14 @@ func bundleESMForRun(filename string, code []byte) ([]byte, bool, error) {
 		External:    external,
 		LogLevel:    esbuild.LogLevelSilent,
 		MainFields:  []string{"module", "main"},
-		Conditions:  []string{"import", "node", "default"},
+		Conditions:  importcall.NodeConditions(),
 		// Each module of the bundle has its own import.meta, the entry's
 		// that of the program's entry.
 		Plugins: []esbuild.Plugin{importcall.MetaPlugin(filename, filename, true)},
 	}
-	result := esbuild.Build(buildOptions)
+	// A require() of a package that esbuild cannot resolve throws when it
+	// runs, as in Node.
+	result := importcall.Build(&buildOptions)
 	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
 		// esbuild bundles the import() calls of the files it bundles, and
 		// leaves those of other modules.
