@@ -198,8 +198,10 @@ func TestFetchHonorsNetPermissions(t *testing.T) {
 			t.Skipf("runtime not available: %v", err)
 		}
 		defer r.Close()
+		// A refused fetch is a network error: TypeError("fetch failed"),
+		// whose cause says why.
 		v, err := r.EvalAsync(fmt.Sprintf(`fetch(%q).then(function(r) { return r.text(); },
-			function(e) { return e.name + ': ' + e.message; })`, target))
+			function(e) { return e.name + ': ' + e.message + (e.cause ? ': ' + e.cause.message : ''); })`, target))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -210,7 +212,7 @@ func TestFetchHonorsNetPermissions(t *testing.T) {
 	only := func(hosts ...string) *ramune.Permissions {
 		return &ramune.Permissions{Net: ramune.PermGranted, NetHosts: hosts}
 	}
-	denied := "TypeError: PermissionDenied: network access to '127.0.0.1:" + port + "'"
+	denied := "TypeError: fetch failed: PermissionDenied: network access to '127.0.0.1:" + port + "'"
 	cases := []struct {
 		name   string
 		perms  *ramune.Permissions
@@ -230,7 +232,7 @@ func TestFetchHonorsNetPermissions(t *testing.T) {
 		}
 	}
 	got := fetchText(only("127.0.0.1"), redirectURL)
-	if !strings.HasPrefix(got, "TypeError: ") || !strings.Contains(got, "PermissionDenied: network access to 'localhost:"+port+"'") {
+	if !strings.HasPrefix(got, "TypeError: fetch failed: ") || !strings.Contains(got, "PermissionDenied: network access to 'localhost:"+port+"'") {
 		t.Errorf("redirect to a host not listed: got %q", got)
 	}
 

@@ -102,16 +102,17 @@ func TestFetchDecoderReads(t *testing.T) {
 	}
 }
 
-// TestFetchDecoderErrors checks the decoder's error, which carries zlib's
-// code and errno, and a source's error, which passes through.
+// TestFetchDecoderErrors checks the decoder's error, whose cause carries
+// zlib's errno and code, and a source's error, which passes through.
 func TestFetchDecoderErrors(t *testing.T) {
 	_, err := io.ReadAll(decodeFetchBody(bytes.NewReader([]byte("not gzip")), []string{"gzip"}))
-	var coded streamCodedError
-	if !errors.As(err, &coded) || err.Error() != "incorrect header check" {
+	var coding *fetchCodingError
+	if !errors.As(err, &coding) || err.Error() != "incorrect header check" {
 		t.Fatalf("garbage: %v", err)
 	}
-	if code, errno := coded.streamErrorCode(); code != "Z_DATA_ERROR" || errno != -3 {
-		t.Errorf("garbage: code %q errno %d", code, errno)
+	want := &fetchCause{Message: "incorrect header check", Props: [][2]any{{"errno", -3}, {"code", "Z_DATA_ERROR"}}}
+	if got := newFetchCause(&fetchBodyError{err}); !reflect.DeepEqual(got, want) {
+		t.Errorf("garbage: cause %+v", got)
 	}
 	failure := errors.New("connection reset")
 	_, err = io.ReadAll(decodeFetchBody(iotest.ErrReader(failure), []string{"gzip"}))

@@ -1,7 +1,6 @@
 package ramune
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -41,10 +40,6 @@ func fetchPortBlocked(scheme, port string) bool {
 	n, err := strconv.Atoi(port)
 	return err == nil && fetchBadPorts[n]
 }
-
-// errFetchBadPort is the network error of a fetch blocked due to a bad
-// port, with undici's message.
-var errFetchBadPort = errors.New("bad port")
 
 // fetchMaxContentCodings is undici's maxContentEncodings: fetch fails for a
 // response whose Content-Encoding names more codings.
@@ -247,12 +242,9 @@ func (d *fetchDecoder) newContext(first byte) fetchDecoderContext {
 
 // fetchCodingError is a decoder's error: the zlib error undici's decoder
 // stream emits, which becomes the cause of the TypeError the body errors
-// with.
+// with (newFetchCause).
 type fetchCodingError struct {
 	e *compressionError
 }
 
 func (e *fetchCodingError) Error() string { return e.e.message }
-
-// streamErrorCode gives the stream bridge the error's code and errno.
-func (e *fetchCodingError) streamErrorCode() (string, int) { return e.e.code, e.e.errno }

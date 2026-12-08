@@ -71,6 +71,73 @@ function echoRequest(names) {
   };
 }
 
+// socketServe calls handler with each connection once its request's head
+// arrived, calls client with the server's origin and port, and closes the
+// server once client's promise settles.
+function socketServe(handler, client) {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer((socket) => {
+      let head = '';
+      socket.on('error', () => {});
+      socket.on('data', function onData(chunk) {
+        head += chunk.toString('latin1');
+        if (!head.includes('\r\n\r\n')) return;
+        socket.removeListener('data', onData);
+        handler(socket);
+      });
+    });
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      Promise.resolve().then(() => client('http://127.0.0.1:' + port, port)).then((result) => {
+        server.close();
+        resolve(result);
+      }, (error) => {
+        server.close();
+        reject(error);
+      });
+    });
+  });
+}
+
+// networkError describes a network error: its name and message, and its
+// cause's constructor, message and own properties in order. The port the
+// case used is masked, a system error's errno is compared with its code
+// (the values differ between platforms), and a socket property (undici's
+// connection info) is only noted. The engines' own properties are left out:
+// V8's stack, and JSC's line, column and sourceURL.
+function networkError(e, port) {
+  if (e === null || typeof e !== 'object') return ['thrown', String(e)];
+  const cause = e.cause;
+  if (cause === null || typeof cause !== 'object') return [e.name, e.message, cause === undefined ? null : String(cause)];
+  const mask = (value) => typeof value === 'string' && port !== undefined ? value.split(':' + port).join(':PORT') : value;
+  const props = [];
+  for (const key of Object.getOwnPropertyNames(cause)) {
+    if (['stack', 'message', 'line', 'column', 'sourceURL'].includes(key)) continue;
+    const value = cause[key];
+    if (key === 'errno') props.push([key, require('util').getSystemErrorName(value) === cause.code]);
+    else if (key === 'port') props.push([key, value === port ? 'PORT' : value]);
+    else if (key === 'socket') props.push([key, typeof value]);
+    else props.push([key, mask(value)]);
+  }
+  return [e.name, e.message, cause.constructor.name, mask(cause.message), props];
+}
+
+// failure fetches url and describes the network error it rejects with, or
+// the one reading the body errors with.
+async function failure(url, init, port) {
+  let response;
+  try {
+    response = await fetch(url, init);
+  } catch (e) {
+    return ['fetch rejected', networkError(e, port)];
+  }
+  try {
+    return [response.status, latin1(new Uint8Array(await response.arrayBuffer()))];
+  } catch (e) {
+    return [response.status, 'body errored', networkError(e, port)];
+  }
+}
+
 // latin1 is the string of a body's bytes, one character per byte.
 function latin1(bytes) {
   let text = '';
@@ -349,5 +416,68 @@ add(() => serve((req, res) => {
   out.push(['manual', manual.status, manual.headers.get('location')]);
   return out;
 }));
+
+// 30: connecting is refused: the cause is net's error for connect.
+add(() => new Promise((resolve) => {
+  const probe = net.createServer();
+  probe.listen(0, '127.0.0.1', () => {
+    const port = probe.address().port;
+    probe.close(() => resolve(failure('http://127.0.0.1:' + port + '/', undefined, port)));
+  });
+}));
+
+// 31-32: the server closes the connection before the response, and after
+// part of the body: undici's SocketError.
+add(() => socketServe((socket) => socket.destroy(), (origin, port) => failure(origin + '/', undefined, port)));
+add(() => socketServe((socket) => socket.end('HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nfirst'),
+  (origin, port) => failure(origin + '/', undefined, port)));
+
+// 33: a request is redirected 20 times at most; redirect "error" makes a
+// redirect a network error, and a redirect must be to an HTTP(S) URL.
+add(() => serve((req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  const to = url.searchParams.get('to');
+  const n = Number(url.searchParams.get('n'));
+  if (to !== null || n > 0) {
+    res.writeHead(302, { location: to !== null ? to : '/?n=' + (n - 1) });
+    res.end();
+    return;
+  }
+  res.end('done');
+}, async (origin) => {
+  const port = Number(new URL(origin).port);
+  const out = [];
+  for (const n of [20, 21]) out.push([n, await failure(origin + '/?n=' + n, undefined, port)]);
+  out.push(['error', await failure(origin + '/?n=1', { redirect: 'error' }, port)]);
+  for (const to of ['ftp://127.0.0.1/', 'data:,x', 'about:blank']) {
+    out.push([to, await failure(origin + '/?to=' + encodeURIComponent(to), undefined, port)]);
+  }
+  return out;
+}));
+
+// 34: the schemes fetch does not fetch, and a data: URL that does not parse.
+add(async () => {
+  const out = [];
+  for (const url of ['ftp://127.0.0.1/', 'file:///nonexistent', 'about:blank', 'data:text/plain', 'ws://127.0.0.1/']) {
+    out.push([url, await failure(url)]);
+  }
+  return out;
+});
+
+// 35: a blob: URL's network errors: a query, a method other than GET, a
+// range that does not parse or starts past the end, a revoked URL. An
+// empty query is part of the URL the Blob URL store is keyed by.
+add(async () => {
+  const url = URL.createObjectURL(new Blob(['abc']));
+  const out = [];
+  out.push(['query', await failure(url + '?x')]);
+  out.push(['empty query', await failure(url + '?')]);
+  out.push(['POST', await failure(url, { method: 'POST' })]);
+  out.push(['past the end', await failure(url, { headers: { range: 'bytes=5-' } })]);
+  out.push(['not a range', await failure(url, { headers: { range: 'bytes=x' } })]);
+  URL.revokeObjectURL(url);
+  out.push(['revoked', await failure(url)]);
+  return out;
+});
 
 module.exports = cases;

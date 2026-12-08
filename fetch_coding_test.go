@@ -216,7 +216,7 @@ func TestFetchDecodesContentCodings(t *testing.T) {
 				}
 				out[path] = info;
 			} catch (e) {
-				out[path] = [e.name, e.message];
+				out[path] = [e.name, e.message, e.cause.message];
 			}
 		}
 		return JSON.stringify(out);
@@ -240,7 +240,7 @@ func TestFetchDecodesContentCodings(t *testing.T) {
 		"/unknown-outside": fmt.Sprint([]any{200, "gzip, compress", latin1(gz)}),
 		"/truncated":       fmt.Sprint([]any{200, "gzip", decoded}),
 		"/garbage":         fmt.Sprint([]any{200, "gzip", []any{"TypeError", "terminated", "Z_DATA_ERROR", -3, "incorrect header check"}}),
-		"/six":             fmt.Sprint([]any{"TypeError", "too many content-encodings in response: 6, maximum allowed is 5"}),
+		"/six":             fmt.Sprint([]any{"TypeError", "fetch failed", "too many content-encodings in response: 6, maximum allowed is 5"}),
 		"/no-content":      fmt.Sprint([]any{204, "gzip", ""}),
 		"/head":            fmt.Sprint([]any{200, "gzip", ""}),
 	}
@@ -382,7 +382,7 @@ func TestFetchBlocksBadPorts(t *testing.T) {
 	var got []string
 	evalFetchJSON(t, r, fmt.Sprintf(`(async function() {
 		function outcome(promise) {
-			return promise.then(function() { return 'fulfilled'; }, function(e) { return e.name + ': ' + e.message; });
+			return promise.then(function() { return 'fulfilled'; }, function(e) { return e.name + ': ' + e.message + ': ' + e.cause.message; });
 		}
 		var out = [];
 		out.push(await outcome(fetch('http://127.0.0.1:10080/')));
@@ -397,7 +397,7 @@ func TestFetchBlocksBadPorts(t *testing.T) {
 		}));
 		return JSON.stringify(out);
 	})()`, srv.URL, srv.URL), &got)
-	want := []string{"TypeError: bad port", "TypeError: bad port", "302 http://127.0.0.1:10080/", "error, close 1006"}
+	want := []string{"TypeError: fetch failed: bad port", "TypeError: fetch failed: bad port", "302 http://127.0.0.1:10080/", "error, close 1006"}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("got %q, want %q", got, want)
 	}

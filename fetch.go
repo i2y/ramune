@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -45,12 +44,14 @@ type fetchRequest struct {
 }
 
 type fetchEvent struct {
-	ID         int                `json:"id"`
-	Status     int                `json:"status,omitempty"`
-	StatusText string             `json:"statusText,omitempty"`
-	Headers    [][2]string        `json:"headers,omitempty"`
-	StreamID   int                `json:"streamId,omitempty"`
-	Err        string             `json:"err,omitempty"`
+	ID         int         `json:"id"`
+	Status     int         `json:"status,omitempty"`
+	StatusText string      `json:"statusText,omitempty"`
+	Headers    [][2]string `json:"headers,omitempty"`
+	StreamID   int         `json:"streamId,omitempty"`
+	Err        string      `json:"err,omitempty"`
+	// A network error's cause, as undici's.
+	Cause      *fetchCause        `json:"cause,omitempty"`
 	Redirected bool               `json:"redirected,omitempty"`
 	URL        string             `json:"url,omitempty"`
 	Timing     *fetchTimingReport `json:"timing,omitempty"`
@@ -369,6 +370,9 @@ func (b *timedFetchBody) Read(p []byte) (int, error) {
 	b.timing.addDecoded(n)
 	if err != nil {
 		b.finish()
+		if err != io.EOF {
+			err = &fetchBodyError{err}
+		}
 	}
 	return n, err
 }
@@ -584,7 +588,7 @@ func (r *Runtime) installFetch() error {
 		go func() {
 			reportable := false
 			fail := func(err error) {
-				event := fetchEvent{ID: reqID, Err: err.Error()}
+				event := fetchEvent{ID: reqID, Err: err.Error(), Cause: newFetchCause(err)}
 				// A network error is reported with opaque timing info: the
 				// entry keeps the fetch's start and end and no network detail.
 				// https://fetch.spec.whatwg.org/#fetch-response-handover
@@ -675,12 +679,18 @@ func (r *Runtime) installFetch() error {
 				}
 			case "error":
 				client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-					return fmt.Errorf("redirect not allowed")
+					return errFetchUnexpectedRedirect
 				}
 			default: // "follow"
+				// HTTP-redirect fetch: the location must be an HTTP(S) URL,
+				// the request may be redirected 20 times, and main fetch
+				// checks the new URL's port.
 				client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-					if len(via) >= 10 {
-						return fmt.Errorf("too many redirects")
+					if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+						return errFetchRedirectScheme
+					}
+					if len(via) > fetchMaxRedirects {
+						return errFetchRedirectCount
 					}
 					if fetchPortBlocked(req.URL.Scheme, req.URL.Port()) {
 						return errFetchBadPort
@@ -703,9 +713,6 @@ func (r *Runtime) installFetch() error {
 			}
 			resp, err := client.Do(req)
 			if err != nil {
-				if errors.Is(err, errFetchBadPort) {
-					err = errFetchBadPort
-				}
 				fail(err)
 				return
 			}
@@ -940,17 +947,31 @@ func fetchJSSource() string {
 		return pending;
 	}
 
+	// undici's SocketError, which some causes are.
+	class SocketError extends Error {}
+
+	// The cause Go describes (fetchCause): an Error, or one of undici's
+	// errors, with the own properties Node's have.
+	function __fetchCause(description) {
+		var Class = description.class === 'SocketError' ? SocketError : Error;
+		var cause = new Class(description.message);
+		var props = description.props || [];
+		for (var i = 0; i < props.length; i++) cause[props[i][0]] = props[i][1];
+		return cause;
+	}
+
+	// A network error, as fetch rejects with it: the fetch standard's
+	// TypeError, with undici's message and the failure as its cause.
+	function __fetchNetworkError(cause) {
+		return new TypeError('fetch failed', { cause: typeof cause === 'string' ? new Error(cause) : cause });
+	}
+
 	// The error a response body that fails to arrive or to decode errors
 	// with: the fetch standard's TypeError, with undici's message and the
-	// failure (a zlib error with its code and errno) as its cause.
+	// failure as its cause.
 	// https://fetch.spec.whatwg.org/#http-network-fetch
 	function __fetchBodyError(chunk) {
-		var cause = new Error(chunk.err);
-		if (chunk.errCode) {
-			cause.errno = chunk.errno;
-			cause.code = chunk.errCode;
-		}
-		return new TypeError('terminated', { cause: cause });
+		return new TypeError('terminated', { cause: chunk.cause ? __fetchCause(chunk.cause) : new Error(chunk.err) });
 	}
 
 	// A response body nobody can read any more is collected, and the abort
@@ -1010,7 +1031,7 @@ func fetchJSSource() string {
 				continue;
 			}
 			if (ev.err) {
-				pending.reject(new TypeError(ev.err));
+				pending.reject(__fetchNetworkError(ev.cause ? __fetchCause(ev.cause) : ev.err));
 				if (ev.timing && typeof internal.markResourceTiming === 'function') internal.markResourceTiming(ev.timing);
 				continue;
 			}
@@ -1030,18 +1051,30 @@ func fetchJSSource() string {
 		if (signal.aborted) return Promise.reject(signal.reason);
 
 		var internal = globalThis.__ramuneWebInternal;
-		// Neither a data: nor a blob: URL goes to the network: the response
-		// is the URL's contents, or the Blob the URL named when the request
-		// parsed it (https://fetch.spec.whatwg.org/#concept-scheme-fetch).
-		if (request.url.slice(0, 5) === 'blob:') {
+		// Scheme fetch: only an HTTP(S) URL goes to the network. A data:
+		// URL's response is its contents, a blob: URL's the Blob the URL
+		// named when the request parsed it; the other schemes are network
+		// errors, with undici's messages.
+		// https://fetch.spec.whatwg.org/#scheme-fetch
+		var scheme = request.url.slice(0, request.url.indexOf(':') + 1);
+		switch (scheme) {
+		case 'http:':
+		case 'https:':
+			break;
+		case 'blob:':
 			var blobResponse = internal.fetchBlobURL(request);
-			if (blobResponse === null) return Promise.reject(new TypeError('Failed to fetch: the blob: URL names no Blob, or the request is not a GET of a satisfiable range'));
+			if (typeof blobResponse === 'string') return Promise.reject(__fetchNetworkError(blobResponse));
 			return Promise.resolve(blobResponse);
-		}
-		if (request.url.slice(0, 5) === 'data:') {
+		case 'data:':
 			var dataResponse = internal.fetchDataURL(request.url);
-			if (dataResponse === null) return Promise.reject(new TypeError('Failed to fetch: the data: URL is not valid'));
+			if (dataResponse === null) return Promise.reject(__fetchNetworkError('failed to fetch the data URL'));
 			return Promise.resolve(dataResponse);
+		case 'about:':
+			return Promise.reject(__fetchNetworkError('about scheme is not supported'));
+		case 'file:':
+			return Promise.reject(__fetchNetworkError('not implemented... yet...'));
+		default:
+			return Promise.reject(__fetchNetworkError('unknown scheme'));
 		}
 		var snapshot = internal.bodySnapshot(request);
 		var body = null, bodyStream = 0, bodyFile = '';

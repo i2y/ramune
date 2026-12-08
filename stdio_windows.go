@@ -54,10 +54,25 @@ func guessHandle(fd int) int {
 }
 
 // uvErrorCode is libuv's code for a system error (uv_translate_sys_error),
-// for the errors the read handles and uv_kill report.
+// for the errors the read handles and uv_kill report and the socket errors
+// of fetch (fetch_errors.go).
 func uvErrorCode(errno syscall.Errno) int {
 	name := "EIO"
 	switch errno {
+	case windows.WSAECONNREFUSED, windows.ERROR_CONNECTION_REFUSED:
+		name = "ECONNREFUSED"
+	case windows.WSAECONNRESET, windows.ERROR_NETNAME_DELETED:
+		name = "ECONNRESET"
+	case windows.WSAECONNABORTED:
+		name = "ECONNABORTED"
+	case windows.WSAETIMEDOUT:
+		name = "ETIMEDOUT"
+	case windows.WSAEHOSTUNREACH:
+		name = "EHOSTUNREACH"
+	case windows.WSAENETUNREACH:
+		name = "ENETUNREACH"
+	case windows.WSAEADDRNOTAVAIL:
+		name = "EADDRNOTAVAIL"
 	case syscall.EINVAL, windows.ERROR_INVALID_PARAMETER:
 		name = "EINVAL"
 	case syscall.EBADF, windows.ERROR_INVALID_HANDLE:

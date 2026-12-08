@@ -16,16 +16,6 @@
     ],
     "reason": "Ramune has no zstd decoder (Go's standard library has none, and Ramune adds no dependency for one), so it neither offers nor removes zstd; node's fetch removes it"
   },
-  "22": {
-    "result": [
-      "fetch rejected",
-      [
-        "TypeError",
-        "too many content-encodings in response: 6, maximum allowed is 5"
-      ]
-    ],
-    "reason": "fetch's network errors are TypeErrors with the error's own message; undici's are TypeError('fetch failed') with the error as its cause"
-  },
   "29": {
     "result": [
       [
@@ -77,5 +67,133 @@
       ]
     ],
     "reason": "The Fetch Standard's bad ports include 0, which undici's list does not have, so node connects (and fails with EADDRNOTAVAIL)"
+  },
+  "31": {
+    "result": [
+      "fetch rejected",
+      [
+        "TypeError",
+        "fetch failed",
+        "SocketError",
+        "other side closed",
+        [
+          [
+            "name",
+            "SocketError"
+          ],
+          [
+            "code",
+            "UND_ERR_SOCKET"
+          ]
+        ]
+      ]
+    ],
+    "reason": "undici's SocketError has a socket property describing the connection (its addresses, port numbers and byte counts); Ramune's has none"
+  },
+  "32": {
+    "result": [
+      200,
+      "body errored",
+      [
+        "TypeError",
+        "terminated",
+        "SocketError",
+        "other side closed",
+        [
+          [
+            "name",
+            "SocketError"
+          ],
+          [
+            "code",
+            "UND_ERR_SOCKET"
+          ]
+        ]
+      ]
+    ],
+    "reason": "undici's SocketError has a socket property describing the connection (its addresses, port numbers and byte counts); Ramune's has none"
+  },
+  "35": {
+    "result": [
+      [
+        "query",
+        [
+          "fetch rejected",
+          [
+            "TypeError",
+            "fetch failed",
+            "Error",
+            "NetworkError when attempting to fetch resource.",
+            []
+          ]
+        ]
+      ],
+      [
+        "empty query",
+        [
+          "fetch rejected",
+          [
+            "TypeError",
+            "fetch failed",
+            "Error",
+            "invalid method",
+            []
+          ]
+        ]
+      ],
+      [
+        "POST",
+        [
+          "fetch rejected",
+          [
+            "TypeError",
+            "fetch failed",
+            "Error",
+            "invalid method",
+            []
+          ]
+        ]
+      ],
+      [
+        "past the end",
+        [
+          "fetch rejected",
+          [
+            "TypeError",
+            "fetch failed",
+            "Error",
+            "Range start is greater than the blob's size.",
+            []
+          ]
+        ]
+      ],
+      [
+        "not a range",
+        [
+          "fetch rejected",
+          [
+            "TypeError",
+            "fetch failed",
+            "Error",
+            "failed to fetch the data URL",
+            []
+          ]
+        ]
+      ],
+      [
+        "revoked",
+        [
+          "fetch rejected",
+          [
+            "TypeError",
+            "fetch failed",
+            "Error",
+            "invalid method",
+            []
+          ]
+        ]
+      ]
+    ],
+    "reason": "The File API resolves a blob: URL by the URL without its fragment, so one with an empty query names no Blob; node's resolveObjectURL reads only the URL's path"
   }
 }

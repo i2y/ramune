@@ -55,16 +55,15 @@ type streamChunk struct {
 	Data string `json:"data"`           // base64-encoded binary data
 	Done bool   `json:"done,omitempty"` // true when stream ended
 	Err  string `json:"err,omitempty"`  // error message
-	// The code and errno of an error that has them (streamCodedError).
-	ErrCode string `json:"errCode,omitempty"`
-	Errno   int    `json:"errno,omitempty"`
-	Timing  any    `json:"timing,omitempty"`
+	// The cause of an error that gives one (streamCausedError).
+	Cause  any `json:"cause,omitempty"`
+	Timing any `json:"timing,omitempty"`
 }
 
-// streamCodedError is an error a script sees with a code and an errno, as
-// Node's errors carry them: a zlib error of a fetch body's decoder.
-type streamCodedError interface {
-	streamErrorCode() (code string, errno int)
+// streamCausedError is an error that gives the script a description of its
+// cause: a fetch body's, as undici's (fetchBodyError).
+type streamCausedError interface {
+	streamErrorCause() any
 }
 
 func newStreamManager() *streamManager {
@@ -272,9 +271,9 @@ func (sm *streamManager) finishGoToJS(s *managedStream, err error) {
 	if err != nil {
 		chunk.Done = false
 		chunk.Err = err.Error()
-		var coded streamCodedError
-		if errors.As(err, &coded) {
-			chunk.ErrCode, chunk.Errno = coded.streamErrorCode()
+		var caused streamCausedError
+		if errors.As(err, &caused) {
+			chunk.Cause = caused.streamErrorCause()
 		}
 		s.err = err
 	}

@@ -1570,15 +1570,22 @@ function parseSingleRangeHeaderValue(value, allowWhitespace) {
 }
 
 // The "blob" branch of https://fetch.spec.whatwg.org/#concept-scheme-fetch:
-// the response to request, a Request whose URL is a blob: URL, or null for a
-// network error. Its URL is the one the request parsed: the Blob is the one
-// that URL named then, even if it has been revoked since.
+// the response to request, a Request whose URL is a blob: URL, or the
+// message of a network error. Its URL is the one the request parsed: the
+// Blob is the one that URL named then, even if it has been revoked since.
 internal.fetchBlobURL = function(request) {
 	var state = requestStates.get(request);
 	var entry = state.blobURLEntry;
-	if (state.method !== 'GET' || entry === null) return null;
+	// A network error is undici's message for it. A blob: URL with a query
+	// names no Blob; undici says so in a message of its own when the query
+	// is not empty.
+	var hash = state.url.indexOf('#');
+	var withoutFragment = hash >= 0 ? state.url.slice(0, hash) : state.url;
+	var query = withoutFragment.indexOf('?');
+	if (query >= 0 && query < withoutFragment.length - 1) return 'NetworkError when attempting to fetch resource.';
+	if (state.method !== 'GET' || entry === null) return 'invalid method';
 	var blob = entry.object;
-	if (!internal.isBlob(blob)) return null;
+	if (!internal.isBlob(blob)) return 'invalid method';
 	var bytes = internal.blobBytes(blob);
 	var type = internal.blobType(blob);
 	var fullLength = bytes.length;
@@ -1589,7 +1596,7 @@ internal.fetchBlobURL = function(request) {
 		headerList = [['content-length', String(fullLength)], ['content-type', type]];
 	} else {
 		var range = parseSingleRangeHeaderValue(rangeHeader, true);
-		if (range === null) return null;
+		if (range === null) return 'failed to fetch the data URL';
 		var rangeStart = range[0], rangeEnd = range[1];
 		if (rangeStart === null) {
 			// A suffix range: the last rangeEnd bytes. For a suffix longer
@@ -1597,11 +1604,11 @@ internal.fetchBlobURL = function(request) {
 			// selects the whole representation then (RFC 9110, 14.1.3), and
 			// a suffix of no bytes, like a Blob of none, selects nothing,
 			// which is a network error here as a start past the end is.
-			if (rangeEnd === 0 || fullLength === 0) return null;
+			if (rangeEnd === 0 || fullLength === 0) return "Range start is greater than the blob's size.";
 			rangeStart = rangeEnd >= fullLength ? 0 : fullLength - rangeEnd;
 			rangeEnd = fullLength - 1;
 		} else {
-			if (rangeStart >= fullLength) return null;
+			if (rangeStart >= fullLength) return "Range start is greater than the blob's size.";
 			if (rangeEnd === null || rangeEnd >= fullLength) rangeEnd = fullLength - 1;
 		}
 		// The Blob's bytes never change, so the body may view them.
@@ -1616,8 +1623,7 @@ internal.fetchBlobURL = function(request) {
 	}
 	var object = Object.create(Response.prototype);
 	var responseState = newResponseState(object, 'basic');
-	var hash = state.url.indexOf('#');
-	responseState.url = hash >= 0 ? state.url.slice(0, hash) : state.url;
+	responseState.url = withoutFragment;
 	responseState.status = status;
 	responseState.statusText = statusText;
 	var headersState = headerStates.get(responseState.headers);
