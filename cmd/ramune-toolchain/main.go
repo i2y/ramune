@@ -17,6 +17,7 @@ import (
 	goruntime "runtime"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/evanw/esbuild/pkg/api"
@@ -170,29 +171,44 @@ func (s *stringSliceFlag) Set(v string) error {
 }
 
 func findRamuneModPath() string {
-	exe, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	dir := filepath.Dir(exe)
-	for dir != "/" && dir != "." {
-		modFile := filepath.Join(dir, "go.mod")
-		if data, err := os.ReadFile(modFile); err == nil {
-			if strings.Contains(string(data), "module github.com/i2y/ramune") {
-				return dir
-			}
+	if exe, err := os.Executable(); err == nil {
+		if dir := findRamuneModDir(filepath.Dir(exe)); dir != "" {
+			return dir
 		}
-		dir = filepath.Dir(dir)
 	}
-	cwd, _ := os.Getwd()
-	for cwd != "/" && cwd != "." {
-		modFile := filepath.Join(cwd, "go.mod")
-		if data, err := os.ReadFile(modFile); err == nil {
-			if strings.Contains(string(data), "module github.com/i2y/ramune") {
-				return cwd
-			}
+	if cwd, err := os.Getwd(); err == nil {
+		return findRamuneModDir(cwd)
+	}
+	return ""
+}
+
+// findRamuneModDir returns dir or the nearest of its parents whose go.mod is
+// the module github.com/i2y/ramune, or "" if there is none.
+func findRamuneModDir(dir string) string {
+	for {
+		if data, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil && goModulePath(data) == "github.com/i2y/ramune" {
+			return dir
 		}
-		cwd = filepath.Dir(cwd)
+		// The root is its own parent: filepath.Dir of "/" is "/", and of
+		// a volume such as `C:\` that volume.
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+// goModulePath returns the module path that the module directive of the
+// go.mod file data declares, or "" if it has none.
+func goModulePath(data []byte) string {
+	for _, line := range strings.Split(string(data), "\n") {
+		if f := strings.Fields(line); len(f) >= 2 && f[0] == "module" {
+			if p, err := strconv.Unquote(f[1]); err == nil {
+				return p
+			}
+			return f[1]
+		}
 	}
 	return ""
 }
