@@ -390,4 +390,54 @@ module.exports = [
     }
     return [lines, console._stdout === process.stdout, console._stderr === process.stderr];
   },
+  // 31: what the global console reads when it writes.
+  () => {
+    const keys = ['_stdoutErrorHandler', '_stderrErrorHandler', '_ignoreErrors'];
+    const shapes = [keys.map((k) => attributes(console, k)), console._stdoutErrorHandler.length, console._stdoutErrorHandler.name,
+      console._stdoutErrorHandler === console._stderrErrorHandler, console._ignoreErrors];
+    const calls = [];
+    const handler = () => {};
+    const sink = new (require('events'))();
+    sink.write = function(chunk, callback) { calls.push([String(chunk), callback === handler ? 'handler' : typeof callback]); return true; };
+    const saved = [console._stdout, console._stdoutErrorHandler, console._ignoreErrors];
+    console._stdout = sink;
+    try {
+      console.log('default');
+      console._stdoutErrorHandler = handler;
+      console.log('handler');
+      console._ignoreErrors = false;
+      console.log('errors not ignored');
+    } finally {
+      console._stdout = saved[0];
+      console._stdoutErrorHandler = saved[1];
+      console._ignoreErrors = saved[2];
+    }
+    return [shapes, calls, sink.listenerCount('error')];
+  },
+  // 32: console.clear writes to a terminal unless TERM is dumb.
+  () => {
+    const calls = [];
+    const sink = new (require('events'))();
+    sink.write = function(chunk) { calls.push(String(chunk)); return true; };
+    const saved = console._stdout;
+    const term = process.env.TERM;
+    console._stdout = sink;
+    try {
+      console.clear();
+      sink.isTTY = true;
+      delete process.env.TERM;
+      console.clear();
+      process.env.TERM = 'dumb';
+      console.clear();
+      process.env.TERM = 'xterm';
+      console.clear();
+    } finally {
+      console._stdout = saved;
+      if (term === undefined) delete process.env.TERM;
+      else process.env.TERM = term;
+    }
+    return calls;
+  },
+  // 33: the global console's non-enumerable string keys.
+  () => Reflect.ownKeys(console).filter((k) => typeof k === 'string' && !Object.getOwnPropertyDescriptor(console, k).enumerable),
 ];

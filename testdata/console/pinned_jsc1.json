@@ -21,5 +21,15 @@
       ]
     ],
     "reason": "Node tables the entries of a Map or Set iterator without advancing it (V8's previewEntries); neither engine gives them, so Ramune tables the iterator as the object it is, as inspect does not list its entries"
+  },
+  "33": {
+    "result": [
+      "_stdoutErrorHandler",
+      "_stderrErrorHandler",
+      "_ignoreErrors",
+      "_stdout",
+      "_stderr"
+    ],
+    "reason": "Node's global console also has _times, the start times of its timers (lib/internal/console/constructor.js); Ramune's console keeps its timers in the Console Standard's timer table, which it does not expose"
   }
 }

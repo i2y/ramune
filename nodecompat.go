@@ -2253,10 +2253,14 @@ func nodeCompatJSSource() string {
 	// Node's global console writes to the process.stdout and process.stderr
 	// it finds when it first writes, or to the streams console._stdout and
 	// console._stderr are set to (kBindStreamsLazy of
-	// lib/internal/console/constructor.js), and keeps the errors of a write
-	// to itself (kWriteToConsole). While it is bound to the runtime's own
-	// stdio stream and that stream is not made yet, nothing can tell a write
-	// through the stream from the write console_runtime.js makes itself.
+	// lib/internal/console/constructor.js), and unless console._ignoreErrors
+	// is false keeps the errors of a write to itself, giving the stream
+	// console._stdoutErrorHandler or console._stderrErrorHandler as the
+	// write's callback (kWriteToConsole). Node makes process.stdout when the
+	// console first writes. Here a console bound to the runtime's own stdio
+	// stream writes straight to the runtime's output until the stream is made
+	// (making it takes milliseconds), which only a script that changes the
+	// stream's prototypes can tell apart.
 	var stdioStreamBinding = {};
 	var consoleStreams = { __proto__: null, stdout: undefined, stderr: undefined };
 	function consoleStream(which) {
@@ -2277,13 +2281,18 @@ func nodeCompatJSSource() string {
 			}
 		};
 	}
-	var consoleWriteErrorHandlers = { __proto__: null, stdout: consoleWriteErrorHandler('stdout'), stderr: consoleWriteErrorHandler('stderr') };
 	function consoleWrite(which, string) {
+		var ignoreErrors = nodeConsole._ignoreErrors;
 		var stream = consoleStream(which);
+		var errorHandler = which === 'stdout' ? nodeConsole._stdoutErrorHandler : nodeConsole._stderrErrorHandler;
 		if (stream === undefined && consoleStreams[which] === stdioStreamBinding) return false;
+		if (ignoreErrors === false) {
+			stream.write(string);
+			return true;
+		}
 		try {
 			if (stream.listenerCount('error') === 0) stream.once('error', consoleNoop);
-			stream.write(string, consoleWriteErrorHandlers[which]);
+			stream.write(string, errorHandler);
 		} catch (e) {
 			if (nodeErrors().isStackOverflowError(e)) throw e;
 		} finally {
@@ -2304,6 +2313,29 @@ func nodeCompatJSSource() string {
 			set(value) { consoleStreams[which] = value; },
 		};
 	}
+	// console.clear clears a terminal through the console's stdout, unless
+	// TERM is dumb, as Node's does (cursorTo and clearScreenDown of
+	// lib/internal/readline/callbacks.js).
+	function consoleClear() {
+		var stream = consoleStream('stdout');
+		if (stream === undefined && consoleStreams.stdout === stdioStreamBinding) {
+			if (!__go_tty_isatty(1)) return;
+			stream = reflectApply(stdioGetters.stdout, p, []);
+		}
+		if (stream.isTTY && p.env.TERM !== 'dumb') {
+			stream.write('\u001b[1;1H');
+			stream.write('\u001b[0J');
+		}
+	}
+	function consoleDataProperty(value) {
+		return { __proto__: null, value: value, writable: true, enumerable: false, configurable: true };
+	}
+	// In the order of Node's (kBindProperties, then kBindStreamsLazy). Its
+	// _times, the timers' start times, is not here: the console's timers
+	// are the Console Standard's (console_runtime.js).
+	objectDefineProperty(nodeConsole, '_stdoutErrorHandler', consoleDataProperty(consoleWriteErrorHandler('stdout')));
+	objectDefineProperty(nodeConsole, '_stderrErrorHandler', consoleDataProperty(consoleWriteErrorHandler('stderr')));
+	objectDefineProperty(nodeConsole, '_ignoreErrors', consoleDataProperty(true));
 	objectDefineProperty(nodeConsole, '_stdout', consoleStreamProperty('stdout'));
 	objectDefineProperty(nodeConsole, '_stderr', consoleStreamProperty('stderr'));
 	// The console publishes its calls to the diagnostics channels
@@ -2326,7 +2358,7 @@ func nodeCompatJSSource() string {
 			error: exports.channel('console.error'),
 		};
 	});
-	ramuneUtilBridge.setConsoleSinks(consoleWrite, consolePublish);
+	ramuneUtilBridge.setConsoleSinks(consoleWrite, consolePublish, consoleClear);
 
 	// --- Read handles: process.stdin and tty.ReadStream ---
 	// A read handle reads a file descriptor as libuv's stream handles do

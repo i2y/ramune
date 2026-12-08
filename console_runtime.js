@@ -85,13 +85,16 @@ var goConsoleNow = globalThis.__go_console_now;
 // runs: nodeWrite(stream, text) writes text through process.stdout or
 // process.stderr and returns true, or returns false for the console to
 // write it itself; nodePublish(name, args) publishes the arguments of a call
-// to the diagnostics channel console.<name>.
+// to the diagnostics channel console.<name>; nodeClear() clears a terminal
+// through process.stdout.
 var nodeWrite = null;
 var nodePublish = null;
+var nodeClear = null;
 objectDefineProperty(utilBridge, 'setConsoleSinks', {
-	value: function setConsoleSinks(write, publish) {
+	value: function setConsoleSinks(write, publish, clear) {
 		nodeWrite = write;
 		nodePublish = publish;
+		nodeClear = clear;
 	},
 	writable: false,
 	enumerable: false,
@@ -424,7 +427,8 @@ var assertOp = (...args) => {
 };
 var clearOp = () => {
 	// Console Standard clear. https://console.spec.whatwg.org/#clear
-	if (typeof goTTYIsatty === 'function' && goTTYIsatty(1)) goStdoutRaw('\u001b[1;1H\u001b[0J');
+	if (nodeClear !== null) nodeClear();
+	else if (typeof goTTYIsatty === 'function' && goTTYIsatty(1)) goStdoutRaw('\u001b[1;1H\u001b[0J');
 	groupStack.length = 0;
 };
 var countOp = (...args) => {
