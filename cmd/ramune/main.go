@@ -1033,16 +1033,29 @@ func findEntryPoint(dir string) (string, []string, error) {
 
 // isTypeScript checks if the file is TypeScript.
 func isTypeScript(filename string) bool {
-	ext := filepath.Ext(filename)
-	return ext == ".ts" || ext == ".tsx"
+	switch filepath.Ext(filename) {
+	case ".ts", ".tsx", ".mts", ".cts":
+		return true
+	}
+	return false
 }
 
 // transformTypeScript transpiles TypeScript to JavaScript via tsgo's
 // emit pipeline. ModuleKindCommonJS makes tsgo produce `exports.foo = foo`
 // / `module.exports = …` directly, so no post-processing is needed.
 func transformTypeScript(filename string, code []byte) ([]byte, error) {
+	// .mjs, .cjs, .mts and .cts force their module kind whatever the
+	// options say. Feed them as .js or .ts, so that tsgo emits CommonJS, as
+	// the runtime's own loader does (transpileSource in nodecompat_esm.go).
+	feedName := filepath.Base(filename)
+	switch filepath.Ext(feedName) {
+	case ".mjs", ".cjs":
+		feedName = strings.TrimSuffix(feedName, filepath.Ext(feedName)) + ".js"
+	case ".mts", ".cts":
+		feedName = strings.TrimSuffix(feedName, filepath.Ext(feedName)) + ".ts"
+	}
 	opts := tsgotranspile.Options{
-		FileName:               filepath.Base(filename),
+		FileName:               feedName,
 		Target:                 tsgoTarget(),
 		Module:                 core.ModuleKindCommonJS,
 		ExperimentalDecorators: true,
@@ -1065,35 +1078,57 @@ func transformTypeScript(filename string, code []byte) ([]byte, error) {
 	return []byte(r.JS), nil
 }
 
-// isESM detects if the code uses ESM syntax.
+// isESM reports whether the file filename, of code, is an ES module: a .mjs
+// file, or one that is not a .cjs or .cts file and that its package scope's
+// "type": "module" or its syntax (import and export statements,
+// import.meta) makes one.
 func isESM(filename string, code []byte) bool {
-	// .mjs files are always ESM, and .cjs and .cts files CommonJS.
-	if strings.HasSuffix(filename, ".mjs") {
+	switch filepath.Ext(filename) {
+	case ".mjs":
 		return true
-	}
-	if strings.HasSuffix(filename, ".cjs") || strings.HasSuffix(filename, ".cts") {
+	case ".cjs", ".cts":
 		return false
 	}
-	// Check for package.json "type": "module"
-	if filename != "-" {
-		dir := filepath.Dir(filename)
-		for dir != "/" && dir != "." {
-			pkgJSON := filepath.Join(dir, "package.json")
-			if data, err := os.ReadFile(pkgJSON); err == nil {
-				if strings.Contains(string(data), `"type":"module"`) ||
-					strings.Contains(string(data), `"type": "module"`) {
-					return true
-				}
-				break
-			}
-			dir = filepath.Dir(dir)
-		}
+	if filename != "-" && packageScopeType(filename) == "module" {
+		return true
 	}
 	// Check for import/export keywords, and import.meta, which Node's
 	// module syntax detection takes too.
 	src := string(code)
 	importRe := regexp.MustCompile(`(?m)^\s*(import\s+|export\s+(default\s+|const\s+|function\s+|class\s+|let\s+|var\s+|\{))`)
 	return importRe.MatchString(src) || importcall.UsesImportMeta(src, filename)
+}
+
+// packageScopeType returns the "type" field of the package.json of the
+// package scope of the file filename, which Node's GetPackageScopeConfig
+// finds: the first package.json in the file's directory or a parent of it,
+// up to the root, but not one directly inside a node_modules directory. It
+// returns "" when there is none, or when that package.json has no "type"
+// or does not parse.
+func packageScopeType(filename string) string {
+	abs, err := filepath.Abs(filename)
+	if err != nil {
+		return ""
+	}
+	for dir := filepath.Dir(abs); filepath.Base(dir) != "node_modules"; {
+		if data, err := os.ReadFile(filepath.Join(dir, "package.json")); err == nil {
+			var pkg struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(data, &pkg) != nil {
+				return ""
+			}
+			return pkg.Type
+		}
+		// The root is its own parent: filepath.Dir of "/" is "/", and of
+		// a volume such as `C:\` that volume.
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ""
 }
 
 // isTypeScriptModule reports whether the TypeScript file filename, of code,
