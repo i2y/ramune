@@ -6,7 +6,7 @@
 
 > **A JS/TS runtime with soundness-gated AOT native compilation.** Embed it in Go, or self-host Cloudflare Workers-style handlers on your own infrastructure.
 
-📖 **Docs site:** [i2y.github.io/ramune](https://i2y.github.io/ramune/)
+📖 **Documentation:** [i2y.github.io/ramune/docs](https://i2y.github.io/ramune/docs/) ([日本語](https://i2y.github.io/ramune/docs/ja/)) · **Home:** [i2y.github.io/ramune](https://i2y.github.io/ramune/)
 
 Ramune solves four concrete problems:
 
@@ -224,7 +224,7 @@ ramune compile server.ts -o myserver --http --minify
 
 The compiled binary embeds the bundled JS via `go:embed` and runs on Ekuma, or on JavaScriptCore with `--tags jsc`; on macOS a JavaScriptCore binary is codesigned with the JIT entitlement.
 
-Options: `--http` (Ramune.serve event loop), `--minify` (esbuild minification). Output binary is ~100MB, or ~88MB with `--tags jsc` (linter/formatter/checker are not included — only the runtime).
+Options: `--minify` (esbuild minification). Output binary is ~100MB, or ~88MB with `--tags jsc` (linter/formatter/checker are not included — only the runtime).
 
 > **Note:** A binary compiled with `--tags jsc` loads JavaScriptCore dynamically at runtime, so the target machine must have JSC available (macOS: built-in, Linux: `libjavascriptcoregtk`). A binary on Ekuma needs nothing on the target machine; ship Ekuma's Unicode notices with it.
 
@@ -303,9 +303,9 @@ The picker is soundness-gated: it accepts a function only when every signature t
 
 Soundness is proven, speed is not. Each extracted call pays a fixed JS↔Go bridge cost, so extraction can *regress* when the body does trivial per-call work, marshals a large array on every invocation, or hammers a method in a tight loop — `examples/hybrid/` shows one case where `sumSquares(xs)` over a 1000-element array is ~170× slower than plain JS on JSC + JIT (106 µs vs 0.62 µs per call), because marshalling the array costs far more than the loop itself. Rule of thumb: extract recursive or loop-heavy kernels with primitive arguments; leave frequently-called tight methods and array/object-arg APIs on the JS floor. The picker doesn't see these costs — it only proves semantic equivalence — so use `--hybrid-report` to pick targets and then measure.
 
-Accepts: primitive / `T[]` / `Promise<primitive>` signatures; pure classes (primitive fields, constructor-initialized, `this`-method bodies, `static` methods including cross-file calls); arithmetic, comparison, `%`, switch, `for` / `while` / `for-of`, template literals, `await`-on-extractable; `Math.*`, `Number.*`, string and array method safelists (`map`, `filter`, `forEach`, `some`, `every`, `find`, `findIndex`, `reduce`, `push`, `charAt`); named-interface struct params (including nested struct fields and literal union types like `"a" | "b"`); same-file `*JSFunc` callback params; module-scope `const` declarations extracted alongside the functions that reference them; `Map<string, primitive>` and `Set<primitive>` (`.has` / `.get` / `.set` / `.delete` / `.size` / `.clear`); array spread (`[a, ...rest]`).
+Accepts: primitive / `T[]` / `Promise<primitive>` signatures; pure classes (primitive fields, constructor-initialized, `this`-method bodies, `static` methods including cross-file calls); arithmetic, comparison, `%`, switch, `for` / `while` / `for-of`, template literals, `await`-on-extractable; `Math.*`, `Number.*`, string and array method safelists (`map`, `filter`, `forEach`, `some`, `every`, `find`, `findIndex`, `reduce`, `push`, `charAt`, `charCodeAt`; string methods work on UTF-8 bytes, so their results match JavaScript's for ASCII text only); named-interface struct params (including nested struct fields and literal union types like `"a" | "b"`); same-file `*JSFunc` callback params; module-scope `const` declarations extracted alongside the functions that reference them; `Map<string, primitive>` and `Set<primitive>` (`.has` / `.get` / `.set` / `.delete` / `.size` / `.clear`); array spread (`[a, ...rest]`).
 
-Rejects: inline object literal params, `Date` / `RegExp`, `try` / `catch` / `throw`, generics, generators, closure capture beyond params/locals, parameter mutation, class inheritance / `#private` / decorators / getters-setters, `str.charCodeAt`, and more. Full reason-code list in the extraction report; each rejection now ships an actionable hint suggesting how to rewrite for extraction (e.g., "use `s[i]` instead of `s.charCodeAt(i)`", "convert `Map<K, V>` keys to `string`").
+Rejects: inline object literal params, `Date` / `RegExp`, `try` / `catch` / `throw`, generics, generators, closure capture beyond params/locals, parameter mutation, class inheritance / `#private` / decorators / getters-setters, and more. Full reason-code list in the extraction report; each rejection ships an actionable hint suggesting how to rewrite for extraction (e.g., "hoist the body into a top-level `function` and pass it by name", "define non-generic specialisations for the concrete types you call this with").
 
 **vs `--native`:**
 
@@ -519,14 +519,17 @@ A built-in TUI module backed by the Charm stack ([Bubbletea](https://github.com/
 
 ```tsx
 /** @jsx Ramune.tui.h */
+const { Box, Text } = Ramune.tui;
 const init = () => ({ count: 0 });
 const update = (m, msg) =>
-  msg.type === "key" && msg.key === " " ? { ...m, count: m.count + 1 } : m;
+  msg.type === "key" && msg.key === " " ? { ...m, count: m.count + 1 }
+  : msg.type === "key" && msg.key === "q" ? Ramune.tui.Cmd.quit(m)
+  : m;
 const view = (m) =>
-  <box border="rounded" padding={[1, 2]}>
-    <text bold fg="12">Hello, Ramune.tui</text>
-    <text fg="245">space to increment · count: {m.count}</text>
-  </box>;
+  <Box border="rounded" padding={[1, 2]}>
+    <Text bold fg="12">Hello, Ramune.tui</Text>
+    <Text fg="245">space to increment, q to quit · count: {m.count}</Text>
+  </Box>;
 Ramune.tui.run({ init, update, view });
 ```
 
@@ -534,9 +537,9 @@ Ramune.tui.run({ init, update, view });
 
 **Cmd dispatch.** `Cmd.every(ms, msg)` for tick-driven async re-render, `Cmd.quit`, `Cmd.cancelEvery`.
 
-**Chord keymap.** vim + arrow defaults; register multi-key sequences like `g g` or `d d`.
+**Chord keymap.** `Ramune.tui.keymap(bindings)` matches keys and multi-key sequences like `g g` or `d d`; its `helpEntries()` feed `<Help>`.
 
-**Over SSH.** `Ramune.tui.serveSSH({ addr, program })` serves the same Bubbletea program via [wish](https://github.com/charmbracelet/wish); every connection gets its own isolated session.
+**Over SSH.** `Ramune.tui.serveSSH({ addr, hostKeyPath, init, update, view })` serves the same Bubbletea program via [wish](https://github.com/charmbracelet/wish); every connection gets its own isolated session.
 
 **Headless harness.** `Ramune.tui.test(program)` drives keys and returns frame snapshots; golden-test `view()` without a real TTY.
 
@@ -841,7 +844,7 @@ Ramune provides its own API namespace. `Bun.*` is available as an alias for back
 
 ### WebView (Desktop)
 
-Open native desktop webview windows from JavaScript (macOS, via [glaze](https://github.com/nicois/glaze) + purego):
+Open native desktop webview windows from JavaScript (macOS, Linux and Windows, via [glaze](https://github.com/crgimenes/glaze) + purego):
 
 ```go
 // Go setup — must run on main thread (macOS requirement)

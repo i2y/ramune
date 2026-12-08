@@ -1,11 +1,12 @@
 # Ramune landing page
 
-Static site served from GitHub Pages at `https://i2y.github.io/ramune/`.
+Static page served from GitHub Pages at `https://i2y.github.io/ramune/`. The
+documentation it links to is built from `../website/` (see its `build.sh`).
 
 Source lives in `src/`, prerendered via `react-dom/server` and bundled for the
-client via esbuild. Generated artifacts (`index.html`, `bundle.js`,
-`llms.txt`, `llms-full.txt`) are committed so GitHub Pages can serve the repo
-contents directly — no CI step required.
+client via esbuild. The workflow that publishes the site builds the generated
+artifacts (`index.html`, `bundle.js`, `llms.txt`, `llms-full.txt`) again; the
+committed copies let the page be previewed without a build.
 
 ## Build
 
@@ -59,8 +60,13 @@ warnings.
 
 ## Deploy
 
-GitHub Pages is configured to serve `main:/docs`. Once a change is merged to
-`main`, Pages picks it up automatically within a minute or two.
+The workflow `.github/workflows/pages.yml` builds this page (`npm ci && npm run
+build`) and the documentation of `../website/` (Zensical, served under
+`/ramune/docs/` and `/ramune/docs/ja/`), puts them together and publishes them
+to GitHub Pages on every push to `main` that touches either. Pages takes its
+source from "GitHub Actions" in the repository's settings. The links of the
+page into the documentation are relative (`docs/...`, `docs/ja/...` in
+Japanese), so open the built site, not this directory alone, to follow them.
 
 ## AI crawlers / WebFetch
 

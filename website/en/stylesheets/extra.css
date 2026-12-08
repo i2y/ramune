@@ -1,0 +1,79 @@
+/* Ramune's colours, as the landing page (docs/src/shared.jsx) has them:
+   blue #0A6FFF, aqua #3BB6FF, ink #0A1628. */
+:root {
+  --ramune-blue: #0a6fff;
+  --ramune-aqua: #3bb6ff;
+  --ramune-ink: #0a1628;
+}
+
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: var(--ramune-ink);
+  --md-primary-fg-color--light: #1d2d47;
+  --md-primary-fg-color--dark: #050b14;
+  --md-primary-bg-color: #ffffff;
+  --md-primary-bg-color--light: rgba(255, 255, 255, 0.7);
+  --md-accent-fg-color: var(--ramune-blue);
+  --md-accent-fg-color--transparent: rgba(10, 111, 255, 0.1);
+  --md-typeset-a-color: var(--ramune-blue);
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #0b1b3a;
+  --md-primary-fg-color--light: #16284d;
+  --md-primary-fg-color--dark: #050b14;
+  --md-primary-bg-color: #ffffff;
+  --md-primary-bg-color--light: rgba(255, 255, 255, 0.7);
+  --md-accent-fg-color: var(--ramune-aqua);
+  --md-accent-fg-color--transparent: rgba(59, 182, 255, 0.12);
+  --md-typeset-a-color: var(--ramune-aqua);
+}
+
+/* The hero of the overview: the gopher beside the pitch. */
+.ramune-hero {
+  display: flex;
+  align-items: center;
+  gap: 2rem;
+  margin: 0.5rem 0 1.5rem;
+}
+.ramune-hero__text {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.ramune-hero__text h1 {
+  margin: 0 0 0.6rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+.ramune-hero__tagline {
+  font-size: 1.05rem;
+  opacity: 0.85;
+}
+.ramune-hero__art {
+  flex: 0 0 15rem;
+}
+.ramune-hero__art img {
+  width: 100%;
+  height: auto;
+  filter: drop-shadow(0 10px 24px rgba(10, 111, 255, 0.25));
+}
+@media screen and (max-width: 44.9375em) {
+  .ramune-hero {
+    flex-direction: column-reverse;
+    align-items: flex-start;
+  }
+  .ramune-hero__art {
+    flex-basis: auto;
+    width: 10rem;
+  }
+}
+
+/* Figures of the gopher elsewhere (the about page) stay small. */
+.ramune-figure img {
+  max-width: 16rem;
+}
+
+/* Tables of features and APIs: narrow first columns do not wrap. */
+.md-typeset table:not([class]) td:first-child code {
+  white-space: nowrap;
+}

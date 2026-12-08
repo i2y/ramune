@@ -5,7 +5,7 @@
 ## Backends
 
 Two backends, same API:
-- **Ekuma** (default): [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in pure Go that implements nearly all of ES2026 (no `Intl`; `WebAssembly` runs on wazero's interpreter). No cgo and no shared library, so it builds for every Go target, Windows included. About 5× faster than goja on CPU and JSON benchmarks; scales 3.11× to 6 workers. Honors `ResourceLimits.MaxExecutionTime` (no memory limits). The npm binaries and `go install` without tags run on it.
+- **Ekuma** (default): [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in pure Go that implements nearly all of ES2026 (no `Intl`; `WebAssembly` runs on wazero's interpreter). No cgo and no shared library, so it builds for every Go target, Windows included. About 5× faster than goja on CPU and JSON benchmarks; scales 3.11× to 6 workers. Honors `ResourceLimits.MaxExecutionTime` (no memory limits). The prebuilt release binaries and `go install` without tags run on it.
 - **JSC** (`-tags jsc`): Apple JavaScriptCore via purego. JIT, macOS/Linux.
 
 ## Getting Started
@@ -113,7 +113,7 @@ Two backends, same API:
 
 ## Node.js Compatibility
 
-- [NodeCompat (nodecompat.go)](https://github.com/i2y/ramune/blob/main/nodecompat.go): path (100%), zlib (90%), fs (95%), os (95%), child_process (90%), events (95%), crypto (85% + crypto.subtle), url (95%), stream (95%), Buffer (99%), http/https (80%), assert (95%), http2 (75%), dns (95%), net/tls (70%), readline (95%), worker_threads (90%), querystring (100%), vm (70%), perf_hooks (basic), timers (95%), timers/promises (95%), util (95%), process (92%), dgram (70%), async_hooks (basic), tty (85%), module (Node's Module class and CommonJS loader, createRequire, Node's resolution), diagnostics_channel (95%), punycode (100%), console (95%). Many are Node's own lib/ modules over ports of its C++ bindings and libuv (see README's table)
+- [NodeCompat (nodecompat.go)](https://github.com/i2y/ramune/blob/main/nodecompat.go): path (100%), zlib (90%), fs (95%), os (95%), child_process (90%), events (95%), crypto (85% + crypto.subtle), url (95%), stream (95%), Buffer (99%), http/https (80%), assert (95%), http2 (75%), dns (95%), net (90%), tls (70%), readline (95%), worker_threads (90%), querystring (100%), vm (70%), perf_hooks (basic), timers (95%), timers/promises (95%), util (95%), process (92%), dgram (70%), async_hooks (basic), tty (85%), module (Node's Module class and CommonJS loader, createRequire, Node's resolution), diagnostics_channel (95%), punycode (100%), console (95%). Many are Node's own lib/ modules over ports of its C++ bindings and libuv (see README's table)
 - [npm Bundling (bundle.go)](https://github.com/i2y/ramune/blob/main/bundle.go): Dependencies() fetches from npm registry and bundles via esbuild (no npm/bun CLI required). Subpath imports supported (e.g., "react-dom/server"). PreloadJS() injects polyfills before bundles
 - [Package Registry (internal/registry/)](https://github.com/i2y/ramune/blob/main/internal/registry/): npm registry client, semver resolution, lockfile (ramune.lock)
 - [VM Module (vm_ekuma.go)](https://github.com/i2y/ramune/blob/main/vm_ekuma.go), [vm_jsc.go](https://github.com/i2y/ramune/blob/main/vm_jsc.go): vm.createContext, runInContext, runInNewContext, Script — isolated contexts (Ekuma realms, JSC contexts)

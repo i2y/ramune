@@ -1,0 +1,130 @@
+# Web platform APIs
+
+Ramune implements the WinterTC Minimum Common Web API (ECMA-429), the shared API surface used across non-browser JavaScript runtimes. You can use `fetch`, streams, encoding, events, timers, cryptography, workers-oriented message APIs and more with the same surface on both Ramune backends.
+
+```js
+const response = await fetch("https://example.com/");
+console.log(response.status);
+console.log(await response.text());
+```
+
+## API coverage
+
+Ramune implements the [WinterTC Minimum Common Web API](https://min-common-api.proposal.wintertc.org/) (ECMA-429), the standard API surface shared across non-browser JS runtimes (Deno, Cloudflare Workers, Bun, Node.js). The implementation is Go-side, so the Web API surface is consistent across both backends (JSC and Ekuma), and the APIs below behave identically on both. `WebAssembly` is JavaScriptCore's own on JSC and runs on wazero's interpreter on Ekuma.
+
+| API | Status |
+|-----|--------|
+| `fetch` / `Headers` / `Request` / `Response` | Supported (Go net/http backend; a response body is a byte stream the network fills as the script reads it; removes gzip, deflate and brotli content codings, not zstd; refuses the Fetch Standard's bad ports, as `WebSocket` does; network errors are Node's `TypeError('fetch failed')` with undici's causes, a request follows at most 20 redirects, and undici's timeouts apply: 10 s to connect, 300 s for the response's head and between body data) |
+| `ReadableStream` / `WritableStream` / `TransformStream` | Supported (pipeTo, pipeThrough, tee, BYOB, async iterator) |
+| `ReadableStreamBYOBReader` / `ReadableByteStreamController` | Supported |
+| `CompressionStream` / `DecompressionStream` | Supported (gzip, deflate, deflate-raw, brotli) |
+| `TextEncoder` / `TextDecoder` | Supported (UTF-8 encoding; decoding in every Encoding Standard encoding) |
+| `TextEncoderStream` / `TextDecoderStream` | Supported |
+| `crypto.subtle` | Supported (digest, sign/verify, encrypt/decrypt, importKey/exportKey, deriveBits/deriveKey) |
+| `crypto.getRandomValues` / `randomUUID` | Supported |
+| `Blob` / `File` / `FormData` | Supported (stream, bytes, slice, MIME normalization) |
+| `URL.createObjectURL` / `revokeObjectURL` | Supported (`blob:` URLs, fetched with `Range` support) |
+| `FileReader` / `ProgressEvent` | Supported |
+| `AbortController` / `AbortSignal` | Supported (timeout, abort, any) |
+| `EventTarget` / `Event` / `CustomEvent` | Supported (addEventListener, once, signal, handleEvent) |
+| `ErrorEvent` / `PromiseRejectionEvent` / `MessageEvent` | Supported |
+| `MessageChannel` / `MessagePort` | Supported |
+| `BroadcastChannel` | Supported (between the channels of one runtime) |
+| `DOMException` | Supported (all legacy error codes) |
+| `URL` / `URLSearchParams` / `URLPattern` | Supported |
+| `location` / `WorkerLocation` | Supported with `WithLocation(url)` or `--location <url>`, which give the runtime a URL and an origin (see below) |
+| `WebSocket` / `CloseEvent` | Supported (WHATWG client; server-side via Ramune.serve) |
+| `Performance` / `performance.now` | Supported (mark, measure, getEntries, PerformanceObserver, timeOrigin, resource timing of `fetch()` with Server-Timing) |
+| `SharedArrayBuffer` / `Atomics` | Supported (shared with worker threads; `Atomics.wait`, `notify` and `waitAsync`; growable only on Ekuma) |
+| `structuredClone` | Supported (HTML structured serialization; transfers ArrayBuffers and MessagePorts) |
+| `atob` / `btoa` | Supported |
+| `setTimeout` / `setInterval` / `queueMicrotask` | Supported |
+| `navigator` | Supported (`userAgent`; with Node.js compatibility, Node's `Navigator`: `hardwareConcurrency`, `language`, `languages`, `platform`, `locks`) |
+| `navigator.locks` / `LockManager` / `Lock` | Supported with Node.js compatibility (Node's Web Locks implementation; shared with the worker threads of one Runtime tree, isolated between independent Runtimes) |
+| `reportError` / `onerror` / `onunhandledrejection` | Supported |
+| `CountQueuingStrategy` / `ByteLengthQueuingStrategy` | Supported |
+| `WebAssembly` | Supported (compile, instantiate, validate, streaming; no shared memories on Ekuma) |
+| `console` | Supported (all 19 Console Standard operations, with Node.js-compatible inspection and formatting) |
+
+## Give the runtime a location and an origin
+
+A runtime has no URL of its own: its origin is opaque (it serializes as `"null"`), and `fetch()` and `Request` throw a `TypeError` for a relative URL. `ramune.WithLocation(url)` in Go, or `--location <url>` for `ramune run` and `ramune repl`, gives it one, as Deno's `--location` does. The URL must be an absolute `http` or `https` URL.
+
+```go
+rt, _ := ramune.New(ramune.NodeCompat(), ramune.WithLocation("https://example.com/app/"))
+rt.Eval(`location.origin`)              // "https://example.com"
+rt.Eval(`new Request("api/items").url`) // "https://example.com/app/api/items"
+```
+
+- `globalThis.location` is a read-only `WorkerLocation`, as in a web worker.
+- `fetch()`, `Request`, `Response.redirect()` and `new WebSocket()` resolve relative URLs against it.
+- Its origin is the origin of `URL.createObjectURL()`'s `blob:` URLs and of `BroadcastChannel` messages.
+
+## Check WPT conformance
+
+Ramune's Web API implementations are validated against the [Web Platform Tests](https://github.com/web-platform-tests/wpt) (WPT) suite:
+
+```bash
+make test-wpt   # run WPT conformance tests
+```
+
+The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. **The table's numbers are for Ekuma, the default backend.** For JavaScriptCore, the total is 55365 passed of 62561 subtests (88.5%). Ekuma fails the compression, scripting and WebAssembly tests that need a shared WebAssembly memory, more WebAssembly tests (JS string builtins, JS promise integration, exception handling's `Tag` and `Exception`, resizable buffers, and imports with an empty module name, which wazero rejects), and the one that needs an immutable global prototype, all of which JavaScriptCore passes, and passes four that JavaScriptCore fails. Three tests of WebAssembly's garbage collection proposal run no assertions on Ekuma and are not counted.
+
+Most of the remaining failures fall into a few groups:
+
+- `.tentative` tests of drafts: all 5978 WebCryptoAPI failures (the Modern Algorithms draft, Ed448 and X448), and half of the WebAssembly failures (ESM integration, type reflection, shared memory, exception handling).
+- Blob and File types parsed as MIME types (mimesniff), which the File API has not adopted ([w3c/FileAPI#43](https://github.com/w3c/FileAPI/issues/43)).
+- Forbidden request headers, which a server runtime does not restrict (most of fetch/api/headers), and the HTTP cache, which `fetch()` does not keep (most of fetch/api/request).
+- `XMLHttpRequest`, workers, and `SharedArrayBuffer` made from shared `WebAssembly.Memory`, which neither engine supports here.
+- URLPattern features newer than the bundled urlpattern-polyfill.
+- Timer handles: with the Node.js APIs, `setTimeout` and `setInterval` return Node's `Timeout` objects rather than numbers, as in Node.js and Bun (one webidl subtest).
+
+| Category | Passed | Subtests | Pass rate |
+|----------|-------:|---------:|----------:|
+| encoding | 11692 | 11790 | 99.2% |
+| url | 4818 | 4818 | 100% |
+| urlpattern | 757 | 809 | 93.6% |
+| dom/abort | 35 | 35 | 100% |
+| dom/events | 41 | 41 | 100% |
+| dom (idlharness) | 219 | 219 | 100% |
+| web-locks | 114 | 119 | 95.8% |
+| compression | 320 | 336 | 95.2% |
+| streams | 1404 | 1416 | 99.2% |
+| webmessaging | 53 | 58 | 91.4% |
+| FileAPI | 523 | 555 | 94.2% |
+| hr-time | 34 | 36 | 94.4% |
+| performance-timeline | 98 | 100 | 98.0% |
+| resource-timing | 82 | 86 | 95.3% |
+| user-timing | 117 | 117 | 100% |
+| html/webappapis/atob | 380 | 380 | 100% |
+| html/webappapis/timers | 10 | 10 | 100% |
+| html/webappapis/microtask-queuing | 6 | 6 | 100% |
+| html/webappapis/structured-clone | 133 | 134 | 99.3% |
+| html/webappapis/scripting | 5 | 9 | 55.6% |
+| html/webappapis/system-state-and-capabilities | 7 | 12 | 58.3% |
+| html/infrastructure/safe-passing-of-structured-data | 133 | 134 | 99.3% |
+| fetch/api/headers | 178 | 286 | 62.2% |
+| fetch/api/request | 296 | 427 | 69.3% |
+| fetch/api/response | 229 | 231 | 99.1% |
+| fetch/api/body | 23 | 23 | 100% |
+| fetch/api (idlharness) | 149 | 150 | 99.3% |
+| fetch/data-urls | 154 | 154 | 100% |
+| fetch/range | 33 | 36 | 91.7% |
+| xhr/formdata | 39 | 39 | 100% |
+| mimesniff/mime-types | 1294 | 1898 | 68.2% |
+| console | 51 | 51 | 100% |
+| webidl | 296 | 303 | 97.7% |
+| wasm/jsapi | 1018 | 1163 | 87.5% |
+| wasm/webapi | 280 | 284 | 98.6% |
+| WebCryptoAPI | 29989 | 35967 | 83.4% |
+| websockets | 227 | 294 | 77.2% |
+| **Total** | **55237** | **62526** | **88.3%** |
+
+WPT checkout is required (`test/wpt/`). See `make test-wpt` output for setup instructions.
+
+## Next steps
+
+- [Node.js compatibility](node.md) for Node core modules and file-based `require()`.
+- [Ramune and Bun APIs](bun.md) for server, file, password, build and SQLite helpers.
+- [Requirements and limitations](limitations.md) for WebAssembly and engine-specific limits.
+- [CLI commands](cli.md#ramune-run) for the `--location` flag.

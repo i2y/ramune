@@ -19,7 +19,7 @@ ramune setup-jit   # macOS only: enable JSC JIT for full performance
 go install -tags nosqlite -ldflags="-s -w" github.com/i2y/ramune/cmd/ramune@latest
 ```
 
-The `ramune` binary (~100MB, ~90MB with `-tags jsc`) holds the runtime. `ramune-toolchain` (~150MB) is a separate dev-only binary that `ramune` exec-dispatches to for `check` / `fmt` / `lint` / `compile` / `transpile` / `typegen`. Splitting the tsgo + rslint + gotranspiler trees out of the main binary keeps `ramune run` / `serve` / `eval` startup fast. If you only run / serve / eval / repl / test, you can skip `ramune-toolchain`. The npm package's binaries run on Ekuma.
+The `ramune` binary (~100MB, ~90MB with `-tags jsc`) holds the runtime. `ramune-toolchain` (~150MB) is a separate dev-only binary that `ramune` exec-dispatches to for `check` / `fmt` / `lint` / `compile` / `transpile` / `typegen`. Splitting the tsgo + rslint + gotranspiler trees out of the main binary keeps `ramune run` / `serve` / `eval` startup fast. If you only run / serve / eval / repl / test, you can skip `ramune-toolchain`. The prebuilt binaries of each GitHub release (macOS arm64, Linux x64/arm64, Windows x64/arm64; both binaries in one archive) run on Ekuma.
 
 ## CLI Commands
 
@@ -492,9 +492,9 @@ Enabled via `ramune.NodeCompat()`:
 | zlib | 90% | Node's own lib/zlib.js over a Go translation of zlib 1.4 (the same bytes as zlib 1.4): streams, callbacks and *Sync for gzip, deflate, deflateRaw and unzip, Brotli (no custom dictionaries), crc32; no zstd, no ZIP API |
 | os | 95% | Node's own lib/os.js over translations of libuv 1.52.1 (macOS and Linux): platform, arch, hostname, type, release, cpus, totalmem, freemem, loadavg, networkInterfaces, userInfo, getPriority/setPriority, availableParallelism, tmpdir, EOL, devNull; os.constants as Node's (errno, signals, priority and dlopen of the platform, generated from Node's and libuv's sources) and the constants module |
 | events | 95% | Node's own lib/events.js: EventEmitter, events.once, events.on, getEventListeners, setMaxListeners, captureRejections, errorMonitor |
-| http/https | 80% | http.request, http.get, http.createServer with streaming response (Go net/http backend) |
+| http/https | http 95%, https 80% | http is Node's own lib/http.js over a port of node_http_parser.cc and a Go translation of llhttp 9.4.4, on Node's net (macOS, Linux): Server, ClientRequest, Agent keep-alive, pipelining, upgrade, CONNECT, 1xx, trailers, timeouts. https: request, get, createServer over Go net/http |
 | http2 | 75% | connect, createServer, createSecureServer, trailers, multiplexing, h2c |
-| net/tls | 70% | net.Socket, net.createConnection, net.createServer, tls.connect (async goroutines) |
+| net/tls | net 90%; tls 70% | net: Node's own lib/net.js over ports of stream_wrap, tcp_wrap and pipe_wrap and a Go translation of libuv 1.52.1's Unix streams (macOS and Linux): Socket, Server, createConnection, createServer, backpressure, half-open sockets, unix domain sockets, onread user buffers, autoSelectFamily, BlockList and SocketAddress; no IPC pipes; Windows keeps the earlier implementation. tls: tls.connect and tls.createServer (async goroutines) |
 | Buffer | 99% | Node's own lib/buffer.js and string_decoder |
 | url | 95% | Node's own lib/url.js over Ramune's WHATWG URL: parse, format, resolve, fileURLToPath, pathToFileURL, urlToHttpOptions, domainToASCII, domainToUnicode |
 | assert | 95% | Node's own lib/assert.js and assert/strict: ok (its message shows the source of the call), equal, strictEqual, deepStrictEqual, partialDeepStrictEqual, throws, rejects, doesNotThrow, doesNotReject, match, ifError, fail, AssertionError, Assert |
@@ -673,7 +673,7 @@ Run `make bench` to reproduce.
 - **HTTP self-fetch**: Ramune.serve() handlers cannot fetch their own server (same JS context deadlock).
 - **Windows**: no JSC backend; Windows builds run on Ekuma, the default.
 - **Multi-worker scaling (JSC)**: Scaling flattens around 3-4 workers on macOS due to JSC JIT contention and purego FFI overhead. Linux (libjavascriptcoregtk) may differ.
-- **Ekuma backend**: No JIT, so CPU-bound JS is slower than JSC. No `Intl`: Ramune does not link Ekuma's optional `intl` package, which adds about 9MB. `WebAssembly` runs on wazero's interpreter, tens of times slower than on JSC, without shared memories or `Memory.prototype.toResizableBuffer()`. `ResourceLimits` enforces `MaxExecutionTime` only; memory, stack and GC limits are ignored.
+- **Ekuma backend**: No JIT, so CPU-bound JS is slower than JSC. No `Intl`: Ramune does not link Ekuma's optional `intl` package, which adds about 9MB. `WebAssembly` runs on wazero's interpreter, tens of times slower than on JSC, without shared memories or `Memory.prototype.toResizableBuffer()`. `ResourceLimits` enforces `MaxExecutionTime` only; memory, stack and GC limits are ignored. V8's stack trace API (`Error.captureStackTrace`, `Error.stackTraceLimit`, `Error.prepareStackTrace` with CallSite objects) works over Ekuma's traces, which hold at most 16 calls.
 - **Worker termination on JavaScriptCore before 2.52**: Ramune stops a worker through JavaScriptCore's execution time limit, which counts one script execution at a time, and WebKitGTK and WPE before 2.52 (Ubuntu 22.04's `libjavascriptcoregtk-4.0` 2.50, for one) run each microtask as an execution of its own. So `worker.terminate()` does not stop a worker that loops in microtasks only, such as a recursive `queueMicrotask` or promise chain, until a single microtask runs for 20 ms of CPU time, and `Runtime.Close()` waits for that worker. A loop inside one function stops as it does elsewhere.
 - **Native module instance lifecycle**: Struct instances returned to JS are not automatically freed when JS GC collects the object. Cleaned up on Runtime.Close().
 - **Generic native exports**: Generic functions cannot be exposed as native module exports; wrap in a non-generic function.

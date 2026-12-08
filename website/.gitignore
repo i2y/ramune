@@ -1,0 +1,7 @@
+# What build.sh makes, and the copies it puts into ja/.
+/build/
+/.cache/
+/.venv/
+/.build-lock/
+/ja/stylesheets/
+/ja/assets/

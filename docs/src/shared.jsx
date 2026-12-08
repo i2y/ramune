@@ -13,8 +13,24 @@ const tr = (en, ja) => {
   return lang === "ja" ? ja : en;
 };
 
+// The page is prerendered in English. Once it has hydrated, ?lang=ja (where
+// the Japanese documentation links to it) switches it to Japanese, and the
+// toggle keeps the address in step, so either language can be linked to.
 function LangProvider({ children }) {
-  const [lang, setLang] = React.useState("en");
+  const [lang, setLangState] = React.useState("en");
+  React.useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("lang") === "ja") setLangState("ja");
+  }, []);
+  React.useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
+  const setLang = React.useCallback((l) => {
+    setLangState(l);
+    const url = new URL(window.location.href);
+    if (l === "ja") url.searchParams.set("lang", "ja");
+    else url.searchParams.delete("lang");
+    window.history.replaceState(null, "", url);
+  }, []);
   return <LangCtx.Provider value={{ lang, setLang }}>{children}</LangCtx.Provider>;
 }
 

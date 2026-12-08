@@ -29,6 +29,8 @@
   html, body { margin: 0; padding: 0; background: #fff; }
   * { box-sizing: border-box; }
   html { scroll-behavior: smooth; }
+  /* The gopher of the hero needs the room beside the headline. */
+  @media (max-width: 1180px) { .hero-gopher { display: none; } }
   @keyframes ramuneFloat {
     0%,100% { transform: translateY(0) scale(1); }
     50% { transform: translateY(-30px) scale(1.08); }

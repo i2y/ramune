@@ -2,3 +2,5 @@ User-agent: *
 Allow: /
 
 Sitemap: https://i2y.github.io/ramune/sitemap.xml
+Sitemap: https://i2y.github.io/ramune/docs/sitemap.xml
+Sitemap: https://i2y.github.io/ramune/docs/ja/sitemap.xml

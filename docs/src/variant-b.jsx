@@ -6,7 +6,13 @@ import {
 } from "./shared.jsx";
 
 const GITHUB_URL = "https://github.com/i2y/ramune";
-const README_URL = `${GITHUB_URL}#readme`;
+const RELEASES_URL = `${GITHUB_URL}/releases`;
+
+// The documentation sits under the landing page: docs/ in English, docs/ja/
+// in Japanese (website/, published by .github/workflows/pages.yml).
+function docsHref(lang, path = "") {
+  return (lang === "ja" ? "docs/ja/" : "docs/") + path;
+}
 
 function smoothScrollTo(hash) {
   const el = typeof document !== "undefined" ? document.querySelector(hash) : null;
@@ -15,6 +21,7 @@ function smoothScrollTo(hash) {
 
 function NavLink({ href, children }) {
   const internal = href.startsWith("#");
+  const external = /^https?:/.test(href);
   const onClick = internal
     ? (e) => { e.preventDefault(); smoothScrollTo(href); }
     : undefined;
@@ -22,8 +29,8 @@ function NavLink({ href, children }) {
     <a
       href={href}
       onClick={onClick}
-      target={internal ? undefined : "_blank"}
-      rel={internal ? undefined : "noopener"}
+      target={external ? "_blank" : undefined}
+      rel={external ? "noopener" : undefined}
       style={{ color: "inherit", textDecoration: "none", cursor: "pointer" }}
     >{children}</a>
   );
@@ -74,8 +81,8 @@ function VariantB() {
           <NavLink href="#quickstart">CLI</NavLink>
           <NavLink href="#backends">{tr("Embed", "埋め込み")}</NavLink>
           <NavLink href="#hybrid">Hybrid</NavLink>
-          <NavLink href="https://github.com/i2y/ramune/tree/main/examples/workers">Workers</NavLink>
-          <NavLink href={README_URL}>{tr("Reference", "リファレンス")}</NavLink>
+          <NavLink href={docsHref(lang, "cli/serve/")}>Workers</NavLink>
+          <NavLink href={docsHref(lang)}>{tr("Docs", "ドキュメント")}</NavLink>
         </div>
         <LangToggle/>
         <a href={GITHUB_URL} target="_blank" rel="noopener" style={{
@@ -88,6 +95,13 @@ function VariantB() {
 
       {/* Hero */}
       <section style={{ position: "relative", zIndex: 2, padding: "64px 56px 56px", maxWidth: 1280, margin: "0 auto" }}>
+        <img className="hero-gopher" src="assets/gopher.png"
+          alt={tr("The Go gopher drinking a bottle of Ramune", "ラムネを飲む Go の gopher")}
+          style={{
+            position: "absolute", top: 36, right: 40, width: 300, height: 300,
+            filter: "drop-shadow(0 18px 36px rgba(10,111,255,.28))",
+            pointerEvents: "none",
+          }}/>
         <a href="#quickstart" onClick={(e) => { e.preventDefault(); smoothScrollTo("#quickstart"); }} style={{
           display: "inline-flex", alignItems: "center", gap: 10,
           padding: "5px 12px",
@@ -97,8 +111,8 @@ function VariantB() {
           boxShadow: `0 2px 10px -2px ${RAMUNE_BLUE}22`,
         }}>
           <span>{tr(
-            "Embed in Go · Self-host Workers · npm CLI",
-            "Go に組み込む · セルフホスト Workers · npm CLI"
+            "Embed in Go · Self-host Workers · One CLI",
+            "Go に組み込む · セルフホスト Workers · CLI 1 本"
           )}</span>
           <span style={{ color: RAMUNE_BLUE }}>→</span>
         </a>
@@ -106,7 +120,7 @@ function VariantB() {
         <h1 style={{
           fontFamily: "Inter Tight, Inter, sans-serif",
           fontSize: 68, lineHeight: 1.02, letterSpacing: "-.035em",
-          fontWeight: 600, margin: "0 0 20px", maxWidth: 960,
+          fontWeight: 600, margin: "0 0 20px", maxWidth: 820,
           textWrap: "balance",
         }}>
           {tr(
@@ -116,7 +130,7 @@ function VariantB() {
         </h1>
         <p style={{
           fontSize: 18, lineHeight: 1.55, color: "rgba(10,22,40,.65)",
-          maxWidth: 760, margin: "0 0 32px", textWrap: "pretty",
+          maxWidth: 720, margin: "0 0 32px", textWrap: "pretty",
         }}>
           {tr(
             "Two backends behind one API — pure-Go Ekuma by default, on every OS including Windows, or JSC+JIT on macOS/Linux. Embed in Go, or self-host Cloudflare Workers-style handlers on your own infrastructure.",
@@ -125,7 +139,7 @@ function VariantB() {
         </p>
 
         <div style={{ display: "flex", alignItems: "center", gap: 14, marginBottom: 12 }}>
-          <a href={README_URL} target="_blank" rel="noopener" style={{
+          <a href={docsHref(lang, "quickstart/")} style={{
             padding: "12px 20px", borderRadius: 10, border: "none",
             background: RAMUNE_INK, color: "#fff", fontSize: 14, fontWeight: 600,
             cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 10,
@@ -133,7 +147,14 @@ function VariantB() {
             textDecoration: "none",
           }}>
             <Marble size={18}/>
-            {tr("install · quickstart", "インストール · クイックスタート")}
+            {tr("Get started", "はじめる")}
+          </a>
+          <a href={docsHref(lang)} style={{
+            padding: "12px 18px", borderRadius: 10, border: "1px solid rgba(10,22,40,.12)",
+            background: "#fff", color: RAMUNE_INK, fontSize: 14, fontWeight: 600,
+            cursor: "pointer", textDecoration: "none",
+          }}>
+            {tr("Read the docs", "ドキュメントを読む")}
           </a>
           <button onClick={() => smoothScrollTo("#bench")} style={{
             padding: "12px 18px", borderRadius: 10, border: "1px solid rgba(10,22,40,.12)",
@@ -145,7 +166,7 @@ function VariantB() {
           <div style={{
             fontFamily: "JetBrains Mono, monospace", fontSize: 11.5,
             color: "rgba(10,22,40,.45)", marginLeft: 6,
-          }}>MIT · npm · Go 1.26+ · TypeScript 7.0 (tsgo)</div>
+          }}>MIT · Go 1.27+ · TypeScript 7.0 (tsgo) · macOS · Linux · Windows</div>
         </div>
 
         <div style={{
@@ -153,19 +174,17 @@ function VariantB() {
           marginTop: 48,
         }}>
           {[
-            { n: "01", t: tr("Run TS from CLI","CLIでTS実行"), d: tr("npm i -g @ramunejs/cli → ramune run hello.ts. One binary with run · test · compile · check · fmt · lint · repl, --sandbox, and --docker for untrusted code. Go toolchain optional.","npm i -g @ramunejs/cli → ramune run hello.ts。run · test · compile · check · fmt · lint · repl がバイナリ 1 本、--sandbox / --docker で信頼できないコードも扱える。Go 環境は任意。"), h: "cli", href: "#quickstart" },
-            { n: "02", t: tr("Sandbox & permissions","サンドボックスと権限"), d: tr("Layered: language-level deny-all + allow-lists on every backend, plus execution-time caps on Ekuma, the default backend. Docker is an optional extra layer.","多層: どのバックエンドでも言語層の deny-all + allow-list、既定の Ekuma なら実行時間の上限も追加。Docker は任意の追加層。"), h: "sandbox", href: "#quickstart" },
-            { n: "03", t: tr("Embed in Go","Go に埋め込む"), d: tr("Call any Go lib from JS. Same API on both backends, zero Cgo at build time.","GoライブラリをJSから呼出し、2バックエンド共通API、ビルド時Cgo不要。"), h: "embed", href: "#backends" },
-            { n: "04", t: tr("Self-host Workers","Workersセルフホスト"), d: tr("export default { fetch }. Compile handler + runtime into a single Go binary; run on your VM, bare metal, or scratch container.","export default { fetch }。ハンドラとランタイムを 1 つの Go バイナリに、自分の VM / bare metal / scratch コンテナで実行。"), h: "workers", href: "https://github.com/i2y/ramune/tree/main/examples/workers" },
-            { n: "05", t: tr("Terminal UI","ターミナルUI"), d: tr("Ramune.tui: Bubbletea + Lipgloss + glamour, authored in TSX. Elm-style init/update/view; components, block layout, chord keymap; runs locally or over SSH via wish.","Ramune.tui: Bubbletea + Lipgloss + glamour を TSX で記述。Elm 風 init/update/view、コンポーネント・ブロックレイアウト・和音キーマップ。ローカル実行と wish 経由 SSH 提供。"), h: "tui", href: "https://github.com/i2y/ramune/tree/main/examples" },
+            { n: "01", t: tr("Run TS from CLI","CLIでTS実行"), d: tr("Download one binary from GitHub Releases → ramune run hello.ts. run · test · compile · check · fmt · lint · repl in one CLI, with --sandbox and --docker for untrusted code. Go toolchain optional.","GitHub Releases からバイナリを 1 つ落として ramune run hello.ts。run · test · compile · check · fmt · lint · repl が CLI 1 本に揃い、--sandbox / --docker で信頼できないコードも扱える。Go 環境は任意。"), h: "cli", href: docsHref(lang, "quickstart/") },
+            { n: "02", t: tr("Sandbox & permissions","サンドボックスと権限"), d: tr("Layered: language-level deny-all + allow-lists on every backend, plus execution-time caps on Ekuma, the default backend. Docker is an optional extra layer.","多層: どのバックエンドでも言語層の deny-all + allow-list、既定の Ekuma なら実行時間の上限も追加。Docker は任意の追加層。"), h: "sandbox", href: docsHref(lang, "go/security/") },
+            { n: "03", t: tr("Embed in Go","Go に埋め込む"), d: tr("Call any Go lib from JS. Same API on both backends, zero Cgo at build time.","GoライブラリをJSから呼出し、2バックエンド共通API、ビルド時Cgo不要。"), h: "embed", href: docsHref(lang, "go/embed/") },
+            { n: "04", t: tr("Self-host Workers","Workersセルフホスト"), d: tr("export default { fetch }. Compile handler + runtime into a single Go binary; run on your VM, bare metal, or scratch container.","export default { fetch }。ハンドラとランタイムを 1 つの Go バイナリに、自分の VM / bare metal / scratch コンテナで実行。"), h: "workers", href: docsHref(lang, "cli/serve/") },
+            { n: "05", t: tr("Terminal UI","ターミナルUI"), d: tr("Ramune.tui: Bubbletea + Lipgloss + glamour, authored in TSX. Elm-style init/update/view; components, block layout, chord keymap; runs locally or over SSH via wish.","Ramune.tui: Bubbletea + Lipgloss + glamour を TSX で記述。Elm 風 init/update/view、コンポーネント・ブロックレイアウト・和音キーマップ。ローカル実行と wish 経由 SSH 提供。"), h: "tui", href: docsHref(lang, "apps/tui/") },
           ].map((p) => {
             const isInternal = p.href.startsWith("#");
             return (
               <a key={p.n} id={p.h}
                 href={p.href}
                 onClick={isInternal ? (e) => { e.preventDefault(); smoothScrollTo(p.href); } : undefined}
-                target={isInternal ? undefined : "_blank"}
-                rel={isInternal ? undefined : "noopener"}
                 style={{
                   padding: "20px 22px 24px", borderRadius: 14,
                   border: "1px solid rgba(10,22,40,.08)", background: "#fff",
@@ -216,7 +235,7 @@ function VariantB() {
           <div style={{ color: "#5e7a9b", fontStyle: "italic" }}>{tr("# CLI install", "# CLI の install 時")}</div>
           <div>$ <span style={{ color: "#7ad9ff" }}>go install</span> <span style={{ color: "#ff7ab6" }}>-tags</span> jsc github.com/i2y/ramune/cmd/ramune@latest</div>
           <div style={{ marginTop: 8, color: "#5e7a9b", fontStyle: "italic" }}>{tr("# single-binary compile","# 単一バイナリコンパイル")}</div>
-          <div>$ <span style={{ color: "#7ad9ff" }}>ramune</span> compile app.ts <span style={{ color: "#ff7ab6" }}>--tags</span> jsc <span style={{ color: "#ff7ab6" }}>-o</span> myapp</div>
+          <div>$ <span style={{ color: "#7ad9ff" }}>ramune</span> compile <span style={{ color: "#ff7ab6" }}>--tags</span> jsc <span style={{ color: "#ff7ab6" }}>-o</span> myapp app.ts</div>
           <div style={{ marginTop: 8, color: "#5e7a9b", fontStyle: "italic" }}>{tr("# embed in your Go program","# Go プログラムへの組み込み")}</div>
           <div>$ <span style={{ color: "#7ad9ff" }}>go build</span> <span style={{ color: "#ff7ab6" }}>-tags</span> jsc ./...</div>
         </div>
@@ -328,6 +347,8 @@ ${sy.c("#     fib(float64) float64")}` },
         </div>
       </section>
 
+      <DocsSection/>
+
       {/* Built-on strip */}
       <section style={{
         padding: "16px 56px 40px", maxWidth: 1280, margin: "0 auto", textAlign: "center",
@@ -367,8 +388,8 @@ ${sy.c("#     fib(float64) float64")}` },
             </div>
             <div style={{ fontSize: 13, color: "rgba(10,22,40,.55)", lineHeight: 1.55 }}>
               {tr(
-                "A JS/TS runtime with soundness-gated AOT native compilation. Embed it in Go, or install via npm. Two backends behind one API (JSC+JIT, pure-Go Ekuma), self-hosted Workers-style modules.",
-                "健全性ゲート付き AOT native コンパイルを備えた JS/TS ランタイム。Go に組み込むか npm で入れる。2 バックエンド (JSC+JIT / 純 Go の Ekuma) を 1 つの API で、セルフホスト Workers 対応。"
+                "A JS/TS runtime with soundness-gated AOT native compilation. Embed it in Go, or download the CLI. Two backends behind one API (pure-Go Ekuma, JSC+JIT), self-hosted Workers-style modules.",
+                "健全性ゲート付き AOT native コンパイルを備えた JS/TS ランタイム。Go に組み込むか、CLI をダウンロードして使う。2 バックエンド (純 Go の Ekuma / JSC+JIT) を 1 つの API で、セルフホスト Workers 対応。"
               )}
             </div>
           </div>
@@ -443,6 +464,73 @@ ${sy.c("#     fib(float64) float64")}` },
   );
 }
 
+function DocsSection() {
+  const { lang } = useLang();
+  const groups = [
+    { t: tr("Getting started", "はじめる"), d: tr("Install a prebuilt binary or go install, run your first file, pick an engine.", "ビルド済みのバイナリか go install で入れて、最初のファイルを動かし、エンジンを選ぶ。"), href: docsHref(lang, "install/") },
+    { t: tr("Use the CLI", "CLI を使う"), d: tr("run · test · check · fmt · lint · compile · serve, packages and the sandbox.", "run · test · check · fmt · lint · compile · serve、パッケージ、サンドボックス。"), href: docsHref(lang, "cli/run/") },
+    { t: tr("Native compilation", "ネイティブコンパイル"), d: tr("Hybrid AOT, native extension modules, standalone WASM, TypeScript to Go.", "ハイブリッド AOT、ネイティブ拡張モジュール、単体の WASM、TypeScript から Go へ。"), href: docsHref(lang, "aot/hybrid/") },
+    { t: tr("Embed in Go", "Go に組み込む"), d: tr("Runtimes, Go ↔ JS calls, modules, HTTP and Workers, pools, sandboxes.", "ランタイム、Go と JS の呼び合い、モジュール、HTTP と Workers、プール、サンドボックス。"), href: docsHref(lang, "go/embed/") },
+    { t: tr("Reference", "リファレンス"), d: tr("Node.js compatibility, Web APIs, every CLI command, performance.", "Node.js 互換性、Web API、全 CLI コマンド、性能。"), href: docsHref(lang, "reference/node/") },
+  ];
+  const facts = [
+    { k: tr("Node.js", "Node.js"), v: tr("Node v26.14.0's own lib/*.js for buffer, fs, path, os, net, http, zlib, dns and util.inspect, over ports of Node's C++ bindings, checked against Node with differential test corpora.", "buffer、fs、path、os、net、http、zlib、dns、util.inspect は Node v26.14.0 の lib/*.js そのものを、Node の C++ バインディングの移植の上で動かし、Node との差分テストで確かめている。") },
+    { k: "WPT", v: tr("88% of more than 62,000 Web Platform Tests subtests pass on both engines; most failures are tentative drafts.", "Web Platform Tests の 62,000 を超えるサブテストのうち 88% が両エンジンで通る。落ちるものの多くは草案段階の tentative テスト。") },
+    { k: "WinterTC", v: tr("Implements the WinterTC Minimum Common Web API (ECMA-429), the API surface non-browser runtimes share, the same on both engines.", "WinterTC の Minimum Common Web API (ECMA-429) を実装。ブラウザ以外のランタイムが共通に持つ API で、両エンジンで同じように動く。") },
+  ];
+  return (
+    <section id="docs" style={{ padding: "24px 56px 64px", maxWidth: 1280, margin: "0 auto", scrollMarginTop: 80 }}>
+      <SectionEyebrow num="V">{tr("Documentation", "ドキュメント")}</SectionEyebrow>
+      <h2 style={{
+        fontFamily: "Inter Tight", fontSize: 40, letterSpacing: "-.025em",
+        fontWeight: 600, margin: "10px 0 8px",
+      }}>{tr("Everything else is in the docs.", "続きはドキュメントで。")}</h2>
+      <p style={{ fontSize: 15, color: "rgba(10,22,40,.6)", maxWidth: 720, margin: "0 0 28px", lineHeight: 1.6 }}>
+        {tr(
+          "Task-by-task guides with examples for every feature, in English and Japanese.",
+          "すべての機能を、例を添えて目的別に説明している。英語と日本語。"
+        )}
+      </p>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 14 }}>
+        {groups.map((g) => (
+          <a key={g.href} href={g.href} style={{
+            padding: "18px 20px 22px", borderRadius: 14,
+            border: "1px solid rgba(10,22,40,.08)", background: "#fff",
+            display: "block", textDecoration: "none", color: "inherit",
+          }}>
+            <div style={{ fontSize: 15.5, fontWeight: 600, marginBottom: 8, letterSpacing: "-.01em" }}>
+              {g.t} <span style={{ color: RAMUNE_BLUE }}>→</span>
+            </div>
+            <div style={{ fontSize: 13, lineHeight: 1.5, color: "rgba(10,22,40,.6)" }}>{g.d}</div>
+          </a>
+        ))}
+      </div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 28, marginTop: 36 }}>
+        {facts.map((f) => (
+          <div key={f.k} style={{ borderTop: `2px solid ${RAMUNE_AQUA}55`, paddingTop: 14 }}>
+            <div style={{
+              fontFamily: "JetBrains Mono, monospace", fontSize: 11, fontWeight: 600,
+              color: RAMUNE_BLUE, letterSpacing: ".08em", textTransform: "uppercase", marginBottom: 8,
+            }}>{f.k}</div>
+            <div style={{ fontSize: 13.5, lineHeight: 1.55, color: "rgba(10,22,40,.7)" }}>{f.v}</div>
+          </div>
+        ))}
+      </div>
+      <div style={{ marginTop: 32 }}>
+        <a href={docsHref(lang)} style={{
+          padding: "12px 20px", borderRadius: 10,
+          background: RAMUNE_INK, color: "#fff", fontSize: 14, fontWeight: 600,
+          display: "inline-flex", alignItems: "center", gap: 10,
+          boxShadow: "0 8px 24px -10px rgba(10,22,40,.6)", textDecoration: "none",
+        }}>
+          <Marble size={18}/>
+          {tr("Open the documentation", "ドキュメントを開く")}
+        </a>
+      </div>
+    </section>
+  );
+}
+
 function SectionEyebrow({ num, children }) {
   return (
     <div style={{
@@ -464,7 +552,7 @@ function BackendTable() {
     { k: "JIT", jsc: "✓", ek: "—" },
     { k: tr("Platforms","対応OS"), jsc: "macOS · Linux", ek: "macOS · Linux · Windows" },
     { k: tr("System deps","システム依存"), jsc: tr("mac: none · linux: libjsc","mac: 無 · linux: libjsc"), ek: tr("none","無") },
-    { k: tr("Spec coverage","仕様準拠"), jsc: "ES2023", ek: tr("nearly all ES2026 · no Intl / Wasm","ES2026 のほぼ全部 · Intl / Wasm 無し") },
+    { k: tr("Spec coverage","仕様準拠"), jsc: "ES2023", ek: tr("nearly all ES2026 · no Intl","ES2026 のほぼ全部 · Intl 無し") },
     { k: tr("Best for","最適用途"), jsc: tr("throughput · HTTP","スループット · HTTP"), ek: tr("portability · scratch img · time limits","ポータビリティ · scratch image · 実行時間制限") },
   ];
   const colHead = (name, tag, hi) => (
@@ -505,8 +593,10 @@ function BackendTable() {
 }
 
 function QuickstartSection() {
-  const cliCode = `${sy.c("# easiest: prebuilt binaries via npm, no Go toolchain required")}
-$ ${sy.f("npm")} install -g @ramunejs/cli
+  const cliCode = `${sy.c("# easiest: a prebuilt binary, no Go toolchain needed")}
+${sy.c("#   github.com/i2y/ramune/releases: macOS · Linux · Windows")}
+$ ${sy.f("tar")} -xzf ramune-0.24.0-darwin-arm64.tar.gz
+$ ${sy.f("sudo mv")} ramune ramune-toolchain /usr/local/bin/
 
 ${sy.c("# or via Go: pure Go on any OS, Windows included")}
 ${sy.c("# (no JIT; add -tags nowebview for a static Linux binary)")}
@@ -526,12 +616,12 @@ $ ${sy.f("ramune")} run ${sy.k("--sandbox")} \\
     ${sy.k("--allow-read")} ./data \\
     untrusted.ts
 
-${sy.c("# commit the policy next to your handler")}
+${sy.c("# ramune serve: commit the policy next to your handler")}
 $ ${sy.f("cat")} ramune.toml
 [${sy.t("permissions")}]
-net        = ${sy.s('"allow"')}
+net        = ${sy.s('"granted"')}
 net_hosts  = [${sy.s('"example.com:443"')}]
-read       = ${sy.s('"allow"')}
+read       = ${sy.s('"granted"')}
 read_paths = [${sy.s('"./data"')}]
 
 ${sy.c("# optional extra layer: Docker")}
@@ -577,8 +667,8 @@ ramune.${sy.f("SandboxRun")}(${sy.s('"untrusted.ts"')}, &ramune.SandboxConfig{
           )}</h2>
           <p style={{ fontSize: 15.5, color: "rgba(10,22,40,.65)", lineHeight: 1.6, marginBottom: 22, maxWidth: 520 }}>
             {tr(
-              "One go install and you have run · test · repl · check · fmt · lint · compile · serve. Sandboxing is layered — language-level deny-all / allow-lists on every backend, plus execution-time caps from Go on Ekuma, the default backend. Permissions use the same knobs from CLI flags, ramune.toml, or Go options.",
-              "go install 一度で run · test · repl · check · fmt · lint · compile · serve が揃う。サンドボックスは多層構造 — どのバックエンドでも言語層の deny-all / allow-list が効き、既定の Ekuma バックエンドなら Go から実行時間の上限もかけられる。権限は CLI フラグ・ramune.toml・Go Option いずれも同じ設定項目。"
+              "One download (or one go install) and you have run · test · repl · check · fmt · lint · compile · serve. Sandboxing is layered — language-level deny-all / allow-lists on every backend, plus execution-time caps from Go on Ekuma, the default backend. Permissions use the same knobs from CLI flags, ramune.toml, or Go options.",
+              "ダウンロード 1 回 (または go install 1 回) で run · test · repl · check · fmt · lint · compile · serve が揃う。サンドボックスは多層構造 — どのバックエンドでも言語層の deny-all / allow-list が効き、既定の Ekuma バックエンドなら Go から実行時間の上限もかけられる。権限は CLI フラグ・ramune.toml・Go Option いずれも同じ設定項目。"
             )}
           </p>
           <div style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 520 }}>
@@ -618,9 +708,9 @@ ${sy.k("export")} ${sy.k("function")} ${sy.f("fib")}(n: ${sy.t("number")}): ${sy
   ${sy.k("return")} n &lt; 2 ? n : ${sy.f("fib")}(n - 1) + ${sy.f("fib")}(n - 2);
 }
 
-${sy.c("// $ ramune compile app.ts --hybrid -o myapp")}
+${sy.c("// $ ramune compile --hybrid-report -o myapp app.ts")}
 ${sy.c("//   extracted  function fib")}
-${sy.c("//   skipped    function bucketSign  [object-type]")}
+${sy.c("//   skipped    function bucketSign  [unhandled-ast-kind]")}
 ${sy.c("//   1 extracted, 1 skipped")}`;
 
   const goCode = `${sy.c("// generated Go, linked into the same binary")}
