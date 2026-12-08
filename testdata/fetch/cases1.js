@@ -480,4 +480,25 @@ add(async () => {
   return out;
 });
 
+// 36: aborting after the body's last bytes were read: the body closed when
+// they were read, and stays closed.
+add(() => serve((req, res) => res.end('small body'), async (origin) => {
+  const out = [];
+  for (const mode of ['default', 'byob']) {
+    const controller = new AbortController();
+    const response = await fetch(origin, { signal: controller.signal });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const reader = mode === 'byob' ? response.body.getReader({ mode: 'byob' }) : response.body.getReader();
+    const first = await (mode === 'byob' ? reader.read(new Uint8Array(100)) : reader.read());
+    controller.abort();
+    try {
+      const next = await (mode === 'byob' ? reader.read(new Uint8Array(100)) : reader.read());
+      out.push([mode, latin1(first.value), 'read', next.done]);
+    } catch (e) {
+      out.push([mode, latin1(first.value), errorInfo(e)]);
+    }
+  }
+  return out;
+}));
+
 module.exports = cases;

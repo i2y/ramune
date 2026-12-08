@@ -1162,7 +1162,7 @@ Ramune implements the [WinterTC Minimum Common Web API](https://min-common-api.p
 
 | API | Status |
 |-----|--------|
-| `fetch` / `Headers` / `Request` / `Response` | Supported (Go net/http backend, ReadableStream body; removes gzip, deflate and brotli content codings, not zstd; refuses the Fetch Standard's bad ports, as `WebSocket` does; network errors are Node's `TypeError('fetch failed')` with undici's causes, a request follows at most 20 redirects, and undici's timeouts apply: 10 s to connect, 300 s for the response's head and between body data) |
+| `fetch` / `Headers` / `Request` / `Response` | Supported (Go net/http backend; a response body is a byte stream the network fills as the script reads it; removes gzip, deflate and brotli content codings, not zstd; refuses the Fetch Standard's bad ports, as `WebSocket` does; network errors are Node's `TypeError('fetch failed')` with undici's causes, a request follows at most 20 redirects, and undici's timeouts apply: 10 s to connect, 300 s for the response's head and between body data) |
 | `ReadableStream` / `WritableStream` / `TransformStream` | Supported (pipeTo, pipeThrough, tee, BYOB, async iterator) |
 | `ReadableStreamBYOBReader` / `ReadableByteStreamController` | Supported |
 | `CompressionStream` / `DecompressionStream` | Supported (gzip, deflate, deflate-raw, brotli) |

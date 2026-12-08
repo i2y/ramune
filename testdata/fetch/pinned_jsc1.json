@@ -195,5 +195,22 @@
       ]
     ],
     "reason": "The File API resolves a blob: URL by the URL without its fragment, so one with an empty query names no Blob; node's resolveObjectURL reads only the URL's path"
+  },
+  "36": {
+    "result": [
+      [
+        "default",
+        "small body",
+        "read",
+        true
+      ],
+      [
+        "byob",
+        "small body",
+        "read",
+        true
+      ]
+    ],
+    "reason": "The Fetch Standard's abort steps error a body only while it is readable, and a body closes when its last bytes are read (WPT's fetch/api/abort/general.any.js has a closed body stay closed); undici errors it anyway"
   }
 }

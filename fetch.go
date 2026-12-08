@@ -458,12 +458,15 @@ func (fm *fetchManager) processEvents(r *Runtime) {
 // hasActive reports whether fetch has work the event loop waits for:
 // requests in flight, or events it has not delivered yet. A request that
 // fails at once removes itself before the loop delivers its event.
+// hasActive reports whether a fetch keeps the event loop running: its
+// request, until its response's event is delivered. Whether its body does
+// is its stream's (streamManager.hasActive).
 func (fm *fetchManager) hasActive() bool {
 	if fm == nil {
 		return false
 	}
 	fm.mu.Lock()
-	n := len(fm.requests) + len(fm.events) + len(fm.bodies)
+	n := len(fm.requests) + len(fm.events)
 	fm.mu.Unlock()
 	return n > 0
 }

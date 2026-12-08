@@ -4903,6 +4903,8 @@ var exports = {};
         // https://streams.spec.whatwg.org/#readable-stream-cancel
         cancel: (stream, reason) => ReadableStreamCancel(stream, reason),
         isDisturbed: (stream) => stream._disturbed === true,
+        // https://streams.spec.whatwg.org/#readablestream-readable
+        isReadable: (stream) => stream._state === 'readable',
         // https://streams.spec.whatwg.org/#readablestream-tee
         tee: (stream, cloneForBranch2) => ReadableStreamTee(stream, cloneForBranch2),
         // https://streams.spec.whatwg.org/#readablestream-create-a-proxy
