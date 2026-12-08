@@ -2188,6 +2188,11 @@ func nodeCompatJSSource() string {
 	// the runtime's output at once, as Node's do for files and terminals.
 	// stdin is a Readable that produces no data: the runtime does not read
 	// its input.
+	// stdioStreams holds the streams once made, and stdioGetters the
+	// getters of process.stdout and process.stderr (see console output
+	// below).
+	var stdioStreams = { __proto__: null };
+	var stdioGetters = { __proto__: null };
 	function defineStdio(name, make) {
 		var stream;
 		objectDefineProperty(p, name, {
@@ -2195,10 +2200,14 @@ func nodeCompatJSSource() string {
 			configurable: true,
 			enumerable: true,
 			get: function() {
-				if (stream === undefined) stream = make();
+				if (stream === undefined) {
+					stream = make();
+					stdioStreams[name] = stream;
+				}
 				return stream;
 			}
 		});
+		stdioGetters[name] = reflectGetOwnPropertyDescriptor(p, name).get;
 	}
 	// Node's stdio streams are never closed: destroy() ends the stream and
 	// leaves the file descriptor open (dummyDestroy in Node's
@@ -2239,6 +2248,85 @@ func nodeCompatJSSource() string {
 	}
 	defineStdio('stdout', function() { return makeStdioWriteStream(1, __go_stdout_raw); });
 	defineStdio('stderr', function() { return makeStdioWriteStream(2, __go_stderr_raw); });
+
+	// --- console output ---
+	// Node's global console writes to the process.stdout and process.stderr
+	// it finds when it first writes, or to the streams console._stdout and
+	// console._stderr are set to (kBindStreamsLazy of
+	// lib/internal/console/constructor.js), and keeps the errors of a write
+	// to itself (kWriteToConsole). While it is bound to the runtime's own
+	// stdio stream and that stream is not made yet, nothing can tell a write
+	// through the stream from the write console_runtime.js makes itself.
+	var stdioStreamBinding = {};
+	var consoleStreams = { __proto__: null, stdout: undefined, stderr: undefined };
+	function consoleStream(which) {
+		var stream = consoleStreams[which];
+		if (!stream) {
+			var descriptor = reflectGetOwnPropertyDescriptor(p, which);
+			stream = descriptor !== undefined && descriptor.get === stdioGetters[which] ? stdioStreamBinding : p[which];
+			consoleStreams[which] = stream;
+		}
+		return stream === stdioStreamBinding ? stdioStreams[which] : stream;
+	}
+	function consoleNoop() {}
+	function consoleWriteErrorHandler(which) {
+		return function(err) {
+			var stream = consoleStream(which);
+			if (err !== null && !stream._writableState.errorEmitted) {
+				if (stream.listenerCount('error') === 0) stream.once('error', consoleNoop);
+			}
+		};
+	}
+	var consoleWriteErrorHandlers = { __proto__: null, stdout: consoleWriteErrorHandler('stdout'), stderr: consoleWriteErrorHandler('stderr') };
+	function consoleWrite(which, string) {
+		var stream = consoleStream(which);
+		if (stream === undefined && consoleStreams[which] === stdioStreamBinding) return false;
+		try {
+			if (stream.listenerCount('error') === 0) stream.once('error', consoleNoop);
+			stream.write(string, consoleWriteErrorHandlers[which]);
+		} catch (e) {
+			if (nodeErrors().isStackOverflowError(e)) throw e;
+		} finally {
+			stream.removeListener('error', consoleNoop);
+		}
+		return true;
+	}
+	function consoleStreamProperty(which) {
+		return {
+			__proto__: null,
+			enumerable: false,
+			configurable: true,
+			get() {
+				var stream = consoleStream(which);
+				if (stream === undefined && consoleStreams[which] === stdioStreamBinding) stream = reflectApply(stdioGetters[which], p, []);
+				return stream;
+			},
+			set(value) { consoleStreams[which] = value; },
+		};
+	}
+	objectDefineProperty(nodeConsole, '_stdout', consoleStreamProperty('stdout'));
+	objectDefineProperty(nodeConsole, '_stderr', consoleStreamProperty('stderr'));
+	// The console publishes its calls to the diagnostics channels
+	// console.log, console.info, console.debug, console.warn and
+	// console.error, which have no subscribers before diagnostics_channel
+	// loads.
+	var consoleChannels = null;
+	function consolePublish(name, args) {
+		if (consoleChannels === null) return;
+		var channel = consoleChannels[name];
+		if (channel.hasSubscribers) channel.publish(args);
+	}
+	ramuneUtilBridge.whenNodeModuleLoads('diagnostics_channel', function(exports) {
+		consoleChannels = {
+			__proto__: null,
+			log: exports.channel('console.log'),
+			info: exports.channel('console.info'),
+			debug: exports.channel('console.debug'),
+			warn: exports.channel('console.warn'),
+			error: exports.channel('console.error'),
+		};
+	});
+	ramuneUtilBridge.setConsoleSinks(consoleWrite, consolePublish);
 
 	// --- Read handles: process.stdin and tty.ReadStream ---
 	// A read handle reads a file descriptor as libuv's stream handles do

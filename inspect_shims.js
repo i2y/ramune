@@ -823,6 +823,7 @@ function captureStartupGlobals() {
 	// What the install steps registered is final once user code may run.
 	delete utilBridge.whenNodeModuleLoads;
 	delete utilBridge.provideNodeModule;
+	delete utilBridge.setConsoleSinks;
 	objectFreeze(utilBridge);
 	for (var wi = 0; wi < startupWebGlobalNames.length; wi++) {
 		var webName = startupWebGlobalNames[wi];

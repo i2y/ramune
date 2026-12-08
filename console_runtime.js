@@ -80,6 +80,30 @@ var goStderrRaw = globalThis.__go_stderr_raw;
 var goTTYIsatty = globalThis.__go_tty_isatty;
 var goConsoleNow = globalThis.__go_console_now;
 
+// With Node.js compatibility, the sinks of Node's global console, which
+// nodecompat.go sets through utilBridge.setConsoleSinks before user code
+// runs: nodeWrite(stream, text) writes text through process.stdout or
+// process.stderr and returns true, or returns false for the console to
+// write it itself; nodePublish(name, args) publishes the arguments of a call
+// to the diagnostics channel console.<name>.
+var nodeWrite = null;
+var nodePublish = null;
+objectDefineProperty(utilBridge, 'setConsoleSinks', {
+	value: function setConsoleSinks(write, publish) {
+		nodeWrite = write;
+		nodePublish = publish;
+	},
+	writable: false,
+	enumerable: false,
+	configurable: true
+});
+// The arguments Node's console publishes for a call: those of log, info,
+// debug, warn and error, and those of the calls of this.log, this.warn and
+// this.error that its other methods make (lib/internal/console/constructor.js).
+function publish(name, args) {
+	if (nodePublish !== null) nodePublish(name, args);
+}
+
 var inspectFn;
 function inspect(value, options) {
 	if (inspectFn === undefined) inspectFn = loadUtilModule().inspect;
@@ -155,6 +179,7 @@ function consoleColors(which) {
 	return tty;
 }
 function writeLine(stream, text) {
+	if (nodeWrite !== null && nodeWrite(stream, text + '\n')) return;
 	if (stream === 'stderr') goStderrRaw(text + '\n');
 	else goStdoutRaw(text + '\n');
 }
@@ -394,6 +419,7 @@ var assertOp = (...args) => {
 	if (!data.length) data = ['Assertion failed'];
 	else if (typeof data[0] === 'string') data[0] = 'Assertion failed: ' + data[0];
 	else arrayUnshift(data, 'Assertion failed');
+	publish('warn', data);
 	printer('stderr', data, true);
 };
 var clearOp = () => {
@@ -406,7 +432,9 @@ var countOp = (...args) => {
 	// Console Standard counting. https://console.spec.whatwg.org/#counting
 	var count = (mapGet(countMap, label) || 0) + 1;
 	mapSet(countMap, label, count);
-	printer('stdout', [label + ': ' + count], true);
+	var line = [label + ': ' + count];
+	publish('log', line);
+	printer('stdout', line, true);
 };
 var countResetOp = (...args) => {
 	var label = labelOf(args[0]);
@@ -448,30 +476,40 @@ function fastLog(stream, args) {
 	writeLine(stream, text);
 	return true;
 }
-var debugOp = (...args) => { if (!fastLog('stdout', args)) logger('stdout', args); };
+var debugOp = (...args) => { publish('debug', args); if (!fastLog('stdout', args)) logger('stdout', args); };
 var dirOp = (...args) => {
 	var item = args[0], options = args[1];
 	var opts = { customInspect: false, colors: consoleColors('stdout'), ...options };
 	// Printed as the Printer prints, indented by the group stack.
 	printer('stdout', [inspect(item, opts)], true);
 };
-var dirxmlOp = (...args) => logger('stdout', args);
-var errorOp = (...args) => { if (!fastLog('stderr', args)) logger('stderr', args); };
+var dirxmlOp = (...args) => { publish('log', args); logger('stdout', args); };
+var errorOp = (...args) => { publish('error', args); if (!fastLog('stderr', args)) logger('stderr', args); };
 var groupOp = (...args) => {
 	// Console Standard grouping. https://console.spec.whatwg.org/#grouping
-	if (args.length) printer('stdout', args, true);
+	if (args.length) {
+		publish('log', args);
+		printer('stdout', args, true);
+	}
 	arrayPush(groupStack, consoleFormat(args));
 };
 var groupCollapsedOp = (...args) => {
-	if (args.length) printer('stdout', args, true);
+	if (args.length) {
+		publish('log', args);
+		printer('stdout', args, true);
+	}
 	arrayPush(groupStack, consoleFormat(args));
 };
 var groupEndOp = () => { arrayPop(groupStack); };
-var infoOp = (...args) => { if (!fastLog('stdout', args)) logger('stdout', args); };
-var logOp = (...args) => { if (!fastLog('stdout', args)) logger('stdout', args); };
+var infoOp = (...args) => { publish('info', args); if (!fastLog('stdout', args)) logger('stdout', args); };
+var logOp = (...args) => { publish('log', args); if (!fastLog('stdout', args)) logger('stdout', args); };
 var tableOp = (...args) => {
+	var data = args[0];
+	var text = makeTable(data, args[1]);
+	// Node's table logs data that is not an object, and the table otherwise.
+	publish('log', [data === null || typeof data !== 'object' ? data : text]);
 	// Printed as the Printer prints, indented by the group stack.
-	printer('stdout', [makeTable(args[0], args[1])], true);
+	printer('stdout', [text], true);
 };
 var timeOp = (...args) => {
 	var label = labelOf(args[0]);
@@ -487,6 +525,7 @@ var timeLogOp = (...args) => {
 		return;
 	}
 	var elapsed = formatDuration(now() - mapGet(timerTable, label));
+	publish('log', arrayConcat(['%s: %s', label, elapsed], data));
 	printer('stdout', arrayConcat([label + ': ' + elapsed], data), true);
 };
 var timeEndOp = (...args) => {
@@ -497,7 +536,9 @@ var timeEndOp = (...args) => {
 	}
 	var start = mapGet(timerTable, label);
 	mapDelete(timerTable, label);
-	printer('stdout', [label + ': ' + formatDuration(now() - start)], true);
+	var elapsed = formatDuration(now() - start);
+	publish('log', ['%s: %s', label, elapsed]);
+	printer('stdout', [label + ': ' + elapsed], true);
 };
 var traceOp = (...args) => {
 	var message = args.length ? consoleFormat(args) : 'Trace';
@@ -505,9 +546,11 @@ var traceOp = (...args) => {
 	var e;
 	try { throw new errorCtor(''); } catch (err) { e = err; }
 	var stack = normalizeTrace(e && e.stack);
-	printer('stderr', [message + (stack ? '\n' + stack : '')], true);
+	var line = [message + (stack ? '\n' + stack : '')];
+	publish('error', line);
+	printer('stderr', line, true);
 };
-var warnOp = (...args) => { if (!fastLog('stderr', args)) logger('stderr', args); };
+var warnOp = (...args) => { publish('warn', args); if (!fastLog('stderr', args)) logger('stderr', args); };
 // The profile, profileEnd and timeStamp that browsers and Node.js have
 // besides the standard's operations report to a profiler, which the runtime
 // does not have. As V8's do, they convert their first argument to a string.

@@ -37,6 +37,24 @@ function tracker() {
 function maskTimes(lines) {
   return lines.map((line) => line.replace(/\d+(\.\d+)?(ms|s)\b/g, 'N$2'));
 }
+// Runs run with what process.stdout and process.stderr are written, without
+// colors, collected in the returned lines.
+function withCapturedStdio(run) {
+  const captured = [];
+  const writes = [process.stdout.write, process.stderr.write];
+  const forceColor = process.env.FORCE_COLOR;
+  delete process.env.FORCE_COLOR;
+  process.stdout.write = function(chunk) { captured.push('out:' + chunk); return true; };
+  process.stderr.write = function(chunk) { captured.push('err:' + chunk); return true; };
+  try {
+    run();
+  } finally {
+    process.stdout.write = writes[0];
+    process.stderr.write = writes[1];
+    if (forceColor !== undefined) process.env.FORCE_COLOR = forceColor;
+  }
+  return captured;
+}
 function nextWarning(run) {
   return new Promise((resolve) => {
     process.once('warning', (warning) => resolve([warning.name, warning.message]));
@@ -319,5 +337,57 @@ module.exports = [
       errorOf(() => console.createTask()), errorOf(() => console.createTask('')), errorOf(() => console.createTask(5)),
       errorOf(() => console.createTask({ toString() { return 'x'; } })), errorOf(() => console.createTask(Symbol('s'))),
       typeof console.createTask.call(undefined, 'q')];
+  },
+  // 27: the global console's streams.
+  () => {
+    const out = Object.getOwnPropertyDescriptor(console, '_stdout');
+    return [attributes(console, '_stdout'), attributes(console, '_stderr'), out.get.name, out.set.name,
+      console._stdout === process.stdout, console._stderr === process.stderr];
+  },
+  // 28: the global console writes through process.stdout and process.stderr.
+  () => withCapturedStdio(() => {
+    console.log('log', 1, { a: 1 });
+    console.info('info'); console.debug('debug'); console.dirxml('dirxml');
+    console.dir({ d: 1 });
+    console.count('stdio'); console.count('stdio');
+    console.group('group'); console.log('inner\nlines'); console.groupEnd();
+    console.table([{ t: 1 }]);
+    console.warn('warn'); console.error('error', 2); console.assert(false, 'assert %s', 'x');
+  }),
+  // 29: the diagnostics channels of the global console.
+  () => {
+    const seen = [];
+    const handlers = {};
+    const firstLine = (value) => typeof value === 'string' ? value.split('\n')[0].replace(/\d+(\.\d+)?(ms|s)\b/, 'N$2') : value;
+    for (const name of ['log', 'info', 'debug', 'warn', 'error']) {
+      handlers[name] = (args) => seen.push([name, args.map(firstLine)]);
+      diagnosticsChannel.subscribe('console.' + name, handlers[name]);
+    }
+    const output = withCapturedStdio(() => {
+      console.log('l', 1); console.info('i'); console.debug('d'); console.warn('w'); console.error('e');
+      console.dirxml('x'); console.dir('dir'); console.count('channel'); console.countReset('channel');
+      console.group('g'); console.group(); console.groupEnd(); console.groupEnd();
+      console.table([1]); console.table('t');
+      console.assert(false, 'a %s', 'b'); console.assert(false); console.assert(false, { o: 1 }); console.assert(true, 'no');
+      console.trace('tr');
+      console.time('tm'); console.timeLog('tm', 'more'); console.timeEnd('tm');
+    });
+    for (const name of Object.keys(handlers)) diagnosticsChannel.unsubscribe('console.' + name, handlers[name]);
+    return [seen, output.length];
+  },
+  // 30: console._stdout and console._stderr set to other streams.
+  () => {
+    const lines = [];
+    const sink = new Writable({ write(chunk, encoding, callback) { lines.push(chunk.toString()); callback(); } });
+    const saved = [console._stdout, console._stderr];
+    console._stdout = sink;
+    console._stderr = sink;
+    try {
+      console.log('to sink'); console.info('info'); console.error('error');
+    } finally {
+      console._stdout = saved[0];
+      console._stderr = saved[1];
+    }
+    return [lines, console._stdout === process.stdout, console._stderr === process.stderr];
   },
 ];
