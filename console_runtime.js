@@ -452,7 +452,8 @@ var debugOp = (...args) => { if (!fastLog('stdout', args)) logger('stdout', args
 var dirOp = (...args) => {
 	var item = args[0], options = args[1];
 	var opts = { customInspect: false, colors: consoleColors('stdout'), ...options };
-	writeLine('stdout', inspect(item, opts));
+	// Printed as the Printer prints, indented by the group stack.
+	printer('stdout', [inspect(item, opts)], true);
 };
 var dirxmlOp = (...args) => logger('stdout', args);
 var errorOp = (...args) => { if (!fastLog('stderr', args)) logger('stderr', args); };
@@ -469,7 +470,8 @@ var groupEndOp = () => { arrayPop(groupStack); };
 var infoOp = (...args) => { if (!fastLog('stdout', args)) logger('stdout', args); };
 var logOp = (...args) => { if (!fastLog('stdout', args)) logger('stdout', args); };
 var tableOp = (...args) => {
-	writeLine('stdout', makeTable(args[0], args[1]));
+	// Printed as the Printer prints, indented by the group stack.
+	printer('stdout', [makeTable(args[0], args[1])], true);
 };
 var timeOp = (...args) => {
 	var label = labelOf(args[0]);

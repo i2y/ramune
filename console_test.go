@@ -512,6 +512,20 @@ func TestConsoleColorsReadEnvOnlyWhereTheyMatter(t *testing.T) {
 	}
 }
 
+// console.table and console.dir print as the Printer prints, indented by the
+// group stack.
+func TestConsoleTableAndDirInGroup(t *testing.T) {
+	stdout, _ := execConsoleScript(t, `console.group('g'); console.table([{ a: 1 }]); console.table(5); console.dir({ b: { c: 1 } }, { depth: 0 }); console.groupEnd(); console.table([2]);`)
+	want := "g\n" +
+		"  ┌─────────┬───┐\n  │ (index) │ a │\n  ├─────────┼───┤\n  │ 0       │ 1 │\n  └─────────┴───┘\n" +
+		"  5\n" +
+		"  { b: [Object] }\n" +
+		"┌─────────┬────────┐\n│ (index) │ Values │\n├─────────┼────────┤\n│ 0       │ 2      │\n└─────────┴────────┘\n"
+	if stdout != want {
+		t.Fatalf("output = %q, want %q", stdout, want)
+	}
+}
+
 // The frames of console.trace's caller stay whatever its name, trace too.
 func TestConsoleTraceKeepsCallerNamedTrace(t *testing.T) {
 	_, stderr := execConsoleScript(t, `function trace() { console.trace('x'); }
