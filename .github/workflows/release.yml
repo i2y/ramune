@@ -145,7 +145,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # Ramune is not installed from npm for now: the releases hand out the
+  # archives of gh-release only. Remove the condition to publish again.
   publish-npm:
+    if: ${{ false }}
     needs: [setup, build-macos, build-cross]
     runs-on: ubuntu-latest
     timeout-minutes: 15
