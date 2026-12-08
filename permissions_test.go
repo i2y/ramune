@@ -623,3 +623,105 @@ func TestPermissionsResolveSymbolicLinks(t *testing.T) {
 		}
 	}
 }
+
+// A link whose target does not exist yet reaches that target when a file is
+// written through it, and a relative target is relative to the link's
+// directory: both are checked where the file system would put the file. A
+// chain of links is followed to its end; a loop is not allowed.
+func TestPermissionsFollowDanglingLinks(t *testing.T) {
+	root := t.TempDir()
+	allowedDir, outsideDir := filepath.Join(root, "allowed"), filepath.Join(root, "outside")
+	for _, dir := range []string{allowedDir, outsideDir} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	links := map[string]string{
+		"absolute": filepath.Join(outsideDir, "missing.txt"),
+		"relative": filepath.Join("..", "outside", "missing.txt"),
+		"first":    "second",
+		"second":   filepath.Join(outsideDir, "missing.txt"),
+		"loop":     "loop",
+		"inside":   "new.txt",
+	}
+	for name, target := range links {
+		if err := os.Symlink(target, filepath.Join(allowedDir, name)); err != nil {
+			t.Skipf("symbolic links: %v", err)
+		}
+	}
+	perms := &ramune.Permissions{Read: ramune.PermDenied, ReadPaths: []string{allowedDir}, Write: ramune.PermDenied, WritePaths: []string{allowedDir}}
+	for _, name := range []string{"absolute", "relative", "first", "loop"} {
+		path := filepath.Join(allowedDir, name)
+		if err := perms.CheckWrite(path); err == nil {
+			t.Errorf("write through %s allowed", name)
+		}
+		if err := perms.CheckRead(path); err == nil {
+			t.Errorf("read through %s allowed", name)
+		}
+	}
+	if err := perms.CheckWrite(filepath.Join(allowedDir, "inside")); err != nil {
+		t.Errorf("write through a link to a new file in the allowed directory: %v", err)
+	}
+}
+
+// fs.symlink checks a relative target where the file system resolves it,
+// below the link's real directory: through a link to the allowed directory
+// itself, "../outside" leaves it, though it reads as inside. Writing
+// through a link to a file that does not exist yet is checked where the
+// file would be created.
+func TestSandboxSymlinkTargets(t *testing.T) {
+	root := t.TempDir()
+	allowedDir, outsideDir := filepath.Join(root, "allowed"), filepath.Join(root, "outside")
+	for _, dir := range []string{allowedDir, outsideDir} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "planted.txt"), filepath.Join(allowedDir, "planted")); err != nil {
+		t.Skipf("symbolic links: %v", err)
+	}
+	perms := ramune.SandboxPermissions()
+	perms.ReadPaths = []string{allowedDir}
+	perms.WritePaths = []string{allowedDir}
+	r, err := ramune.New(ramune.NodeCompat(), ramune.WithPermissions(perms))
+	if err != nil {
+		t.Skipf("runtime not available: %v", err)
+	}
+	defer r.Close()
+
+	v, err := r.Eval(fmt.Sprintf(`(function() {
+		var fs = require('fs'), path = require('path'), allowed = %q;
+		var results = [];
+		function attempt(name, fn) {
+			try {
+				fn();
+				results.push(name + ': allowed');
+			} catch (e) {
+				results.push(name + ': ' + (e.code || e.message));
+			}
+		}
+		attempt('link to the allowed directory', function() { fs.symlinkSync(allowed, path.join(allowed, 'S')); });
+		attempt('relative target through it', function() { fs.symlinkSync('../outside/x', path.join(allowed, 'S', 'L')); });
+		attempt('relative target inside', function() { fs.symlinkSync('new.txt', path.join(allowed, 'S', 'N')); });
+		attempt('write through a dangling link', function() { fs.writeFileSync(path.join(allowed, 'planted'), 'escaped'); });
+		return results.join('\n');
+	})()`, allowedDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	want := strings.Join([]string{
+		"link to the allowed directory: allowed",
+		"relative target through it: ERR_ACCESS_DENIED",
+		"relative target inside: allowed",
+		"write through a dangling link: ERR_ACCESS_DENIED",
+	}, "\n")
+	if got := v.String(); got != want {
+		t.Errorf("results:\n%s\nwant:\n%s", got, want)
+	}
+	for _, name := range []string{"x", "planted.txt"} {
+		if _, err := os.Lstat(filepath.Join(outsideDir, name)); err == nil {
+			t.Errorf("%s was created outside the allowed directory", name)
+		}
+	}
+}

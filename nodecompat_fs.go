@@ -159,9 +159,9 @@ func (r *Runtime) installFsPolyfillLocked() error {
 		if len(args) >= 2 {
 			target, _ := args[0].(string)
 			link, _ := args[1].(string)
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(link), target)
-			}
+			// The file system resolves a relative target below the
+			// link's directory, each ".." after the links before it.
+			target = symlinkTargetPath(target, link)
 			if err := r.checkPathArg([]any{target}, pathAccess{arg: 0, read: true, write: true}); err != nil {
 				return nil, err
 			}

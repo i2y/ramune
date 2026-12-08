@@ -91,11 +91,18 @@ func (p *Permissions) CheckWrite(path string) error {
 // pathAllowed reports whether path is one of allowed or inside one of them,
 // with the symbolic links of both resolved: a link inside an allowed
 // directory does not open what it points to elsewhere, and an allowed
-// directory is the same under every name it has.
+// directory is the same under every name it has. A path whose links do not
+// resolve (a loop, a link that cannot be read) is not allowed.
 func pathAllowed(path string, allowed []string) bool {
-	resolved := resolvePath(path)
+	resolved, ok := resolvePath(path)
+	if !ok {
+		return false
+	}
 	for _, a := range allowed {
-		dir := resolvePath(a)
+		dir, ok := resolvePath(a)
+		if !ok {
+			continue
+		}
 		prefix := dir
 		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
 			prefix += string(filepath.Separator)
@@ -110,17 +117,29 @@ func pathAllowed(path string, allowed []string) bool {
 // resolvePath is the absolute path of the file the file system reaches for
 // path: the symbolic links of its longest existing part resolved, with the
 // rest, which does not exist yet, appended. Each ".." is taken as the file
-// system takes it, after the links before it.
-func resolvePath(path string) string {
+// system takes it, after the links before it. A link that points at a file
+// that does not exist yet is followed too, as the file system follows it to
+// create the file. ok is false when the links do not resolve: a loop, more
+// links than the file system follows, or a link that cannot be read.
+func resolvePath(path string) (resolved string, ok bool) {
+	return resolvePathFollowing(path, 0)
+}
+
+// maxSymlinkHops is how many links resolvePath follows past the existing
+// part of a path, as many as Linux's MAXSYMLINKS (macOS follows 32): a
+// chain the file system would follow is followed to its end.
+const maxSymlinkHops = 40
+
+func resolvePathFollowing(path string, hops int) (string, bool) {
 	if !filepath.IsAbs(path) {
 		wd, err := os.Getwd()
 		if err != nil {
-			return filepath.Clean(path)
+			return filepath.Clean(path), true
 		}
 		path = wd + string(filepath.Separator) + path
 	}
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved
+		return resolved, true
 	}
 	i := len(path) - 1
 	for i >= 0 && !os.IsPathSeparator(path[i]) {
@@ -131,9 +150,50 @@ func resolvePath(path string) string {
 	// separator, names no new file: below a directory that does not exist,
 	// it is what it reads.
 	if i <= 0 || base == "" || base == "." || base == ".." {
-		return filepath.Clean(path)
+		return filepath.Clean(path), true
 	}
-	return filepath.Join(resolvePath(path[:i]), base)
+	dir, ok := resolvePathFollowing(path[:i], hops)
+	if !ok {
+		return "", false
+	}
+	name := filepath.Join(dir, base)
+	info, err := os.Lstat(name)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		// The last element does not exist yet, or it is a file whose
+		// path the file system would not resolve for another reason
+		// (EvalSymlinks failed on it): the path is what it reads.
+		return name, true
+	}
+	// The last element is a link whose target does not resolve: writing
+	// through it creates the target, so the target is what the path
+	// reaches. A relative target is relative to the link's directory.
+	if hops >= maxSymlinkHops {
+		return "", false
+	}
+	target, err := os.Readlink(name)
+	if err != nil {
+		return "", false
+	}
+	return resolvePathFollowing(symlinkTargetPath(target, dir+string(filepath.Separator)+base), hops+1)
+}
+
+// symlinkTargetPath is the path the file system resolves for target, the
+// target of a symbolic link at link: target itself when it is absolute, else
+// target below the directory of link. The two are joined as they are, so
+// that each ".." is taken as the file system takes it, after the links
+// before it (filepath.Join would drop it with the element before it).
+func symlinkTargetPath(target, link string) string {
+	if filepath.IsAbs(target) {
+		return target
+	}
+	i := len(link) - 1
+	for i >= 0 && !os.IsPathSeparator(link[i]) {
+		i--
+	}
+	if i < 0 {
+		return target
+	}
+	return link[:i+1] + target
 }
 
 // CheckNet checks if network access to address, a host or a host and port,
