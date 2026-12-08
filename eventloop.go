@@ -225,10 +225,11 @@ func (r *Runtime) RunEventLoopWithContext(ctx context.Context) error {
 // runEventLoop processes the event loop until no work is left, ctx is done
 // or deadline passes; a zero deadline is none.
 func (r *Runtime) runEventLoop(ctx context.Context, deadline time.Time) error {
-	if r.closed.Load() {
-		return ErrAlreadyClosed
-	}
 	for {
+		// Close may run on another goroutine meanwhile.
+		if r.closed.Load() {
+			return ErrAlreadyClosed
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}

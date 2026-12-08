@@ -422,3 +422,28 @@ func TestClearTimeoutLeavesInternalTimers(t *testing.T) {
 		t.Fatal("AbortSignal.timeout() did not abort after clearTimeout of every id")
 	}
 }
+
+// TestCloseWhileEventLoopRuns closes runtimes whose event loop another
+// goroutine runs: once Close has released the engine, the loop's next
+// turn must not reach it.
+func TestCloseWhileEventLoopRuns(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		r := newOrSkip(t)
+		if err := r.Exec(`setInterval(() => {}, 0);`); err != nil {
+			r.Close()
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- r.RunEventLoop() }()
+		time.Sleep(time.Duration(i%5) * time.Millisecond)
+		r.Close()
+		select {
+		case err := <-done:
+			if err != nil && !errors.Is(err, ramune.ErrAlreadyClosed) {
+				t.Fatalf("RunEventLoop: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("RunEventLoop still runs after Close")
+		}
+	}
+}

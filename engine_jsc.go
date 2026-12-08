@@ -38,8 +38,11 @@ type Runtime struct {
 	// work runs on; the thread sleeps in it when idle (runloop_jsc*.go).
 	runLoop jscRunLoop
 	doneCh  chan struct{} // closed when dedicated goroutine has exited
-	wakeCh  chan struct{} // wakes event loop when async events arrive (buffered 1)
-	jscGID  atomic.Int64  // goroutine ID of the dedicated JSC goroutine (0 = not set)
+	// released is set, on the dedicated goroutine, once Close has released
+	// the context: the goroutine runs nothing after that.
+	released bool
+	wakeCh   chan struct{} // wakes event loop when async events arrive (buffered 1)
+	jscGID   atomic.Int64  // goroutine ID of the dedicated JSC goroutine (0 = not set)
 
 	// --- Context ---
 	jsContextGroupCreate         func() uintptr
@@ -690,8 +693,9 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 	for {
 		select {
 		case fn := <-r.callCh:
-			fn()
-			r.runLoop.afterWork()
+			if r.runOperation(fn) {
+				return
+			}
 			continue
 		case <-r.stopCh:
 			return
@@ -701,20 +705,32 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 			if stopped {
 				return
 			}
-			if fn != nil {
-				fn()
-				r.runLoop.afterWork()
+			if fn != nil && r.runOperation(fn) {
+				return
 			}
 			continue
 		}
 		select {
 		case fn := <-r.callCh:
-			fn()
-			r.runLoop.afterWork()
+			if r.runOperation(fn) {
+				return
+			}
 		case <-r.stopCh:
 			return
 		}
 	}
+}
+
+// runOperation runs an operation sent to callCh, and reports whether it was
+// Close's, after which the dedicated goroutine must end: an operation a
+// sender sends later would use the released context.
+func (r *Runtime) runOperation(fn func()) bool {
+	fn()
+	if r.released {
+		return true
+	}
+	r.runLoop.afterWork()
+	return false
 }
 
 // Close releases the JS global context and stops the dedicated JSC goroutine.
@@ -814,6 +830,7 @@ func (r *Runtime) Close() error {
 			}
 
 			debug.SetGCPercent(prevGC)
+			r.released = true
 			close(done)
 		}
 		r.runLoop.wake()
@@ -1017,9 +1034,15 @@ func (r *Runtime) dispatch(fn func()) {
 		close(done)
 	}:
 		r.runLoop.wake()
-		<-done
 	case <-r.doneCh:
 		// JSC goroutine already exited (runtime closed).
+		return
+	}
+	select {
+	case <-done:
+	case <-r.doneCh:
+		// The JSC goroutine exited, after Close, before or after running
+		// fn: callCh is buffered, so an operation sent last may never run.
 	}
 }
 
