@@ -133,7 +133,9 @@ module.exports = [
       const chunk = Buffer.alloc(256 * 1024, 65);
       let writes = 0, sawFalse = false, drained = false, received = 0;
       c.on('connect', () => {
-        while (writes < 16) {
+        // Linux grows a loopback socket's send buffer to 4 MiB, so it could
+        // take 16 such writes at once; 64 are more than any default holds.
+        while (writes < 64) {
           writes++;
           if (!c.write(chunk)) { sawFalse = true; break; }
         }
