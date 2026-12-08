@@ -22,13 +22,13 @@ fi
 echo ""
 
 echo "=== Picker report ==="
-$TOOLCHAIN compile --http --hybrid --hybrid-report -o server-hybrid app.ts
+$TOOLCHAIN compile --http --tags jsc --hybrid --hybrid-report -o server-hybrid app.ts
 
 echo ""
 echo "=== Building remaining 3 binaries ==="
-$TOOLCHAIN compile --http                       -o server-js           app.ts
-$TOOLCHAIN compile --http --tags ekuma          -o server-js-ekuma     app.ts
-$TOOLCHAIN compile --http --tags ekuma --hybrid -o server-hybrid-ekuma app.ts
+$TOOLCHAIN compile --http --tags jsc    -o server-js           app.ts
+$TOOLCHAIN compile --http             -o server-js-ekuma     app.ts
+$TOOLCHAIN compile --http --hybrid    -o server-hybrid-ekuma app.ts
 
 echo ""
 
@@ -61,5 +61,5 @@ run_backend() {
   echo ""
 }
 
-run_backend "JSC + JIT (default)"     server-js       server-hybrid
-run_backend "Ekuma (pure-Go, no JIT)" server-js-ekuma server-hybrid-ekuma
+run_backend "JSC + JIT (--tags jsc)"  server-js       server-hybrid
+run_backend "Ekuma (default, no JIT)" server-js-ekuma server-hybrid-ekuma

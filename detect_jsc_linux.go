@@ -1,4 +1,4 @@
-//go:build linux && !ekuma
+//go:build linux && jsc
 
 package ramune
 

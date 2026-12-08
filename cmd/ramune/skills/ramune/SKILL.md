@@ -5,7 +5,7 @@ description: Use Ramune — a JS/TS runtime with soundness-gated AOT native comp
 
 # ramune
 
-Ramune is a JS/TS runtime with soundness-gated AOT native compilation. `ramune compile --hybrid` walks every user TS file and extracts each function whose signature and body are statically provable to be semantics-equivalent to Go; rejected functions keep running as JS unchanged, so adding --hybrid to an existing compile is never a correctness risk. Two backends: JavaScriptCore (JIT, macOS/Linux) via purego, and Ekuma (`-tags ekuma`; pure Go, cross-platform incl. Windows, nearly all of ES2026 but no `Intl` or `WebAssembly`) via hajimehoshi/ekuma — no Cgo required for either.
+Ramune is a JS/TS runtime with soundness-gated AOT native compilation. `ramune compile --hybrid` walks every user TS file and extracts each function whose signature and body are statically provable to be semantics-equivalent to Go; rejected functions keep running as JS unchanged, so adding --hybrid to an existing compile is never a correctness risk. Two backends: Ekuma (the default; pure Go, cross-platform incl. Windows, nearly all of ES2026 but no `Intl`, `WebAssembly` on wazero's interpreter) via hajimehoshi/ekuma, and JavaScriptCore (`-tags jsc`; JIT, macOS/Linux) via purego — no Cgo required for either.
 
 ## CLI
 
@@ -32,7 +32,7 @@ ramune run test.mjs
 ### Multi-worker HTTP
 
 ```bash
-ramune run --workers 4 server.ts   # 4 parallel JSC VMs
+ramune run --workers 4 server.ts   # 4 parallel JS VMs
 ```
 
 ### Compile to Binary
@@ -143,7 +143,7 @@ val, _ := rt.EvalAsync(`
 ```go
 pool, _ := ramune.NewPool(4, ramune.NodeCompat())
 defer pool.Close()
-pool.Eval("computeHeavy()")  // round-robin across 4 JSC VMs
+pool.Eval("computeHeavy()")  // round-robin across 4 JS VMs
 ```
 
 ### Reading Results

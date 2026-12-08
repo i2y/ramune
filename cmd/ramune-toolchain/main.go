@@ -825,7 +825,7 @@ func compileCmd(args []string) {
 	fs.BoolVar(&hybrid, "hybrid", false, "extract type-confirmed TS functions to native Go (JS runtime remains the fallback)")
 	fs.BoolVar(&hybridReport, "hybrid-report", false, "print the picker's extraction report to stderr (implies --hybrid)")
 	fs.Var(&nativeFiles, "native", "TypeScript file to transpile as native extension (repeatable)")
-	fs.StringVar(&buildTags, "tags", "", "comma-separated Go build tags for the embedded runtime (e.g. ekuma)")
+	fs.StringVar(&buildTags, "tags", "", "comma-separated Go build tags for the embedded runtime (e.g. jsc for JavaScriptCore)")
 	fs.StringVar(&hybridBackend, "hybrid-backend", "", "emit Go for backend: \"go\" (default, drags ramune host) or \"tinygo\" (jsbridge.Func interface, TinyGo-compat). Empty = \"go\".")
 	fs.StringVar(&target, "target", "", "build target: empty (default, native binary with JS runtime) or \"wasm-wasi\" (TinyGo standalone .wasm of picker-extracted Go, no JS runtime). \"wasm-wasi\" implies --hybrid --hybrid-backend tinygo and requires `tinygo` on PATH.")
 	fs.Parse(args)
@@ -1090,7 +1090,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	if goruntime.GOOS == "darwin" {
+	// JavaScriptCore's JIT needs the JIT entitlement on macOS; Ekuma, the
+	// default backend, has no JIT.
+	if goruntime.GOOS == "darwin" && tagSet["jsc"] {
 		entPlist := `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>

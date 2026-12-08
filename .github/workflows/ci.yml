@@ -53,54 +53,47 @@ jobs:
       - name: Build
         run: make build
 
-      - name: Build ekuma
-        run: make build-ekuma
-        env:
-          CGO_ENABLED: "0"
-
       - name: Vet
         run: make vet
 
-      - name: Test (Linux)
+      # Ekuma, the default backend, built as the release builds it.
+      - name: Test
+        run: make test
+        env:
+          CGO_ENABLED: ${{ runner.os == 'Linux' && '0' || '' }}
+
+      - name: Test JavaScriptCore (Linux)
         if: runner.os == 'Linux'
         run: |
-          go test -run "^TestWebSocket" -count=1 -timeout 60s .
-          go test -run "^TestHTTPCreateServer" -count=1 -timeout 60s .
-          go test -run "^TestWorker" -count=1 -timeout 60s .
-          go test -run "^Test[^DWHP]|^TestPool|^TestPerm|^TestProcess" -count=1 -timeout 120s .
-          go test -count=1 -timeout 120s ./cmd/ramune
-          go test -count=1 -timeout 300s ./cmd/ramune-toolchain
-          go test -count=1 -timeout 120s ./internal/zlib
-          go test -count=1 -timeout 120s ./internal/nodeos
-          go test -count=1 -timeout 120s ./internal/nodepath
+          go test -tags jsc -run "^TestWebSocket" -count=1 -timeout 60s .
+          go test -tags jsc -run "^TestHTTPCreateServer" -count=1 -timeout 60s .
+          go test -tags jsc -run "^TestWorker" -count=1 -timeout 60s .
+          go test -tags jsc -run "^Test[^DWHP]|^TestPool|^TestPerm|^TestProcess" -count=1 -timeout 120s .
+          go test -tags jsc -count=1 -timeout 120s ./cmd/ramune
+          go test -tags jsc -count=1 -timeout 300s ./cmd/ramune-toolchain
         env:
           CGO_ENABLED: "0"
 
-      # make test runs the macOS tests with JavaScriptCore's JIT, as the ramune
-      # command has it; a Go program without the JIT entitlement runs
+      # make test-jsc runs the macOS tests with JavaScriptCore's JIT, as
+      # ramune-jsc has it; a Go program without the JIT entitlement runs
       # JavaScriptCore without it.
-      - name: Test (macOS)
+      - name: Test JavaScriptCore (macOS)
         if: runner.os == 'macOS'
-        run: make test
+        run: make test-jsc
 
-      - name: Test without the JIT (macOS)
+      - name: Test JavaScriptCore without the JIT (macOS)
         if: runner.os == 'macOS'
         run: make test-jsc JIT=0
 
-      - name: Test ekuma (Linux)
-        if: matrix.os == 'ubuntu-24.04'
-        run: make test-ekuma
-        env:
-          CGO_ENABLED: "0"
-
       - name: Build CLI
-        run: make build-cli
+        run: make build-cli build-cli-jsc
         env:
           CGO_ENABLED: ${{ runner.os == 'Linux' && '0' || '' }}
 
       - name: Smoke test CLI
         run: |
           ./ramune eval "1+1"
+          ./ramune-jsc eval "1+1"
 
       - name: Test downstream build (replace-leak guard)
         run: make test-downstream
@@ -111,7 +104,7 @@ jobs:
   # does not fail the workflow: Node's fs is the earlier polyfill there
   # (internal/nodefs has no Windows translation), and tests that assume POSIX
   # paths or file systems still fail on it.
-  test-windows-ekuma:
+  test-windows:
     runs-on: windows-latest
     timeout-minutes: 45
     continue-on-error: true
@@ -136,19 +129,19 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Build ekuma
-        run: go build -tags ekuma -o ramune-ekuma.exe ./cmd/ramune
+      - name: Build
+        run: go build -o ramune.exe ./cmd/ramune
 
-      - name: Vet ekuma
-        run: go vet -tags ekuma -unsafeptr=false . ./cmd/ramune
+      - name: Vet
+        run: go vet -unsafeptr=false . ./cmd/ramune
 
-      - name: Test ekuma
-        run: go test -tags ekuma -count=1 -timeout 600s .
+      - name: Test
+        run: go test -count=1 -timeout 600s .
 
-      - name: Test ekuma CLI
+      - name: Test CLI
         if: ${{ !cancelled() }}
-        run: go test -tags ekuma -count=1 -timeout 120s ./cmd/ramune
+        run: go test -count=1 -timeout 120s ./cmd/ramune
 
       - name: Smoke test CLI
         if: ${{ !cancelled() }}
-        run: ./ramune-ekuma.exe eval "1+1"
+        run: ./ramune.exe eval "1+1"

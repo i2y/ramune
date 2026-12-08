@@ -8,14 +8,15 @@
 
 cd "$(dirname "$0")"
 
-RAMUNE="../ramune"
+# The benchmarks run Ramune on JavaScriptCore (ramune-jsc, -tags jsc).
+RAMUNE="../ramune-jsc"
 HYBRID_FIB="./fib_hybrid"
 JSC_FIB="./fib_jsc"
 
 # Build if needed.
 if [ ! -f "$RAMUNE" ]; then
-    echo "Building ramune..."
-    cd .. && make build-cli && cd bench
+    echo "Building ramune-jsc..."
+    cd .. && make build-cli-jsc && cd bench
 fi
 
 # Pre-build the four binaries needed for the CPU and startup-decomp
@@ -30,10 +31,10 @@ build_if_stale() {
     [ -f "$out" ] && [ "$out" -nt "$src" ] && return 0
     "$RAMUNE" compile $flags -o "$out" "$src" >/dev/null 2>&1
 }
-build_if_stale ""        "$JSC_FIB"      fib.ts   || JSC_FIB=""
-build_if_stale "--hybrid" "$HYBRID_FIB"  fib.ts   || HYBRID_FIB=""
-build_if_stale ""        "$JSC_HELLO"    hello.ts || JSC_HELLO=""
-build_if_stale "--hybrid" "$HYBRID_HELLO" hello.ts || HYBRID_HELLO=""
+build_if_stale "--tags jsc"          "$JSC_FIB"      fib.ts   || JSC_FIB=""
+build_if_stale "--tags jsc --hybrid" "$HYBRID_FIB"   fib.ts   || HYBRID_FIB=""
+build_if_stale "--tags jsc"          "$JSC_HELLO"    hello.ts || JSC_HELLO=""
+build_if_stale "--tags jsc --hybrid" "$HYBRID_HELLO" hello.ts || HYBRID_HELLO=""
 
 # Check dependencies.
 for cmd in hyperfine node bun; do

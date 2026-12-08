@@ -1,4 +1,4 @@
-//go:build !ekuma && darwin
+//go:build jsc && darwin
 
 package ramune
 

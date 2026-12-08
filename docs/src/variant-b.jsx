@@ -119,8 +119,8 @@ function VariantB() {
           maxWidth: 760, margin: "0 0 32px", textWrap: "pretty",
         }}>
           {tr(
-            "Two backends behind one API — JSC+JIT on macOS/Linux, pure-Go portability to Windows with Ekuma. Embed in Go, or self-host Cloudflare Workers-style handlers on your own infrastructure.",
-            "2 つのバックエンドを 1 つの API で。macOS/Linux は JSC+JIT、Windows には純 Go の Ekuma。Go に組み込むか、Cloudflare Workers 形式のハンドラを自前インフラでセルフホスト。"
+            "Two backends behind one API — pure-Go Ekuma by default, on every OS including Windows, or JSC+JIT on macOS/Linux. Embed in Go, or self-host Cloudflare Workers-style handlers on your own infrastructure.",
+            "2 つのバックエンドを 1 つの API で。既定は純 Go の Ekuma で Windows を含むどの OS でも動き、macOS/Linux では JSC+JIT も選べる。Go に組み込むか、Cloudflare Workers 形式のハンドラを自前インフラでセルフホスト。"
           )}
         </p>
 
@@ -154,7 +154,7 @@ function VariantB() {
         }}>
           {[
             { n: "01", t: tr("Run TS from CLI","CLIでTS実行"), d: tr("npm i -g @ramunejs/cli → ramune run hello.ts. One binary with run · test · compile · check · fmt · lint · repl, --sandbox, and --docker for untrusted code. Go toolchain optional.","npm i -g @ramunejs/cli → ramune run hello.ts。run · test · compile · check · fmt · lint · repl がバイナリ 1 本、--sandbox / --docker で信頼できないコードも扱える。Go 環境は任意。"), h: "cli", href: "#quickstart" },
-            { n: "02", t: tr("Sandbox & permissions","サンドボックスと権限"), d: tr("Layered: language-level deny-all + allow-lists on every backend, plus execution-time caps when built with -tags ekuma. Docker is an optional extra layer.","多層: どのバックエンドでも言語層の deny-all + allow-list、-tags ekuma ビルドなら実行時間の上限も追加。Docker は任意の追加層。"), h: "sandbox", href: "#quickstart" },
+            { n: "02", t: tr("Sandbox & permissions","サンドボックスと権限"), d: tr("Layered: language-level deny-all + allow-lists on every backend, plus execution-time caps on Ekuma, the default backend. Docker is an optional extra layer.","多層: どのバックエンドでも言語層の deny-all + allow-list、既定の Ekuma なら実行時間の上限も追加。Docker は任意の追加層。"), h: "sandbox", href: "#quickstart" },
             { n: "03", t: tr("Embed in Go","Go に埋め込む"), d: tr("Call any Go lib from JS. Same API on both backends, zero Cgo at build time.","GoライブラリをJSから呼出し、2バックエンド共通API、ビルド時Cgo不要。"), h: "embed", href: "#backends" },
             { n: "04", t: tr("Self-host Workers","Workersセルフホスト"), d: tr("export default { fetch }. Compile handler + runtime into a single Go binary; run on your VM, bare metal, or scratch container.","export default { fetch }。ハンドラとランタイムを 1 つの Go バイナリに、自分の VM / bare metal / scratch コンテナで実行。"), h: "workers", href: "https://github.com/i2y/ramune/tree/main/examples/workers" },
             { n: "05", t: tr("Terminal UI","ターミナルUI"), d: tr("Ramune.tui: Bubbletea + Lipgloss + glamour, authored in TSX. Elm-style init/update/view; components, block layout, chord keymap; runs locally or over SSH via wish.","Ramune.tui: Bubbletea + Lipgloss + glamour を TSX で記述。Elm 風 init/update/view、コンポーネント・ブロックレイアウト・和音キーマップ。ローカル実行と wish 経由 SSH 提供。"), h: "tui", href: "https://github.com/i2y/ramune/tree/main/examples" },
@@ -201,8 +201,8 @@ function VariantB() {
         }}>{tr("Pick your tradeoff at build time.", "ビルド時にトレードオフを選ぶ。")}</h2>
         <p style={{ fontSize: 15, color: "rgba(10,22,40,.6)", maxWidth: 720, margin: "0 0 22px" }}>
           {tr(
-            "Handler code and Go interop stay identical. The same build tag picks the backend everywhere — install the CLI, compile a single-binary app, or embed the runtime in your own Go program.",
-            "ハンドラコードとGoのinteropは変更なし。同じビルドタグがどの経路でも効く — CLI の install・単一バイナリコンパイル・自前 Go プログラムへの組み込み、どれでも同じ切替方法。"
+            "Handler code and Go interop stay identical. Ekuma is the default; the jsc build tag picks JavaScriptCore everywhere — install the CLI, compile a single-binary app, or embed the runtime in your own Go program.",
+            "ハンドラコードとGoのinteropは変更なし。既定は Ekuma で、jsc ビルドタグがどの経路でも JavaScriptCore を選ぶ — CLI の install・単一バイナリコンパイル・自前 Go プログラムへの組み込み、どれでも同じ切替方法。"
           )}
         </p>
         <div style={{
@@ -214,11 +214,11 @@ function VariantB() {
           boxShadow: "0 10px 30px -12px rgba(10,30,70,.35)",
         }}>
           <div style={{ color: "#5e7a9b", fontStyle: "italic" }}>{tr("# CLI install", "# CLI の install 時")}</div>
-          <div>$ <span style={{ color: "#7ad9ff" }}>go install</span> <span style={{ color: "#ff7ab6" }}>-tags</span> ekuma github.com/i2y/ramune/cmd/ramune@latest</div>
+          <div>$ <span style={{ color: "#7ad9ff" }}>go install</span> <span style={{ color: "#ff7ab6" }}>-tags</span> jsc github.com/i2y/ramune/cmd/ramune@latest</div>
           <div style={{ marginTop: 8, color: "#5e7a9b", fontStyle: "italic" }}>{tr("# single-binary compile","# 単一バイナリコンパイル")}</div>
-          <div>$ <span style={{ color: "#7ad9ff" }}>ramune</span> compile app.ts <span style={{ color: "#ff7ab6" }}>--tags</span> ekuma <span style={{ color: "#ff7ab6" }}>-o</span> myapp</div>
+          <div>$ <span style={{ color: "#7ad9ff" }}>ramune</span> compile app.ts <span style={{ color: "#ff7ab6" }}>--tags</span> jsc <span style={{ color: "#ff7ab6" }}>-o</span> myapp</div>
           <div style={{ marginTop: 8, color: "#5e7a9b", fontStyle: "italic" }}>{tr("# embed in your Go program","# Go プログラムへの組み込み")}</div>
-          <div>$ <span style={{ color: "#7ad9ff" }}>go build</span> <span style={{ color: "#ff7ab6" }}>-tags</span> ekuma ./...</div>
+          <div>$ <span style={{ color: "#7ad9ff" }}>go build</span> <span style={{ color: "#ff7ab6" }}>-tags</span> jsc ./...</div>
         </div>
         <BackendTable/>
       </section>
@@ -234,8 +234,8 @@ function VariantB() {
         }}>{tr("66× over goja on CPU. 59k req/s on multi-runtime pool.", "CPU で goja 比 66×。multi-runtime pool で 59k req/s。")}</h2>
         <p style={{ fontSize: 15, color: "rgba(10,22,40,.6)", maxWidth: 720, margin: "0 0 36px" }}>
           {tr(
-            "Apple M4 Max. Fib(35) vs other Go-embedded JS runtimes, and RuntimePool req/s scaling of the JSC backend (the default) on a JSON handler (wrk -t4 -c100 -d10s). Reproduce with make bench-go.",
-            "Apple M4 Max。Fib(35) の他 Go 組み込み JS ランタイム比較と、JSC バックエンド (デフォルト) の JSON ハンドラでの RuntimePool req/s スケーリング (wrk -t4 -c100 -d10s)。make bench-go で再現可能。"
+            "Apple M4 Max. Fib(35) vs other Go-embedded JS runtimes, and RuntimePool req/s scaling of the JSC backend (-tags jsc) on a JSON handler (wrk -t4 -c100 -d10s). Reproduce with make bench-go.",
+            "Apple M4 Max。Fib(35) の他 Go 組み込み JS ランタイム比較と、JSC バックエンド (-tags jsc) の JSON ハンドラでの RuntimePool req/s スケーリング (wrk -t4 -c100 -d10s)。make bench-go で再現可能。"
           )}
         </p>
 
@@ -460,7 +460,7 @@ function SectionEyebrow({ num, children }) {
 
 function BackendTable() {
   const rows = [
-    { k: tr("Engine","エンジン"), jsc: "JavaScriptCore (purego)", ek: tr("Ekuma (pure Go)","Ekuma (純 Go)") },
+    { k: tr("Engine","エンジン"), ek: tr("Ekuma (pure Go)","Ekuma (純 Go)"), jsc: "JavaScriptCore (purego)" },
     { k: "JIT", jsc: "✓", ek: "—" },
     { k: tr("Platforms","対応OS"), jsc: "macOS · Linux", ek: "macOS · Linux · Windows" },
     { k: tr("System deps","システム依存"), jsc: tr("mac: none · linux: libjsc","mac: 無 · linux: libjsc"), ek: tr("none","無") },
@@ -486,16 +486,16 @@ function BackendTable() {
             <th style={{ padding: "14px 16px", textAlign: "left", borderBottom: "1px solid rgba(10,22,40,.08)", fontSize: 12, fontWeight: 500, color: "rgba(10,22,40,.5)" }}>
               {tr("Backend","バックエンド")}
             </th>
-            {colHead("JSC", "default", true)}
-            {colHead("Ekuma", "-tags ekuma")}
+            {colHead("Ekuma", "default", true)}
+            {colHead("JSC", "-tags jsc")}
           </tr>
         </thead>
         <tbody>
           {rows.map((r, i) => (
             <tr key={r.k} style={{ borderBottom: i === rows.length - 1 ? "none" : "1px solid rgba(10,22,40,.05)" }}>
               <td style={{ padding: "12px 16px", fontWeight: 500, color: "rgba(10,22,40,.75)" }}>{r.k}</td>
-              <td style={{ padding: "12px 16px", background: "#f8fbff", color: RAMUNE_INK, fontWeight: 500 }}>{r.jsc}</td>
-              <td style={{ padding: "12px 16px", color: "rgba(10,22,40,.8)" }}>{r.ek}</td>
+              <td style={{ padding: "12px 16px", background: "#f8fbff", color: RAMUNE_INK, fontWeight: 500 }}>{r.ek}</td>
+              <td style={{ padding: "12px 16px", color: "rgba(10,22,40,.8)" }}>{r.jsc}</td>
             </tr>
           ))}
         </tbody>
@@ -508,14 +508,14 @@ function QuickstartSection() {
   const cliCode = `${sy.c("# easiest: prebuilt binaries via npm, no Go toolchain required")}
 $ ${sy.f("npm")} install -g @ramunejs/cli
 
-${sy.c("# or via Go, for JSC+JIT on Linux or custom build tags")}
+${sy.c("# or via Go: pure Go on any OS, Windows included")}
+${sy.c("# (no JIT; add -tags nowebview for a static Linux binary)")}
 $ ${sy.f("go install")} github.com/i2y/ramune/cmd/ramune@latest
 $ ${sy.f("go install")} github.com/i2y/ramune/cmd/ramune-toolchain@latest
-$ ${sy.f("ramune")} setup-jit   ${sy.c("# macOS: enable JIT (~10× faster)")}
 
-${sy.c("# pure Go on any OS, Windows included: build with -tags ekuma")}
-${sy.c("# (no JIT; add nowebview for a static Linux binary)")}
-$ ${sy.f("go install")} ${sy.k("-tags")} ekuma github.com/i2y/ramune/cmd/ramune@latest
+${sy.c("# JavaScriptCore + JIT on macOS/Linux: build with -tags jsc")}
+$ ${sy.f("go install")} ${sy.k("-tags")} jsc github.com/i2y/ramune/cmd/ramune@latest
+$ ${sy.f("ramune")} setup-jit   ${sy.c("# macOS: enable JIT (~10× faster)")}
 
 ${sy.c("# run a .ts file")}
 $ ${sy.f("ramune")} run hello.ts
@@ -555,8 +555,8 @@ rt, _ := ramune.${sy.f("New")}(
 ${sy.k("defer")} rt.${sy.f("Close")}()
 rt.${sy.f("Eval")}(userScript)
 
-${sy.c("// build with -tags ekuma for the time limit above;")}
-${sy.c("// JSC ignores ResourceLimits")}
+${sy.c("// Ekuma, the default backend, enforces the time limit")}
+${sy.c("// above; JSC (-tags jsc) ignores ResourceLimits")}
 
 ${sy.c("// optional extra layer: Docker containment")}
 ramune.${sy.f("SandboxRun")}(${sy.s('"untrusted.ts"')}, &ramune.SandboxConfig{
@@ -577,13 +577,13 @@ ramune.${sy.f("SandboxRun")}(${sy.s('"untrusted.ts"')}, &ramune.SandboxConfig{
           )}</h2>
           <p style={{ fontSize: 15.5, color: "rgba(10,22,40,.65)", lineHeight: 1.6, marginBottom: 22, maxWidth: 520 }}>
             {tr(
-              "One go install and you have run · test · repl · check · fmt · lint · compile · serve. Sandboxing is layered — language-level deny-all / allow-lists on every backend, plus execution-time caps from Go when you build with -tags ekuma. Permissions use the same knobs from CLI flags, ramune.toml, or Go options.",
-              "go install 一度で run · test · repl · check · fmt · lint · compile · serve が揃う。サンドボックスは多層構造 — どのバックエンドでも言語層の deny-all / allow-list が効き、-tags ekuma でビルドすれば Go から実行時間の上限もかけられる。権限は CLI フラグ・ramune.toml・Go Option いずれも同じ設定項目。"
+              "One go install and you have run · test · repl · check · fmt · lint · compile · serve. Sandboxing is layered — language-level deny-all / allow-lists on every backend, plus execution-time caps from Go on Ekuma, the default backend. Permissions use the same knobs from CLI flags, ramune.toml, or Go options.",
+              "go install 一度で run · test · repl · check · fmt · lint · compile · serve が揃う。サンドボックスは多層構造 — どのバックエンドでも言語層の deny-all / allow-list が効き、既定の Ekuma バックエンドなら Go から実行時間の上限もかけられる。権限は CLI フラグ・ramune.toml・Go Option いずれも同じ設定項目。"
             )}
           </p>
           <div style={{ display: "flex", flexDirection: "column", gap: 10, maxWidth: 520 }}>
             {[
-              { k: "-tags ekuma", v: tr("Build-time: a pure-Go engine with no file, network or process APIs of its own, so scripts reach the host only through permission-gated bridges. From Go, ResourceLimits.MaxExecutionTime stops runaway scripts. Complements (doesn't replace) --sandbox.","ビルド時: 自前のファイル・ネットワーク・プロセス API を持たない純 Go エンジンで、スクリプトがホストに触れるのは権限チェック付きのブリッジ経由だけ。Go からは ResourceLimits.MaxExecutionTime で暴走スクリプトを止められる。--sandbox とは補完関係 (置き換えではない)。") },
+              { k: "Ekuma (default)", v: tr("Engine: a pure-Go engine with no file, network or process APIs of its own, so scripts reach the host only through permission-gated bridges. From Go, ResourceLimits.MaxExecutionTime stops runaway scripts. Complements (doesn't replace) --sandbox.","エンジン: 自前のファイル・ネットワーク・プロセス API を持たない純 Go エンジンで、スクリプトがホストに触れるのは権限チェック付きのブリッジ経由だけ。Go からは ResourceLimits.MaxExecutionTime で暴走スクリプトを止められる。--sandbox とは補完関係 (置き換えではない)。") },
               { k: "--sandbox", v: tr("Runtime: deny read / write / net / env / subprocess by default.","実行時: read / write / net / env / subprocess を既定で deny。") },
               { k: "--allow-{read,write,net,env,run}", v: tr("Comma-separated allowlists; empty value grants all.","カンマ区切りの allowlist (空指定で全許可)。") },
               { k: "ramune.toml", v: tr("[permissions] — commit the policy next to your handler.","[permissions] セクションにハンドラと並べてコミット。") },

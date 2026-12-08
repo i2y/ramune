@@ -20,7 +20,7 @@
     "workers",
     "cloudflare-workers",
     "javascriptcore",
-    "quickjs"
+    "ekuma"
   ],
   "bin": {
     "ramune": "bin/ramune.js"

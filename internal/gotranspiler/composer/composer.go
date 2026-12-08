@@ -6,7 +6,7 @@
 // the native implementations registered via NativeModuleFromFuncs.
 //
 // The composer is backend-neutral: the resulting Go and JS artifacts compile
-// and run under -tags goja, -tags qjswasm, or the default JSC backend.
+// and run on either backend, Ekuma (the default) or JSC (-tags jsc).
 package composer
 
 import (

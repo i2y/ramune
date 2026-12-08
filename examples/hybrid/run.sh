@@ -13,20 +13,20 @@ fi
 
 echo "=== Building 4 binaries (JSC / Ekuma × JS-only / hybrid) ==="
 echo "--- Picker report (for the JSC hybrid build; same for Ekuma) ---"
-$TOOLCHAIN compile                          -o bench-js           app.ts
-$TOOLCHAIN compile --hybrid --hybrid-report -o bench-hybrid       app.ts
-$TOOLCHAIN compile --tags ekuma             -o bench-js-ekuma     app.ts
-$TOOLCHAIN compile --tags ekuma --hybrid    -o bench-hybrid-ekuma app.ts
+$TOOLCHAIN compile --tags jsc                          -o bench-js           app.ts
+$TOOLCHAIN compile --tags jsc --hybrid --hybrid-report -o bench-hybrid       app.ts
+$TOOLCHAIN compile                                     -o bench-js-ekuma     app.ts
+$TOOLCHAIN compile --hybrid                            -o bench-hybrid-ekuma app.ts
 echo ""
 
-echo "### JSC + JIT (default) ###"
+echo "### JSC + JIT (--tags jsc) ###"
 echo "--- JS-only ---"
 ./bench-js
 echo ""
 echo "--- Hybrid ---"
 ./bench-hybrid
 echo ""
-echo "### Ekuma (pure-Go, no JIT) ###"
+echo "### Ekuma (the default: pure Go, no JIT) ###"
 echo "--- JS-only ---"
 ./bench-js-ekuma
 echo ""

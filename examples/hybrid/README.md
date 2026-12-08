@@ -20,10 +20,10 @@ extract keeps running on the JS floor.
 Or manually:
 
 ```sh
-ramune compile app.ts                         -o bench-js
-ramune compile app.ts --hybrid                -o bench-hybrid
-ramune compile app.ts --tags ekuma            -o bench-js-ekuma
-ramune compile app.ts --tags ekuma --hybrid   -o bench-hybrid-ekuma
+ramune compile app.ts --tags jsc              -o bench-js
+ramune compile app.ts --tags jsc --hybrid     -o bench-hybrid
+ramune compile app.ts                         -o bench-js-ekuma
+ramune compile app.ts --hybrid                -o bench-hybrid-ekuma
 ```
 
 ## Picker report
@@ -50,7 +50,7 @@ expression the picker accepts in a function body.
 ## Results (Apple M4 Max)
 
 ```
-### JSC + JIT (default) ###
+### JSC + JIT (--tags jsc) ###
 workload                          JS-only      Hybrid       Ratio
 -----------------------------------------------------------------
 fib(30)                          2958 us/op   2016 us/op    1.47x
@@ -58,7 +58,7 @@ countPrimes(10000)                 44 us/op   2632 us/op    0.02x  (60x SLOWER)
 sumSquares(1000 arr)             0.62 us/op    106 us/op    0.01x  (172x SLOWER)
 bucketSign(1000) [JS floor]      4.63 us/op   4.65 us/op    1.0x   (not extracted)
 
-### Ekuma (pure-Go, no JIT) ###
+### Ekuma (the default: pure Go, no JIT) ###
 workload                          JS-only      Hybrid       Ratio
 -----------------------------------------------------------------
 fib(30)                         34239 us/op   2199 us/op   15.6x

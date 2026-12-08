@@ -209,7 +209,7 @@ Commands:
   fmt [file|dir]    Format JS/TS files
   lint [file|dir]   Lint JS/TS files
   repl              Interactive REPL (JS/TS)
-  setup-jit         Sign binary for JSC JIT (macOS, requires codesign)
+  setup-jit         Sign binary for JSC JIT (-tags jsc, macOS, requires codesign)
   compile [file]    Compile JS/TS to standalone binary
   transpile <files> Transpile TS to Go source (--compile for binary)
   typegen <pkg...>  Generate .d.ts for Go packages (go: imports)
@@ -229,7 +229,7 @@ Run options:
   --location <url>  The http(s) URL of globalThis.location: the base of
                     relative fetch() URLs and the origin (run, repl)
 
-Build with -tags ekuma to use the pure-Go backend.
+Build with -tags jsc to run on JavaScriptCore instead of Ekuma.
 Supported file types: .js, .mjs, .ts, .tsx
 
 Examples:
@@ -1622,6 +1622,11 @@ func testCmd(args []string) {
 }
 
 func setupJITCmd() {
+	if !backendJIT {
+		fmt.Println("This ramune runs on " + backendName + ", which has no JIT. No setup needed.")
+		fmt.Println("A ramune built with -tags jsc runs on JavaScriptCore and its JIT.")
+		return
+	}
 	if goruntime.GOOS != "darwin" {
 		fmt.Println("JIT is enabled by default on Linux. No setup needed.")
 		return

@@ -25,7 +25,7 @@ var (
 )
 
 // TestMain builds the ramune binary with this test binary's build tags, so
-// that `go test -tags ekuma` evaluates configs on that backend.
+// that `go test -tags jsc` evaluates configs on JavaScriptCore.
 func TestMain(m *testing.M) {
 	os.Exit(testMain(m))
 }

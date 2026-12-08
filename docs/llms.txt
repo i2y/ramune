@@ -5,8 +5,8 @@
 ## Backends
 
 Two backends, same API:
-- **JSC** (default): Apple JavaScriptCore via purego. JIT, macOS/Linux.
-- **Ekuma** (`-tags ekuma`): [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in pure Go that implements nearly all of ES2026 (no `Intl`; `WebAssembly` runs on wazero's interpreter). No cgo and no shared library, so it builds for every Go target, Windows included. About 5× faster than goja on CPU and JSON benchmarks; scales 3.11× to 6 workers. Honors `ResourceLimits.MaxExecutionTime` (no memory limits).
+- **Ekuma** (default): [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in pure Go that implements nearly all of ES2026 (no `Intl`; `WebAssembly` runs on wazero's interpreter). No cgo and no shared library, so it builds for every Go target, Windows included. About 5× faster than goja on CPU and JSON benchmarks; scales 3.11× to 6 workers. Honors `ResourceLimits.MaxExecutionTime` (no memory limits). The npm binaries and `go install` without tags run on it.
+- **JSC** (`-tags jsc`): Apple JavaScriptCore via purego. JIT, macOS/Linux.
 
 ## Getting Started
 
@@ -26,7 +26,7 @@ Two backends, same API:
 - `ramune compile --native <file.ts>` — transpile TypeScript to native Go extensions callable from JS via `require('native:name')` (experimental; inherits transpiler's status)
 - `ramune transpile` — transpile TypeScript source files to Go source code
 - `ramune typegen go:pkg... -o types.d.ts` — generate TypeScript .d.ts declarations from Go packages
-- `ramune run --workers N` — multi-worker HTTP serving with parallel JSC VMs
+- `ramune run --workers N` — multi-worker HTTP serving with parallel JS VMs
 - `ramune serve <entry.ts>` — Cloudflare-Workers-style ES-module handler (`export default { fetch(request, env, ctx), scheduled(event, env, ctx) }`). Reads optional `ramune.toml`, supports `--workers N` (round-robin across independent runtimes), `--sqlite <path>` (default `.ramune/data.db`) for env.DB / env.KV, `--sandbox` + `--allow-*`. Works with Hono directly.
 - `ramune run --env-file` — .env file auto-loading (like Bun/Deno)
 - `ramune run --location <url>` / `ramune.WithLocation(url)`: the runtime's URL, which `globalThis.location` reports, relative `fetch()` URLs resolve against, and whose origin is the runtime's (like Deno)
@@ -73,7 +73,7 @@ Two backends, same API:
 - [Native Instance (native_instance.go)](https://github.com/i2y/ramune/blob/main/native_instance.go): Per-type callback registry for struct→JS conversion with live getter/setter properties and methods
 - [Type Conversion (convert_jsc.go)](https://github.com/i2y/ramune/blob/main/convert_jsc.go): Go↔JS conversion for bool, numbers, strings, nil, map[string]any, []any, []byte (Uint8Array), structs (live binding), *promise.Promise[T] (→JS Promise), *JSFunc (→JS function)
 - [Error Handling (errors.go)](https://github.com/i2y/ramune/blob/main/errors.go): JSError with Message and Stack trace, ErrAlreadyClosed, ErrNilValue
-- [GC Config (types.go)](https://github.com/i2y/ramune/blob/main/types.go): WithGC(GCConfig) — GCInterval, GCPercent for JSC GC tuning
+- [GC Config (types.go)](https://github.com/i2y/ramune/blob/main/types.go): WithGC(GCConfig) — GCInterval (JSC) and GCPercent (Go's GC) tuning
 - [Permissions (permissions.go)](https://github.com/i2y/ramune/blob/main/permissions.go): WithPermissions() — read/write/net/env/run access control
 - [RuntimePool (pool.go)](https://github.com/i2y/ramune/blob/main/pool.go): NewPool(n) for multi-core parallel JS execution with HTTP dispatch
 - [Workers Subpackage (workers/)](https://github.com/i2y/ramune/tree/main/workers): `workers.Register(rt, file, src, opts...)` returns an `http.Handler` for Cloudflare-Workers-style ES-module handlers. `workers.Prepare` + `workers.AttachPrepared` share one typescript-go transpile across N runtimes. `ctx.waitUntil(promise)` holds the executor post-response up to `WithWaitUntilTimeout`. `WithSQLite(path)` installs a D1-style subset env.DB (`prepare`/`bind`/`all`/`first`/`run`/`exec`; no `batch`/`raw`) and a Workers-KV-like env.KV; `WithKVBackend` / `WithDBBackend` accept user-supplied `KVBackend` / `DBBackend` implementations (Redis, Postgres, in-memory...). `workers.d.ts` declares `Env`, `WorkersHandler`, `ExecutionContext`, `D1Database`, `KVNamespace`. `LoadRamuneTOML` / `ApplyRamuneTOML` parse the declarative `[dependencies]` / `[permissions]` / `[[kv_namespaces]]` schema.
@@ -87,7 +87,7 @@ Two backends, same API:
 - [Async FS (asyncfs.go)](https://github.com/i2y/ramune/blob/main/asyncfs.go): Real async fs.readFile/writeFile/stat/readdir via goroutines
 - [Async Net (asyncnet.go)](https://github.com/i2y/ramune/blob/main/asyncnet.go): TCP/TLS client sockets via goroutines, channel-driven delivery
 - [FS Watch (fswatch.go)](https://github.com/i2y/ramune/blob/main/fswatch.go): fs.watch() via fsnotify, integrated with event loop
-- [Worker Threads (worker.go)](https://github.com/i2y/ramune/blob/main/worker.go): worker_threads with independent JSC contexts
+- [Worker Threads (worker.go)](https://github.com/i2y/ramune/blob/main/worker.go): worker_threads with independent runtimes
 
 ## Web Platform APIs
 
@@ -116,11 +116,11 @@ Two backends, same API:
 - [NodeCompat (nodecompat.go)](https://github.com/i2y/ramune/blob/main/nodecompat.go): path (100%), zlib (90%), fs (95%), os (95%), child_process (90%), events (95%), crypto (85% + crypto.subtle), url (95%), stream (95%), Buffer (99%), http/https (80%), assert (95%), http2 (75%), dns (95%), net/tls (70%), readline (95%), worker_threads (90%), querystring (100%), vm (70%), perf_hooks (basic), timers (95%), timers/promises (95%), util (95%), process (92%), dgram (70%), async_hooks (basic), tty (85%), module (Node's Module class and CommonJS loader, createRequire, Node's resolution), diagnostics_channel (95%), punycode (100%), console (95%). Many are Node's own lib/ modules over ports of its C++ bindings and libuv (see README's table)
 - [npm Bundling (bundle.go)](https://github.com/i2y/ramune/blob/main/bundle.go): Dependencies() fetches from npm registry and bundles via esbuild (no npm/bun CLI required). Subpath imports supported (e.g., "react-dom/server"). PreloadJS() injects polyfills before bundles
 - [Package Registry (internal/registry/)](https://github.com/i2y/ramune/blob/main/internal/registry/): npm registry client, semver resolution, lockfile (ramune.lock)
-- [VM Module (vm_jsc.go)](https://github.com/i2y/ramune/blob/main/vm_jsc.go): vm.createContext, runInContext, runInNewContext, Script — isolated JSC contexts
+- [VM Module (vm_ekuma.go)](https://github.com/i2y/ramune/blob/main/vm_ekuma.go), [vm_jsc.go](https://github.com/i2y/ramune/blob/main/vm_jsc.go): vm.createContext, runInContext, runInNewContext, Script — isolated contexts (Ekuma realms, JSC contexts)
 
 ## Benchmarks
 
-### JSC backend (default)
+### JSC backend (`-tags jsc`)
 
 | Test | Ramune | Bun | Node.js |
 |------|--------|-----|---------|
@@ -129,7 +129,7 @@ Two backends, same API:
 | JSON 10K | 20.5 ms | 10.0 ms | 24.6 ms |
 | HTTP req/s (single) | 90.5 K | 111 K | 89.8 K |
 
-### Ekuma backend (`-tags ekuma`)
+### Ekuma backend (default)
 
 Multi-Runtime Pool scaling (JSON handler, Apple M4 Max, wrk):
 
@@ -148,7 +148,7 @@ Multi-runtime pool (JSC): 1 worker 44K → 3 workers 56K → 6 workers 59K req/s
 
 vs Go runtimes (fib(35)): Ramune (JSC+JIT) 30ms vs Ramune (Ekuma) 388ms vs goja 2,010ms vs otto 23,829ms.
 
-Run `make bench` to reproduce.
+Run `make bench` (JSC) to reproduce.
 
 ## Agent Skills
 
@@ -158,7 +158,7 @@ Ramune ships with an embedded [Agent Skill](https://agentskills.io/) that teache
 
 ## Platform Support
 
-- macOS: JavaScriptCore built-in, JIT via `ramune setup-jit`
-- Linux: libjavascriptcoregtk (4.0/4.1/6.0)
-- Windows / FreeBSD: Ekuma backend (`-tags ekuma`), no system deps
+- Every Go target (macOS, Linux, Windows, FreeBSD, ...): Ekuma, the default backend, no system deps
+- JSC (`-tags jsc`) on macOS: JavaScriptCore built-in, JIT via `ramune setup-jit`
+- JSC (`-tags jsc`) on Linux: libjavascriptcoregtk (4.0/4.1/6.0)
 - [CI](https://github.com/i2y/ramune/blob/main/.github/workflows/ci.yml): macOS + Ubuntu 22.04/24.04

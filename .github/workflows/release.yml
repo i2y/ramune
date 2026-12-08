@@ -53,28 +53,23 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Build ramune + ramune-toolchain (JSC)
+      - name: Build ramune + ramune-toolchain (ekuma)
         run: |
           go build -ldflags "-X main.version=${VERSION}" -o ramune           ./cmd/ramune
           go build -ldflags "-X main.version=${VERSION}" -o ramune-toolchain ./cmd/ramune-toolchain
         env:
           VERSION: ${{ needs.setup.outputs.version }}
 
-      - name: Codesign with JIT entitlement (ad-hoc)
-        run: |
-          codesign --force --sign - --entitlements entitlements.plist ramune
-          codesign --force --sign - --entitlements entitlements.plist ramune-toolchain
-          echo "--- ramune entitlements ---"
-          codesign -d --entitlements - ramune
-
       - name: Smoke test
         run: ./ramune eval "1+1"
 
+      # Ekuma builds must ship the notices of the Unicode data they embed.
       - name: Stage artifact
         run: |
           mkdir -p out/darwin-arm64
           mv ramune           out/darwin-arm64/ramune
           mv ramune-toolchain out/darwin-arm64/ramune-toolchain
+          ./scripts/ekuma-notices.sh darwin > out/darwin-arm64/THIRD_PARTY_NOTICES
 
       - uses: actions/upload-artifact@v7
         with:
@@ -132,8 +127,8 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           VERSION: ${{ needs.setup.outputs.version }}
         run: |
-          go build -tags ekuma -ldflags "-X main.version=${VERSION}" -o ramune${{ matrix.ext }}           ./cmd/ramune
-          go build -tags ekuma -ldflags "-X main.version=${VERSION}" -o ramune-toolchain${{ matrix.ext }} ./cmd/ramune-toolchain
+          go build -ldflags "-X main.version=${VERSION}" -o ramune${{ matrix.ext }}           ./cmd/ramune
+          go build -ldflags "-X main.version=${VERSION}" -o ramune-toolchain${{ matrix.ext }} ./cmd/ramune-toolchain
 
       # Ekuma builds must ship the notices of the Unicode data they embed.
       - name: Stage artifact

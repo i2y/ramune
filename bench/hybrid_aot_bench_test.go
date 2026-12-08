@@ -1,5 +1,5 @@
 // Hybrid AOT benchmarks. Compares the same TS workload across:
-//   - JSC interpretation (ramune default backend)
+//   - JSC interpretation (the ramune runtime; make bench-go builds it with -tags jsc)
 //   - goja interpretation
 //   - Hybrid AOT Go (what the picker's emit produces, hand-written here
 //     verbatim to keep the bench self-contained)

@@ -1,17 +1,24 @@
-.PHONY: all build build-cli build-toolchain build-ekuma fmt fmt-check vet test test-jsc test-ekuma test-downstream test-wpt ci bench bench-go clean sync-tsgo sync-tsgo-pinned sync-rslint sync site tui-gifs
+.PHONY: all build build-cli build-cli-jsc build-toolchain fmt fmt-check vet test test-jsc test-downstream test-wpt ci bench bench-go clean sync-tsgo sync-tsgo-pinned sync-rslint sync site tui-gifs
 
 all: ci
 
 build:
 	go build ./... 2>&1 | grep -v 'no non-test Go files' || true
+	go build -tags jsc . ./cmd/ramune
 
-# Build the CLI binary with JIT entitlement (macOS).
-# JSC's JIT compiler requires this entitlement for full performance.
 VERSION ?= 0.23.0
 
+# The CLI runs on Ekuma, the default backend: a JavaScript engine written in
+# Go, with no JavaScriptCore library and no cgo, so it builds for every Go
+# target, Windows included.
 build-cli: build-toolchain
 	go build -ldflags "-X main.version=$(VERSION)" -o ramune ./cmd/ramune
-	codesign --force --sign - --entitlements entitlements.plist ramune 2>/dev/null || true
+
+# ramune-jsc runs on JavaScriptCore (-tags jsc). On macOS its JIT compiler
+# needs the JIT entitlement.
+build-cli-jsc:
+	go build -tags jsc -ldflags "-X main.version=$(VERSION)" -o ramune-jsc ./cmd/ramune
+	codesign --force --sign - --entitlements entitlements.plist ramune-jsc 2>/dev/null || true
 
 # ramune-toolchain is a separate binary containing check / fmt / lint /
 # transpile / typegen / compile. Keeping its tsgo + rslint + gotranspiler
@@ -19,12 +26,6 @@ build-cli: build-toolchain
 # ramune dispatches to this binary via exec for those subcommands.
 build-toolchain:
 	go build -ldflags "-X main.version=$(VERSION)" -o ramune-toolchain ./cmd/ramune-toolchain
-	codesign --force --sign - --entitlements entitlements.plist ramune-toolchain 2>/dev/null || true
-
-# The Ekuma backend is a JavaScript engine written in Go: no JavaScriptCore
-# library and no cgo, so it builds for every Go target, Windows included.
-build-ekuma:
-	go build -tags ekuma -ldflags "-X main.version=$(VERSION)" -o ramune-ekuma ./cmd/ramune
 
 fmt:
 	find . -name '*.go' -not -path './third_party/*' -not -path './internal/tsgo/*' -not -path './internal/rslint/*' | xargs gofmt -w
@@ -32,45 +33,44 @@ fmt:
 fmt-check:
 	@find . -name '*.go' -not -path './third_party/*' -not -path './internal/tsgo/*' -not -path './internal/rslint/*' | xargs gofmt -w && test -z "$$(git diff --name-only)" || (echo "gofmt produced changes:"; git diff --name-only; exit 1)
 
-# The Ekuma files are only in these two packages.
+# The JavaScriptCore files are only in these two packages.
 vet:
 	go vet -unsafeptr=false $$(go list ./... | grep -v '/internal/tsgo/' | grep -v '/internal/rslint/')
-	go vet -tags ekuma -unsafeptr=false . ./cmd/ramune
+	go vet -tags jsc -unsafeptr=false . ./cmd/ramune
 
 # On macOS a process gets JavaScriptCore's JIT only with the JIT entitlement
-# that the ramune command is signed with (entitlements.plist), and go test runs
-# its test binaries without it. TESTEXEC signs them first
-# (scripts/jitexec.sh), so that the tests run JavaScriptCore as the ramune
-# command does. `make test JIT=0` runs them as a Go program without the
-# entitlement runs it.
+# that ramune-jsc is signed with (entitlements.plist), and go test runs its
+# test binaries without it. TESTEXEC signs them first (scripts/jitexec.sh),
+# so that the tests run JavaScriptCore as ramune-jsc does. `make test-jsc
+# JIT=0` runs them as a Go program without the entitlement runs it.
 JIT ?= 1
 ifeq ($(shell uname -s)-$(JIT),Darwin-1)
 TESTEXEC := -exec $(CURDIR)/scripts/jitexec.sh
 endif
 
-test: test-jsc
+# The tests on Ekuma, the default backend.
+test:
+	go test -count=1 -timeout 600s .
+	go test -count=1 -timeout 120s ./cmd/ramune
 	go test -count=1 -timeout 300s ./cmd/ramune-toolchain
+	go test -count=1 -timeout 120s ./internal/importcall
 	go test -count=1 -timeout 120s ./internal/zlib
 	go test -count=1 -timeout 120s ./internal/nodefs
 	go test -count=1 -timeout 120s ./internal/nodeos
 	go test -count=1 -timeout 120s ./internal/nodepath
 
-# The tests that run JavaScriptCore.
+# The tests on JavaScriptCore (-tags jsc). The toolchain tests build the
+# ramune binary with the same tags, so lint configs are evaluated on
+# JavaScriptCore too.
 test-jsc:
-	go test $(TESTEXEC) -run "^TestDependencies" -count=1 -timeout 120s .
-	go test $(TESTEXEC) -run "^TestWebSocket" -count=1 -timeout 60s .
-	go test $(TESTEXEC) -run "^TestHTTPCreateServer" -count=1 -timeout 60s .
-	go test $(TESTEXEC) -run "^TestWorker" -count=1 -timeout 60s .
-	go test $(TESTEXEC) -run "^Test[^DWHP]|^TestPool|^TestPerm|^TestProcess" -count=1 -timeout 120s .
-	go test $(TESTEXEC) -run "^Test[DWHP]" -skip "^TestDependencies|^TestWebSocket|^TestHTTPCreateServer|^TestWorker|^TestPool|^TestPerm|^TestProcess|^TestWPT$$" -count=1 -timeout 120s .
-	go test $(TESTEXEC) -count=1 -timeout 120s ./cmd/ramune
-
-# The toolchain tests build the ramune binary with the same tags, so lint
-# configs are evaluated on Ekuma too.
-test-ekuma:
-	go test -tags ekuma -count=1 -timeout 600s .
-	go test -tags ekuma -count=1 -timeout 120s ./cmd/ramune
-	go test -tags ekuma -count=1 -timeout 300s ./cmd/ramune-toolchain
+	go test -tags jsc $(TESTEXEC) -run "^TestDependencies" -count=1 -timeout 120s .
+	go test -tags jsc $(TESTEXEC) -run "^TestWebSocket" -count=1 -timeout 60s .
+	go test -tags jsc $(TESTEXEC) -run "^TestHTTPCreateServer" -count=1 -timeout 60s .
+	go test -tags jsc $(TESTEXEC) -run "^TestWorker" -count=1 -timeout 60s .
+	go test -tags jsc $(TESTEXEC) -run "^Test[^DWHP]|^TestPool|^TestPerm|^TestProcess" -count=1 -timeout 120s .
+	go test -tags jsc $(TESTEXEC) -run "^Test[DWHP]" -skip "^TestDependencies|^TestWebSocket|^TestHTTPCreateServer|^TestWorker|^TestPool|^TestPerm|^TestProcess|^TestWPT$$" -count=1 -timeout 120s .
+	go test -tags jsc $(TESTEXEC) -count=1 -timeout 120s ./cmd/ramune
+	go test -tags jsc -count=1 -timeout 300s ./cmd/ramune-toolchain
 
 # Simulates a downstream consumer resolving Ramune through go.mod.
 # Uses a local-path replace so the working tree is picked up, but the
@@ -90,12 +90,13 @@ test-wpt:
 
 ci: fmt build vet test
 
-bench: build-cli
+# The benchmarks run ramune-jsc: the README's numbers are JavaScriptCore's.
+bench: build-cli-jsc
 	./bench/run.sh
 
 bench-go:
 	@echo "=== Go JS Runtime Comparison (Ramune vs goja vs otto) ==="
-	go test -c -o /tmp/ramune_bench_test ./bench/
+	go test -tags jsc -c -o /tmp/ramune_bench_test ./bench/
 	codesign --force --sign - --entitlements entitlements.plist /tmp/ramune_bench_test 2>/dev/null || true
 	/tmp/ramune_bench_test -test.bench=Benchmark -test.benchtime=3s -test.timeout=300s -test.v
 

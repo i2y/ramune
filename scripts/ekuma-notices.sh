@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Prints the third-party notices that a ramune binary built with -tags ekuma
-# must ship with, taken from the Ekuma module that this checkout builds
-# against.
+# Prints the third-party notices that a ramune binary built on Ekuma, the
+# default backend (without -tags jsc), must ship with, taken from the Ekuma
+# module that this checkout builds against.
 #
 # Usage: scripts/ekuma-notices.sh <goos> > THIRD_PARTY_NOTICES
 #
@@ -26,7 +26,7 @@ if [[ -z "$dir" ]]; then
   exit 1
 fi
 
-if GOOS="$goos" go list -deps -tags ekuma ./cmd/ramune ./cmd/ramune-toolchain | grep -qx "$mod/intl"; then
+if GOOS="$goos" go list -deps ./cmd/ramune ./cmd/ramune-toolchain | grep -qx "$mod/intl"; then
   echo "ekuma-notices: $mod/intl is linked; add its notices (see Ekuma's README)" >&2
   exit 1
 fi

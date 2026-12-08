@@ -24,10 +24,10 @@ ramune add hono   # or: ramune install   (reads package.json)
 Or manually:
 
 ```sh
-ramune compile app.ts --http                         -o server-js
-ramune compile app.ts --http --hybrid --hybrid-report -o server-hybrid
-ramune compile app.ts --http --tags ekuma            -o server-js-ekuma
-ramune compile app.ts --http --tags ekuma --hybrid   -o server-hybrid-ekuma
+ramune compile app.ts --http --tags jsc                          -o server-js
+ramune compile app.ts --http --tags jsc --hybrid --hybrid-report -o server-hybrid
+ramune compile app.ts --http                                     -o server-js-ekuma
+ramune compile app.ts --http --hybrid                            -o server-hybrid-ekuma
 ./server-hybrid &                        # listens on :3001
 curl http://localhost:3001/fib/30
 curl http://localhost:3001/primes/10000
@@ -49,7 +49,7 @@ the shim rewires to the native Go functions at boot.
 
 ## Results (Apple M4 Max, wrk -t2 -c50 -d5s)
 
-### JSC + JIT (default)
+### JSC + JIT (--tags jsc)
 
 ```
 endpoint               JS req/s     Hybrid req/s ratio
@@ -61,7 +61,7 @@ endpoint               JS req/s     Hybrid req/s ratio
 /health                87692        88588        ~1.0x   (control)
 ```
 
-### Ekuma (pure-Go, no JIT)
+### Ekuma (default, no JIT)
 
 ```
 endpoint               JS req/s     Hybrid req/s ratio

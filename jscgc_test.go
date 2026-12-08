@@ -1,4 +1,4 @@
-//go:build !ekuma
+//go:build jsc
 
 package ramune_test
 

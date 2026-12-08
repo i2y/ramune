@@ -1,6 +1,7 @@
 # Binaries
 /ramune
 /ramune-toolchain
+/ramune-jsc
 /ramune-ekuma
 /bench/fib_jsc
 /bench/fib_hybrid

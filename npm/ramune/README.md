@@ -14,29 +14,18 @@ The correct platform-specific binary is installed automatically via `optionalDep
 
 ## Supported platforms
 
-| Platform      | Engine                |
-| ------------- | --------------------- |
-| macOS arm64   | JavaScriptCore (JIT)  |
-| Linux x64     | QuickJS-NG on wazero  |
-| Linux arm64   | QuickJS-NG on wazero  |
-| Windows x64   | QuickJS-NG on wazero  |
-| Windows arm64 | QuickJS-NG on wazero  |
+macOS arm64, Linux x64 and arm64, Windows x64 and arm64.
 
-Linux and Windows binaries use the pure-Go QuickJS-NG backend (zero host dependencies). For JavaScriptCore (JIT) throughput on Linux, install from source instead:
+Every binary runs on [Ekuma](https://github.com/hajimehoshi/ekuma), a JavaScript engine written in Go: no host libraries, the same engine on every platform. Each platform package carries the notices of the Unicode data Ekuma embeds (`THIRD_PARTY_NOTICES`).
+
+## JavaScriptCore
+
+For JavaScriptCore and its JIT (macOS, Linux), build from source with the `jsc` tag:
 
 ```
-sudo apt install libjavascriptcoregtk-4.1-dev
-go install github.com/i2y/ramune/cmd/ramune@latest
-```
-
-## macOS: JIT entitlement
-
-JavaScriptCore's JIT requires the `com.apple.security.cs.allow-jit` entitlement. Binaries published here are ad-hoc code-signed with this entitlement in CI, so `ramune run` should work out of the box.
-
-If you ever see `failed to allocate executable memory` or a similar JIT error, re-sign the local binary:
-
-```
-ramune setup-jit
+# Linux: sudo apt install libjavascriptcoregtk-4.1-dev
+go install -tags jsc github.com/i2y/ramune/cmd/ramune@latest
+ramune setup-jit   # macOS: sign the binary with the JIT entitlement
 ```
 
 ## Usage

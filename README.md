@@ -45,7 +45,7 @@ ramune compile worker.ts -o myworker   # bundle handler + runtime into one Go bi
 
 Five use cases, five audiences. Jump to the section that matches your motivation.
 
-**1. Embed a JS engine in a Go program.** Competitors: `goja`, `otto`. Ramune's Ekuma backend (`-tags ekuma`) is pure Go with no cgo and no shared library: it runs modern JavaScript (nearly all of ES2026) as is, builds for every Go target, Windows included, and is about 5× faster than goja on our CPU and JSON benchmarks. The default JSC backend adds a JIT for CPU-bound code. Same API on both — swap at build time to trade throughput for platform reach. Call any Go library from JS via `RegisterFunc`; expose typed Go functions as `require()`-able modules via `NativeModuleFromFuncs`. → see [Embed in Go](#embed-in-go)
+**1. Embed a JS engine in a Go program.** Competitors: `goja`, `otto`. Ramune's default backend, Ekuma, is pure Go with no cgo and no shared library: it runs modern JavaScript (nearly all of ES2026) as is, builds for every Go target, Windows included, and is about 5× faster than goja on our CPU and JSON benchmarks. The JSC backend (`-tags jsc`) adds a JIT for CPU-bound code. Same API on both — swap at build time to trade platform reach for throughput. Call any Go library from JS via `RegisterFunc`; expose typed Go functions as `require()`-able modules via `NativeModuleFromFuncs`. → see [Embed in Go](#embed-in-go)
 
 **2. Build a platform where customers run JS on your service.** The self-ownable counterpart to Cloudflare Workers for Platforms / Deno Subhosting. Multi-tenant isolation via `RuntimePool` (N independent JS VMs per process, round-robined at HTTP layer), an in-process sandbox from `SandboxPermissions()` + permission-gated Go bridges + `WithResourceLimits` (execution-time caps on the Ekuma backend), per-tenant `env.*` via pluggable `KVBackend` / `DBBackend`. Your customers write code in the Workers fetch-handler shape. You own the data plane. → see [In-process Sandbox for Untrusted JS](#in-process-sandbox-for-untrusted-js-ekuma--permissions)
 
@@ -59,10 +59,10 @@ Five use cases, five audiences. Jump to the section that matches your motivation
 
 - **Design your own `env`.** `env.KV` / `env.DB` are Go interfaces (`KVBackend`, `DBBackend`) — plug Redis, Postgres, DynamoDB, in-memory, anything. Invent new bindings (`env.QUEUE` / `env.EMAIL` / `env.AI` / `env.R2` …) by registering a Go callback plus a tiny JS facade via `WithExtraEnvJS`. Walkthrough and runnable example: [`workers/BINDINGS.md`](workers/BINDINGS.md), [`examples/workers/custom-binding/`](examples/workers/custom-binding/).
 - **Auto-compile typed hot paths to native Go.** `ramune compile --hybrid` walks every user TS file in the app and extracts any function or pure class whose signature and body are provably semantics-equivalent to Go — the rest stays on the JS floor. No hand-fixes, no silent failures; functions that don't qualify just keep running as JS. Biggest wins land on Ekuma, which has no JIT: the recursive `fib` kernel in the examples runs 8×-17× faster than JS-only. On JSC+JIT the gains are narrower, and on both backends they are pattern-dependent (recursion / control-flow wins; tight integer-modulo loops and array-arg marshalling can regress). See [`examples/hybrid/`](examples/hybrid/), [`examples/hybrid-hono/`](examples/hybrid-hono/), and the [`--hybrid` section below](#automatic-native-extraction---hybrid).
-- **Single-binary deploy.** `ramune compile worker.ts -o myworker` bundles handler + runtime into one Go executable. No Kubernetes, no Wrangler, no Dockerfile required — `scp ./myworker prod:` and run. The Ekuma path is fully self-contained; the JSC path still resolves the system JSC at run time (see next bullet).
-- **No Cgo at build; honest about runtime.** `go build` cross-compiles to any `GOOS`/`GOARCH` without a C toolchain. JSC backend loads JavaScriptCore dynamically via [`purego`](https://github.com/ebitengine/purego) — zero install on macOS, `libjavascriptcoregtk-4.1` on Linux. Ekuma is pure Go with zero runtime dependencies and runs on `FROM scratch` Docker.
+- **Single-binary deploy.** `ramune compile worker.ts -o myworker` bundles handler + runtime into one Go executable. No Kubernetes, no Wrangler, no Dockerfile required — `scp ./myworker prod:` and run. A binary on Ekuma, the default, is fully self-contained; one on JSC (`--tags jsc`) resolves the system JSC at run time (see next bullet).
+- **No Cgo at build; honest about runtime.** `go build` cross-compiles to any `GOOS`/`GOARCH` without a C toolchain. Ekuma, the default backend, is pure Go with zero runtime dependencies and runs on `FROM scratch` Docker. The JSC backend (`-tags jsc`) loads JavaScriptCore dynamically via [`purego`](https://github.com/ebitengine/purego) — zero install on macOS, `libjavascriptcoregtk-4.1` on Linux.
 
-Two backends: **JavaScriptCore** (JIT, macOS/Linux) via [purego](https://github.com/ebitengine/purego) and **Ekuma** (pure Go, cross-platform incl. Windows) via [github.com/hajimehoshi/ekuma](https://github.com/hajimehoshi/ekuma) — no Cgo required for either. Type checker, formatter, and TypeScript→JavaScript transpiler ([typescript-go](https://github.com/microsoft/typescript-go), TypeScript 7.0), linter ([rslint](https://github.com/web-infra-dev/rslint)), bundler ([esbuild](https://github.com/evanw/esbuild)), and all Node.js polyfills are built in with zero external tool dependencies.
+Two backends: **Ekuma** (the default; pure Go, cross-platform incl. Windows) via [github.com/hajimehoshi/ekuma](https://github.com/hajimehoshi/ekuma) and **JavaScriptCore** (`-tags jsc`; JIT, macOS/Linux) via [purego](https://github.com/ebitengine/purego) — no Cgo required for either. Type checker, formatter, and TypeScript→JavaScript transpiler ([typescript-go](https://github.com/microsoft/typescript-go), TypeScript 7.0), linter ([rslint](https://github.com/web-infra-dev/rslint)), bundler ([esbuild](https://github.com/evanw/esbuild)), and all Node.js polyfills are built in with zero external tool dependencies.
 
 ```bash
 ramune serve worker.ts        # Serve Workers-style module
@@ -79,17 +79,17 @@ ramune skills install         # Install Agent Skills for AI agents
 
 Two backends, same API:
 
-| | JSC (default) | Ekuma (`-tags ekuma`) |
+| | Ekuma (default) | JSC (`-tags jsc`) |
 |---|---|---|
-| **Engine** | Apple JavaScriptCore via [purego](https://github.com/ebitengine/purego) | [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in Go |
-| **JIT** | Yes | No |
-| **Platforms** | macOS, Linux | macOS, Linux, **Windows** (every Go target) |
-| **System deps** | macOS: none. Linux: libjavascriptcoregtk | None |
-| **Spec coverage** | ES2023 | Nearly all of ES2026; no `Intl` |
-| **WebAssembly** | JavaScriptCore's, with JIT | [wazero](https://github.com/tetratelabs/wazero)'s interpreter, without shared memories |
-| **Best for** | Performance, HTTP servers | Embedding, portability, time-limited untrusted code |
+| **Engine** | [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in Go | Apple JavaScriptCore via [purego](https://github.com/ebitengine/purego) |
+| **JIT** | No | Yes |
+| **Platforms** | macOS, Linux, **Windows** (every Go target) | macOS, Linux |
+| **System deps** | None | macOS: none. Linux: libjavascriptcoregtk |
+| **Spec coverage** | Nearly all of ES2026; no `Intl` | ES2023 |
+| **WebAssembly** | [wazero](https://github.com/tetratelabs/wazero)'s interpreter, without shared memories | JavaScriptCore's, with JIT |
+| **Best for** | Embedding, portability, time-limited untrusted code | Performance, HTTP servers |
 
-Both are pure Go at build time: `go build` needs no C toolchain. Runtime deps differ: JSC resolves the system JavaScriptCore (zero install on macOS, `libjavascriptcoregtk-4.1` on Linux); Ekuma has none.
+Both are pure Go at build time: `go build` needs no C toolchain. Runtime deps differ: Ekuma has none; JSC resolves the system JavaScriptCore (zero install on macOS, `libjavascriptcoregtk-4.1` on Linux). The `ekuma` tag that earlier releases needed still builds Ekuma.
 
 **For AI coding agents:** `ramune skills install` adds an [Agent Skill](https://agentskills.io/) that teaches Claude Code, GitHub Copilot, and similar tools how to use Ramune's APIs and CLI.
 
@@ -103,40 +103,36 @@ No Go toolchain required.
 npm install -g @ramunejs/cli
 ```
 
-Prebuilt binaries for macOS arm64, Linux x64/arm64, and Windows x64/arm64; the correct one is resolved via `optionalDependencies`. macOS ships JavaScriptCore with JIT enabled (ad-hoc codesigned with the required entitlement in CI); if a JIT error ever shows up, run `ramune setup-jit`. Linux and Windows use the Ekuma backend — zero host dependencies and `FROM scratch` compatibility, at the cost of JSC-level CPU throughput. For JavaScriptCore throughput on Linux, use `go install` (see below).
+Prebuilt binaries for macOS arm64, Linux x64/arm64, and Windows x64/arm64; the correct one is resolved via `optionalDependencies`. All of them run on Ekuma: zero host dependencies and `FROM scratch` compatibility, at the cost of JSC-level CPU throughput. For JavaScriptCore and its JIT, use `go install -tags jsc` (see below).
 
 ### Via `go install`
 
-Use `go install` for JavaScriptCore throughput on Linux, non-default build tags, a smaller binary, or to embed the Go API directly.
+Use `go install` for JavaScriptCore and its JIT, non-default build tags, a smaller binary, or to embed the Go API directly.
 
-#### macOS
+```bash
+go install github.com/i2y/ramune/cmd/ramune@latest
+go install github.com/i2y/ramune/cmd/ramune-toolchain@latest  # for check / fmt / lint / compile / transpile / typegen
+```
+
+This builds the default backend, [Ekuma](https://github.com/hajimehoshi/ekuma), a JavaScript engine written in pure Go: a bytecode interpreter that implements nearly all of ES2026. No shared libraries and no cgo, so it builds for every Go target — **Windows**, macOS, Linux. On Linux the CLI still links libc dynamically for its WebView; build with `-tags nowebview` for a static binary that runs in `FROM scratch` containers (`ramune compile` output is static by default). Trade-offs: no JIT, so CPU-bound code is slower than JSC (see [Performance](#performance)), and `WebAssembly` runs on wazero's interpreter, tens of times slower than on JSC; no `Intl`; `ResourceLimits` caps execution time but not memory. Ekuma embeds Unicode data, so a binary you distribute must include the Unicode license notice, and a Windows binary also the CLDR time zone notice (see the License section of [Ekuma's README](https://github.com/hajimehoshi/ekuma#license)).
+
+#### JavaScriptCore (`-tags jsc`)
 
 JavaScriptCore is built into macOS — no extra dependencies.
 
 ```bash
-go install github.com/i2y/ramune/cmd/ramune@latest
-go install github.com/i2y/ramune/cmd/ramune-toolchain@latest  # for check / fmt / lint / compile / transpile / typegen
+go install -tags jsc github.com/i2y/ramune/cmd/ramune@latest
 ramune setup-jit   # enable JIT (~10x faster, recommended)
 ```
 
-#### Linux
+On Linux, install the JavaScriptCore library first:
 
 ```bash
 sudo apt install libjavascriptcoregtk-4.1-dev   # JSC runtime (required)
-go install github.com/i2y/ramune/cmd/ramune@latest
-go install github.com/i2y/ramune/cmd/ramune-toolchain@latest  # for check / fmt / lint / compile / transpile / typegen
+go install -tags jsc github.com/i2y/ramune/cmd/ramune@latest
 ```
 
-Multi-runtime (RuntimePool, worker_threads) works out of the box, without cgo.
-
-#### Windows / Zero-dependency (Ekuma backend)
-
-```bash
-go install -tags ekuma github.com/i2y/ramune/cmd/ramune@latest
-go install -tags ekuma github.com/i2y/ramune/cmd/ramune-toolchain@latest  # optional: check / fmt / lint / compile
-```
-
-The Ekuma backend uses [Ekuma](https://github.com/hajimehoshi/ekuma), a JavaScript engine written in pure Go: a bytecode interpreter that implements nearly all of ES2026. No shared libraries and no cgo, so it builds for every Go target — **Windows**, macOS, Linux. On Linux the CLI still links libc dynamically for its WebView; build with `-tags "ekuma nowebview"` for a static binary that runs in `FROM scratch` containers (`ramune compile` output is static by default). Trade-offs: no JIT, so CPU-bound code is slower than JSC (see [Performance](#performance)), and `WebAssembly` runs on wazero's interpreter, tens of times slower than on JSC; no `Intl`; `ResourceLimits` caps execution time but not memory. Ekuma embeds Unicode data, so a binary you distribute must include the Unicode license notice, and a Windows binary also the CLDR time zone notice (see the License section of [Ekuma's README](https://github.com/hajimehoshi/ekuma#license)).
+Multi-runtime (RuntimePool, worker_threads) works out of the box, without cgo. Windows has no JavaScriptCore.
 
 #### Smaller binary
 
@@ -144,9 +140,9 @@ The Ekuma backend uses [Ekuma](https://github.com/hajimehoshi/ekuma), a JavaScri
 go install -tags nosqlite -ldflags="-s -w" github.com/i2y/ramune/cmd/ramune@latest
 ```
 
-The main `ramune` binary above is ~85MB and holds the runtime; `ramune-toolchain` (~85MB) is a separate development-only binary for `check` / `fmt` / `lint` / `compile` / `transpile` / `typegen`. If you only need `ramune run` / `serve` / `eval` / `repl` / `test`, you can skip installing `ramune-toolchain` entirely.
+The main `ramune` binary above is ~100MB (~90MB with `-tags jsc`) and holds the runtime; `ramune-toolchain` (~150MB) is a separate development-only binary for `check` / `fmt` / `lint` / `compile` / `transpile` / `typegen`. If you only need `ramune run` / `serve` / `eval` / `repl` / `test`, you can skip installing `ramune-toolchain` entirely.
 
-`-tags nosqlite` excludes bun:sqlite. `-ldflags="-s -w"` strips debug info. The Ekuma backend adds about 9MB.
+`-tags nosqlite` excludes bun:sqlite. `-ldflags="-s -w"` strips debug info. Together they bring `ramune` to ~70MB (~60MB with `-tags jsc`).
 
 ## Quick Start
 
@@ -221,13 +217,13 @@ ramune compile server.ts -o myserver --http --minify
 ./myserver    # self-contained binary with embedded JS
 ```
 
-The compiled binary embeds the bundled JS via `go:embed`. On macOS, it is automatically codesigned with the JIT entitlement.
+The compiled binary embeds the bundled JS via `go:embed` and runs on Ekuma, or on JavaScriptCore with `--tags jsc`; on macOS a JavaScriptCore binary is codesigned with the JIT entitlement.
 
-Options: `--http` (Ramune.serve event loop), `--minify` (esbuild minification). Output binary is ~86MB, or ~95MB with `--tags ekuma` (linter/formatter/checker are not included — only the runtime).
+Options: `--http` (Ramune.serve event loop), `--minify` (esbuild minification). Output binary is ~100MB, or ~88MB with `--tags jsc` (linter/formatter/checker are not included — only the runtime).
 
-> **Note:** The compiled binary loads JavaScriptCore dynamically at runtime. The target machine must have JSC available (macOS: built-in, Linux: `libjavascriptcoregtk`). Use `--tags ekuma` for cross-platform builds, and ship Ekuma's Unicode notices with the binary.
+> **Note:** A binary compiled with `--tags jsc` loads JavaScriptCore dynamically at runtime, so the target machine must have JSC available (macOS: built-in, Linux: `libjavascriptcoregtk`). A binary on Ekuma needs nothing on the target machine; ship Ekuma's Unicode notices with it.
 
-**Fully static / glibc-free output.** `ramune compile` defaults to `-tags nowebview`, which keeps `glaze` / `purego` out of the embed surface so the generated binary has no `libdl` / `libpthread` / `libc` ELF NEEDED entries. Combined with `--tags ekuma`, the result runs unmodified on `alpine` (musl) and `FROM scratch` containers. Pass `--tags webview` to opt back in when you need the WebView surface; the toolchain merges it back and drops `nowebview` automatically.
+**Fully static / glibc-free output.** `ramune compile` defaults to `-tags nowebview`, which keeps `glaze` / `purego` out of the embed surface so the generated binary has no `libdl` / `libpthread` / `libc` ELF NEEDED entries. On Ekuma, the default, the result runs unmodified on `alpine` (musl) and `FROM scratch` containers. Pass `--tags webview` to opt back in when you need the WebView surface; the toolchain merges it back and drops `nowebview` automatically.
 
 ### Native Extension Modules (Experimental)
 
@@ -317,14 +313,14 @@ Runnable examples with bench numbers:
 - [`examples/hybrid-hono/`](examples/hybrid-hono/) — Hono web app with extractable route handlers; `wrk` bench across both backends.
 - [`examples/hybrid-multifile/`](examples/hybrid-multifile/) — kernels split across `lib/math.ts` / `lib/format.ts` imported by the entry, demonstrating cross-file extraction.
 
-Pair with `--tags ekuma` to embed the Ekuma backend instead of JSC. Hybrid's biggest wins show up there, since Ekuma has no JIT: `fib(30)` runs 15.6× faster than JS-only in [`examples/hybrid/`](examples/hybrid/), though `%`-heavy loops and array arguments regress on Ekuma too.
+Hybrid's biggest wins show up on Ekuma, the default backend, since it has no JIT: `fib(30)` runs 15.6× faster than JS-only in [`examples/hybrid/`](examples/hybrid/), though `%`-heavy loops and array arguments regress on Ekuma too.
 
-On JSC + JIT, the hybrid binary is the **fastest single-process JS/TS runtime on the box** for compute-bound TS — Bun included. Apple M4 Max, `bench/run.sh` Fib(40):
+On JSC + JIT (`--tags jsc`), the hybrid binary is the **fastest single-process JS/TS runtime on the box** for compute-bound TS — Bun included. Apple M4 Max, `bench/run.sh` Fib(40):
 
 | Binary | Total (ms) | Startup (ms) | Compute (ms) |
 |---|---|---|---|
-| `./fib_hybrid` (`compile --hybrid`) | **243** | 16 | **227** |
-| `./fib_jsc` (`compile`, JS) | 358 | 16 | 342 |
+| `./fib_hybrid` (`compile --tags jsc --hybrid`) | **243** | 16 | **227** |
+| `./fib_jsc` (`compile --tags jsc`, JS) | 358 | 16 | 342 |
 | `bun run fib.js` | 364 | 6 | 357 |
 | `node fib.js` | 535 | 17 | 519 |
 
@@ -796,7 +792,7 @@ uses. The CLI-side wrapper is `ramune serve` (above).
 
 ### Multi-core Parallelism
 
-Unlike Bun/Node (single-threaded), Ramune runs multiple JSC VMs in parallel on separate OS threads:
+Unlike Bun/Node (single-threaded), Ramune runs multiple JS VMs in parallel on separate OS threads:
 
 ```go
 pool, _ := ramune.NewPool(4, ramune.NodeCompat())
@@ -906,12 +902,12 @@ Ramune provides tunable GC settings for high-throughput HTTP servers:
 
 ```go
 rt, _ := ramune.New(ramune.NodeCompat(), ramune.WithGC(ramune.GCConfig{
-    GCInterval: 2000,   // full JSC GC every N requests (default 0: none)
+    GCInterval: 2000,   // JSC: a full GC every N requests (default 0: none)
     GCPercent:  100,    // Go GC target % (GOGC)
 }))
 ```
 
-JavaScriptCore collects as scripts allocate, and a Runtime that has been idle for a while (a second or more) collects too. `GCInterval` adds a full collection every N requests, trading CPU for a smaller JavaScript heap. For most use cases (CLI, scripting, SDK), defaults work fine.
+Ekuma's objects live on the Go heap, so Go's collector, which `GCPercent` tunes, collects them. JavaScriptCore collects as scripts allocate, and a Runtime that has been idle for a while (a second or more) collects too; `GCInterval` adds a full collection every N requests, trading CPU for a smaller JavaScript heap. For most use cases (CLI, scripting, SDK), defaults work fine.
 
 ### Permissions (Library API)
 
@@ -929,7 +925,7 @@ rt, _ := ramune.New(
 
 ### In-process Sandbox for Untrusted JS (Ekuma + permissions)
 
-For platforms that let customers upload JS code (persona 2 above), the Ekuma backend + `SandboxPermissions()` + `WithResourceLimits` gives you a **layered sandbox in one process**, no Docker required:
+For platforms that let customers upload JS code (persona 2 above), Ekuma (the default backend) + `SandboxPermissions()` + `WithResourceLimits` gives you a **layered sandbox in one process**, no Docker required:
 
 ```go
 rt, err := ramune.New(
@@ -1006,11 +1002,11 @@ Supports: `ping`, `pull`, `createContainer`, `start/stop/remove/wait/inspect/log
 
 ## Performance
 
-**TL;DR.** Ramune's primary competition is `goja` / `otto` (Go-embedded JS runtimes) and "no tool at all" (self-hosting Workers-style handlers). Pick JSC for raw single-worker throughput (JIT, 66× faster than goja on CPU-bound code), or Ekuma for a pure-Go build that is still about 5× faster than goja and scales 3.1× across 6 workers. Both share the same Ramune API.
+**TL;DR.** Ramune's primary competition is `goja` / `otto` (Go-embedded JS runtimes) and "no tool at all" (self-hosting Workers-style handlers). Ekuma, the default, is a pure-Go build that is still about 5× faster than goja and scales 3.1× across 6 workers; pick JSC (`-tags jsc`) for raw single-worker throughput (JIT, 66× faster than goja on CPU-bound code). Both share the same Ramune API.
 
 ### vs Go-embedded JS runtimes (primary comparison)
 
-Absolute ms per workload, lower is better. Apple M4 Max. Reproduce with `make bench-go`; for the Ekuma column, `go test -tags ekuma -run '^$' -bench '_Ramune$' -benchtime 3s ./bench/`.
+Absolute ms per workload, lower is better. Apple M4 Max. Reproduce with `make bench-go` (JSC); for the Ekuma column, `go test -run '^$' -bench '_Ramune$' -benchtime 3s ./bench/`.
 
 | Test | Ramune (JSC+JIT) | Ramune (Ekuma) | goja | otto |
 |------|-----------------|----------------|------|------|
@@ -1023,9 +1019,9 @@ JSC with JIT is the fastest Go-embedded JS runtime by 1-2 orders of magnitude on
 
 Ramune runs N JS VMs in parallel on separate OS threads within one process. Bun and Node are single-threaded; their equivalents (`cluster`, `worker_threads`) require separate processes or message passing.
 
-Apple M4 Max, `bench/pool/pool_bench.go` (JSON generate/filter/map handler, 200 objects per request, `wrk -t4 -c100 -d10s`), median of 3 runs per backend. Reproduce with `go build [-tags ekuma] -o pool bench/pool/pool_bench.go && ./pool 6`.
+Apple M4 Max, `bench/pool/pool_bench.go` (JSON generate/filter/map handler, 200 objects per request, `wrk -t4 -c100 -d10s`), median of 3 runs per backend. Reproduce with `go build [-tags jsc] -o pool bench/pool/pool_bench.go && ./pool 6`.
 
-#### JSC (default)
+#### JSC (`-tags jsc`)
 
 | Workers | req/s | Scaling |
 |---------|-------|---------|
@@ -1038,7 +1034,7 @@ Apple M4 Max, `bench/pool/pool_bench.go` (JSON generate/filter/map handler, 200 
 
 JSC wins on absolute throughput thanks to the JIT. Multi-worker scaling is shallow but monotonic — the single-worker JIT throughput is already close to saturating what the handler can generate, so additional workers add modest headroom (~34% over 1-worker at 6 workers). For latency-sensitive workloads, 1-3 workers is usually optimal; past 3 workers the curve is close to flat.
 
-#### Ekuma (`-tags ekuma`)
+#### Ekuma (default)
 
 | Workers | req/s | Scaling |
 |---------|-------|---------|
@@ -1055,7 +1051,7 @@ Monotonic out to 6 workers and still climbing. At 1 worker Ekuma serves a third 
 
 ### vs Bun / Node.js (single-process, secondary)
 
-Not Ramune's primary framing — Ramune's value lives in embedding and multi-core scaling, not raw CLI speed. But for readers evaluating CLI use anyway, here are the numbers on Apple M4 Max with JSC+JIT; run `make bench` for numbers on your machine.
+Not Ramune's primary framing — Ramune's value lives in embedding and multi-core scaling, not raw CLI speed. But for readers evaluating CLI use anyway, here are the numbers on Apple M4 Max with JSC+JIT (`-tags jsc`); run `make bench` for numbers on your machine.
 
 | Workload | Ramune vs Node.js | Ramune vs Bun |
 |---|---|---|
@@ -1079,17 +1075,17 @@ Ekuma is a bytecode interpreter, so CPU-bound JS is materially slower than JSC's
 
 ### JIT Setup
 
-On macOS, JIT requires a code signing entitlement:
+On macOS, JavaScriptCore's JIT requires a code signing entitlement, so a `ramune` built with `-tags jsc` needs signing:
 
 ```bash
-# After go install:
+# After go install -tags jsc:
 ramune setup-jit
 
-# Or when building from source:
-make build-cli
+# Or when building from source (./ramune-jsc):
+make build-cli-jsc
 ```
 
-Linux does not need JIT setup.
+Linux does not need JIT setup, and Ekuma has no JIT.
 
 
 ## Node.js Compatibility
@@ -1217,27 +1213,27 @@ Ramune's Web API implementations are validated against the [Web Platform Tests](
 make test-wpt   # run WPT conformance tests
 ```
 
-The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for JavaScriptCore. Ekuma passes 55237 (88.3%): it also fails the compression and WebAssembly tests that need shared memories, more WebAssembly tests (JS string builtins, JS promise integration, exception handling's `Tag` and `Exception`, resizable buffers, and imports with an empty module name, which wazero rejects), and the one that needs an immutable global prototype.
+The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for Ekuma, the default backend; JavaScriptCore passes 55365 of 62561 (88.5%). Ekuma fails the compression, scripting and WebAssembly tests that need a shared WebAssembly memory, more WebAssembly tests (JS string builtins, JS promise integration, exception handling's `Tag` and `Exception`, resizable buffers, and imports with an empty module name, which wazero rejects), and the one that needs an immutable global prototype, all of which JavaScriptCore passes, and passes four that JavaScriptCore fails. Three tests of WebAssembly's garbage collection proposal run no assertions on Ekuma and are not counted.
 
 Most of the remaining failures fall into a few groups:
 
-- `.tentative` tests of drafts: all 5978 WebCryptoAPI failures (the Modern Algorithms draft, Ed448 and X448), and most WebAssembly failures (ESM integration, type reflection, shared memory).
+- `.tentative` tests of drafts: all 5978 WebCryptoAPI failures (the Modern Algorithms draft, Ed448 and X448), and half of the WebAssembly failures (ESM integration, type reflection, shared memory, exception handling).
 - Blob and File types parsed as MIME types (mimesniff), which the File API has not adopted ([w3c/FileAPI#43](https://github.com/w3c/FileAPI/issues/43)).
 - Forbidden request headers, which a server runtime does not restrict (most of fetch/api/headers), and the HTTP cache, which `fetch()` does not keep (most of fetch/api/request).
-- `XMLHttpRequest`, workers, and `SharedArrayBuffer` made from shared `WebAssembly.Memory`, which embedded JavaScriptCore does not support.
+- `XMLHttpRequest`, workers, and `SharedArrayBuffer` made from shared `WebAssembly.Memory`, which neither engine supports here.
 - URLPattern features newer than the bundled urlpattern-polyfill.
 - Timer handles: with the Node.js APIs, `setTimeout` and `setInterval` return Node's `Timeout` objects rather than numbers, as in Node.js and Bun (one webidl subtest).
 
 | Category | Passed | Subtests | Pass rate |
 |----------|-------:|---------:|----------:|
-| encoding | 11691 | 11790 | 99.2% |
+| encoding | 11692 | 11790 | 99.2% |
 | url | 4818 | 4818 | 100% |
 | urlpattern | 757 | 809 | 93.6% |
 | dom/abort | 35 | 35 | 100% |
 | dom/events | 41 | 41 | 100% |
 | dom (idlharness) | 219 | 219 | 100% |
 | web-locks | 114 | 119 | 95.8% |
-| compression | 328 | 336 | 97.6% |
+| compression | 320 | 336 | 95.2% |
 | streams | 1404 | 1416 | 99.2% |
 | webmessaging | 53 | 58 | 91.4% |
 | FileAPI | 523 | 555 | 94.2% |
@@ -1249,7 +1245,7 @@ Most of the remaining failures fall into a few groups:
 | html/webappapis/timers | 10 | 10 | 100% |
 | html/webappapis/microtask-queuing | 6 | 6 | 100% |
 | html/webappapis/structured-clone | 133 | 134 | 99.3% |
-| html/webappapis/scripting | 6 | 9 | 66.7% |
+| html/webappapis/scripting | 5 | 9 | 55.6% |
 | html/webappapis/system-state-and-capabilities | 7 | 12 | 58.3% |
 | html/infrastructure/safe-passing-of-structured-data | 133 | 134 | 99.3% |
 | fetch/api/headers | 178 | 286 | 62.2% |
@@ -1262,12 +1258,12 @@ Most of the remaining failures fall into a few groups:
 | xhr/formdata | 39 | 39 | 100% |
 | mimesniff/mime-types | 1294 | 1898 | 68.2% |
 | console | 51 | 51 | 100% |
-| webidl | 297 | 303 | 98.0% |
-| wasm/jsapi | 1136 | 1198 | 94.8% |
-| wasm/webapi | 281 | 284 | 98.9% |
+| webidl | 296 | 303 | 97.7% |
+| wasm/jsapi | 1018 | 1163 | 87.5% |
+| wasm/webapi | 280 | 284 | 98.6% |
 | WebCryptoAPI | 29989 | 35967 | 83.4% |
 | websockets | 227 | 294 | 77.2% |
-| **Total** | **55365** | **62561** | **88.5%** |
+| **Total** | **55237** | **62526** | **88.3%** |
 
 WPT checkout is required (`test/wpt/`). See `make test-wpt` output for setup instructions.
 
@@ -1303,7 +1299,7 @@ Ramune ships a built-in TypeScript-to-Go transpiler that converts TS source to i
 
 - **N-API / Native addons**: Not supported. Packages that require `.node` native binaries (e.g., `bcrypt`, `sharp`, `better-sqlite3`) will not work. Use pure JS alternatives instead.
 - **HTTP self-fetch**: Ramune.serve() handlers cannot fetch their own server (same JS context deadlock).
-- **Windows**: JSC backend not available. Use `-tags ekuma` for Windows support.
+- **Windows**: no JSC backend; Windows builds run on Ekuma, the default.
 - **Multi-worker scaling (JSC)**: Scaling flattens around 3-4 workers on macOS due to JSC JIT contention and purego FFI overhead. Linux (libjavascriptcoregtk) may differ.
 - **Ekuma backend**: No JIT, so CPU-bound JS is slower than JSC (see [Performance](#ekuma-backend-no-jit-pure-go)). No `Intl`: Ramune does not link Ekuma's optional `intl` package, which adds about 9MB. `WebAssembly` runs on wazero's interpreter, tens of times slower than on JSC, and has neither shared memories nor `Memory.prototype.toResizableBuffer()`, which need buffers that share the module's memory and Ekuma cannot make. `ResourceLimits` enforces `MaxExecutionTime` only; memory, stack and GC limits are ignored.
 - **Worker termination on JavaScriptCore before 2.52**: Ramune stops a worker through JavaScriptCore's execution time limit, which counts one script execution at a time, and WebKitGTK and WPE before 2.52 (Ubuntu 22.04's `libjavascriptcoregtk-4.0` 2.50, for one) run each microtask as an execution of its own. So `worker.terminate()` does not stop a worker that loops in microtasks only, such as a recursive `queueMicrotask` or promise chain, until a single microtask runs for 20 ms of CPU time, and `Runtime.Close()` waits for that worker. A loop inside one function stops as it does elsewhere.
@@ -1311,11 +1307,11 @@ Ramune ships a built-in TypeScript-to-Go transpiler that converts TS source to i
 
 ## Requirements
 
-| | JSC backend (default) | Ekuma backend (`-tags ekuma`) |
+| | Ekuma backend (default) | JSC backend (`-tags jsc`) |
 |---|---|---|
 | **Go** | 1.27.1+ | 1.27.1+ |
-| **Platforms** | macOS, Linux | macOS, Linux, Windows |
-| **System deps** | macOS: none. Linux: `apt install libjavascriptcoregtk-4.1-dev` | None |
+| **Platforms** | macOS, Linux, Windows | macOS, Linux |
+| **System deps** | None | macOS: none. Linux: `apt install libjavascriptcoregtk-4.1-dev` |
 
 All tools are built in — no external dependencies needed for `check`, `fmt`, `lint`, or TypeScript transpilation. npm packages are fetched directly from the npm registry — no npm or bun CLI required.
 
@@ -1324,11 +1320,13 @@ All tools are built in — no external dependencies needed for `check`, `fmt`, `
 Make targets for working on Ramune itself (contributor setup):
 
 ```bash
-make ci          # fmt + build + vet + test
-make test-wpt    # WPT conformance tests (requires test/wpt checkout)
-make build-cli   # build with JIT entitlement (macOS)
-make bench       # CLI benchmarks vs Bun/Node (hyperfine + wrk)
-make bench-go    # compare vs goja / otto (Go-embedded runtimes)
+make ci            # fmt + build + vet + test (Ekuma)
+make test-jsc      # the tests on JavaScriptCore (-tags jsc)
+make test-wpt      # WPT conformance tests (requires test/wpt checkout)
+make build-cli     # build ./ramune (Ekuma)
+make build-cli-jsc # build ./ramune-jsc (JavaScriptCore, with the JIT entitlement on macOS)
+make bench         # CLI benchmarks vs Bun/Node (hyperfine + wrk), on ramune-jsc
+make bench-go      # compare vs goja / otto (Go-embedded runtimes)
 make sync        # sync typescript-go & rslint from submodules
 ```
 
@@ -1354,12 +1352,12 @@ Ramune includes code from the following projects:
 |---------|---------|-------|-----------|
 | [microsoft/typescript-go](https://github.com/microsoft/typescript-go) | Apache-2.0 | Type checker, formatter, and TypeScript→JavaScript transpiler (TypeScript 7.0, `typescript/v7.0.2`) | Source copy (`internal/tsgo/`) |
 | [web-infra-dev/rslint](https://github.com/web-infra-dev/rslint) | MIT | Linter | Source copy (`internal/rslint/`) |
-| [hajimehoshi/ekuma](https://github.com/hajimehoshi/ekuma) | 0BSD; its Unicode data is under the Unicode License v3 | Ekuma backend (`-tags ekuma`) | Go module dependency |
+| [hajimehoshi/ekuma](https://github.com/hajimehoshi/ekuma) | 0BSD; its Unicode data is under the Unicode License v3 | Ekuma backend (the default) | Go module dependency |
 | [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite) | BSD-3-Clause | Pure-Go SQLite for `bun:sqlite` and the Workers-style `env.DB` default | Go module dependency |
 | [evanw/esbuild](https://github.com/evanw/esbuild) | MIT | Bundling (`ramune build`, `Ramune.build`, npm-dep cache, ESM-to-CJS fallback); TS→JS emit moved to typescript-go | Go module dependency |
 
 License texts for source-copied projects are in `internal/tsgo/LICENSE`, `internal/rslint/LICENSE`, and `internal/rslint/tsgo_pinned/LICENSE` (a separate tsgo copy pinned to rslint's version for its shim bindings).
 
-Binaries built with `-tags ekuma` embed Unicode data and must ship its license notice; Windows builds also need the CLDR time zone notice. `scripts/ekuma-notices.sh <goos>` prints both from the Ekuma module in use, and the release archives and npm packages carry them as `THIRD_PARTY_NOTICES`.
+Binaries built on Ekuma, the default backend (without `-tags jsc`), embed Unicode data and must ship its license notice; Windows builds also need the CLDR time zone notice. `scripts/ekuma-notices.sh <goos>` prints both from the Ekuma module in use, and the release archives and npm packages carry them as `THIRD_PARTY_NOTICES`.
 
 The Ramune logo includes the Go Gopher, originally designed by [Renée French](https://reneefrench.blogspot.com/), licensed under [Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/).
