@@ -79,6 +79,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/ebitengine/purego"
 )
@@ -1155,6 +1156,36 @@ const (
 	jsTypedArrayTypeNone        int32 = 10
 )
 
+// jscFunc is the address of JavaScriptCore's function name. It panics
+// where the library lacks the function, as purego.RegisterLibFunc does.
+func (r *Runtime) jscFunc(name string) uintptr {
+	sym, err := purego.Dlsym(r.handle, name)
+	if err != nil {
+		panic(err)
+	}
+	return sym
+}
+
+// cBool is the C bool a function returns in the low byte of its result.
+func cBool(result uintptr) bool { return byte(result) != 0 }
+
+// cBoolArg is b as a C bool argument.
+func cBoolArg(b bool) uintptr {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// bindFunctions binds JavaScriptCore's C API. The functions without
+// floating-point arguments or results are called through purego.SyscallN:
+// purego.RegisterLibFunc converts each call's arguments and results by
+// reflection, which makes a call about three times as long (165 ns against
+// 53 ns for JSValueGetType), and a call between JavaScript and Go makes
+// several such calls for each value it passes. SyscallN keeps the objects
+// its uintptr arguments point to on the heap and alive during the call
+// (go:uintptrescapes), so each pointer is converted in the argument list of
+// the SyscallN call itself.
 func (r *Runtime) bindFunctions() (err error) {
 	defer func() {
 		if v := recover(); v != nil {
@@ -1166,72 +1197,209 @@ func (r *Runtime) bindFunctions() (err error) {
 	// to bypass macOS's backwards-compat shared VM in JSGlobalContextCreate.
 	// When loaded via dlopen (not linked at build time), NSVersionOfLinkTimeLibrary
 	// returns -1, causing JSGlobalContextCreate to force all contexts into one shared VM.
-	purego.RegisterLibFunc(&r.jsContextGroupCreate, r.handle, "JSContextGroupCreate")
-	purego.RegisterLibFunc(&r.jsContextGroupRelease, r.handle, "JSContextGroupRelease")
-	purego.RegisterLibFunc(&r.jsGlobalContextCreate, r.handle, "JSGlobalContextCreate")
-	purego.RegisterLibFunc(&r.jsGlobalContextCreateInGroup, r.handle, "JSGlobalContextCreateInGroup")
-	purego.RegisterLibFunc(&r.jsGlobalContextRelease, r.handle, "JSGlobalContextRelease")
-	purego.RegisterLibFunc(&r.jsContextGetGlobalObject, r.handle, "JSContextGetGlobalObject")
+	contextGroupCreate := r.jscFunc("JSContextGroupCreate")
+	r.jsContextGroupCreate = func() uintptr {
+		group, _, _ := purego.SyscallN(contextGroupCreate)
+		return group
+	}
+	contextGroupRelease := r.jscFunc("JSContextGroupRelease")
+	r.jsContextGroupRelease = func(group uintptr) { purego.SyscallN(contextGroupRelease, group) }
+	globalContextCreate := r.jscFunc("JSGlobalContextCreate")
+	r.jsGlobalContextCreate = func(class uintptr) uintptr {
+		ctx, _, _ := purego.SyscallN(globalContextCreate, class)
+		return ctx
+	}
+	globalContextCreateInGroup := r.jscFunc("JSGlobalContextCreateInGroup")
+	r.jsGlobalContextCreateInGroup = func(group, class uintptr) uintptr {
+		ctx, _, _ := purego.SyscallN(globalContextCreateInGroup, group, class)
+		return ctx
+	}
+	globalContextRelease := r.jscFunc("JSGlobalContextRelease")
+	r.jsGlobalContextRelease = func(ctx uintptr) { purego.SyscallN(globalContextRelease, ctx) }
+	contextGetGlobalObject := r.jscFunc("JSContextGetGlobalObject")
+	r.jsContextGetGlobalObject = func(ctx uintptr) uintptr {
+		global, _, _ := purego.SyscallN(contextGetGlobalObject, ctx)
+		return global
+	}
 
 	// Evaluation
-	purego.RegisterLibFunc(&r.jsEvaluateScript, r.handle, "JSEvaluateScript")
+	evaluateScript := r.jscFunc("JSEvaluateScript")
+	r.jsEvaluateScript = func(ctx, script, thisObject, sourceURL uintptr, startingLineNumber int32, exception *uintptr) uintptr {
+		result, _, _ := purego.SyscallN(evaluateScript, ctx, script, thisObject, sourceURL, uintptr(startingLineNumber), uintptr(unsafe.Pointer(exception)))
+		return result
+	}
 
 	// GC
-	purego.RegisterLibFunc(&r.jsGarbageCollect, r.handle, "JSGarbageCollect")
-	if sym, err := purego.Dlsym(r.handle, "JSSynchronousGarbageCollectForDebugging"); err == nil {
-		purego.RegisterFunc(&r.jsCollectGarbageSync, sym)
+	garbageCollect := r.jscFunc("JSGarbageCollect")
+	r.jsGarbageCollect = func(ctx uintptr) { purego.SyscallN(garbageCollect, ctx) }
+	if collectSync, err := purego.Dlsym(r.handle, "JSSynchronousGarbageCollectForDebugging"); err == nil {
+		r.jsCollectGarbageSync = func(ctx uintptr) { purego.SyscallN(collectSync, ctx) }
 	}
 
 	// String
-	purego.RegisterLibFunc(&r.jsStringCreateWithUTF8CString, r.handle, "JSStringCreateWithUTF8CString")
-	purego.RegisterLibFunc(&r.jsStringCreateWithCharacters, r.handle, "JSStringCreateWithCharacters")
-	purego.RegisterLibFunc(&r.jsStringRelease, r.handle, "JSStringRelease")
-	purego.RegisterLibFunc(&r.jsStringGetMaximumUTF8CStringSize, r.handle, "JSStringGetMaximumUTF8CStringSize")
-	purego.RegisterLibFunc(&r.jsStringGetUTF8CString, r.handle, "JSStringGetUTF8CString")
-	purego.RegisterLibFunc(&r.jsStringGetLength, r.handle, "JSStringGetLength")
-	purego.RegisterLibFunc(&r.jsStringGetCharactersPtr, r.handle, "JSStringGetCharactersPtr")
+	stringCreateWithUTF8CString := r.jscFunc("JSStringCreateWithUTF8CString")
+	r.jsStringCreateWithUTF8CString = func(s string) uintptr {
+		cs := make([]byte, len(s)+1)
+		copy(cs, s)
+		str, _, _ := purego.SyscallN(stringCreateWithUTF8CString, uintptr(unsafe.Pointer(&cs[0])))
+		return str
+	}
+	stringCreateWithCharacters := r.jscFunc("JSStringCreateWithCharacters")
+	r.jsStringCreateWithCharacters = func(chars *uint16, numChars uint64) uintptr {
+		str, _, _ := purego.SyscallN(stringCreateWithCharacters, uintptr(unsafe.Pointer(chars)), uintptr(numChars))
+		return str
+	}
+	stringRelease := r.jscFunc("JSStringRelease")
+	r.jsStringRelease = func(str uintptr) { purego.SyscallN(stringRelease, str) }
+	stringGetMaximumUTF8CStringSize := r.jscFunc("JSStringGetMaximumUTF8CStringSize")
+	r.jsStringGetMaximumUTF8CStringSize = func(str uintptr) uint64 {
+		size, _, _ := purego.SyscallN(stringGetMaximumUTF8CStringSize, str)
+		return uint64(size)
+	}
+	stringGetUTF8CString := r.jscFunc("JSStringGetUTF8CString")
+	r.jsStringGetUTF8CString = func(str uintptr, buffer []byte, bufferSize uint64) uint64 {
+		written, _, _ := purego.SyscallN(stringGetUTF8CString, str, uintptr(unsafe.Pointer(unsafe.SliceData(buffer))), uintptr(bufferSize))
+		return uint64(written)
+	}
+	stringGetLength := r.jscFunc("JSStringGetLength")
+	r.jsStringGetLength = func(str uintptr) uint64 {
+		length, _, _ := purego.SyscallN(stringGetLength, str)
+		return uint64(length)
+	}
+	stringGetCharactersPtr := r.jscFunc("JSStringGetCharactersPtr")
+	r.jsStringGetCharactersPtr = func(str uintptr) uintptr {
+		chars, _, _ := purego.SyscallN(stringGetCharactersPtr, str)
+		return chars
+	}
 
 	// Value type checking
-	purego.RegisterLibFunc(&r.jsValueGetType, r.handle, "JSValueGetType")
-	purego.RegisterLibFunc(&r.jsValueIsUndefined, r.handle, "JSValueIsUndefined")
-	purego.RegisterLibFunc(&r.jsValueIsNull, r.handle, "JSValueIsNull")
-	purego.RegisterLibFunc(&r.jsValueIsBoolean, r.handle, "JSValueIsBoolean")
-	purego.RegisterLibFunc(&r.jsValueIsNumber, r.handle, "JSValueIsNumber")
-	purego.RegisterLibFunc(&r.jsValueIsString, r.handle, "JSValueIsString")
-	purego.RegisterLibFunc(&r.jsValueIsObject, r.handle, "JSValueIsObject")
+	valueGetType := r.jscFunc("JSValueGetType")
+	r.jsValueGetType = func(ctx, value uintptr) int32 {
+		typ, _, _ := purego.SyscallN(valueGetType, ctx, value)
+		return int32(typ)
+	}
+	valuePredicate := func(name string) func(ctx, value uintptr) bool {
+		fn := r.jscFunc(name)
+		return func(ctx, value uintptr) bool {
+			result, _, _ := purego.SyscallN(fn, ctx, value)
+			return cBool(result)
+		}
+	}
+	r.jsValueIsUndefined = valuePredicate("JSValueIsUndefined")
+	r.jsValueIsNull = valuePredicate("JSValueIsNull")
+	r.jsValueIsBoolean = valuePredicate("JSValueIsBoolean")
+	r.jsValueIsNumber = valuePredicate("JSValueIsNumber")
+	r.jsValueIsString = valuePredicate("JSValueIsString")
+	r.jsValueIsObject = valuePredicate("JSValueIsObject")
 
 	// Value creation
-	purego.RegisterLibFunc(&r.jsValueMakeUndefined, r.handle, "JSValueMakeUndefined")
-	purego.RegisterLibFunc(&r.jsValueMakeNull, r.handle, "JSValueMakeNull")
-	purego.RegisterLibFunc(&r.jsValueMakeBoolean, r.handle, "JSValueMakeBoolean")
+	valueMakeUndefined := r.jscFunc("JSValueMakeUndefined")
+	r.jsValueMakeUndefined = func(ctx uintptr) uintptr {
+		value, _, _ := purego.SyscallN(valueMakeUndefined, ctx)
+		return value
+	}
+	valueMakeNull := r.jscFunc("JSValueMakeNull")
+	r.jsValueMakeNull = func(ctx uintptr) uintptr {
+		value, _, _ := purego.SyscallN(valueMakeNull, ctx)
+		return value
+	}
+	valueMakeBoolean := r.jscFunc("JSValueMakeBoolean")
+	r.jsValueMakeBoolean = func(ctx uintptr, b bool) uintptr {
+		value, _, _ := purego.SyscallN(valueMakeBoolean, ctx, cBoolArg(b))
+		return value
+	}
+	// A double argument: SyscallN passes integer registers only.
 	purego.RegisterLibFunc(&r.jsValueMakeNumber, r.handle, "JSValueMakeNumber")
-	purego.RegisterLibFunc(&r.jsValueMakeString, r.handle, "JSValueMakeString")
+	valueMakeString := r.jscFunc("JSValueMakeString")
+	r.jsValueMakeString = func(ctx, str uintptr) uintptr {
+		value, _, _ := purego.SyscallN(valueMakeString, ctx, str)
+		return value
+	}
 
 	// Value conversion
-	purego.RegisterLibFunc(&r.jsValueToBoolean, r.handle, "JSValueToBoolean")
+	valueToBoolean := r.jscFunc("JSValueToBoolean")
+	r.jsValueToBoolean = func(ctx, value uintptr) bool {
+		result, _, _ := purego.SyscallN(valueToBoolean, ctx, value)
+		return cBool(result)
+	}
+	// A double result.
 	purego.RegisterLibFunc(&r.jsValueToNumber, r.handle, "JSValueToNumber")
-	purego.RegisterLibFunc(&r.jsValueToStringCopy, r.handle, "JSValueToStringCopy")
-	purego.RegisterLibFunc(&r.jsValueToObject, r.handle, "JSValueToObject")
+	valueToStringCopy := r.jscFunc("JSValueToStringCopy")
+	r.jsValueToStringCopy = func(ctx, value uintptr, exception *uintptr) uintptr {
+		str, _, _ := purego.SyscallN(valueToStringCopy, ctx, value, uintptr(unsafe.Pointer(exception)))
+		return str
+	}
+	valueToObject := r.jscFunc("JSValueToObject")
+	r.jsValueToObject = func(ctx, value uintptr, exception *uintptr) uintptr {
+		object, _, _ := purego.SyscallN(valueToObject, ctx, value, uintptr(unsafe.Pointer(exception)))
+		return object
+	}
 
 	// Value protection
-	purego.RegisterLibFunc(&r.jsValueProtect, r.handle, "JSValueProtect")
-	purego.RegisterLibFunc(&r.jsValueUnprotect, r.handle, "JSValueUnprotect")
+	valueProtect := r.jscFunc("JSValueProtect")
+	r.jsValueProtect = func(ctx, value uintptr) { purego.SyscallN(valueProtect, ctx, value) }
+	valueUnprotect := r.jscFunc("JSValueUnprotect")
+	r.jsValueUnprotect = func(ctx, value uintptr) { purego.SyscallN(valueUnprotect, ctx, value) }
 
 	// Object
-	purego.RegisterLibFunc(&r.jsObjectMake, r.handle, "JSObjectMake")
-	purego.RegisterLibFunc(&r.jsObjectMakeArray, r.handle, "JSObjectMakeArray")
-	purego.RegisterLibFunc(&r.jsObjectGetProperty, r.handle, "JSObjectGetProperty")
-	purego.RegisterLibFunc(&r.jsObjectSetProperty, r.handle, "JSObjectSetProperty")
-	purego.RegisterLibFunc(&r.jsObjectCallAsFunction, r.handle, "JSObjectCallAsFunction")
-	purego.RegisterLibFunc(&r.jsObjectMakeFunctionWithCallback, r.handle, "JSObjectMakeFunctionWithCallback")
-	purego.RegisterLibFunc(&r.jsObjectDeleteProperty, r.handle, "JSObjectDeleteProperty")
-	purego.RegisterLibFunc(&r.jsObjectGetPropertyAtIndex, r.handle, "JSObjectGetPropertyAtIndex")
-	purego.RegisterLibFunc(&r.jsObjectCopyPropertyNames, r.handle, "JSObjectCopyPropertyNames")
-	purego.RegisterLibFunc(&r.jsPropertyNameArrayGetCount, r.handle, "JSPropertyNameArrayGetCount")
-	purego.RegisterLibFunc(&r.jsPropertyNameArrayGetNameAtIndex, r.handle, "JSPropertyNameArrayGetNameAtIndex")
-	purego.RegisterLibFunc(&r.jsPropertyNameArrayRelease, r.handle, "JSPropertyNameArrayRelease")
-	purego.RegisterLibFunc(&r.jsObjectIsFunction, r.handle, "JSObjectIsFunction")
-	purego.RegisterLibFunc(&r.jsValueIsArray, r.handle, "JSValueIsArray")
+	objectMake := r.jscFunc("JSObjectMake")
+	r.jsObjectMake = func(ctx, class, data uintptr) uintptr {
+		object, _, _ := purego.SyscallN(objectMake, ctx, class, data)
+		return object
+	}
+	objectMakeArray := r.jscFunc("JSObjectMakeArray")
+	r.jsObjectMakeArray = func(ctx uintptr, argumentCount uint64, arguments []uintptr, exception *uintptr) uintptr {
+		array, _, _ := purego.SyscallN(objectMakeArray, ctx, uintptr(argumentCount), uintptr(unsafe.Pointer(unsafe.SliceData(arguments))), uintptr(unsafe.Pointer(exception)))
+		return array
+	}
+	objectGetProperty := r.jscFunc("JSObjectGetProperty")
+	r.jsObjectGetProperty = func(ctx, object, propertyName uintptr, exception *uintptr) uintptr {
+		value, _, _ := purego.SyscallN(objectGetProperty, ctx, object, propertyName, uintptr(unsafe.Pointer(exception)))
+		return value
+	}
+	objectSetProperty := r.jscFunc("JSObjectSetProperty")
+	r.jsObjectSetProperty = func(ctx, object, propertyName, value uintptr, attributes uint32, exception *uintptr) {
+		purego.SyscallN(objectSetProperty, ctx, object, propertyName, value, uintptr(attributes), uintptr(unsafe.Pointer(exception)))
+	}
+	objectCallAsFunction := r.jscFunc("JSObjectCallAsFunction")
+	r.jsObjectCallAsFunction = func(ctx, object, thisObject uintptr, argumentCount uint64, arguments []uintptr, exception *uintptr) uintptr {
+		result, _, _ := purego.SyscallN(objectCallAsFunction, ctx, object, thisObject, uintptr(argumentCount), uintptr(unsafe.Pointer(unsafe.SliceData(arguments))), uintptr(unsafe.Pointer(exception)))
+		return result
+	}
+	objectMakeFunctionWithCallback := r.jscFunc("JSObjectMakeFunctionWithCallback")
+	r.jsObjectMakeFunctionWithCallback = func(ctx, name, callAsFunction uintptr) uintptr {
+		function, _, _ := purego.SyscallN(objectMakeFunctionWithCallback, ctx, name, callAsFunction)
+		return function
+	}
+	objectDeleteProperty := r.jscFunc("JSObjectDeleteProperty")
+	r.jsObjectDeleteProperty = func(ctx, object, propertyName uintptr, exception *uintptr) bool {
+		result, _, _ := purego.SyscallN(objectDeleteProperty, ctx, object, propertyName, uintptr(unsafe.Pointer(exception)))
+		return cBool(result)
+	}
+	objectGetPropertyAtIndex := r.jscFunc("JSObjectGetPropertyAtIndex")
+	r.jsObjectGetPropertyAtIndex = func(ctx, object uintptr, propertyIndex uint32, exception *uintptr) uintptr {
+		value, _, _ := purego.SyscallN(objectGetPropertyAtIndex, ctx, object, uintptr(propertyIndex), uintptr(unsafe.Pointer(exception)))
+		return value
+	}
+	objectCopyPropertyNames := r.jscFunc("JSObjectCopyPropertyNames")
+	r.jsObjectCopyPropertyNames = func(ctx, object uintptr) uintptr {
+		names, _, _ := purego.SyscallN(objectCopyPropertyNames, ctx, object)
+		return names
+	}
+	propertyNameArrayGetCount := r.jscFunc("JSPropertyNameArrayGetCount")
+	r.jsPropertyNameArrayGetCount = func(array uintptr) uint64 {
+		count, _, _ := purego.SyscallN(propertyNameArrayGetCount, array)
+		return uint64(count)
+	}
+	propertyNameArrayGetNameAtIndex := r.jscFunc("JSPropertyNameArrayGetNameAtIndex")
+	r.jsPropertyNameArrayGetNameAtIndex = func(array uintptr, index uint64) uintptr {
+		name, _, _ := purego.SyscallN(propertyNameArrayGetNameAtIndex, array, uintptr(index))
+		return name
+	}
+	propertyNameArrayRelease := r.jscFunc("JSPropertyNameArrayRelease")
+	r.jsPropertyNameArrayRelease = func(array uintptr) { purego.SyscallN(propertyNameArrayRelease, array) }
+	r.jsObjectIsFunction = valuePredicate("JSObjectIsFunction")
+	r.jsValueIsArray = valuePredicate("JSValueIsArray")
 
 	return nil
 }
@@ -1253,15 +1421,46 @@ func (r *Runtime) bindTypedArrayFunctions() {
 		}
 	}()
 
-	purego.RegisterLibFunc(&r.jsObjectMakeTypedArray, r.handle, "JSObjectMakeTypedArray")
-	purego.RegisterLibFunc(&r.jsObjectGetTypedArrayBytesPtr, r.handle, "JSObjectGetTypedArrayBytesPtr")
-	purego.RegisterLibFunc(&r.jsObjectGetTypedArrayByteLength, r.handle, "JSObjectGetTypedArrayByteLength")
-	purego.RegisterLibFunc(&r.jsObjectGetTypedArrayByteOffset, r.handle, "JSObjectGetTypedArrayByteOffset")
-	purego.RegisterLibFunc(&r.jsObjectGetArrayBufferBytesPtr, r.handle, "JSObjectGetArrayBufferBytesPtr")
-	purego.RegisterLibFunc(&r.jsObjectGetArrayBufferByteLength, r.handle, "JSObjectGetArrayBufferByteLength")
-	purego.RegisterLibFunc(&r.jsValueGetTypedArrayType, r.handle, "JSValueGetTypedArrayType")
-	purego.RegisterLibFunc(&r.jsObjectGetTypedArrayBuffer, r.handle, "JSObjectGetTypedArrayBuffer")
-	purego.RegisterLibFunc(&r.jsObjectMakeArrayBufferWithBytesNoCopy, r.handle, "JSObjectMakeArrayBufferWithBytesNoCopy")
+	// Every argument and result is an integer or a pointer (bindFunctions).
+	objectMakeTypedArray := r.jscFunc("JSObjectMakeTypedArray")
+	objectGetTypedArrayBytesPtr := r.jscFunc("JSObjectGetTypedArrayBytesPtr")
+	objectGetTypedArrayByteLength := r.jscFunc("JSObjectGetTypedArrayByteLength")
+	objectGetTypedArrayByteOffset := r.jscFunc("JSObjectGetTypedArrayByteOffset")
+	objectGetArrayBufferBytesPtr := r.jscFunc("JSObjectGetArrayBufferBytesPtr")
+	objectGetArrayBufferByteLength := r.jscFunc("JSObjectGetArrayBufferByteLength")
+	valueGetTypedArrayType := r.jscFunc("JSValueGetTypedArrayType")
+	objectGetTypedArrayBuffer := r.jscFunc("JSObjectGetTypedArrayBuffer")
+	objectMakeArrayBufferWithBytesNoCopy := r.jscFunc("JSObjectMakeArrayBufferWithBytesNoCopy")
+	r.jsObjectMakeTypedArray = func(ctx uintptr, arrayType int32, length uint64, exception *uintptr) uintptr {
+		array, _, _ := purego.SyscallN(objectMakeTypedArray, ctx, uintptr(arrayType), uintptr(length), uintptr(unsafe.Pointer(exception)))
+		return array
+	}
+	objectQuery := func(fn uintptr) func(ctx, object uintptr, exception *uintptr) uintptr {
+		return func(ctx, object uintptr, exception *uintptr) uintptr {
+			result, _, _ := purego.SyscallN(fn, ctx, object, uintptr(unsafe.Pointer(exception)))
+			return result
+		}
+	}
+	objectSize := func(fn uintptr) func(ctx, object uintptr, exception *uintptr) uint64 {
+		return func(ctx, object uintptr, exception *uintptr) uint64 {
+			size, _, _ := purego.SyscallN(fn, ctx, object, uintptr(unsafe.Pointer(exception)))
+			return uint64(size)
+		}
+	}
+	r.jsObjectGetTypedArrayBytesPtr = objectQuery(objectGetTypedArrayBytesPtr)
+	r.jsObjectGetTypedArrayByteLength = objectSize(objectGetTypedArrayByteLength)
+	r.jsObjectGetTypedArrayByteOffset = objectSize(objectGetTypedArrayByteOffset)
+	r.jsObjectGetArrayBufferBytesPtr = objectQuery(objectGetArrayBufferBytesPtr)
+	r.jsObjectGetArrayBufferByteLength = objectSize(objectGetArrayBufferByteLength)
+	r.jsValueGetTypedArrayType = func(ctx, value uintptr, exception *uintptr) int32 {
+		typ, _, _ := purego.SyscallN(valueGetTypedArrayType, ctx, value, uintptr(unsafe.Pointer(exception)))
+		return int32(typ)
+	}
+	r.jsObjectGetTypedArrayBuffer = objectQuery(objectGetTypedArrayBuffer)
+	r.jsObjectMakeArrayBufferWithBytesNoCopy = func(ctx, bytes uintptr, byteLength uint64, bytesDeallocator, deallocatorContext uintptr, exception *uintptr) uintptr {
+		buffer, _, _ := purego.SyscallN(objectMakeArrayBufferWithBytesNoCopy, ctx, bytes, uintptr(byteLength), bytesDeallocator, deallocatorContext, uintptr(unsafe.Pointer(exception)))
+		return buffer
+	}
 }
 
 // bindUnhandledRejectionCallback binds JSGlobalContextSetUnhandledRejectionCallback,
