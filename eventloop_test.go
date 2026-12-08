@@ -363,10 +363,10 @@ func TestNestedTimersAreClamped(t *testing.T) {
 	if err := r.RunEventLoop(); err != nil {
 		t.Fatal(err)
 	}
-	// The timers set from the sixth hop on are nested more than five deep:
-	// 14 of them, at 4 ms or more each.
-	if elapsed := time.Since(start); elapsed < 14*4*time.Millisecond {
-		t.Fatalf("20 nested zero-delay timers took %v, want at least 56ms", elapsed)
+	// HTML clamps a timer to 4 ms when the timer task that sets it is nested
+	// more than five deep: the timers the 7th to the 19th hop set, 13 of them.
+	if elapsed := time.Since(start); elapsed < 13*4*time.Millisecond {
+		t.Fatalf("20 nested zero-delay timers took %v, want at least 52ms", elapsed)
 	}
 	if got := mustEvalString(t, r, "String(hops)"); got != "20" {
 		t.Fatalf("hops = %s, want 20", got)
