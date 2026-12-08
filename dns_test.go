@@ -24,6 +24,9 @@ func TestDNSLookup(t *testing.T) {
 	}
 }
 
+// TestDNSResolve asks the host's DNS servers for localhost, which they answer
+// in many ways (addresses, NXDOMAIN, SERVFAIL, REFUSED, no answer): the result
+// is addresses or one of the error codes the dns module defines.
 func TestDNSResolve(t *testing.T) {
 	r := sharedNodeCompat(t)
 	v, err := r.EvalAsync(`
@@ -32,7 +35,10 @@ func TestDNSResolve(t *testing.T) {
 			try {
 				var addrs = await dns.promises.resolve('localhost');
 				return JSON.stringify(addrs);
-			} catch (e) { return e.code; }
+			} catch (e) {
+				var codes = Object.keys(dns).filter(function(k) { return dns[k] === 'E' + k; });
+				return codes.indexOf(String(e.code).slice(1)) >= 0 ? 'resolver error ' + e.code : 'unexpected ' + e.code + ': ' + e.message;
+			}
 		})()
 	`)
 	if err != nil {
@@ -40,9 +46,10 @@ func TestDNSResolve(t *testing.T) {
 	}
 	defer v.Close()
 	s := v.String()
-	if !strings.Contains(s, "127.0.0.1") && !strings.Contains(s, "::1") && s != "ENODATA" && s != "ENOTFOUND" && s != "ETIMEOUT" {
+	if !strings.Contains(s, "127.0.0.1") && !strings.Contains(s, "::1") && !strings.HasPrefix(s, "resolver error E") {
 		t.Fatalf("expected a localhost address or a resolver error, got %q", s)
 	}
+	t.Log(s)
 }
 
 func TestDNSPromises(t *testing.T) { TestDNSLookup(t) }
