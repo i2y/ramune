@@ -1114,6 +1114,7 @@ function buildModuleSupport() {
 		// the event loop's internal timers (StatWatcher's).
 		fs: state.fsNative,
 		dns: state.dnsNative,
+		net: state.netNative,
 		loopTimers: state.loopTimers,
 		// The Go native of nodebinding/signal_wrap.js, signal(op, ...).
 		signal: state.signalNative,
@@ -1143,6 +1144,13 @@ function buildModuleSupport() {
 		// queueClose(fn) queues the callback of a handle closed for the
 		// event loop's close phase, where libuv runs uv_close's callbacks.
 		queueClose: state.queueClose,
+		// queueCloseSteps(stepsFunction) queues steps for the close phase that
+		// pause after each callback (uv__stream_destroy's, then uv_close's).
+		queueCloseSteps: state.queueCloseSteps,
+		// queueSteps(stepsFunction) queues a task of the poll phase whose steps
+		// pause after each callback, as libuv runs several callbacks for one
+		// event of a handle.
+		queueSteps: state.queueSteps,
 		// The marks of markAsUntransferable(), which the runtime's structured
 		// serialization keeps and checks: mark(object) and isMarked(object).
 		transferMarks: state.transferMarks,
@@ -1177,6 +1185,10 @@ function buildModuleSupport() {
 		credentials: 'binding:credentials',
 		process_methods: 'binding:process_methods',
 		dotenv: 'binding:dotenv',
+		stream_wrap: 'binding:stream_wrap',
+		tcp_wrap: 'binding:tcp_wrap',
+		pipe_wrap: 'binding:pipe_wrap',
+		block_list: 'binding:block_list',
 	};
 	function internalBinding(name) {
 		if (bindingModules[name] !== undefined) return requireInternal(bindingModules[name]);
@@ -1186,6 +1198,7 @@ function buildModuleSupport() {
 		if (name === 'config') return configBinding;
 		if (name === 'ramune') return ramuneBinding;
 		if (name === 'errors') return errorsBinding;
+		if (name === 'symbols') return asyncHooksSymbols;
 		if (name === 'messaging') return messagingBinding;
 		if (name === 'trace_events') return traceEventsBinding;
 		if (name === 'async_context_frame') return asyncContextFrameBinding;
@@ -1338,6 +1351,8 @@ function buildModuleSupport() {
 		'--strip-types': true,
 		'--experimental-print-required-tla': false,
 		'--experimental-stream-iter': false,
+		'--network-family-autoselection': true,
+		'--network-family-autoselection-attempt-timeout': 500,
 		'--no-deprecation': false,
 		'--pending-deprecation': false,
 		'--redirect-warnings': '',
@@ -1505,16 +1520,33 @@ function buildModuleSupport() {
 	var taskQueuesModule = { __proto__: null, queueMicrotask: web.queueMicrotask };
 	// Ramune installs no async hooks. owner_symbol is the symbol of
 	// internalBinding('symbols') that names the object a handle belongs to.
+	var asyncIDCounter = 0;
+	var asyncHooksSymbols = {
+		__proto__: null,
+		owner_symbol: P.Symbol('owner_symbol'),
+		async_id_symbol: P.Symbol('async_id_symbol'),
+		trigger_async_id_symbol: P.Symbol('trigger_async_id_symbol'),
+		resource_symbol: P.Symbol('resource_symbol'),
+		// HandleWrap's property of a close callback (handle_wrap.cc).
+		handle_onclose: P.Symbol('handle_onclose'),
+	};
 	var internalAsyncHooksModule = {
 		__proto__: null,
 		enabledHooksExist: function enabledHooksExist() { return false; },
+		initHooksExist: function initHooksExist() { return false; },
+		newAsyncId: function newAsyncId() { return ++asyncIDCounter; },
+		getDefaultTriggerAsyncId: function getDefaultTriggerAsyncId() { return 0; },
+		emitInit: function emitInit() {},
+		emitBefore: function emitBefore() {},
+		emitAfter: function emitAfter() {},
+		emitDestroy: function emitDestroy() {},
 		// Without async ids, a scope of a default trigger id is the call.
 		defaultTriggerAsyncIdScope: function defaultTriggerAsyncIdScope(triggerAsyncId, block) {
 			var args = [];
 			for (var i = 2; i < arguments.length; i++) args[args.length] = arguments[i];
 			return reflectApply(block, null, args);
 		},
-		symbols: { __proto__: null, owner_symbol: P.Symbol('owner_symbol') },
+		symbols: asyncHooksSymbols,
 	};
 	var streamWebModule = {
 		__proto__: null,
@@ -1624,6 +1656,55 @@ function buildModuleSupport() {
 		setContinuationPreservedEmbedderData: function setContinuationPreservedEmbedderData() {},
 	};
 
+	var clusterShimModule = {
+		__proto__: null,
+		isPrimary: true,
+		isMaster: true,
+		isWorker: false,
+		workers: {},
+		settings: {},
+		SCHED_NONE: 1,
+		SCHED_RR: 2,
+		schedulingPolicy: 2,
+		setupPrimary: function setupPrimary() {},
+	};
+
+	function internalTimersModule() {
+		var kTimeout = P.Symbol('timeout');
+		function getTimerDuration(msecs, name) {
+			requireInternal('internal/validators').validateNumber(msecs, name);
+			if (msecs < 0 || !P.NumberIsFinite(msecs)) {
+				throw new (requireInternal('internal/errors').codes.ERR_OUT_OF_RANGE)(name, 'a non-negative finite number', msecs);
+			}
+			// Ensure that msecs fits into signed int32
+			if (msecs > 2147483647) {
+				state.process.emitWarning(msecs + ' does not fit into a 32-bit signed integer.' +
+					'\nTimer duration was truncated to 2147483647.', 'TimeoutOverflowWarning');
+				return 2147483647;
+			}
+			return msecs;
+		}
+		function makeUnrefTimeout(callback, after, arg) {
+			var setTimeoutPublic = requireInternal('timers').setTimeout;
+			var timer = setTimeoutPublic(callback, after, arg);
+			if (timer !== null && (typeof timer === 'object' || typeof timer === 'function') && typeof timer.unref === 'function') timer.unref();
+			return timer;
+		}
+		function reuseOrCreateUnrefTimeout(timer, callback, after, arg) {
+			// The runtime's Timeout objects cannot yet be re-enrolled after
+			// they fire; allocate the object Node's reuse path avoids.
+			return makeUnrefTimeout(callback, after, arg);
+		}
+		return {
+			__proto__: null,
+			TIMEOUT_MAX: 2147483647,
+			kTimeout: kTimeout,
+			getTimerDuration: getTimerDuration,
+			reuseOrCreateUnrefTimeout: reuseOrCreateUnrefTimeout,
+			setUnrefTimeout: function setUnrefTimeout(callback, after) { return makeUnrefTimeout(callback, after); },
+		};
+	}
+
 	var embedded = {
 		__proto__: null,
 		'buffer': true,
@@ -1708,6 +1789,16 @@ function buildModuleSupport() {
 		'binding:credentials': true,
 		'binding:process_methods': true,
 		'binding:dotenv': true,
+		'binding:stream_base': true,
+		'binding:stream_wrap': true,
+		'binding:tcp_wrap': true,
+		'binding:pipe_wrap': true,
+		'binding:block_list': true,
+		'net': true,
+		'internal/net': true,
+		'internal/stream_base_commons': true,
+		'internal/blocklist': true,
+		'internal/socketaddress': true,
 		'os': true,
 		'internal/process/per_thread': true,
 		'internal/process/worker_thread_only': true,
@@ -1775,6 +1866,7 @@ function buildModuleSupport() {
 		'internal/async_hooks': internalAsyncHooksModule,
 		'stream/web': streamWebModule,
 		'internal/process/permission': permissionModule,
+		'cluster': clusterShimModule,
 		'internal/worker/js_transferable': jsTransferableModule,
 		'internal/webstreams/readablestream': {
 			__proto__: null,
@@ -1785,17 +1877,10 @@ function buildModuleSupport() {
 		},
 		'internal/modules/esm/utils': esmUtilsModule,
 		'internal/modules/package_map': packageMapModule,
-		// What util's debounce and throttle read of internal/timers.
-		'internal/timers': { __proto__: null, TIMEOUT_MAX: 2147483647 },
+		'internal/timers': internalTimersModule(),
 		'internal/watchdog': watchdogModule,
 		'internal/source_map/source_map_cache': sourceMapCacheModule,
 		'internal/crypto/keys': cryptoKeysModule,
-	};
-	shims['internal/net'] = {
-		__proto__: null,
-		isIPv4: function isIPv4(s) { return isIPv4String(s); },
-		isIPv6: function isIPv6(s) { return isIPv6String(s); },
-		isIP: function isIP(s) { return isIPv4String(s) ? 4 : isIPv6String(s) ? 6 : 0; },
 	};
 	shims['internal/perf/observe'] = {
 		__proto__: null,

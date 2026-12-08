@@ -170,6 +170,7 @@ type Runtime struct {
 	wsClientMgr        *wsClientManager    // WHATWG WebSocket client connections
 	bunSrv             *bunServerState     // Bun.serve() state
 	customTickMgrs     []TickManager       // user-registered event loop managers
+	nodeNetMgr         TickManager         // Node's net handles (net_node_unix.go), polled by HTTP handlers too
 	readHandles        *readHandleManager  // process.stdin and tty.ReadStream (stdio_read.go)
 	env, procEnv       *envStore           // process.env's environment and the process's (env.go)
 	timeOrigin         time.Time           // shared High Resolution Time origin

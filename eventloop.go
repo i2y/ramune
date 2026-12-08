@@ -138,6 +138,9 @@ func (r *Runtime) pollHandlerEvents() {
 	if r.sockMgr != nil {
 		r.sockMgr.processEvents(r)
 	}
+	if r.nodeNetMgr != nil {
+		r.nodeNetMgr.ProcessEvents(r)
+	}
 }
 
 // tickManagers drains events from all async I/O managers.

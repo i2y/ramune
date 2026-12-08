@@ -601,6 +601,7 @@ function ensureNodeLoader() {
 			zlibNatives: startupZlibNatives,
 			fsNative: startupFsNative,
 			dnsNative: startupDNSNative,
+			netNative: startupNetNative,
 			stdioNative: startupStdioNative,
 			nodeURL: startupNodeURL,
 			signalNative: startupSignalNative,
@@ -616,6 +617,8 @@ function ensureNodeLoader() {
 			nodeConstants: nodeConstants,
 			queueTask: startupQueueTask,
 			queueClose: startupQueueClose,
+			queueCloseSteps: startupQueueCloseSteps,
+			queueSteps: startupQueueSteps,
 			transferMarks: startupTransferMarks,
 			webGlobals: startupWebGlobals,
 			eventTargetStates: startupEventTargetStates,
@@ -707,11 +710,19 @@ var startupReadableStreamCancel;
 var startupZlibNatives;
 var startupQueueTask;
 var startupQueueClose;
+// The event loop's queueCloseSteps: steps of the close phase that pause
+// after each callback, for the microtasks between them.
+var startupQueueCloseSteps;
+// The event loop's queueSteps: a task of the poll phase whose steps pause
+// after each callback, for the microtasks between them.
+var startupQueueSteps;
 // The Go native of nodebinding/fs.js (fs_node.go), and the event loop's
 // internal timers, which nodebinding/fs.js's StatWatcher polls with as
 // libuv's uv_fs_poll does: schedule, cancel, setKeepAlive and now.
 var startupFsNative;
 var startupDNSNative;
+// The Go native of the stream, TCP and pipe bindings (net_node_unix.go).
+var startupNetNative;
 var startupStdioNative;
 // The Go native of the url and encoding_binding bindings (url_node.go).
 var startupNodeURL;
@@ -892,6 +903,10 @@ function captureStartupGlobals() {
 		startupDNSNative = globalObject.__go_dns;
 		delete globalObject.__go_dns;
 	}
+	if (typeof globalObject.__go_node_net === 'function') {
+		startupNetNative = globalObject.__go_node_net;
+		delete globalObject.__go_node_net;
+	}
 	// The native of the read handles (stdio_read.go), whose guess(fd) is
 	// uv_guess_handle.
 	if (typeof globalObject.__go_stdio === 'function') {
@@ -921,6 +936,8 @@ function captureStartupGlobals() {
 	var eventLoop = globalObject.__eventLoop;
 	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.queueTask === 'function') startupQueueTask = eventLoop.queueTask;
 	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.queueClose === 'function') startupQueueClose = eventLoop.queueClose;
+	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.queueCloseSteps === 'function') startupQueueCloseSteps = eventLoop.queueCloseSteps;
+	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.queueSteps === 'function') startupQueueSteps = eventLoop.queueSteps;
 	if (eventLoop !== null && typeof eventLoop === 'object' && typeof eventLoop.cancelScheduled === 'function') {
 		startupLoopTimers = objectCreate(null);
 		startupLoopTimers.schedule = eventLoop.schedule;

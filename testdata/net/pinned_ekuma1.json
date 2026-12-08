@@ -1,0 +1,13 @@
+{
+  "21": {
+    "result": {
+      "object": "[object Object]",
+      "props": {
+        "code": "EINVAL",
+        "syscall": "listen",
+        "message": "listen EINVAL: invalid argument <path>"
+      }
+    },
+    "reason": "Node v26.14.0 bundles libuv 1.52.1, whose uv_pipe_bind2 with UV_PIPE_NO_TRUNCATE refuses a name longer than sun_path; the fixture's node links libuv 1.53.0, which binds it"
+  }
+}

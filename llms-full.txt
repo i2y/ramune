@@ -494,7 +494,7 @@ Enabled via `ramune.NodeCompat()`:
 | events | 95% | Node's own lib/events.js: EventEmitter, events.once, events.on, getEventListeners, setMaxListeners, captureRejections, errorMonitor |
 | http/https | 80% | http.request, http.get, http.createServer with streaming response (Go net/http backend) |
 | http2 | 75% | connect, createServer, createSecureServer, trailers, multiplexing, h2c |
-| net/tls | 70% | net.Socket, net.createConnection, net.createServer, tls.connect (async goroutines) |
+| net/tls | net 90%; tls 70% | net: Node's own lib/net.js over ports of stream_wrap, tcp_wrap and pipe_wrap and a Go translation of libuv 1.52.1's Unix streams (macOS and Linux): Socket, Server, createConnection, createServer, backpressure, half-open sockets, unix domain sockets, onread user buffers, autoSelectFamily, BlockList and SocketAddress; no IPC pipes; Windows keeps the earlier implementation. tls: tls.connect and tls.createServer (async goroutines) |
 | Buffer | 99% | Node's own lib/buffer.js and string_decoder |
 | url | 95% | Node's own lib/url.js over Ramune's WHATWG URL: parse, format, resolve, fileURLToPath, pathToFileURL, urlToHttpOptions, domainToASCII, domainToUnicode |
 | assert | 95% | Node's own lib/assert.js and assert/strict: ok (its message shows the source of the call), equal, strictEqual, deepStrictEqual, partialDeepStrictEqual, throws, rejects, doesNotThrow, doesNotReject, match, ifError, fail, AssertionError, Assert |

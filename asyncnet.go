@@ -366,7 +366,7 @@ func asyncNetJSSource() string {
 
 	// net and tls are built on their first require, when Node's events
 	// module loads.
-	ramuneUtil.extendBuiltinModule('net', function(netModule) {
+	ramuneUtil.extendBuiltinModule('internal/legacy_net', function(netModule) {
 		var EventEmitter = requireNode('events');
 
 		class Socket extends EventEmitter {
@@ -474,7 +474,7 @@ func asyncNetJSSource() string {
 
 	// TLS module uses same Socket with tls flag.
 	ramuneUtil.extendBuiltinModule('tls', function(tlsModule) {
-		var netModule = ramuneUtil.loadBuiltinModule('net');
+		var netModule = ramuneUtil.loadBuiltinModule('internal/legacy_net');
 		tlsModule.connect = function(opts, cb) {
 			if (typeof opts === 'number') opts = {port: opts, host: 'localhost'};
 			opts.tls = true;

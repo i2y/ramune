@@ -279,7 +279,7 @@ func tcpServerJSSource() string {
 
 	// net and tls are built on their first require, when Node's events
 	// module loads.
-	ramuneUtil.extendBuiltinModule('net', function(net) {
+	ramuneUtil.extendBuiltinModule('internal/legacy_net', function(net) {
 		netModule = net;
 		var EventEmitter = ramuneUtil.requireNode('events');
 
@@ -374,7 +374,7 @@ func tcpServerJSSource() string {
 
 	// --- tls.createServer ---
 	ramuneUtil.extendBuiltinModule('tls', function(tlsModule) {
-		ramuneUtil.loadBuiltinModule('net');
+		ramuneUtil.loadBuiltinModule('internal/legacy_net');
 
 		class TLSServer extends Server {
 			constructor(opts, connectionListener) {

@@ -240,6 +240,9 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.installDNSNodeLocked(); err != nil {
 		return err
 	}
+	if err := r.installNodeNetLocked(); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -428,6 +431,9 @@ func nodeCompatJSSource() string {
 	// ports libuv's file system; elsewhere it is fsPolyfill's object over
 	// Go's os package.
 	var nodeFsPorted = __NODE_FS__;
+	// require('net') is Node's lib/net.js where net_node_unix.go ports
+	// libuv's Unix streams; elsewhere it is the runtime's implementation.
+	var nodeNetPorted = __NODE_NET__;
 	function fsPolyfill() {
 		// fsEncodingOption returns the encoding of the options of an fs
 		// function, a string or an object with encoding, as Node's getOptions
@@ -3372,7 +3378,11 @@ func nodeCompatJSSource() string {
 			factory.building = false;
 		}
 	}
+	// isBuiltinModule is whether scripts may load the builtin module of that
+	// name. An internal module, such as internal/legacy_net, is the runtime's
+	// own, as in Node without --expose-internals.
 	function isBuiltinModule(name) {
+		if (typeof name === 'string' && stringStartsWith(name, 'internal/')) return false;
 		return nodeLibModules[name] === true || objectHasOwn(_modules, name) || builtinFactories[name] !== undefined;
 	}
 	// The builtin modules that are Node's own (inspect_lazy.js).
@@ -3403,7 +3413,8 @@ func nodeCompatJSSource() string {
 		'assert/strict': true,
 		'os': true,
 		'dns': true,
-		'dns/promises': true
+		'dns/promises': true,
+		'net': nodeNetPorted
 	};
 	objectDefineProperty(ramuneUtilBridge, 'defineBuiltinModule', {
 		__proto__: null, value: defineBuiltinModule, writable: false, enumerable: false, configurable: false
@@ -3465,13 +3476,16 @@ func nodeCompatJSSource() string {
 		return objectFreeze(exports);
 	});
 
-	defineBuiltinModule('net', function() {
+	// internal/legacy_net is the net implementation tls used before the port
+	// of Node's net.js: tls keeps it exactly while require('net') is Node's.
+	defineBuiltinModule('internal/legacy_net', function() {
 		return {
 			Socket: function() { this._events = {}; this.connect = function() { return this; }; this.write = function() { return true; }; this.end = function() {}; this.destroy = function() {}; this.on = function(e,f) { return this; }; },
-			createConnection: function() { return new (_modules['net'].Socket)(); },
+			createConnection: function() { return new (_modules['internal/legacy_net'].Socket)(); },
 			createServer: function() { throw new Error('net.createServer is not supported in ramune'); }
 		};
 	});
+	defineBuiltinModule('net', function() { return loadBuiltinModule('internal/legacy_net'); });
 	defineBuiltinModule('http', function() {
 		var EventEmitter = nodeEventEmitter();
 		var Readable = nodeStream().Readable;
@@ -6767,6 +6781,7 @@ func nodeCompatJSSource() string {
 })();
 `
 	src = strings.Replace(src, "__NODE_FS__", strconv.FormatBool(nodefs.Supported), 1)
+	src = strings.Replace(src, "__NODE_NET__", strconv.FormatBool(nodeNetPorted), 1)
 	src = strings.Replace(src, "__PLATFORM__", guessPlatform(), 1)
 	src = strings.Replace(src, "__ARCH__", guessArch(), 1)
 	src = strings.Replace(src, "__USER_AGENT__", userAgent, 1)

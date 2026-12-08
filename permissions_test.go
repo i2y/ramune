@@ -479,7 +479,13 @@ func TestSandboxCoversNetworkAPIs(t *testing.T) {
 
 	sandboxed := run(ramune.SandboxPermissions(), `
 		await denied('net.connect', function() { return require('net').connect({ host: '127.0.0.1', port: port }); });
-		await denied('server.listen', function() { return require('net').createServer().listen(0, '127.0.0.1'); });
+		await denied('server.listen', function() { return require('net').createServer().listen(0); });
+		// With a host, Node's listen binds after dns.lookup, so the refusal
+		// is an exception nothing catches.
+		await denied('server.listen with a host', function(refused) {
+			process.once('uncaughtException', refused);
+			return require('net').createServer().listen(0, '127.0.0.1');
+		});
 		await denied('dgram bind', function() { return require('dgram').createSocket('udp4').bind(0); });
 		await denied('dgram send', function(refused) {
 			require('dgram').createSocket('udp4').send('x', 9, '127.0.0.1', function(e) { if (e) refused(e); });
