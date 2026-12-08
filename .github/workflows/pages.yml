@@ -1,0 +1,98 @@
+name: pages
+
+# Builds the site and publishes it to GitHub Pages from main:
+# https://i2y.github.io/ramune/ is the landing page (docs/, prerendered with
+# React), https://i2y.github.io/ramune/docs/ the documentation (website/,
+# Zensical) and https://i2y.github.io/ramune/docs/ja/ its Japanese pages. A
+# pull request builds the site and publishes nothing. Pages takes its source
+# from "GitHub Actions" in the repository's settings.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "website/**"
+      - "llms.txt"
+      - "llms-full.txt"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - "website/**"
+      - "llms.txt"
+      - "llms-full.txt"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+# Only the job that publishes writes to Pages, and it runs nothing of the
+# repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Build the landing page
+        working-directory: docs
+        run: |
+          npm ci
+          npm run build
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Zensical, held to its hashes
+        run: |
+          python3 -m venv website/.venv
+          website/.venv/bin/pip install --require-hashes -r website/requirements.txt
+
+      - name: Build the documentation, and check it
+        run: website/build.sh
+
+      - name: Put the site together
+        run: |
+          mkdir -p _site
+          cp docs/index.html docs/bundle.js docs/robots.txt docs/sitemap.xml docs/llms.txt docs/llms-full.txt _site/
+          cp -R docs/assets _site/assets
+          cp -R website/build/docs _site/docs
+          test -f _site/index.html
+          test -f _site/docs/index.html
+          test -f _site/docs/ja/index.html
+
+      - name: Upload the site
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
