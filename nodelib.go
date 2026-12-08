@@ -9,9 +9,11 @@ import (
 // nodeLibFiles holds Ramune's verbatim copies of the Node.js builtin modules
 // that share the lazy internal-module graph with the inspect port
 // (nodelib/), and the JavaScript ports of the C++ bindings they call through
-// internalBinding (nodebinding/).
+// internalBinding (nodebinding/). A directory pattern leaves out the files
+// whose names start with an underscore, such as _http_agent.js, so a
+// pattern of their own names them.
 //
-//go:embed nodelib nodebinding
+//go:embed nodelib nodebinding nodelib/_*.js
 var nodeLibFiles embed.FS
 
 // nodeBindingPrefix starts the ids of the binding modules: internalBinding

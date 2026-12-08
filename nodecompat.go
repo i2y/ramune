@@ -243,6 +243,9 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.installNodeNetLocked(); err != nil {
 		return err
 	}
+	if err := r.installNodeHTTPParserLocked(); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -3414,7 +3417,14 @@ func nodeCompatJSSource() string {
 		'os': true,
 		'dns': true,
 		'dns/promises': true,
-		'net': nodeNetPorted
+		'net': nodeNetPorted,
+		'http': nodeNetPorted,
+		'_http_agent': nodeNetPorted,
+		'_http_client': nodeNetPorted,
+		'_http_common': nodeNetPorted,
+		'_http_incoming': nodeNetPorted,
+		'_http_outgoing': nodeNetPorted,
+		'_http_server': nodeNetPorted
 	};
 	objectDefineProperty(ramuneUtilBridge, 'defineBuiltinModule', {
 		__proto__: null, value: defineBuiltinModule, writable: false, enumerable: false, configurable: false
@@ -3486,7 +3496,10 @@ func nodeCompatJSSource() string {
 		};
 	});
 	defineBuiltinModule('net', function() { return loadBuiltinModule('internal/legacy_net'); });
-	defineBuiltinModule('http', function() {
+	// internal/legacy_http is the http module before the port of Node's
+	// lib/http.js, over the Go net/http client and Ramune.serve: https keeps
+	// it, and so does http where Node's net is not ported.
+	defineBuiltinModule('internal/legacy_http', function() {
 		var EventEmitter = nodeEventEmitter();
 		var Readable = nodeStream().Readable;
 		class IncomingMessage extends Readable {
@@ -3726,8 +3739,9 @@ func nodeCompatJSSource() string {
 		};
 		return httpModule;
 	});
+	defineBuiltinModule('http', function() { return loadBuiltinModule('internal/legacy_http'); });
 	// https uses the same Go net/http client, which handles TLS.
-	defineBuiltinModule('https', function() { return loadBuiltinModule('http'); });
+	defineBuiltinModule('https', function() { return loadBuiltinModule('internal/legacy_http'); });
 	defineBuiltinModule('tls', function() {
 		return {
 			connect: function() { throw new Error('tls.connect: use installAsyncNet'); },

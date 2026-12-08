@@ -63,12 +63,17 @@ const {
   TypeError,
   TypedArrayPrototypeCopyWithin,
   TypedArrayPrototypeFill,
+  TypedArrayPrototypeGetBuffer,
   TypedArrayPrototypeGetByteLength,
+  TypedArrayPrototypeGetByteOffset,
   TypedArrayPrototypeIndexOf,
   TypedArrayPrototypeLastIndexOf,
   TypedArrayPrototypeSet,
+  TypedArrayPrototypeSlice,
   Uint8Array,
 } = primordials;
+
+const assert = require('internal/assert');
 
 const sb = require('binding:string_bytes');
 const {
@@ -561,6 +566,65 @@ function swap64(buffer) {
 }
 
 // ---------------------------------------------------------------------------
+// WebSocket masking.
+
+// MaskImpl: length bytes of source XORed with the bytes of mask, which are
+// little-endian (byte k is (mask >> 8k) & 0xff), written to destination
+// from offset. Source and destination may be the same memory or overlap: a
+// destination that starts after the source reads a copy of it.
+function maskImpl(source, destination, offset, length, mask) {
+  const m0 = mask & 0xff;
+  const m1 = (mask >>> 8) & 0xff;
+  const m2 = (mask >>> 16) & 0xff;
+  const m3 = mask >>> 24;
+  if (TypedArrayPrototypeGetBuffer(source) === TypedArrayPrototypeGetBuffer(destination)) {
+    const sourceStart = TypedArrayPrototypeGetByteOffset(source);
+    const destinationStart = TypedArrayPrototypeGetByteOffset(destination) + offset;
+    if (destinationStart > sourceStart && destinationStart < sourceStart + length) {
+      source = TypedArrayPrototypeSlice(source, 0, length);
+    }
+  }
+  let i = 0;
+  for (; i + 4 <= length; i += 4) {
+    destination[offset + i] = source[i] ^ m0;
+    destination[offset + i + 1] = source[i + 1] ^ m1;
+    destination[offset + i + 2] = source[i + 2] ^ m2;
+    destination[offset + i + 3] = source[i + 3] ^ m3;
+  }
+  if (i < length) destination[offset + i] = source[i] ^ m0;
+  if (i + 1 < length) destination[offset + i + 1] = source[i + 1] ^ m1;
+  if (i + 2 < length) destination[offset + i + 2] = source[i + 2] ^ m2;
+}
+
+// mask(source, destination, offset, length, mask): MaskArgs, which returns
+// false, writing nothing, when destination's ArrayBuffer is immutable. The
+// arguments are validated in JS (lib/http.js); the CHECKs abort.
+function mask(source, destination, offset, length, maskValue) {
+  assert(arguments.length === 5);
+  assert(typeof offset === 'number');
+  assert(typeof length === 'number');
+  assert(maskValue === maskValue >>> 0);
+  assert(ArrayBufferIsView(destination));
+  const dest = viewBytes(destination);
+  if (isImmutable(dest)) return false;
+  // static_cast<size_t>
+  offset = MathTrunc(offset);
+  length = MathTrunc(length);
+  if (length === 0) return true;
+  const destinationLength = byteLength(dest);
+  assert(offset <= destinationLength);
+  assert(length <= destinationLength - offset);
+  let src = dest;
+  if (source !== destination) {
+    assert(ArrayBufferIsView(source));
+    src = viewBytes(source);
+    assert(length <= byteLength(src));
+  }
+  maskImpl(src, dest, offset, length, maskValue);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
 // Allocation.
 
 function createUnsafeArrayBuffer(size) {
@@ -597,6 +661,7 @@ module.exports = {
   swap16,
   swap32,
   swap64,
+  mask,
   kMaxLength: 9007199254740991,
   kStringMaxLength,
   asciiSlice: makeSlice(ASCII),

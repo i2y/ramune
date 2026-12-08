@@ -602,6 +602,7 @@ function ensureNodeLoader() {
 			fsNative: startupFsNative,
 			dnsNative: startupDNSNative,
 			netNative: startupNetNative,
+			httpParserNative: startupHTTPParserNative,
 			stdioNative: startupStdioNative,
 			nodeURL: startupNodeURL,
 			signalNative: startupSignalNative,
@@ -723,6 +724,8 @@ var startupFsNative;
 var startupDNSNative;
 // The Go native of the stream, TCP and pipe bindings (net_node_unix.go).
 var startupNetNative;
+// The Go native of the http_parser binding (http_parser_node.go).
+var startupHTTPParserNative;
 var startupStdioNative;
 // The Go native of the url and encoding_binding bindings (url_node.go).
 var startupNodeURL;
@@ -759,7 +762,7 @@ var startupWebGlobalNames = [
 	'WritableStreamDefaultWriter', 'WritableStreamDefaultController',
 	'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'TextEncoderStream',
 	'TextDecoderStream', 'CompressionStream', 'DecompressionStream', 'URL',
-	'URLSearchParams', 'URLPattern',
+	'URLSearchParams', 'URLPattern', 'WebSocket', 'CloseEvent', 'MessageEvent',
 ];
 var startupWebGlobals = objectCreate(null);
 var startupEventTargetStates;
@@ -906,6 +909,10 @@ function captureStartupGlobals() {
 	if (typeof globalObject.__go_node_net === 'function') {
 		startupNetNative = globalObject.__go_node_net;
 		delete globalObject.__go_node_net;
+	}
+	if (typeof globalObject.__go_http_parser === 'function') {
+		startupHTTPParserNative = globalObject.__go_http_parser;
+		delete globalObject.__go_http_parser;
 	}
 	// The native of the read handles (stdio_read.go), whose guess(fd) is
 	// uv_guess_handle.

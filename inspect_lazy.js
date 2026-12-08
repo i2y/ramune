@@ -268,6 +268,37 @@ function buildPrimordials() {
 	if (result.SymbolAsyncDispose === undefined && ctx.symbolAsyncDispose !== undefined) result.SymbolAsyncDispose = ctx.symbolAsyncDispose;
 	result.AsyncIteratorPrototype = ctx.asyncIteratorPrototype;
 
+	// Ekuma v0.5.0's Object.assign dereferences a nil prototype when an
+	// empty object whose prototype is null takes the properties of another
+	// object whose prototype is null: storage.(*RealmPart).AssignDataProperties
+	// looks each key up on the target's prototype without checking for none.
+	// lib/internal/http/client.js does that for each request made from a URL
+	// (ObjectAssign({ __proto__: null }, input, options)). On Ekuma the
+	// primordial is ECMA-262's Object.assign, step by step, until the engine
+	// is fixed.
+	if (consoleBackend === 'ekuma') {
+		var engineObjectAssign = result.ObjectAssign;
+		var objectConstructor = result.Object;
+		result.ObjectAssign = function assign(target, source) {
+			// ToObject(target), with the engine's TypeError for null and
+			// undefined.
+			var to = engineObjectAssign(target);
+			for (var i = 1; i < arguments.length; i++) {
+				var nextSource = arguments[i];
+				if (nextSource === undefined || nextSource === null) continue;
+				var from = objectConstructor(nextSource);
+				var keys = reflectOwnKeys(from);
+				for (var k = 0; k < keys.length; k++) {
+					var descriptor = reflectGetOwnPropertyDescriptor(from, keys[k]);
+					// Set(to, key, Get(from, key), true): an assignment in
+					// strict code.
+					if (descriptor !== undefined && descriptor.enumerable) to[keys[k]] = from[keys[k]];
+				}
+			}
+			return to;
+		};
+	}
+
 	function createSafeIterator(factory, next) {
 		class SafeIterator {
 			constructor(iterable) {
@@ -1115,6 +1146,7 @@ function buildModuleSupport() {
 		fs: state.fsNative,
 		dns: state.dnsNative,
 		net: state.netNative,
+		httpParser: state.httpParserNative,
 		loopTimers: state.loopTimers,
 		// The Go native of nodebinding/signal_wrap.js, signal(op, ...).
 		signal: state.signalNative,
@@ -1189,6 +1221,7 @@ function buildModuleSupport() {
 		tcp_wrap: 'binding:tcp_wrap',
 		pipe_wrap: 'binding:pipe_wrap',
 		block_list: 'binding:block_list',
+		http_parser: 'binding:http_parser',
 	};
 	function internalBinding(name) {
 		if (bindingModules[name] !== undefined) return requireInternal(bindingModules[name]);
@@ -1346,6 +1379,8 @@ function buildModuleSupport() {
 		'--experimental-detect-module': true,
 		'--experimental-import-text': false,
 		'--input-type': '',
+		'--insecure-http-parser': false,
+		'--max-http-header-size': 16384,
 		'--preserve-symlinks': false,
 		'--preserve-symlinks-main': false,
 		'--strip-types': true,
@@ -1356,6 +1391,7 @@ function buildModuleSupport() {
 		'--no-deprecation': false,
 		'--pending-deprecation': false,
 		'--redirect-warnings': '',
+		'--use-env-proxy': false,
 		'--zero-fill-buffers': false,
 	};
 	var optionsModule = {
@@ -1545,6 +1581,14 @@ function buildModuleSupport() {
 			var args = [];
 			for (var i = 2; i < arguments.length; i++) args[args.length] = arguments[i];
 			return reflectApply(block, null, args);
+		},
+		// The async id object keeps under async_id_symbol, which it gets the
+		// first time.
+		getOrSetAsyncId: function getOrSetAsyncId(object) {
+			if (P.ObjectPrototypeHasOwnProperty(object, asyncHooksSymbols.async_id_symbol)) {
+				return object[asyncHooksSymbols.async_id_symbol];
+			}
+			return object[asyncHooksSymbols.async_id_symbol] = ++asyncIDCounter;
 		},
 		symbols: asyncHooksSymbols,
 	};
@@ -1794,6 +1838,22 @@ function buildModuleSupport() {
 		'binding:tcp_wrap': true,
 		'binding:pipe_wrap': true,
 		'binding:block_list': true,
+		'binding:http_parser': true,
+		'http': true,
+		'_http_agent': true,
+		'_http_client': true,
+		'_http_common': true,
+		'_http_incoming': true,
+		'_http_outgoing': true,
+		'_http_server': true,
+		'internal/http': true,
+		'internal/http/agent': true,
+		'internal/http/client': true,
+		'internal/http/common': true,
+		'internal/http/incoming': true,
+		'internal/http/outgoing': true,
+		'internal/http/server': true,
+		'internal/freelist': true,
 		'net': true,
 		'internal/net': true,
 		'internal/stream_base_commons': true,
@@ -1881,6 +1941,16 @@ function buildModuleSupport() {
 		'internal/watchdog': watchdogModule,
 		'internal/source_map/source_map_cache': sourceMapCacheModule,
 		'internal/crypto/keys': cryptoKeysModule,
+	};
+	// The parts of undici that lib/http.js reads: the WebSocket client and
+	// its events, which are the runtime's (websocketclient.go). Ramune's
+	// fetch has no dispatchers, so http.setGlobalProxyFromEnv with a proxy
+	// throws.
+	shims['internal/deps/undici/undici'] = {
+		__proto__: null,
+		WebSocket: web.WebSocket,
+		CloseEvent: web.CloseEvent,
+		MessageEvent: web.MessageEvent,
 	};
 	shims['internal/perf/observe'] = {
 		__proto__: null,

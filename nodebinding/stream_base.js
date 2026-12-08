@@ -205,11 +205,22 @@ function defineTemplate(ctor, parentProto, define) {
 // ---------------------------------------------------------------------------
 // AsyncWrap. Ramune runs no async hooks: a wrap's async id is 0.
 
+// The AsyncWraps of other bindings (the HTTP parser's), which set their
+// provider and async id (0, or -1 before AsyncReset and after EmitDestroy)
+// through setAsyncWrap.
+const asyncWraps = new SafeWeakMap();
+
+function setAsyncWrap(object, provider, asyncId) {
+  asyncWraps.set(object, { __proto__: null, provider, asyncId });
+}
+
 function AsyncWrap() {}
 defineTemplate(AsyncWrap, Object.prototype, (proto) => defineMethods(proto, {
   getAsyncId() {
     const state = handleStates.get(this) || requestStates.get(this);
-    return state === undefined ? -1 : 0;
+    if (state !== undefined) return 0;
+    const wrap = asyncWraps.get(this);
+    return wrap === undefined ? -1 : wrap.asyncId;
   },
   asyncReset(resource) {
     assert(isObject(resource));
@@ -218,7 +229,7 @@ defineTemplate(AsyncWrap, Object.prototype, (proto) => defineMethods(proto, {
     return undefined;
   },
   getProviderType() {
-    const state = handleStates.get(this) || requestStates.get(this);
+    const state = handleStates.get(this) || requestStates.get(this) || asyncWraps.get(this);
     return state === undefined ? PROVIDER_NONE : state.provider;
   },
 }));
@@ -741,26 +752,31 @@ function readTask(object, state) {
   if (read === null) return;
   const nread = read[0];
   if (nread > 0) state.bytesRead += nread;
+  emitRead(object, listener, nread, nread > 0 ? read[1] : undefined);
+  // uv__read: an error stops the reading once the callback has run.
+  if (nread < 0 && nread !== UV_EOF && nread !== UV_ENOBUFS) native('afterReadError', state.id);
+}
+
+// StreamListener::OnStreamRead of listener, or of EmitToJSStreamListener
+// when it is undefined, for a read of nread bytes (an error when negative).
+function emitRead(object, listener, nread, bytes) {
   if (listener === undefined) {
     if (nread > 0) {
-      const bytes = read[1];
       callOnread(object, nread, TypedArrayPrototypeGetBuffer(bytes), TypedArrayPrototypeGetByteOffset(bytes));
     } else if (nread < 0) {
       callOnread(object, nread, undefined, 0);
     }
   } else if (listener.onRead !== undefined) {
     try {
-      listener.onRead(nread, nread > 0 ? read[1] : undefined);
+      listener.onRead(nread, bytes);
     } catch (e) {
       reportException(e);
     }
   } else {
-    if (nread > 0) TypedArrayPrototypeSet(listener.buffer, read[1], 0);
+    if (nread > 0) TypedArrayPrototypeSet(listener.buffer, bytes, 0);
     const next = callOnread(object, nread, undefined, 0);
     if (next !== undefined && ArrayBufferIsView(next)) listener.buffer = viewBytes(next);
   }
-  // uv__read: an error stops the reading once the callback has run.
-  if (nread < 0 && nread !== UV_EOF && nread !== UV_ENOBUFS) native('afterReadError', state.id);
 }
 
 // The completions of a handle other than its reads, in libuv's order: a
@@ -892,6 +908,18 @@ function pushStreamListener(object, listener) {
   ArrayPrototypePush(state.listeners, listener);
 }
 
+// StreamListener::PassReadErrorToPreviousListener: the read error nread
+// goes to the listener below listener, one of object's.
+function passReadErrorToPreviousListener(object, listener, nread) {
+  const state = handleStates.get(object);
+  if (state === undefined) return;
+  const listeners = state.listeners;
+  let i = listeners.length - 1;
+  while (i >= 0 && listeners[i] !== listener) i--;
+  if (i < 0) return;
+  emitRead(object, i === 0 ? undefined : listeners[i - 1], nread, undefined);
+}
+
 function removeStreamListener(object, listener) {
   const state = handleStates.get(object);
   if (state === undefined) return;
@@ -947,6 +975,11 @@ module.exports = {
   addressToJS,
   pushStreamListener,
   removeStreamListener,
+  passReadErrorToPreviousListener,
+  makeCallback,
+  reportException,
+  setAsyncWrap,
+  viewBytes,
   UV_EBADF,
   UV_ECANCELED,
 };
