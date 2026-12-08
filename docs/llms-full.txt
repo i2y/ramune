@@ -487,32 +487,35 @@ Enabled via `ramune.NodeCompat()`:
 |--------|----------|---------------|
 | path | 100% | Node's own lib/path.js: join, resolve, relative, normalize, isAbsolute, parse, format, toNamespacedPath, matchesGlob; path.posix and path.win32 |
 | fs | 95% | Node's own lib/fs.js and fs/promises over a Go translation of libuv's file system (macOS and Linux): sync, callback and promise APIs, FileHandle, streams, Dir, glob, cp, rm, statfs, watch (kqueue or inotify), watchFile; openAsBlob reads the file at once; Windows has a smaller implementation |
-| child_process | 80% | spawnSync, execSync, execFileSync, spawn (async goroutine I/O; kill sends a signal, and exit and close report the one that ended the process) |
+| child_process | 90% | exec, execFile, spawnSync, execSync and execFileSync are Node's; spawn (async goroutine I/O); options.stdio is Node's: pipe, ignore, inherit, descriptor numbers and streams with a descriptor, but no 'ipc' (no fork), and spawn has no pipe past the first three; the environment (options.env or process.env) and the lookup of a command in its PATH are Node's; kill sends a signal, and exit and close report the one that ended the process |
 | crypto | 85% | randomBytes, randomUUID, createHash, createHmac, scryptSync, pbkdf2Sync, createCipheriv, createDecipheriv, randomInt, timingSafeEqual, createSign/Verify, generateKeyPairSync, crypto.subtle |
 | stream | 95% | Node's own lib/stream.js and internal streams: Readable, Writable, Duplex, Transform, PassThrough (class extends supported), pipe, async iterators, backpressure, cork/uncork, objectMode, pipeline, finished, compose, Readable.from |
 | zlib | 90% | Node's own lib/zlib.js over a Go translation of zlib 1.4 (the same bytes as zlib 1.4): streams, callbacks and *Sync for gzip, deflate, deflateRaw and unzip, Brotli (no custom dictionaries), crc32; no zstd, no ZIP API |
-| os | 85% | platform, arch, hostname, type, cpus, totalmem, freemem, userInfo, tmpdir, EOL, devNull; os.constants as Node's (errno, signals, priority and dlopen of the platform, generated from Node's and libuv's sources) and the constants module |
+| os | 95% | Node's own lib/os.js over translations of libuv 1.52.1 (macOS and Linux): platform, arch, hostname, type, release, cpus, totalmem, freemem, loadavg, networkInterfaces, userInfo, getPriority/setPriority, availableParallelism, tmpdir, EOL, devNull; os.constants as Node's (errno, signals, priority and dlopen of the platform, generated from Node's and libuv's sources) and the constants module |
 | events | 95% | Node's own lib/events.js: EventEmitter, events.once, events.on, getEventListeners, setMaxListeners, captureRejections, errorMonitor |
 | http/https | 80% | http.request, http.get, http.createServer with streaming response (Go net/http backend) |
 | http2 | 75% | connect, createServer, createSecureServer, trailers, multiplexing, h2c |
 | net/tls | 70% | net.Socket, net.createConnection, net.createServer, tls.connect (async goroutines) |
 | Buffer | 99% | Node's own lib/buffer.js and string_decoder |
-| url | 80% | parse, format, resolve, fileURLToPath |
+| url | 95% | Node's own lib/url.js over Ramune's WHATWG URL: parse, format, resolve, fileURLToPath, pathToFileURL, urlToHttpOptions, domainToASCII, domainToUnicode |
 | assert | 95% | Node's own lib/assert.js and assert/strict: ok (its message shows the source of the call), equal, strictEqual, deepStrictEqual, partialDeepStrictEqual, throws, rejects, doesNotThrow, doesNotReject, match, ifError, fail, AssertionError, Assert |
 | util | 95% | Node's own lib/util.js: inspect, format, promisify, callbackify, types, isDeepStrictEqual, parseArgs, MIMEType, parseEnv, styleText, diff, debounce, throttle, getCallSites, debuglog, getSystemErrorName, getSystemErrorMessage, getSystemErrorMap; no setTraceSigInt |
-| worker_threads | 90% | Node's Worker and MessagePort API: Worker (eval, file, ES module and TypeScript), parentPort, workerData, MessageChannel, BroadcastChannel, receiveMessageOnPort, environment data, structured clone with transfers, SharedArrayBuffer, Atomics.waitAsync, terminate() of busy workers; no resource limits |
+| worker_threads | 90% | Node's Worker and MessagePort API: Worker (eval, file, ES module and TypeScript), parentPort, workerData, MessageChannel, BroadcastChannel, receiveMessageOnPort, environment data, structured clone with transfers, SharedArrayBuffer, Atomics.waitAsync, worker_threads.locks, terminate() of busy workers; no resource limits |
 | vm | 70% | createContext, runInContext, runInNewContext, Script |
-| readline | 70% | async iterator support |
+| readline | 95% | Node's own lib/readline.js and readline/promises: createInterface, question, async iterator, emitKeypressEvents, cursor functions |
 | querystring | 100% | Node's own lib/querystring.js: escape, unescape, unescapeBuffer, stringify, parse |
-| timers | 95% | setTimeout/setInterval return Timeout objects (ref, unref, hasRef, refresh, close, Symbol.dispose), setImmediate returns Immediate objects; timers measure a monotonic clock |
+| timers | 95% | setTimeout/setInterval return Timeout objects (ref, unref, hasRef, refresh, close, Symbol.dispose), setImmediate returns Immediate objects; timers measure a monotonic clock; the event loop runs in libuv's phases, as Node's: timers, I/O, immediates, close callbacks |
 | timers/promises | 95% | setTimeout, setImmediate, setInterval (async iterator), scheduler.wait/yield, AbortSignal, ref: false |
 | perf_hooks | basic | performance.now, mark, measure |
-| process | 90% | env, cwd, chdir and umask (the process's, which a worker only reads), platform, arch, hrtime and hrtime.bigint (monotonic), nextTick (as a microtask), exit, exitCode, beforeExit and exit events, uncaughtException, unhandledRejection, signal events and process.kill as Node's (a program ends by a signal it does not listen for), stdin/stdout/stderr with isTTY |
-| tty | 70% | isatty, ReadStream, WriteStream with columns/rows |
+| process | 92% | Node's per-thread process methods: hrtime, cpuUsage, threadCpuUsage, resourceUsage, memoryUsage over the engines' heap statistics (JavaScriptCore counts its heap's objects for them: about 20 ms per million objects, while memoryUsage.rss() stays cheap), execve, loadEnvFile, abort by SIGABRT, debugProcess, ppid, title, credentials and worker-only unavailable operations; stdin as Node makes it, signal events and process.kill, exit events, env, cwd, chdir and umask as Node's, monotonic hrtime; no report, inspector or addons |
+| tty | 85% | isatty; ReadStream with setRawMode, in libuv's raw and io modes, restored when the stream closes or the program ends; WriteStream |
 | dgram | 70% | UDP sockets |
 | async_hooks | basic | AsyncLocalStorage |
-| module | — | createRequire, isBuiltin, require.main and Node's module objects (id, filename, loaded, parent, children, paths); require and import() resolve as Node's loaders do (exports, imports, conditions, patterns, symbolic links); file-based require with ESM-to-CJS transform; import() names a CommonJS module's exports as Node's lexer (merve, translated to Go) finds them |
-| dns | basic | lookup, resolve |
+| module | — | Node's Module class and CommonJS loader: require and import() load through Module._load, _resolveFilename, _extensions, wrap and _compile, which scripts can replace (as pirates, module-alias and require-in-the-middle do); builtinModules, createRequire, findPackageJSON, require.main; resolution as Node's loaders do it (exports, imports, conditions, patterns, symbolic links); ESM-to-CJS for require; import() names a CommonJS module's exports as Node's lexer (merve, translated to Go) finds them; no registerHooks or source map API |
+| dns | 95% | Node's own lib/dns.js and dns/promises over ports of cares_wrap and c-ares 1.34.9's query engine: lookup and lookupService through the system's getaddrinfo/getnameinfo, Resolver, setServers/getServers, every resolve type with TTLs, TCP fallback, cancellation |
+| diagnostics_channel | 95% | Node's own lib/diagnostics_channel.js; no native channels |
+| punycode | 100% | Node's own lib/punycode.js |
+| console | 95% | Node's own Console class; the global console formats as the Console Standard says, and writes through process.stdout and publishes to diagnostics channels as Node's; console.table of a Map or Set iterator does not list its entries |
 
 Also: TextEncoder/TextDecoder, AbortController/AbortSignal, Symbol.dispose/asyncDispose.
 
@@ -520,7 +523,7 @@ Also: TextEncoder/TextDecoder, AbortController/AbortSignal, Symbol.dispose/async
 
 | API | Status |
 |-----|--------|
-| `fetch` / `Headers` / `Request` / `Response` | Supported (Go net/http backend, ReadableStream body) |
+| `fetch` / `Headers` / `Request` / `Response` | Supported (Go net/http backend; a response body is a byte stream the network fills as the script reads it; removes gzip, deflate and brotli content codings, not zstd; refuses the Fetch Standard's bad ports, as `WebSocket` does; network errors are Node's `TypeError('fetch failed')` with undici's causes, a request follows at most 20 redirects, and undici's timeouts apply: 10 s to connect, 300 s for the response's head and between body data) |
 | `ReadableStream` / `WritableStream` / `TransformStream` | Supported (pipeTo, pipeThrough, tee, BYOB, async iterator) |
 | `ReadableStreamBYOBReader` / `ReadableByteStreamController` | Supported |
 | `CompressionStream` / `DecompressionStream` | Supported (gzip, deflate, deflate-raw, brotli) |
@@ -545,7 +548,8 @@ Also: TextEncoder/TextDecoder, AbortController/AbortSignal, Symbol.dispose/async
 | `structuredClone` | Supported (HTML structured serialization; transfers ArrayBuffers and MessagePorts) |
 | `atob` / `btoa` | Supported |
 | `setTimeout` / `setInterval` / `queueMicrotask` | Supported |
-| `navigator.userAgent` | Supported |
+| `navigator` | Supported (`userAgent`; with Node.js compatibility, Node's `Navigator`: `hardwareConcurrency`, `language`, `languages`, `platform`, `locks`) |
+| `navigator.locks` / `LockManager` / `Lock` | Supported with Node.js compatibility (Node's Web Locks implementation; shared with the worker threads of one Runtime tree, isolated between independent Runtimes) |
 | `reportError` / `onerror` / `onunhandledrejection` | Supported |
 | `CountQueuingStrategy` / `ByteLengthQueuingStrategy` | Supported |
 | `WebAssembly` | Supported (compile, instantiate, validate, streaming; no shared memories on Ekuma) |
@@ -669,8 +673,9 @@ Run `make bench` to reproduce.
 - **N-API / Native addons**: Not supported. Packages requiring `.node` native binaries won't work — use pure JS alternatives.
 - **HTTP self-fetch**: Ramune.serve() handlers cannot fetch their own server (same JS context deadlock).
 - **Windows**: JSC backend not available. Use `-tags ekuma` for Windows support.
-- **Multi-worker scaling (JSC)**: Scaling flattens around 4+ workers on macOS due to JSC shared-cache threading constraints.
+- **Multi-worker scaling (JSC)**: Scaling flattens around 3-4 workers on macOS due to JSC JIT contention and purego FFI overhead. Linux (libjavascriptcoregtk) may differ.
 - **Ekuma backend**: No JIT, so CPU-bound JS is slower than JSC. No `Intl`: Ramune does not link Ekuma's optional `intl` package, which adds about 9MB. `WebAssembly` runs on wazero's interpreter, tens of times slower than on JSC, without shared memories or `Memory.prototype.toResizableBuffer()`. `ResourceLimits` enforces `MaxExecutionTime` only; memory, stack and GC limits are ignored.
+- **Worker termination on JavaScriptCore before 2.52**: Ramune stops a worker through JavaScriptCore's execution time limit, which counts one script execution at a time, and WebKitGTK and WPE before 2.52 (Ubuntu 22.04's `libjavascriptcoregtk-4.0` 2.50, for one) run each microtask as an execution of its own. So `worker.terminate()` does not stop a worker that loops in microtasks only, such as a recursive `queueMicrotask` or promise chain, until a single microtask runs for 20 ms of CPU time, and `Runtime.Close()` waits for that worker. A loop inside one function stops as it does elsewhere.
 - **Native module instance lifecycle**: Struct instances returned to JS are not automatically freed when JS GC collects the object. Cleaned up on Runtime.Close().
 - **Generic native exports**: Generic functions cannot be exposed as native module exports; wrap in a non-generic function.
 
