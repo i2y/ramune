@@ -1,8 +1,11 @@
 package ramune_test
 
 import (
+	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -175,9 +178,8 @@ throw new Error("sync esm throw boom");
 }
 
 // runFileImportMeta runs the entry of files with RunFile and returns
-// globalThis.__result with the real path of the fixtures' directory, which
-// is also in their file URLs, masked as <dir>.
-func runFileImportMeta(t *testing.T, entryName string, files map[string]string) string {
+// globalThis.__result and the real path of the fixtures' directory.
+func runFileImportMeta(t *testing.T, entryName string, files map[string]string) (string, string) {
 	t.Helper()
 	rt := newRunFileRuntime(t)
 	defer rt.Close()
@@ -189,7 +191,39 @@ func runFileImportMeta(t *testing.T, entryName string, files map[string]string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return strings.ReplaceAll(evalRunFileString(t, rt, "globalThis.__result"), real, "<dir>")
+	return evalRunFileString(t, rt, "globalThis.__result"), real
+}
+
+// metaWant expands the placeholders of want, an expected import.meta in
+// JSON: <url:name> becomes the file URL of the file name in dir, <path:name>
+// its path, and <dir> dir itself, each as a JSON string. Expectations so
+// written hold on Windows too, where paths have a drive letter and
+// backslashes and file URLs a third slash.
+func metaWant(want, dir string) string {
+	return metaPlaceholder.ReplaceAllStringFunc(want, func(m string) string {
+		sub := metaPlaceholder.FindStringSubmatch(m)
+		v := dir
+		switch sub[1] {
+		case "url":
+			v = fileURL(filepath.Join(dir, sub[2]))
+		case "path":
+			v = filepath.Join(dir, sub[2])
+		}
+		b, _ := json.Marshal(v)
+		return string(b)
+	})
+}
+
+var metaPlaceholder = regexp.MustCompile(`<(url|path):([^>]+)>|<dir>`)
+
+// fileURL returns the file URL of the absolute path p as Node's
+// pathToFileURL gives it: file:///C:/dir/file for C:\dir\file on Windows.
+func fileURL(p string) string {
+	s := filepath.ToSlash(p)
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	return (&url.URL{Scheme: "file", Path: s}).String()
 }
 
 // TestRunFileImportMeta checks import.meta of a program's ES modules as
@@ -205,24 +239,24 @@ func TestRunFileImportMeta(t *testing.T) {
 const meta = import.meta;
 globalThis.__result = JSON.stringify([Reflect.ownKeys(meta), Object.getPrototypeOf(meta), meta.url, meta.filename, meta.dirname, meta.main,
   meta.resolve("./sibling.mjs"), import.meta === meta, sibling.url, sibling.main, sibling === meta]);
-`, `[["dirname","filename","main","resolve","url"],null,"file://<dir>/entry.mjs","<dir>/entry.mjs","<dir>",true,"file://<dir>/sibling.mjs",true,"file://<dir>/sibling.mjs",false,false]`},
+`, `[["dirname","filename","main","resolve","url"],null,<url:entry.mjs>,<path:entry.mjs>,<dir>,true,<url:sibling.mjs>,true,<url:sibling.mjs>,false,false]`},
 		// The bundle of an entry with top-level await is an ES module.
 		{"awaits", "tla.mjs", `import { meta as sibling } from "./sibling.mjs";
 await Promise.resolve();
 globalThis.__result = JSON.stringify([import.meta.url, import.meta.main, sibling.url, sibling.main]);
-`, `["file://<dir>/tla.mjs",true,"file://<dir>/sibling.mjs",false]`},
+`, `[<url:tla.mjs>,true,<url:sibling.mjs>,false]`},
 		{"typescript", "typed.mts", `const meta: ImportMeta = import.meta;
 (globalThis as any).__result = JSON.stringify([meta.url, meta.filename, meta.dirname, meta.main]);
-`, `["file://<dir>/typed.mts","<dir>/typed.mts","<dir>",true]`},
+`, `[<url:typed.mts>,<path:typed.mts>,<dir>,true]`},
 		// import.meta is module syntax: a file whose format nothing else
 		// decides is an ES module.
 		{"detected", "detect.js", `globalThis.__result = JSON.stringify([import.meta.url, import.meta.main]);
-`, `["file://<dir>/detect.js",true]`},
+`, `[<url:detect.js>,true]`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got := runFileImportMeta(t, c.entry, map[string]string{c.entry: c.source, "sibling.mjs": sibling})
-			if got != c.want {
-				t.Errorf("got  %s\nwant %s", got, c.want)
+			got, dir := runFileImportMeta(t, c.entry, map[string]string{c.entry: c.source, "sibling.mjs": sibling})
+			if want := metaWant(c.want, dir); got != want {
+				t.Errorf("got  %s\nwant %s", got, want)
 			}
 		})
 	}

@@ -1,8 +1,11 @@
 package main
 
 import (
+	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -41,6 +44,38 @@ func runModule(t *testing.T, filename string, code []byte) string {
 	return s
 }
 
+// metaWant expands the placeholders of want, an expected import.meta in
+// JSON: <url:name> becomes the file URL of the file name in dir, <path:name>
+// its path, and <dir> dir itself, each as a JSON string. Expectations so
+// written hold on Windows too, where paths have a drive letter and
+// backslashes and file URLs a third slash.
+func metaWant(want, dir string) string {
+	return metaPlaceholder.ReplaceAllStringFunc(want, func(m string) string {
+		sub := metaPlaceholder.FindStringSubmatch(m)
+		v := dir
+		switch sub[1] {
+		case "url":
+			v = fileURL(filepath.Join(dir, sub[2]))
+		case "path":
+			v = filepath.Join(dir, sub[2])
+		}
+		b, _ := json.Marshal(v)
+		return string(b)
+	})
+}
+
+var metaPlaceholder = regexp.MustCompile(`<(url|path):([^>]+)>|<dir>`)
+
+// fileURL returns the file URL of the absolute path p as Node's
+// pathToFileURL gives it: file:///C:/dir/file for C:\dir\file on Windows.
+func fileURL(p string) string {
+	s := filepath.ToSlash(p)
+	if !strings.HasPrefix(s, "/") {
+		s = "/" + s
+	}
+	return (&url.URL{Scheme: "file", Path: s}).String()
+}
+
 // TestRunModuleImportMeta checks import.meta in the code ramune run makes of
 // an ES module entry (bundleESM), as Node v26 gives it: the entry's is the
 // main module's, a module it imports has its own, and the source on
@@ -67,12 +102,12 @@ globalThis.__result = JSON.stringify([import.meta.url, import.meta.main, sibling
 		}
 	}
 	for _, c := range []struct{ entry, want string }{
-		{"entry.mjs", `["file://<dir>/entry.mjs","<dir>/entry.mjs","<dir>",true,"file://<dir>/sibling.mjs",false]`},
-		{"tla.mjs", `["file://<dir>/tla.mjs",true,"file://<dir>/sibling.mjs",false]`},
+		{"entry.mjs", `[<url:entry.mjs>,<path:entry.mjs>,<dir>,true,<url:sibling.mjs>,false]`},
+		{"tla.mjs", `[<url:tla.mjs>,true,<url:sibling.mjs>,false]`},
 	} {
 		path := filepath.Join(dir, c.entry)
-		if got := strings.ReplaceAll(runModule(t, path, []byte(files[c.entry])), dir, "<dir>"); got != c.want {
-			t.Errorf("%s: got  %s\nwant %s", c.entry, got, c.want)
+		if got, want := runModule(t, path, []byte(files[c.entry])), metaWant(c.want, dir); got != want {
+			t.Errorf("%s: got  %s\nwant %s", c.entry, got, want)
 		}
 	}
 
