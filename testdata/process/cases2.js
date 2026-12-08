@@ -92,10 +92,11 @@ module.exports = [
     errInfo(() => process.setuid('nonexistent-user-xyz')), errInfo(() => process.setgid('nonexistent-group-xyz')),
     errInfo(() => process.setuid(4294967295)), errInfo(() => process.setgroups(['nonexistent-group-xyz'])),
     errInfo(() => process.setuid(-1)), errInfo(() => process.initgroups('nonexistent-user-xyz', 'nonexistent-group-xyz'))],
-  // 8: credential system failure as a non-root user; root is a deterministic skip marker.
+  // 8: credential system failure as a non-root user; root, for whom setuid
+  // succeeds, skips the case.
   () => {
     if (process.platform === 'win32') return ['win32'];
-    if (process.geteuid() === 0) return ['root'];
+    if (process.geteuid() === 0) return { corpusSkip: 'setuid succeeds for root' };
     const target = process.geteuid() + 1;
     return [errInfo(() => process.setuid(target)), process.geteuid() !== target];
   },

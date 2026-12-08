@@ -77,13 +77,18 @@ module.exports = [
 
   // 1: navigator's values. hardwareConcurrency is compared with os's answer
   // because the number itself is machine-specific; the locale is compared
-  // with the engine's because the process's locale is environment-specific.
+  // with the engine's because the process's locale is environment-specific;
+  // the platform with the one Node's getNavigatorPlatform
+  // (lib/internal/navigator.js) gives for process.platform and process.arch,
+  // because it is the machine's.
   () => {
     const engineLocale = typeof Intl === 'object' && Intl !== null ?
       new Intl.DateTimeFormat().resolvedOptions().locale || 'en-US' : 'en-US';
+    const platform = { darwin: 'MacIntel', win32: 'Win32' }[process.platform] ||
+      (process.platform === 'linux' ? 'Linux ' + ({ ia32: 'i686', x64: 'x86_64' }[process.arch] || process.arch) : null);
     return [
       navigator.userAgent,
-      navigator.platform,
+      navigator.platform === platform,
       navigator.hardwareConcurrency === os.availableParallelism(),
       navigator.hardwareConcurrency > 0,
       navigator.language === engineLocale,

@@ -24,6 +24,23 @@ func readTestdata(t *testing.T, dir, name string) []byte {
 // testdata/buffer/run.js and compares each result with Node's, which
 // `node run.js <corpus>` wrote to <nodeJSON>, or with the result <pinnedJSON>
 // gives, with its reason, for a case where Ramune differs.
+// corpusSkipReason is the reason of a case whose result is
+// { corpusSkip: reason }: a case that cannot give the fixture's result where
+// it runs (as root, for example). The harness writes a plain object as
+// {object, props}.
+func corpusSkipReason(result any) (string, bool) {
+	m, ok := result.(map[string]any)
+	if !ok || len(m) != 2 || m["object"] != "[object Object]" {
+		return "", false
+	}
+	props, ok := m["props"].(map[string]any)
+	if !ok || len(props) != 1 {
+		return "", false
+	}
+	reason, ok := props["corpusSkip"].(string)
+	return reason, ok
+}
+
 func runNodeCorpus(t *testing.T, dir, corpus, nodeJSON, pinnedJSON string) {
 	t.Helper()
 	casesPath, err := filepath.Abs(filepath.Join("testdata", dir, corpus))
@@ -68,6 +85,10 @@ func runNodeCorpus(t *testing.T, dir, corpus, nodeJSON, pinnedJSON string) {
 	}
 	mismatches := 0
 	for i := range want {
+		if reason, ok := corpusSkipReason(got[i]); ok {
+			t.Logf("case %d skipped: %s", i, reason)
+			continue
+		}
 		expected := want[i]
 		if pin, ok := pinned[strconv.Itoa(i)]; ok {
 			expected = pin.Result
