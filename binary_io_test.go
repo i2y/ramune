@@ -208,10 +208,14 @@ func TestBinaryIONetSocketRoundTrip(t *testing.T) {
 	}
 }
 
+// The server listens on 127.0.0.1, the address the client dials. Listening
+// on the unspecified address, as listen(0) does, can share the port with
+// another process's listener on 127.0.0.1, which then takes the
+// connections.
 func TestBinaryIOHTTPServerRoundTrip(t *testing.T) {
 	r := newNodeCompatOrSkip(t)
 	defer r.Close()
-	v, err := r.Eval(`
+	err := r.Exec(`
 		var http = require('http');
 		var server = http.createServer(function(req, res) {
 			var chunks = [];
@@ -221,9 +225,14 @@ func TestBinaryIOHTTPServerRoundTrip(t *testing.T) {
 				res.end();
 			});
 		});
-		server.listen(0);
-		server.address().port;
+		var listening = new Promise(function(resolve) {
+			server.listen(0, '127.0.0.1', function() { resolve(server.address().port); });
+		});
 	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := r.EvalAsync(`listening`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +241,7 @@ func TestBinaryIOHTTPServerRoundTrip(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- r.RunEventLoopFor(3 * time.Second) }()
 	time.Sleep(100 * time.Millisecond)
-	resp, err := http.Post(fmt.Sprintf("http://localhost:%d/", int(portF)), "application/octet-stream", bytes.NewReader(binaryIOPayload))
+	resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/", int(portF)), "application/octet-stream", bytes.NewReader(binaryIOPayload))
 	if err != nil {
 		t.Fatalf("HTTP request failed: %v", err)
 	}

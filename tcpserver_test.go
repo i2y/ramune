@@ -31,6 +31,10 @@ func generateTestCertKey() (string, string) {
 	return string(certPEM), string(keyPEM)
 }
 
+// The servers listen on 127.0.0.1, the address the clients dial. Listening
+// on the unspecified address, as listen(0) does, can share the port with
+// another process's listener on 127.0.0.1, which then takes the
+// connections.
 func TestTCPServerBasic(t *testing.T) {
 	r := newNodeCompatOrSkip(t)
 	defer r.Close()
@@ -46,7 +50,7 @@ func TestTCPServerBasic(t *testing.T) {
 					sock.write('echo:' + data.toString());
 				});
 			});
-			server.listen(0, function() {
+			server.listen(0, '127.0.0.1', function() {
 				globalThis.__tcpTestPort = server.address().port;
 				globalThis.__tcpTestReceived = received;
 				globalThis.__tcpTestServer = server;
@@ -129,7 +133,7 @@ func TestTCPServerMultipleConnections(t *testing.T) {
 				connCount++;
 				sock.write('conn:' + connCount);
 			});
-			server.listen(0, function() {
+			server.listen(0, '127.0.0.1', function() {
 				globalThis.__tcpTestPort2 = server.address().port;
 				globalThis.__tcpTestServer2 = server;
 			});
@@ -207,7 +211,7 @@ func TestTCPServerClose(t *testing.T) {
 		(function() {
 			var net = require('net');
 			var server = net.createServer(function(sock) {});
-			server.listen(0, function() {
+			server.listen(0, '127.0.0.1', function() {
 				globalThis.__tcpTestPort3 = server.address().port;
 				globalThis.__tcpTestServer3 = server;
 			});
@@ -268,7 +272,7 @@ func TestTLSServerBasic(t *testing.T) {
 					sock.write('echo:' + data);
 				});
 			});
-			server.listen(0, function() {
+			server.listen(0, '127.0.0.1', function() {
 				globalThis.__tlsTestPort = server.address().port;
 				globalThis.__tlsTestServer = server;
 			});

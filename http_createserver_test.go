@@ -10,6 +10,10 @@ import (
 	"github.com/i2y/ramune"
 )
 
+// The servers listen on 127.0.0.1, the address the clients dial. Listening
+// on the unspecified address, as listen(0) does, can share the port with
+// another process's listener on 127.0.0.1, which then takes the
+// connections.
 func TestHTTPCreateServer(t *testing.T) {
 	rt, err := ramune.New(ramune.NodeCompat())
 	if err != nil {
@@ -17,15 +21,20 @@ func TestHTTPCreateServer(t *testing.T) {
 	}
 	defer rt.Close()
 
-	v, err := rt.Eval(`
+	err = rt.Exec(`
 		var http = require('http');
 		var server = http.createServer(function(req, res) {
 			res.writeHead(200);
 			res.end('hello from createServer');
 		});
-		server.listen(0);
-		server.address().port;
+		var listening = new Promise(function(resolve) {
+			server.listen(0, '127.0.0.1', function() { resolve(server.address().port); });
+		});
 	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := rt.EvalAsync(`listening`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +47,7 @@ func TestHTTPCreateServer(t *testing.T) {
 	go func() { done <- rt.RunEventLoopFor(3 * time.Second) }()
 	time.Sleep(100 * time.Millisecond)
 
-	resp, err := http.Get(fmt.Sprintf("http://localhost:%d/test", port))
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/test", port))
 	if err != nil {
 		t.Fatalf("HTTP request failed: %v", err)
 	}
@@ -63,16 +72,21 @@ func TestHTTPCreateServerHeaders(t *testing.T) {
 	}
 	defer rt.Close()
 
-	v, err := rt.Eval(`
+	err = rt.Exec(`
 		var http = require('http');
 		var server = http.createServer(function(req, res) {
 			res.setHeader('x-custom', 'ramune');
 			res.writeHead(201, {'x-another': 'header-val'});
 			res.end('with headers');
 		});
-		server.listen(0);
-		server.address().port;
+		var listening = new Promise(function(resolve) {
+			server.listen(0, '127.0.0.1', function() { resolve(server.address().port); });
+		});
 	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := rt.EvalAsync(`listening`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +99,7 @@ func TestHTTPCreateServerHeaders(t *testing.T) {
 	go func() { done <- rt.RunEventLoopFor(3 * time.Second) }()
 	time.Sleep(100 * time.Millisecond)
 
-	resp, err := http.Get(fmt.Sprintf("http://localhost:%d/", port))
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
 	if err != nil {
 		t.Fatalf("HTTP request failed: %v", err)
 	}
@@ -110,7 +124,7 @@ func TestHTTPCreateServerReqProps(t *testing.T) {
 	}
 	defer rt.Close()
 
-	v, err := rt.Eval(`
+	err = rt.Exec(`
 		var http = require('http');
 		var captured = {};
 		var server = http.createServer(function(req, res) {
@@ -125,9 +139,14 @@ func TestHTTPCreateServerReqProps(t *testing.T) {
 			res.writeHead(200);
 			res.end(JSON.stringify(captured));
 		});
-		server.listen(0);
-		server.address().port;
+		var listening = new Promise(function(resolve) {
+			server.listen(0, '127.0.0.1', function() { resolve(server.address().port); });
+		});
 	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := rt.EvalAsync(`listening`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +159,7 @@ func TestHTTPCreateServerReqProps(t *testing.T) {
 	go func() { done <- rt.RunEventLoopFor(3 * time.Second) }()
 	time.Sleep(100 * time.Millisecond)
 
-	resp, err := http.Get(fmt.Sprintf("http://localhost:%d/test?q=1", port))
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/test?q=1", port))
 	if err != nil {
 		t.Fatalf("HTTP request failed: %v", err)
 	}
@@ -163,7 +182,7 @@ func TestHTTPCreateServerResProps(t *testing.T) {
 	}
 	defer rt.Close()
 
-	v, err := rt.Eval(`
+	err = rt.Exec(`
 		var http = require('http');
 		var server = http.createServer(function(req, res) {
 			res.setHeader('x-test', 'val');
@@ -180,9 +199,14 @@ func TestHTTPCreateServerResProps(t *testing.T) {
 			result.headersSentAfter = res.headersSent;
 			res.end(JSON.stringify(result));
 		});
-		server.listen(0);
-		server.address().port;
+		var listening = new Promise(function(resolve) {
+			server.listen(0, '127.0.0.1', function() { resolve(server.address().port); });
+		});
 	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := rt.EvalAsync(`listening`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +219,7 @@ func TestHTTPCreateServerResProps(t *testing.T) {
 	go func() { done <- rt.RunEventLoopFor(3 * time.Second) }()
 	time.Sleep(100 * time.Millisecond)
 
-	resp, err := http.Get(fmt.Sprintf("http://localhost:%d/", port))
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
 	if err != nil {
 		t.Fatalf("HTTP request failed: %v", err)
 	}
