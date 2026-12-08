@@ -53,7 +53,7 @@ Five use cases, five audiences. Jump to the section that matches your motivation
 
 **4. Run JS/TS from the command line.** Not our main battlefield — Bun and Deno are faster for pure CLI use. But Ramune ships `ramune run` / `test` / `check` / `fmt` / `lint` / `repl` / `compile` with tsgo + rslint + esbuild built in, and is competitive (Node-equivalent HTTP, 1.3× faster than Node on CPU-fib). → see [Quick Start](#quick-start)
 
-**5. You don't know Go.** `npm install -g @ramunejs/cli` ships prebuilt binaries — no Go toolchain, no `go install`. Self-host Workers handlers (#3), run / test / type-check / fmt / lint / REPL TS/JS (#4), `ramune compile` to a single binary — all accessible from the npm install. Only the embed-in-Go API (#1) and custom build tags still want the Go toolchain. → see [Install via npm](#via-npm)
+**5. You don't know Go.** Each [release](https://github.com/i2y/ramune/releases) has prebuilt binaries for macOS, Linux and Windows, so you need no Go toolchain and no `go install`. The downloaded binaries self-host Workers handlers (#3), run / test / type-check / fmt / lint / REPL TS/JS (#4), and `ramune compile` to a single binary. Only the embed-in-Go API (#1) and custom build tags still want the Go toolchain. → see [Prebuilt binaries](#prebuilt-binaries)
 
 ## Key capabilities
 
@@ -95,15 +95,20 @@ Both are pure Go at build time: `go build` needs no C toolchain. Runtime deps di
 
 ## Install
 
-### Via npm
+### Prebuilt binaries
 
-No Go toolchain required.
+No Go toolchain required. Each [release](https://github.com/i2y/ramune/releases) has an archive for macOS arm64, Linux x64/arm64 and Windows x64/arm64, holding `ramune`, `ramune-toolchain` (for `check` / `fmt` / `lint` / `compile` / `transpile` / `typegen`; keep it next to `ramune` or on `PATH`) and `THIRD_PARTY_NOTICES`.
 
 ```bash
-npm install -g @ramunejs/cli
+# macOS (Apple silicon); on Linux use linux-x64 or linux-arm64
+VERSION=0.24.0
+curl -fsSL "https://github.com/i2y/ramune/releases/download/v$VERSION/ramune-$VERSION-darwin-arm64.tar.gz" | tar -xz
+sudo mv ramune ramune-toolchain /usr/local/bin/
 ```
 
-Prebuilt binaries for macOS arm64, Linux x64/arm64, and Windows x64/arm64; the correct one is resolved via `optionalDependencies`. All of them run on Ekuma: zero host dependencies and `FROM scratch` compatibility, at the cost of JSC-level CPU throughput. For JavaScriptCore and its JIT, use `go install -tags jsc` (see below).
+On Windows, extract `ramune-<version>-win32-x64.zip` (or `win32-arm64`) and add the folder to `PATH`.
+
+All of them run on Ekuma: zero host dependencies and `FROM scratch` compatibility, at the cost of JSC-level CPU throughput. For JavaScriptCore and its JIT, use `go install -tags jsc` (see below).
 
 ### Via `go install`
 
@@ -1358,6 +1363,6 @@ Ramune includes code from the following projects:
 
 License texts for source-copied projects are in `internal/tsgo/LICENSE`, `internal/rslint/LICENSE`, and `internal/rslint/tsgo_pinned/LICENSE` (a separate tsgo copy pinned to rslint's version for its shim bindings).
 
-Binaries built on Ekuma, the default backend (without `-tags jsc`), embed Unicode data and must ship its license notice; Windows builds also need the CLDR time zone notice. `scripts/ekuma-notices.sh <goos>` prints both from the Ekuma module in use, and the release archives and npm packages carry them as `THIRD_PARTY_NOTICES`.
+Binaries built on Ekuma, the default backend (without `-tags jsc`), embed Unicode data and must ship its license notice; Windows builds also need the CLDR time zone notice. `scripts/ekuma-notices.sh <goos>` prints both from the Ekuma module in use, and the release archives carry them as `THIRD_PARTY_NOTICES`.
 
 The Ramune logo includes the Go Gopher, originally designed by [Renée French](https://reneefrench.blogspot.com/), licensed under [Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/).

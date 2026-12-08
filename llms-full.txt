@@ -19,7 +19,7 @@ ramune setup-jit   # macOS only: enable JSC JIT for full performance
 go install -tags nosqlite -ldflags="-s -w" github.com/i2y/ramune/cmd/ramune@latest
 ```
 
-The `ramune` binary (~100MB, ~90MB with `-tags jsc`) holds the runtime. `ramune-toolchain` (~150MB) is a separate dev-only binary that `ramune` exec-dispatches to for `check` / `fmt` / `lint` / `compile` / `transpile` / `typegen`. Splitting the tsgo + rslint + gotranspiler trees out of the main binary keeps `ramune run` / `serve` / `eval` startup fast. If you only run / serve / eval / repl / test, you can skip `ramune-toolchain`. The npm package's binaries run on Ekuma.
+The `ramune` binary (~100MB, ~90MB with `-tags jsc`) holds the runtime. `ramune-toolchain` (~150MB) is a separate dev-only binary that `ramune` exec-dispatches to for `check` / `fmt` / `lint` / `compile` / `transpile` / `typegen`. Splitting the tsgo + rslint + gotranspiler trees out of the main binary keeps `ramune run` / `serve` / `eval` startup fast. If you only run / serve / eval / repl / test, you can skip `ramune-toolchain`. The prebuilt binaries of each GitHub release (macOS arm64, Linux x64/arm64, Windows x64/arm64; both binaries in one archive) run on Ekuma.
 
 ## CLI Commands
 
