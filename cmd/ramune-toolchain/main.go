@@ -23,6 +23,7 @@ import (
 	"github.com/i2y/ramune"
 	"github.com/i2y/ramune/internal/gotranspiler"
 	"github.com/i2y/ramune/internal/gotranspiler/composer"
+	"github.com/i2y/ramune/internal/importcall"
 	"github.com/i2y/ramune/internal/tsgo/ast"
 	"github.com/i2y/ramune/internal/tsgo/compiler"
 	"github.com/i2y/ramune/internal/tsgo/core"
@@ -763,6 +764,54 @@ func accumulateNativeFuncs(modName, pkgImport, pkgAlias string, funcs []gotransp
 	}
 }
 
+// bundleForCompile bundles the program at absPath for the binary compile
+// makes, which runs the bundle as a script. Packages resolve as they do for
+// `ramune run`: under Node's conditions and "main" field, and a require()
+// that esbuild cannot resolve throws when it runs (importcall.Build). It
+// prints esbuild's warnings and errors, and reports whether esbuild bundled
+// the program.
+func bundleForCompile(absPath string, minify bool) (string, bool) {
+	buildOpts := api.BuildOptions{
+		EntryPoints: []string{absPath},
+		Bundle:      true,
+		Format:      api.FormatCommonJS,
+		Platform:    api.PlatformNode,
+		Write:       false,
+		External:    append(append([]string{}, ramune.NodeBuiltins...), "bun:sqlite", "native:*"),
+		// importcall.Build can build twice: the messages printed are those
+		// of the build whose result it returns.
+		LogLevel:   api.LogLevelSilent,
+		MainFields: importcall.NodeMainFields(),
+		Conditions: importcall.NodeConditions(),
+	}
+	if minify {
+		buildOpts.MinifySyntax = true
+		buildOpts.MinifyWhitespace = true
+		buildOpts.MinifyIdentifiers = true
+	}
+	result := importcall.Build(&buildOpts)
+	printBuildMessages(result)
+	if len(result.Errors) != 0 || len(result.OutputFiles) == 0 {
+		return "", false
+	}
+	return string(result.OutputFiles[0].Contents), true
+}
+
+// printBuildMessages prints a build's warnings and errors to standard error,
+// in color on a terminal.
+func printBuildMessages(result api.BuildResult) {
+	color := false
+	if info, err := os.Stderr.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+		color = true
+	}
+	for _, text := range api.FormatMessages(result.Warnings, api.FormatMessagesOptions{Kind: api.WarningMessage, Color: color}) {
+		fmt.Fprint(os.Stderr, text)
+	}
+	for _, text := range api.FormatMessages(result.Errors, api.FormatMessagesOptions{Kind: api.ErrorMessage, Color: color}) {
+		fmt.Fprint(os.Stderr, text)
+	}
+}
+
 func compileCmd(args []string) {
 	fs := flag.NewFlagSet("compile", flag.ExitOnError)
 	var output, buildTags, hybridBackend, target string
@@ -832,27 +881,9 @@ func compileCmd(args []string) {
 	}
 
 	absPath, _ := filepath.Abs(filename)
-	external := append(ramune.NodeBuiltins, "bun:sqlite", "native:*")
-	buildOpts := api.BuildOptions{
-		EntryPoints: []string{absPath},
-		Bundle:      true,
-		Format:      api.FormatCommonJS,
-		Platform:    api.PlatformNode,
-		Write:       false,
-		External:    external,
-		LogLevel:    api.LogLevelWarning,
-		MainFields:  []string{"module", "main"},
-	}
-	if minify {
-		buildOpts.MinifySyntax = true
-		buildOpts.MinifyWhitespace = true
-		buildOpts.MinifyIdentifiers = true
-	}
-
-	buildResult := api.Build(buildOpts)
 	bundledJS := string(code)
-	if len(buildResult.Errors) == 0 && len(buildResult.OutputFiles) > 0 {
-		bundledJS = string(buildResult.OutputFiles[0].Contents)
+	if bundled, ok := bundleForCompile(absPath, minify); ok {
+		bundledJS = bundled
 	}
 
 	if output == "" {
