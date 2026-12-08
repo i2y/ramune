@@ -3,6 +3,7 @@
 package ramune
 
 import (
+	"context"
 	"sync"
 
 	"github.com/hajimehoshi/ekuma"
@@ -29,7 +30,9 @@ func (r *Runtime) compileNodeModuleLocked(id string) (*Value, error) {
 			nodeModuleScripts.Unlock()
 			return nil, err
 		}
-		unbound, err = ekuma.ParseUnboundScript(nodeModuleScriptName(id), src)
+		// Not under this Runtime's context: the result, or the error, is
+		// kept for every Runtime of the process.
+		unbound, err = ekuma.ParseUnboundScript(context.Background(), nodeModuleScriptName(id), src)
 		if err != nil {
 			nodeModuleScripts.errs[id] = err
 			nodeModuleScripts.Unlock()

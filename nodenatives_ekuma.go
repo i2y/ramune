@@ -24,7 +24,7 @@ import (
 func (r *Runtime) installNodeNativesLocked() error {
 	var natives ekuma.Value
 	made := false
-	fn := r.vm.FuncOf("__go_node_natives", func(_ ekuma.Value, _ []ekuma.Value) (any, error) {
+	fn := r.vm.FuncOf("__go_node_natives", func(_ context.Context, _ ekuma.Value, _ []ekuma.Value) (any, error) {
 		if !made {
 			natives = r.vm.ValueOf(r.nodeNativeFuncs())
 			made = true
@@ -60,7 +60,7 @@ var errNativeArgs = errors.New("ramune: wrong arguments to a Node native")
 // accessors (Value.Int, Value.Bool, CopyBytesToGo, CopyBytesToJS) panic with
 // a *ekuma.ValueError for those. Any other panic goes on.
 func checkedNative(arity int, f ekuma.Func) ekuma.Func {
-	return func(this ekuma.Value, args []ekuma.Value) (result any, err error) {
+	return func(ctx context.Context, this ekuma.Value, args []ekuma.Value) (result any, err error) {
 		if len(args) < arity {
 			return nil, errNativeArgs
 		}
@@ -73,7 +73,7 @@ func checkedNative(arity int, f ekuma.Func) ekuma.Func {
 				result, err = nil, errNativeArgs
 			}
 		}()
-		return f(this, args)
+		return f(ctx, this, args)
 	}
 }
 
@@ -88,17 +88,17 @@ var nodeNativeArity = map[string]int{
 func (r *Runtime) nodeNativeFuncs() map[string]any {
 	funcs := map[string]ekuma.Func{
 		// latin1Slice(bytes, n): each byte as the code unit of the same value.
-		"latin1Slice": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"latin1Slice": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			b := goBytes(args[0], args[1].Int())
 			return jsString(latin1String(b, 0xff)), nil
 		},
 		// asciiSlice(bytes, n): each byte with its high bit cleared.
-		"asciiSlice": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"asciiSlice": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			b := goBytes(args[0], args[1].Int())
 			return jsString(latin1String(b, 0x7f)), nil
 		},
 		// utf8Slice(bytes, n): the WHATWG UTF-8 decode.
-		"utf8Slice": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"utf8Slice": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			b := goBytes(args[0], args[1].Int())
 			if utf8.Valid(b) {
 				return jsString(string(b)), nil
@@ -107,7 +107,7 @@ func (r *Runtime) nodeNativeFuncs() map[string]any {
 		},
 		// ucs2Slice(bytes, n): the UTF-16LE code units, or undefined when they
 		// include an unpaired surrogate, which a Go string cannot hold.
-		"ucs2Slice": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"ucs2Slice": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			b := goBytes(args[0], args[1].Int())
 			units := make([]uint16, len(b)/2)
 			for i := range units {
@@ -120,7 +120,7 @@ func (r *Runtime) nodeNativeFuncs() map[string]any {
 		},
 		// utf8Write(bytes, max, s): the UTF-8 of s, unpaired surrogates as
 		// U+FFFD, as many whole characters as fit in max bytes.
-		"utf8Write": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"utf8Write": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			if args[2].Type() != ekuma.TypeString {
 				return nil, errNativeArgs
 			}
@@ -133,7 +133,7 @@ func (r *Runtime) nodeNativeFuncs() map[string]any {
 		},
 		// latin1Write(bytes, n, s): the low byte of each of the first n code
 		// units of the well-formed string s.
-		"latin1Write": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"latin1Write": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			if args[2].Type() != ekuma.TypeString {
 				return nil, errNativeArgs
 			}
@@ -158,7 +158,7 @@ func (r *Runtime) nodeNativeFuncs() map[string]any {
 		},
 		// ucs2Write(bytes, n, s): the first n/2 UTF-16LE code units of the
 		// well-formed string s.
-		"ucs2Write": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"ucs2Write": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			if args[2].Type() != ekuma.TypeString {
 				return nil, errNativeArgs
 			}
@@ -183,20 +183,20 @@ func (r *Runtime) nodeNativeFuncs() map[string]any {
 		},
 		// utf8Length(s): the UTF-8 length of s with 3 bytes for an unpaired
 		// surrogate, which is the length of String's U+FFFD replacement.
-		"utf8Length": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"utf8Length": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			if args[0].Type() != ekuma.TypeString {
 				return nil, errNativeArgs
 			}
 			return len(args[0].String()), nil
 		},
 		// utf16LengthOfUtf8(bytes, n): the code units of the WHATWG decode.
-		"utf16LengthOfUtf8": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"utf16LengthOfUtf8": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			return utf16LengthOfUTF8(goBytes(args[0], args[1].Int())), nil
 		},
-		"isUtf8": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"isUtf8": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			return utf8.Valid(goBytes(args[0], args[1].Int())), nil
 		},
-		"isAscii": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"isAscii": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			for _, c := range goBytes(args[0], args[1].Int()) {
 				if c >= 0x80 {
 					return false, nil
@@ -206,7 +206,7 @@ func (r *Runtime) nodeNativeFuncs() map[string]any {
 		},
 		// isLatin1(s): whether every code unit of s is at most 0xFF. An
 		// unpaired surrogate reads as U+FFFD, which is above it as well.
-		"isLatin1": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"isLatin1": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			if args[0].Type() != ekuma.TypeString {
 				return nil, errNativeArgs
 			}
@@ -218,14 +218,14 @@ func (r *Runtime) nodeNativeFuncs() map[string]any {
 			return true, nil
 		},
 		// compare(a, b, n): memcmp of n bytes as -1, 0 or 1.
-		"compare": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"compare": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			n := args[2].Int()
 			return bytes.Compare(goBytes(args[0], n), goBytes(args[1], n)), nil
 		},
 		// indexOf(hay, hayLength, needle, needleLength, start, isForward):
 		// nbytes::SearchString, the first match at or after start or the last
 		// at or before it, or -1.
-		"indexOf": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"indexOf": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			hay := goBytes(args[0], args[1].Int())
 			needle := goBytes(args[2], args[3].Int())
 			start := min(max(args[4].Int(), 0), len(hay))

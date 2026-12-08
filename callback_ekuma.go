@@ -25,7 +25,7 @@ func (r *Runtime) RegisterFunc(name string, fn GoFunc) error {
 // JavaScriptCore: objects reach fn through JSON, functions as *JSFunc, and
 // a result that cannot be converted is undefined.
 func (r *Runtime) registerFuncLocked(name string, fn GoFunc) error {
-	f := r.vm.FuncOf(name, func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+	f := r.vm.FuncOf(name, func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 		goArgs := make([]any, len(args))
 		for i, arg := range args {
 			goArgs[i] = r.jsToGoCallback(arg)

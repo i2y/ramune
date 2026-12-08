@@ -22,7 +22,7 @@ require (
 	github.com/evanw/esbuild v0.28.2
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/go-json-experiment/json v1.27.2
-	github.com/hajimehoshi/ekuma v0.4.1
+	github.com/hajimehoshi/ekuma v0.5.0
 	github.com/jinzhu/inflection v1.0.0
 	github.com/klauspost/compress v1.20.5
 	github.com/mackerelio/go-osstat v0.2.8

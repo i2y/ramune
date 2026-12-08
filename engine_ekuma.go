@@ -167,14 +167,14 @@ const (
 	scriptSeenCap     = 4096 // the most sources seen once, before they are forgotten
 )
 
-func (c *scriptCache) parse(vm *ekuma.VM, code string) (*ekuma.Script, error) {
+func (c *scriptCache) parse(ctx context.Context, vm *ekuma.VM, code string) (*ekuma.Script, error) {
 	if len(code) > scriptCacheMaxLen {
-		return vm.ParseScript(scriptName, code)
+		return vm.ParseScript(ctx, scriptName, code)
 	}
 	if s, ok := c.scripts[code]; ok {
 		return s, nil
 	}
-	s, err := vm.ParseScript(scriptName, code)
+	s, err := vm.ParseScript(ctx, scriptName, code)
 	if err != nil {
 		return nil, err
 	}
@@ -719,7 +719,9 @@ func (r *Runtime) reportUnhandledRejections() error {
 	if err != nil {
 		return err
 	}
-	r.vm.SetUnhandledRejection(func(promise, reason ekuma.Value) {
+	r.vm.SetUnhandledRejection(func(_ context.Context, promise, reason ekuma.Value) {
+		// The context Ekuma passes is the outermost call's; notify runs
+		// nested in that call, as entry() runs every reentrant call.
 		ctx, leave := r.entry()
 		defer leave()
 		// notify only queues a task, and reports what goes wrong in it.
@@ -736,7 +738,7 @@ func (r *Runtime) evaluate(code string) (ekuma.Value, error) {
 }
 
 func (r *Runtime) evaluateIn(ctx context.Context, code string) (ekuma.Value, error) {
-	s, err := r.scripts.parse(r.vm, code)
+	s, err := r.scripts.parse(ctx, r.vm, code)
 	if err != nil {
 		return ekuma.Undefined, err
 	}
@@ -806,7 +808,7 @@ func (r *Runtime) evalLocked(code string) (*Value, error) {
 func (r *Runtime) evalNamedLocked(code, name string) (*Value, error) {
 	ctx, leave := r.entry()
 	defer leave()
-	s, err := r.vm.ParseScript(name, code)
+	s, err := r.vm.ParseScript(ctx, name, code)
 	if err != nil {
 		return nil, r.jsError("Eval", err)
 	}

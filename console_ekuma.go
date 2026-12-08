@@ -34,7 +34,7 @@ func (r *Runtime) installConsoleHooksLocked() error {
 	if err := r.installNodeNativesLocked(); err != nil {
 		return err
 	}
-	fn := r.vm.FuncOf("__go_inspect_promise", func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+	fn := r.vm.FuncOf("__go_inspect_promise", func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 		if len(args) == 0 || !args[0].IsPromise() {
 			return nil, nil
 		}
@@ -60,7 +60,9 @@ func (r *Runtime) installConsoleHooksLocked() error {
 // under the same entry context that execLocked uses.
 func (r *Runtime) evalInspectModuleLocked() error {
 	inspectNodeScriptOnce.Do(func() {
-		inspectLazyUnbound, inspectNodeParseErr = ekuma.ParseUnboundScript(scriptName+"#lazy", inspectLazyJS)
+		// Not under this Runtime's context: the result, or the error, is
+		// kept for every Runtime of the process.
+		inspectLazyUnbound, inspectNodeParseErr = ekuma.ParseUnboundScript(context.Background(), scriptName+"#lazy", inspectLazyJS)
 	})
 	if inspectNodeParseErr != nil {
 		return r.jsError("Parse inspect", inspectNodeParseErr)

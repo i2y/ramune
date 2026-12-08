@@ -23,7 +23,7 @@ func (r *Runtime) installWebAssembly() error {
 		global.Set(ctx, name, r.vm.FuncOf(name, f))
 	}
 
-	set("__wasmValidate", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmValidate", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		if len(args) == 0 {
 			return false, nil
 		}
@@ -46,7 +46,7 @@ func (r *Runtime) installWebAssembly() error {
 		}
 		return err == nil, nil
 	})
-	set("__wasmCompileSync", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmCompileSync", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		if len(args) == 0 {
 			return r.wasmHostResult(nil, &wasmTypeError{msg: "missing bytes"}), nil
 		}
@@ -57,7 +57,7 @@ func (r *Runtime) installWebAssembly() error {
 		id, err := r.wasmCompileSync(b)
 		return r.wasmHostResult(id, err), nil
 	})
-	set("__wasmCompileAsync", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmCompileAsync", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		promise, resolver := r.vm.NewPromise()
 		if len(args) == 0 {
 			_ = resolver.Reject(context.Background(), r.wasmErrorValue("type", "missing bytes"))
@@ -78,12 +78,12 @@ func (r *Runtime) installWebAssembly() error {
 		}()
 		return promise, nil
 	})
-	set("__wasmPrepare", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmPrepare", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		id := s.alloc()
 		s.prepares[id] = map[uint32]any{}
 		return id, nil
 	})
-	set("__wasmAddImport", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmAddImport", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		if len(args) < 5 {
 			return r.wasmHostResult(nil, &wasmTypeError{msg: "missing import arguments"}), nil
 		}
@@ -129,7 +129,7 @@ func (r *Runtime) installWebAssembly() error {
 		s.prepares[token][idx] = ent
 		return r.wasmHostResult(nil, nil), nil
 	})
-	set("__wasmInstantiate", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmInstantiate", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		if len(args) < 2 {
 			return r.wasmHostResult(nil, &wasmTypeError{msg: "missing instantiate arguments"}), nil
 		}
@@ -150,7 +150,7 @@ func (r *Runtime) installWebAssembly() error {
 		}
 		return r.wasmHostResult(v, nil), nil
 	})
-	set("__wasmModuleImports", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmModuleImports", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		m := s.modules[uint64(args[0].Int())]
 		if m == nil {
 			return nil, fmt.Errorf("not a module")
@@ -171,7 +171,7 @@ func (r *Runtime) installWebAssembly() error {
 		}
 		return out, nil
 	})
-	set("__wasmModuleExports", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmModuleExports", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		m := s.modules[uint64(args[0].Int())]
 		if m == nil {
 			return nil, fmt.Errorf("not a module")
@@ -182,7 +182,7 @@ func (r *Runtime) installWebAssembly() error {
 		}
 		return out, nil
 	})
-	set("__wasmModuleCustomSections", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmModuleCustomSections", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		m := s.modules[uint64(args[0].Int())]
 		if m == nil || len(args) < 2 {
 			return []any{}, nil
@@ -196,11 +196,11 @@ func (r *Runtime) installWebAssembly() error {
 		}
 		return out, nil
 	})
-	set("__wasmNewMemory", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmNewMemory", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		id, err := s.newMemory(uint64(args[0].Float()), uint64(args[1].Float()), args[2].Truthy())
 		return r.wasmHostResult(id, err), nil
 	})
-	set("__wasmMemoryBuffer", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmMemoryBuffer", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		ms := s.memories[uint64(args[0].Int())]
 		if ms == nil {
 			return ekuma.Undefined, nil
@@ -210,7 +210,7 @@ func (r *Runtime) installWebAssembly() error {
 		}
 		return ms.buffer, nil
 	})
-	set("__wasmMemoryGrow", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmMemoryGrow", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		ms := s.memories[uint64(args[0].Int())]
 		if ms == nil {
 			return r.wasmHostResult(nil, &wasmTypeError{msg: "not a memory"}), nil
@@ -224,7 +224,7 @@ func (r *Runtime) installWebAssembly() error {
 		}
 		return r.wasmHostResult(int(old), nil), nil
 	})
-	set("__wasmNewTable", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmNewTable", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		elem := wasmFuncRef
 		if len(args) > 3 && args[3].String() == "externref" {
 			elem = wasmExternRef
@@ -232,22 +232,22 @@ func (r *Runtime) installWebAssembly() error {
 		id, err := s.newTable(uint64(args[0].Float()), uint64(args[1].Float()), args[2].Truthy(), elem)
 		return r.wasmHostResult(id, err), nil
 	})
-	set("__wasmTableLength", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmTableLength", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		n, err := s.tableSize(s.tables[uint64(args[0].Int())])
 		return r.wasmHostResult(int(n), err), nil
 	})
-	set("__wasmTableGet", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmTableGet", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		v, err := s.tableGet(s.tables[uint64(args[0].Int())], uint64(args[1].Float()))
 		if err != nil {
 			return r.wasmHostResult(nil, err), nil
 		}
 		return r.wasmHostResult(v, nil), nil
 	})
-	set("__wasmTableSet", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmTableSet", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		err := s.tableSet(s.tables[uint64(args[0].Int())], uint64(args[1].Float()), args[2])
 		return r.wasmHostResult(nil, err), nil
 	})
-	set("__wasmTableGrow", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmTableGrow", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		var v ekuma.Value = ekuma.Null
 		if len(args) > 2 {
 			v = args[2]
@@ -255,7 +255,7 @@ func (r *Runtime) installWebAssembly() error {
 		n, err := s.tableGrow(s.tables[uint64(args[0].Int())], uint64(args[1].Float()), v)
 		return r.wasmHostResult(int(n), err), nil
 	})
-	set("__wasmNewGlobal", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmNewGlobal", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		var typ byte = wasmF64
 		switch args[0].String() {
 		case "i32":
@@ -280,14 +280,14 @@ func (r *Runtime) installWebAssembly() error {
 		id, err := s.newGlobal(typ, args[1].Truthy(), x)
 		return r.wasmHostResult(id, err), nil
 	})
-	set("__wasmGlobalGet", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmGlobalGet", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		gs := s.globals[uint64(args[0].Int())]
 		if gs == nil {
 			return ekuma.Undefined, nil
 		}
 		return s.decodeOutput(gs.global.Get(), gs.typeOf), nil
 	})
-	set("__wasmGlobalSet", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmGlobalSet", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		gs := s.globals[uint64(args[0].Int())]
 		if gs == nil {
 			return r.wasmHostResult(nil, &wasmTypeError{msg: "not a global"}), nil
@@ -303,7 +303,7 @@ func (r *Runtime) installWebAssembly() error {
 		mg.Set(x)
 		return r.wasmHostResult(nil, nil), nil
 	})
-	set("__wasmInvoke", func(this ekuma.Value, args []ekuma.Value) (any, error) {
+	set("__wasmInvoke", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		fs := s.funcs[uint64(args[0].Int())]
 		if fs == nil {
 			return r.wasmHostResult(nil, &wasmTypeError{msg: "not a function"}), nil

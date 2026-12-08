@@ -126,7 +126,7 @@ func (s *bunServerState) awaitResponse(r *Runtime) (string, bool) {
 
 	var raw string
 	var settled bool
-	onFulfilled := r.vm.FuncOf("", func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+	onFulfilled := r.vm.FuncOf("", func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 		var v ekuma.Value
 		if len(args) > 0 {
 			v = args[0]
@@ -140,7 +140,7 @@ func (s *bunServerState) awaitResponse(r *Runtime) (string, bool) {
 		settled = true
 		return nil, nil
 	})
-	onRejected := r.vm.FuncOf("", func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+	onRejected := r.vm.FuncOf("", func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 		var e ekuma.Value
 		if len(args) > 0 {
 			e = args[0]

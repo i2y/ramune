@@ -50,12 +50,12 @@ func (r *Runtime) installVM() error {
 		if !ok {
 			return nil, fmt.Errorf("vm.runInContext: invalid context %d", int(ctxID))
 		}
-		script, err := realm.ParseScript(scriptName, code)
+		ctx, leave := r.entry()
+		defer leave()
+		script, err := realm.ParseScript(ctx, scriptName, code)
 		if err != nil {
 			return nil, &JSError{Context: "vm.runInContext", Message: err.Error()}
 		}
-		ctx, leave := r.entry()
-		defer leave()
 		result, err := script.Evaluate(ctx)
 		if err != nil {
 			var se *ekuma.ScriptError

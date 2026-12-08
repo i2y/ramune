@@ -128,7 +128,7 @@ func (r *Runtime) installSharedArrayBuffer() error {
 	natives := map[string]ekuma.Func{
 		// sab_pack(...buffers) puts their memories in a parcel and returns
 		// its id.
-		"sab_pack": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"sab_pack": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			refs := make([]sharedBlockRef, len(args))
 			for i, a := range args {
 				b, err := sharedDataBlockOf(a)
@@ -141,7 +141,7 @@ func (r *Runtime) installSharedArrayBuffer() error {
 		},
 		// sab_open(parcel) takes the parcel and returns a SharedArrayBuffer
 		// over each of its memories.
-		"sab_open": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"sab_open": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			var id uint64
 			if len(args) > 0 {
 				if f := args[0].Float(); f > 0 {
@@ -157,7 +157,7 @@ func (r *Runtime) installSharedArrayBuffer() error {
 		},
 		// sab_clone(buffer) is another SharedArrayBuffer over buffer's
 		// memory.
-		"sab_clone": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"sab_clone": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			if len(args) == 0 {
 				return nil, errors.New("SharedArrayBuffer: not a SharedArrayBuffer")
 			}
@@ -166,7 +166,7 @@ func (r *Runtime) installSharedArrayBuffer() error {
 		// sab_wait_async(timeout) records a pending waiter of
 		// Atomics.waitAsync, whose timeout (milliseconds, +Infinity for
 		// none) wakes the Runtime, and returns its id.
-		"sab_wait_async": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"sab_wait_async": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			timeout := math.Inf(1)
 			if len(args) > 0 {
 				timeout = args[0].Float()
@@ -174,7 +174,7 @@ func (r *Runtime) installSharedArrayBuffer() error {
 			return float64(m.add(timeout)), nil
 		},
 		// sab_settled(id) forgets the waiter id, whose promise settled.
-		"sab_settled": func(_ ekuma.Value, args []ekuma.Value) (any, error) {
+		"sab_settled": func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
 			if len(args) > 0 {
 				m.done(uint64(args[0].Float()))
 			}
@@ -182,7 +182,7 @@ func (r *Runtime) installSharedArrayBuffer() error {
 		},
 		// sab_notified() wakes the Runtimes with waiters after a notify that
 		// woke one.
-		"sab_notified": func(ekuma.Value, []ekuma.Value) (any, error) {
+		"sab_notified": func(context.Context, ekuma.Value, []ekuma.Value) (any, error) {
 			wakeAsyncWaiting()
 			return nil, nil
 		},
