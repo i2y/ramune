@@ -49,6 +49,7 @@ nav = [
     { "コンソール、GC、制限" = "go/config.md" },
   ] },
   { "アプリを作る" = [
+    { "Hono で作る Web アプリ" = "apps/web.md" },
     { "ターミナル UI" = "apps/tui.md" },
     { "WebView のウィンドウ" = "apps/webview.md" },
   ] },

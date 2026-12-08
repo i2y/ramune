@@ -36,7 +36,7 @@ Go のプログラムに組み込んだり、Workers 形式のハンドラを自
 
     `export default { fetch }` のモジュールが、`env.KV`、`env.DB`、`env.SECRETS`、`ctx.waitUntil` とともに自分のサーバーで動きます。
 
-    [:octicons-arrow-right-24: Workers 形式のハンドラを動かす](cli/serve.md)
+    [:octicons-arrow-right-24: Workers 形式のハンドラを動かす](cli/serve.md) · [Hono で作る Web アプリ](apps/web.md)
 
 -   :material-lightning-bolt:{ .lg .middle } __ホットな関数をネイティブの Go にコンパイルする__
 
@@ -196,6 +196,7 @@ ramune skills install                      # Agent Skill をインストール�
 | Ekuma と JavaScriptCore のどちらにするか決める | [エンジンを選ぶ](backends.md) |
 | TypeScript や JavaScript のファイルを実行する | [スクリプトを実行する](cli/run.md) |
 | Workers 形式のハンドラを自分のサーバーで動かす | [Workers 形式のハンドラを動かす](cli/serve.md) |
+| Hono で Web アプリを作る | [Hono で作る Web アプリ](apps/web.md) |
 | 1 つのバイナリで配布する | [1 つのバイナリにコンパイルする](cli/compile.md) |
 | Go のプログラムの中で JavaScript を動かす | [ランタイムを組み込む](go/embed.md) |
 | 信頼できないコードを動かす | [信頼できないコードを安全に動かす](go/security.md)、[信頼できないコードを隔離する](cli/sandbox.md) |

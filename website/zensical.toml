@@ -51,6 +51,7 @@ nav = [
     { "Console, GC and limits" = "go/config.md" },
   ] },
   { "Build apps" = [
+    { "Web apps with Hono" = "apps/web.md" },
     { "Terminal UIs" = "apps/tui.md" },
     { "WebView windows" = "apps/webview.md" },
   ] },

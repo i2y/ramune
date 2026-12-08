@@ -58,7 +58,7 @@ export default {
 `scheduled(event, env, ctx)` と `cron`
 :   スケジュールに従って動きます。「[決まった時刻にコードを動かす](#run-code-on-a-schedule)」を参照してください。
 
-Workers 形式の `fetch` を持つフレームワークは、そのまま使えます。[Hono](https://hono.dev) なら、アプリを export します（`export default app`）。[`examples/workers/hono-hello.ts`](https://github.com/i2y/ramune/blob/main/examples/workers/hono-hello.ts) を参照してください。
+Workers 形式の `fetch` を持つフレームワークは、そのまま使えます。[Hono](https://hono.dev) なら、アプリを export します（`export default app`）。[`examples/workers/hono-hello.ts`](https://github.com/i2y/ramune/blob/main/examples/workers/hono-hello.ts) と「[Hono で作る Web アプリ](../apps/web.md)」を参照してください。
 
 ## `env.KV` にデータを保存する {#store-data-in-envkv}
 
@@ -295,7 +295,7 @@ ramune serve --workers 4 worker.ts
 - **一部だけ**：`env.DB` には `batch()`、`raw()`、`.all()` の `meta` がありません。既定の保存先は、ローカルの SQLite ファイル 1 つです。
 - **自分で用意するもの**：Durable Objects、Queues、R2、AI Gateway、Service Bindings、Hyperdrive は組み込まれていません。これらは Go のコールバックと JavaScript の薄いラッパーで書けます。`env.QUEUE` や `env.EMAIL` のようなバインディングも、同じ方法で追加できます。[`workers/BINDINGS.md`](https://github.com/i2y/ramune/blob/main/workers/BINDINGS.md)（英語）と、動かせる例の [`examples/workers/custom-binding/`](https://github.com/i2y/ramune/tree/main/examples/workers/custom-binding) を参照してください。
 
-ほかのハンドラの例（hello、SSE、Hono、HTML のゲストブック）は、[`examples/workers/`](https://github.com/i2y/ramune/tree/main/examples/workers) にあります。同じモジュールを自分の Go のプログラムから提供するには、「[HTTP サーバーと Workers](../go/http.md)」を参照してください。
+ほかのハンドラの例（hello、SSE、Hono、HTML のゲストブック）は、[`examples/workers/`](https://github.com/i2y/ramune/tree/main/examples/workers) にあります。Hono のアプリを作る手順は、「[Hono で作る Web アプリ](../apps/web.md)」で説明しています。同じモジュールを自分の Go のプログラムから提供するには、「[HTTP サーバーと Workers](../go/http.md)」を参照してください。
 
 ## 次のステップ {#next-steps}
 

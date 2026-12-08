@@ -58,7 +58,7 @@ export default {
 `scheduled(event, env, ctx)` and `cron`
 :   Run on a schedule; see [Run code on a schedule](#run-code-on-a-schedule).
 
-Frameworks with a Workers-style `fetch` work as they are. With [Hono](https://hono.dev), export the app: `export default app`. See [`examples/workers/hono-hello.ts`](https://github.com/i2y/ramune/blob/main/examples/workers/hono-hello.ts).
+Frameworks with a Workers-style `fetch` work as they are. With [Hono](https://hono.dev), export the app: `export default app`. See [`examples/workers/hono-hello.ts`](https://github.com/i2y/ramune/blob/main/examples/workers/hono-hello.ts) and [Web apps with Hono](../apps/web.md).
 
 ## Store data in env.KV
 
@@ -295,7 +295,7 @@ Each worker is a separate runtime with its own copy of your module, so module-le
 - **Partial:** `env.DB` lacks `batch()`, `raw()` and the `meta` of `.all()`. The default stores are one local SQLite file.
 - **Bring your own:** Durable Objects, Queues, R2, AI Gateway, Service Bindings and Hyperdrive are not built in. Write them as a Go callback plus a small JavaScript facade, and add bindings such as `env.QUEUE` or `env.EMAIL` the same way: see [`workers/BINDINGS.md`](https://github.com/i2y/ramune/blob/main/workers/BINDINGS.md) and the runnable [`examples/workers/custom-binding/`](https://github.com/i2y/ramune/tree/main/examples/workers/custom-binding).
 
-More handlers (hello, SSE, Hono and an HTML guestbook) are in [`examples/workers/`](https://github.com/i2y/ramune/tree/main/examples/workers). To serve the same modules from your own Go program, see [HTTP servers and Workers](../go/http.md).
+More handlers (hello, SSE, Hono and an HTML guestbook) are in [`examples/workers/`](https://github.com/i2y/ramune/tree/main/examples/workers), and a walkthrough of a Hono app in [Web apps with Hono](../apps/web.md). To serve the same modules from your own Go program, see [HTTP servers and Workers](../go/http.md).
 
 ## Next steps
 

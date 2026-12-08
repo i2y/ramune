@@ -36,7 +36,7 @@ Embed it in a Go program, self-host Workers-style handlers on your own machines,
 
     Serve `export default { fetch }` modules on your own server, with `env.KV`, `env.DB`, `env.SECRETS` and `ctx.waitUntil`.
 
-    [:octicons-arrow-right-24: Serve Workers-style handlers](cli/serve.md)
+    [:octicons-arrow-right-24: Serve Workers-style handlers](cli/serve.md) · [Web apps with Hono](apps/web.md)
 
 -   :material-lightning-bolt:{ .lg .middle } __Compile hot functions to native Go__
 
@@ -206,6 +206,7 @@ ramune skills install                      # install the Agent Skill
 | Decide between Ekuma and JavaScriptCore | [Choose a backend](backends.md) |
 | Run TypeScript and JavaScript files | [Run scripts](cli/run.md) |
 | Self-host Workers-style handlers | [Serve Workers-style handlers](cli/serve.md) |
+| Build a web app with Hono | [Web apps with Hono](apps/web.md) |
 | Ship one binary | [Compile to a single binary](cli/compile.md) |
 | Put JavaScript inside a Go program | [Embed a runtime](go/embed.md) |
 | Run code you don't trust | [Run untrusted code safely](go/security.md) and [Sandbox untrusted code](cli/sandbox.md) |
