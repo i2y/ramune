@@ -1031,6 +1031,11 @@ function makeNodeProcess() {
 			var nextTick = real === undefined ? undefined : real.nextTick;
 			return typeof nextTick === 'function' ? nextTick : fallbackNextTick;
 		},
+		// The runtime's process.hrtime as it is when called, which the
+		// timers of internal/util/debuglog read (console.time of a Console).
+		get hrtime() {
+			return real === undefined ? undefined : real.hrtime;
+		},
 		emit: function emit(...args) {
 			if (real !== undefined && typeof real.emit === 'function') return reflectApply(real.emit, real, args);
 			return false;

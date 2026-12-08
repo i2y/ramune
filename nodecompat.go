@@ -2017,14 +2017,18 @@ func nodeCompatJSSource() string {
 	exposeLazyInterface('Lock', 'internal/locks');
 	// exposeLazyInterface defines name on the global object as the interface
 	// object that the Node module id exports, which loads on first use.
-	// Node's lazily exposed interfaces are V8 lazy data properties, which
-	// JavaScript cannot make: as defineLazyProperties in inspect_lazy.js,
-	// the property is an accessor that becomes the data property it stands
-	// for when it is first read or written, or when its module loads for
-	// another reason (navigator.locks, worker_threads.locks).
 	function exposeLazyInterface(name, id) {
+		exposeLazyProperty(globalThis, name, id, false);
+	}
+	// exposeLazyProperty defines name on target as the export name of the
+	// Node module id. Node's lazily exposed interfaces are V8 lazy data
+	// properties, which JavaScript cannot make: as defineLazyProperties in
+	// inspect_lazy.js, the property is an accessor that becomes the data
+	// property it stands for when it is first read or written, or when its
+	// module loads for another reason (navigator.locks, worker_threads.locks).
+	function exposeLazyProperty(target, name, id, enumerable) {
 		function dataProperty(value) {
-			objectDefineProperty(globalThis, name, { __proto__: null, value: value, writable: true });
+			objectDefineProperty(target, name, { __proto__: null, value: value, writable: true, enumerable: enumerable, configurable: true });
 		}
 		function get() {
 			var value = nodeModule(id)[name];
@@ -2032,7 +2036,7 @@ func nodeCompatJSSource() string {
 			return value;
 		}
 		function set(value) {
-			if (this === globalThis) {
+			if (this === target) {
 				dataProperty(value);
 			} else if ((typeof this === 'object' && this !== null) || typeof this === 'function') {
 				objectDefineProperty(this, name, { __proto__: null, value: value, writable: true, enumerable: true, configurable: true });
@@ -2040,12 +2044,135 @@ func nodeCompatJSSource() string {
 		}
 		objectDefineProperty(get, 'name', { __proto__: null, value: 'get ' + name });
 		objectDefineProperty(set, 'name', { __proto__: null, value: 'set ' + name });
-		objectDefineProperty(globalThis, name, { __proto__: null, get: get, set: set, enumerable: false, configurable: true });
+		objectDefineProperty(target, name, { __proto__: null, get: get, set: set, enumerable: enumerable, configurable: true });
 		ramuneUtilBridge.whenNodeModuleLoads(id, function(exports) {
-			var descriptor = reflectGetOwnPropertyDescriptor(globalThis, name);
+			var descriptor = reflectGetOwnPropertyDescriptor(target, name);
 			if (descriptor !== undefined && objectHasOwn(descriptor, 'get') && descriptor.get === get) dataProperty(exports[name]);
 		});
 	}
+
+	// --- console ---
+	// Node's console has, after the operations console_runtime.js defines
+	// and in this order, the Console class of
+	// lib/internal/console/constructor.js (nodelib), loaded on first use,
+	// and V8's profile, profileEnd, timeStamp, context and createTask
+	// (src/builtins/builtins-console.cc). console_runtime.js defines the
+	// first three, as the global console of every runtime has them.
+	var nodeConsole = globalThis.console;
+	var consoleExtras = ['profile', 'profileEnd', 'timeStamp'];
+	var consoleExtraDescriptors = [];
+	for (var ci = 0; ci < consoleExtras.length; ci++) {
+		consoleExtraDescriptors[ci] = reflectGetOwnPropertyDescriptor(nodeConsole, consoleExtras[ci]);
+		delete nodeConsole[consoleExtras[ci]];
+	}
+	exposeLazyProperty(nodeConsole, 'Console', 'internal/console/constructor', true);
+	for (ci = 0; ci < consoleExtras.length; ci++) {
+		if (consoleExtraDescriptors[ci] !== undefined) objectDefineProperty(nodeConsole, consoleExtras[ci], consoleExtraDescriptors[ci]);
+	}
+	(function() {
+		var stringConstructor = String;
+		var parseIntFunction = parseInt;
+		var parseFloatFunction = parseFloat;
+		var errorConstructor = Error;
+		var typeErrorConstructor = TypeError;
+		var objectPrototype = Object.prototype;
+		var tasks = new WeakSet();
+		var weakSetAdd = uncurryThis(WeakSet.prototype.add);
+		var weakSetHas = uncurryThis(WeakSet.prototype.has);
+		// ToString, which V8's console methods apply to a label.
+		function toLabel(args) {
+			if (args.length === 0) return;
+			if (typeof args[0] === 'symbol') throw new typeErrorConstructor('Cannot convert a Symbol value to a string');
+			stringConstructor(args[0]);
+		}
+		// The conversions of V8's Formatter (builtins-console.cc) for the
+		// format string args[index]: %s converts its argument with String,
+		// whose result may hold more conversions, %d and %i with parseInt,
+		// %f with parseFloat; %c, %o, %O and %_ take an argument as it is.
+		function format(args, index) {
+			if (args.length < index + 2 || typeof args[index] !== 'string') return;
+			var state = { __proto__: null, text: args[index], offset: 0, outer: null };
+			index++;
+			while (state !== null && index < args.length) {
+				state.offset = stringIndexOf(state.text, '%', state.offset);
+				if (state.offset < 0 || state.offset === state.text.length - 1) {
+					state = state.outer;
+					continue;
+				}
+				var current = args[index];
+				var specifier = state.text[state.offset + 1];
+				var inner = null;
+				if (specifier === 'd' || specifier === 'i') {
+					if (typeof current !== 'symbol') parseIntFunction(current, 10);
+				} else if (specifier === 'f') {
+					if (typeof current !== 'symbol') parseFloatFunction(current, 10);
+				} else if (specifier === 's') {
+					inner = { __proto__: null, text: stringConstructor(current), offset: 0, outer: state };
+				} else if (specifier === '%') {
+					state.offset += 2;
+					continue;
+				} else if (specifier !== 'c' && specifier !== 'o' && specifier !== 'O' && specifier !== '_') {
+					state.offset++;
+					continue;
+				}
+				index++;
+				state.offset += 2;
+				if (inner !== null) state = inner;
+			}
+		}
+		function run() {
+			if (!weakSetHas(tasks, this)) throw new errorConstructor("'run' called with illegal receiver.");
+			var f = arguments[0];
+			if (typeof f !== 'function') throw new errorConstructor('First argument must be a function.');
+			return reflectApply(f, undefined, []);
+		}
+		var methods = {
+			// console.context(name): an object whose prototype is an empty
+			// object, with V8's console methods. They report to the
+			// inspector, which the runtime does not have, so they only convert
+			// their arguments as V8's do.
+			context(name) {
+				toLabel(arguments);
+				return {
+					__proto__: objectCreate(objectPrototype),
+					dir(value) {},
+					dirXml(value) {},
+					table(value) {},
+					groupEnd(value) {},
+					clear(value) {},
+					count(label) { toLabel(arguments); },
+					countReset(label) { toLabel(arguments); },
+					profile(label) { toLabel(arguments); },
+					profileEnd(label) { toLabel(arguments); },
+					debug(data) { format(arguments, 0); },
+					error(data) { format(arguments, 0); },
+					info(data) { format(arguments, 0); },
+					log(data) { format(arguments, 0); },
+					warn(data) { format(arguments, 0); },
+					trace(data) { format(arguments, 0); },
+					group(data) { format(arguments, 0); },
+					groupCollapsed(data) { format(arguments, 0); },
+					assert(condition) { format(arguments, 1); },
+					time(label) { toLabel(arguments); },
+					timeLog(label) { toLabel(arguments); },
+					timeEnd(label) { toLabel(arguments); },
+					timeStamp(label) { toLabel(arguments); },
+				};
+			},
+			// console.createTask(name): a task whose run(f) calls f. V8 tags
+			// the asynchronous stack traces of what f starts with the task,
+			// for the inspector.
+			createTask() {
+				var name = arguments[0];
+				if (typeof name !== 'string' || name.length === 0) throw new errorConstructor('First argument must be a non-empty string.');
+				var task = { run: run };
+				weakSetAdd(tasks, task);
+				return task;
+			},
+		};
+		objectDefineProperty(nodeConsole, 'context', { __proto__: null, value: methods.context, writable: true, enumerable: true, configurable: true });
+		objectDefineProperty(nodeConsole, 'createTask', { __proto__: null, value: methods.createTask, writable: true, enumerable: true, configurable: true });
+	})();
 
 	// Node prints warnings to stderr unless NODE_NO_WARNINGS is 1 (or
 	// --no-warnings is given, a flag the runtime does not have).
@@ -3196,10 +3323,10 @@ func nodeCompatJSSource() string {
 	objectDefineProperty(ramuneUtilBridge, 'setBuiltinModule', {
 		__proto__: null, value: setBuiltinModule, writable: false, enumerable: false, configurable: false
 	});
-	// require('console') is the global console as it was when the module
-	// loaded first (lib/console.js), sys is util (lib/sys.js, deprecated),
+	// require('console') is the global console as it was before user code
+	// ran (lib/console.js), sys is util (lib/sys.js, deprecated),
 	// and dns/promises is dns.promises.
-	defineBuiltinModule('console', function() { return globalThis.console; });
+	defineBuiltinModule('console', function() { return nodeConsole; });
 	defineBuiltinModule('sys', function() {
 		var sys = builtinModuleExports('util');
 		p.emitWarning('sys is deprecated. Use \x60node:util\x60 instead.', 'DeprecationWarning', 'DEP0025');

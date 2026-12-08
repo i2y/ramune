@@ -882,7 +882,7 @@ Properties: `url`, `title`, `loading`.
 
 ### Console Output
 
-`console` implements the Console Standard on both backends: all 19 operations (`log`, `info`, `debug`, `error`, `warn`, `assert`, `clear`, `count`, `countReset`, `dir`, `dirxml`, `group`, `groupCollapsed`, `groupEnd`, `table`, `time`, `timeLog`, `timeEnd` and `trace`) are available whether or not Node.js compatibility is enabled. Objects are inspected with the same Node.js-compatible inspector as `util.inspect`, but a format string follows the Console Standard rather than `util.format`, so `console.log('%d', 42.5)` prints `42` and `console.log('%s', { a: 1 })` prints `[object Object]` where `util.format` gives `42.5` and `{ a: 1 }`. `log` and the other stdout operations go to `os.Stdout` by default; `error`, `warn`, `trace` and `assert` go to `os.Stderr`. Use `WithStdout`/`WithStderr` to redirect:
+`console` implements the Console Standard on both backends: all 19 operations (`log`, `info`, `debug`, `error`, `warn`, `assert`, `clear`, `count`, `countReset`, `dir`, `dirxml`, `group`, `groupCollapsed`, `groupEnd`, `table`, `time`, `timeLog`, `timeEnd` and `trace`) are available whether or not Node.js compatibility is enabled, with the `profile`, `profileEnd` and `timeStamp` that browsers and Node.js also have (they report to a profiler, which Ramune does not have, so they do nothing). With Node.js compatibility, the console also has Node's `Console` class (`new console.Console({ stdout, stderr })`, from Node's own lib/internal/console/constructor.js) and V8's `context` and `createTask`, in the order of Node's console. Objects are inspected with the same Node.js-compatible inspector as `util.inspect`, but a format string follows the Console Standard rather than `util.format`, so `console.log('%d', 42.5)` prints `42` and `console.log('%s', { a: 1 })` prints `[object Object]` where `util.format` gives `42.5` and `{ a: 1 }`. `log` and the other stdout operations go to `os.Stdout` by default; `error`, `warn`, `trace` and `assert` go to `os.Stderr`. Use `WithStdout`/`WithStderr` to redirect:
 
 ```go
 var buf bytes.Buffer
@@ -1111,6 +1111,7 @@ Linux does not need JIT setup.
 | dgram | 70% (UDP) | | async_hooks | basic (AsyncLocalStorage) |
 | tty | 85% (isatty; ReadStream with setRawMode, in libuv's raw and io modes, restored when the stream closes or the program ends; WriteStream) | | module | Node's Module class and CommonJS loader: require and import() load through Module._load, _resolveFilename, _extensions, wrap and _compile, which scripts can replace (as pirates, module-alias and require-in-the-middle do); builtinModules, createRequire, findPackageJSON, require.main; resolution as Node's loaders do it (exports, imports, conditions, patterns, symbolic links); ESM-to-CJS for require; import() names a CommonJS module's exports as Node's lexer (merve, translated to Go) finds them; no registerHooks or source map API |
 | diagnostics_channel | 95% (Node's own lib/diagnostics_channel.js; no native channels) | | punycode | 100% (Node's own lib/punycode.js) |
+| console | 90% (Node's own Console class; the global console formats as the Console Standard says; console.table of a Map or Set iterator does not list its entries) | | | |
 
 ### Stream Classes
 

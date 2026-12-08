@@ -830,6 +830,53 @@ function buildModuleSupport() {
 		while (i < frames.length && (frames[i].line === undefined || P.StringPrototypeStartsWith(frames[i].script, 'node:'))) i++;
 		return frames[i];
 	}
+	// Error.captureStackTrace(object, constructorOpt) as V8 writes it, for a
+	// function constructorOpt that is on the stack (console.trace of
+	// internal/console/constructor): object.stack is object's
+	// Error.prototype.toString line, then a line for each frame that follows
+	// constructorOpt's, `    at name (location)` or `    at location`.
+	// JavaScriptCore's Error.captureStackTrace finds the frames, and its
+	// `name@location` lines are rewritten as console.trace of
+	// console_runtime.js rewrites them. Ekuma has no Error.captureStackTrace
+	// and writes V8's lines: the frames follow the first of a function named
+	// as constructorOpt.
+	function captureStackTrace(object, constructorOpt) {
+		var lines = [];
+		var i;
+		var line;
+		if (consoleBackend === 'ekuma') {
+			var nameDescriptor = typeof constructorOpt === 'function' ? reflectGetOwnPropertyDescriptor(constructorOpt, 'name') : undefined;
+			var name = nameDescriptor === undefined ? undefined : nameDescriptor.value;
+			var all = P.StringPrototypeSplit(new ErrorCtor().stack, '\n');
+			var found = false;
+			for (i = 0; i < all.length; i++) {
+				line = all[i];
+				if (P.StringPrototypeIndexOf(line, '    at ') !== 0) continue;
+				if (found) P.ArrayPrototypePush(lines, line);
+				else if (stackFrames(line)[0].name === name) found = true;
+			}
+		} else {
+			var holder = { __proto__: null };
+			P.ErrorCaptureStackTrace(holder, constructorOpt);
+			var stackDescriptor = reflectGetOwnPropertyDescriptor(holder, 'stack');
+			var frames = stackDescriptor !== undefined && typeof stackDescriptor.value === 'string' ? P.StringPrototypeSplit(stackDescriptor.value, '\n') : [];
+			for (i = 0; i < frames.length; i++) {
+				line = frames[i];
+				if (line === '' || line === '@' || line === 'global code' || line === 'global code@') continue;
+				var sign = P.StringPrototypeIndexOf(line, '@');
+				if (sign === -1) {
+					P.ArrayPrototypePush(lines, '    at ' + line);
+					continue;
+				}
+				var functionName = P.StringPrototypeSlice(line, 0, sign);
+				var location = P.StringPrototypeSlice(line, sign + 1) || '<unknown>';
+				P.ArrayPrototypePush(lines, '    at ' + (functionName ? functionName + ' (' + location + ')' : location));
+			}
+		}
+		var text = P.ErrorPrototypeToString(object);
+		for (i = 0; i < lines.length; i++) text += '\n' + lines[i];
+		P.ObjectDefineProperty(object, 'stack', { __proto__: null, value: text, writable: true, enumerable: false, configurable: true });
+	}
 	// The line lineNumber (from 1) of the source text, without its line
 	// terminator, or undefined if text has fewer lines.
 	var lineTerminatorRegExp = /\r\n?|[\n\u2028\u2029]/g;
@@ -1073,6 +1120,9 @@ function buildModuleSupport() {
 		locks: state.locksNative,
 		// The Go natives of nodebinding/os.js, process_methods.js and credentials.js.
 		os: state.osNative,
+		// V8's Error.captureStackTrace, for console.trace of
+		// internal/console/constructor.
+		captureStackTrace: captureStackTrace,
 		processMethods: state.processMethodsNative,
 		ownsProcessState: state.processMethodsNative !== undefined && state.processMethodsNative('ownsProcessState'),
 		reallyExit: function reallyExit(code) { state.reallyExitNative(code); },
@@ -1594,6 +1644,8 @@ function buildModuleSupport() {
 		'internal/trace_events': true,
 		'internal/async_context_frame': true,
 		'internal/util/debuglog': true,
+		'internal/cli_table': true,
+		'internal/console/constructor': true,
 		'internal/modules/esm/resolve': true,
 		'internal/modules/esm/get_format': true,
 		'events': true,

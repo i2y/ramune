@@ -33,6 +33,7 @@ var stringSliceRaw = String.prototype.slice;
 var numberToFixedRaw = Number.prototype.toFixed;
 var regExpExecRaw = RegExp.prototype.exec;
 var objectKeys = Object.keys;
+var objectGetOwnPropertyNames = Object.getOwnPropertyNames;
 var objectDefineProperty = Object.defineProperty;
 var objectCreate = Object.create;
 var objectSetPrototypeOf = Object.setPrototypeOf;
@@ -155,7 +156,13 @@ function writeLine(stream, text) {
 }
 
 var consoleObject = globalThis.console;
-if (consoleObject === undefined) {
+if (consoleObject !== undefined) {
+	// JavaScriptCore's console. Its methods are replaced below, and those the
+	// runtime does not define (record, screenshot, takeHeapSnapshot, ...) go,
+	// so that the console is the same on both engines.
+	var engineKeys = objectGetOwnPropertyNames(consoleObject);
+	for (var ki = 0; ki < engineKeys.length; ki++) delete consoleObject[engineKeys[ki]];
+} else {
 	// Web IDL namespace object creation.
 	// https://console.spec.whatwg.org/#console-namespace
 	consoleObject = {};
@@ -476,27 +483,42 @@ var traceOp = (...args) => {
 	printer('stderr', [message + (stack ? '\n' + stack : '')], true);
 };
 var warnOp = (...args) => { if (!fastLog('stderr', args)) logger('stderr', args); };
+// The profile, profileEnd and timeStamp that browsers and Node.js have
+// besides the standard's operations report to a profiler, which the runtime
+// does not have. As V8's do, they convert their first argument to a string.
+function labelToString(args) {
+	if (args.length === 0) return;
+	if (typeof args[0] === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+	stringCtor(args[0]);
+}
+var profileOp = (...args) => { labelToString(args); };
+var profileEndOp = (...args) => { labelToString(args); };
+var timeStampOp = (...args) => { labelToString(args); };
 
+// In the order of Node.js's console.
 var operations = {
-	assert: assertOp,
-	clear: clearOp,
-	count: countOp,
-	countReset: countResetOp,
-	debug: debugOp,
-	dir: dirOp,
-	dirxml: dirxmlOp,
-	error: errorOp,
-	group: groupOp,
-	groupCollapsed: groupCollapsedOp,
-	groupEnd: groupEndOp,
-	info: infoOp,
 	log: logOp,
-	table: tableOp,
+	info: infoOp,
+	debug: debugOp,
+	warn: warnOp,
+	error: errorOp,
+	dir: dirOp,
 	time: timeOp,
 	timeEnd: timeEndOp,
 	timeLog: timeLogOp,
 	trace: traceOp,
-	warn: warnOp
+	assert: assertOp,
+	clear: clearOp,
+	count: countOp,
+	countReset: countResetOp,
+	group: groupOp,
+	groupEnd: groupEndOp,
+	table: tableOp,
+	dirxml: dirxmlOp,
+	groupCollapsed: groupCollapsedOp,
+	profile: profileOp,
+	profileEnd: profileEndOp,
+	timeStamp: timeStampOp
 };
 var opNames = objectKeys(operations);
 for (var oi = 0; oi < opNames.length; oi++) {

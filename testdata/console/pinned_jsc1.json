@@ -1,0 +1,25 @@
+{
+  "0": {
+    "result": [
+      "get=function",
+      "set=function",
+      "enumerable=true",
+      "configurable=true"
+    ],
+    "reason": "Node's console.Console is a data property; Ramune's is an accessor until first used, which loads Node's lib/internal/console/constructor.js and turns it into the data property (V8 lazy data properties, which JavaScript cannot make)"
+  },
+  "13": {
+    "result": [
+      [
+        "out:┌─────────┐\n│ (index) │\n├─────────┤\n└─────────┘\n",
+        "out:┌─────────┐\n│ (index) │\n├─────────┤\n└─────────┘\n",
+        "out:┌─────────┐\n│ (index) │\n├─────────┤\n└─────────┘\n"
+      ],
+      [
+        "k",
+        1
+      ]
+    ],
+    "reason": "Node tables the entries of a Map or Set iterator without advancing it (V8's previewEntries); neither engine gives them, so Ramune tables the iterator as the object it is, as inspect does not list its entries"
+  }
+}

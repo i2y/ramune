@@ -411,7 +411,16 @@ func TestConsoleNamespaceShape(t *testing.T) {
 		var d = Object.getOwnPropertyDescriptor(globalThis, 'console');
 		var proto = Object.getPrototypeOf(console);
 		var names = ['assert','clear','count','countReset','debug','dir','dirxml','error','group','groupCollapsed','groupEnd','info','log','table','time','timeEnd','timeLog','trace','warn'];
+		// The standard's operations and the profile, profileEnd and
+		// timeStamp of browsers and Node.js, in the order of Node's console
+		// and the same on both engines.
+		var keys = 'log,info,debug,warn,error,dir,time,timeEnd,timeLog,trace,assert,clear,count,countReset,group,groupEnd,table,dirxml,groupCollapsed,profile,profileEnd,timeStamp';
 		return JSON.stringify({
+			keys: Object.keys(console).join(',') === keys && Object.getOwnPropertyNames(console).join(',') === keys,
+			extras: ['profile', 'profileEnd', 'timeStamp'].every(function(n) {
+				var f = console[n];
+				return f.length === 0 && f.name === n && f.prototype === undefined && f('label') === undefined;
+			}),
 			global: d && d.writable === true && d.enumerable === false && d.configurable === true,
 			tag: console[Symbol.toStringTag],
 			protoEmpty: proto !== Object.prototype && Object.getPrototypeOf(proto) === Object.prototype && Object.keys(proto).length === 0,
