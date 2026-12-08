@@ -311,7 +311,7 @@ func runCmd(args []string) {
 	fs.StringVar(&allowEnv, "allow-env", "", "allow env access (comma-separated vars)")
 	fs.StringVar(&allowRun, "allow-run", "", "allow subprocess execution (comma-separated cmds)")
 	var envFile string
-	fs.StringVar(&envFile, "env-file", "", "load environment variables from file (default: .env)")
+	fs.StringVar(&envFile, "env-file", "", "load environment variables from file (default: .env, .env.local)")
 	var location string
 	fs.StringVar(&location, "location", "", locationUsage)
 	fs.Parse(args)
@@ -902,8 +902,12 @@ func replBasicMode(rt *ramune.Runtime) {
 	}
 }
 
+// loadDotEnv sets the variables of envFile, or else of .env.local and .env,
+// that the environment does not have. A variable that is already set wins,
+// so the environment wins over both files and .env.local over .env, as in
+// Bun.
 func loadDotEnv(envFile string) {
-	files := []string{".env", ".env.local"}
+	files := []string{".env.local", ".env"}
 	if envFile != "" {
 		files = []string{envFile}
 	}
