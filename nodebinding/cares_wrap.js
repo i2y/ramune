@@ -30,6 +30,10 @@ function GetNameInfoReqWrap() {}
 function QueryReqWrap() {}
 
 const requests = new SafeMap();
+// A query holds its channel until it completes, as a QueryWrap holds its
+// ChannelWrap in cares_wrap.cc: a Resolver that nothing else references is
+// not destroyed, and its queries not cancelled, while they are in flight.
+const queryChannels = new SafeMap();
 const channels = new SafeMap();
 const channelIds = new WeakMap();
 const finalizers = new FinalizationRegistry((id) => natives('destroyChannel', id));
@@ -93,6 +97,7 @@ natives('onComplete', function(id, payloadText) {
   const req = requests.get(id);
   if (req === undefined) return;
   requests.delete(id);
+  queryChannels.delete(id);
   const payload = JSON.parse(payloadText);
   if (payload.kind === 'query') {
     finishQuery(req, payload);
@@ -103,10 +108,22 @@ natives('onComplete', function(id, payloadText) {
   }
 });
 
-function start(req, kind, args) {
+// start starts a request. A request that fails to start, which the native
+// abandons, is forgotten here too, as cares_wrap.cc deletes its wrap.
+function start(req, kind, args, channel) {
   const id = natives('request');
   requests.set(id, req);
-  return natives(kind, id, ...args);
+  if (channel !== undefined) queryChannels.set(id, channel);
+  let err;
+  try {
+    err = natives(kind, id, ...args);
+  } finally {
+    if (err !== 0) {
+      requests.delete(id);
+      queryChannels.delete(id);
+    }
+  }
+  return err;
 }
 
 function getaddrinfo(req, hostname, family, hints, order) {
@@ -134,7 +151,7 @@ class ChannelWrap {
 function queryMethod(name) {
   return function(req, hostname) {
     req.bindingName = name;
-    return start(req, 'query', [channelIds.get(this), name, hostname]);
+    return start(req, 'query', [channelIds.get(this), name, hostname], this);
   };
 }
 for (const name of ['queryAny', 'queryA', 'queryAaaa', 'queryCaa', 'queryCname', 'queryMx',

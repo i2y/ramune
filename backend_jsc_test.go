@@ -10,6 +10,13 @@ import (
 
 const testBackendEkuma = false
 
+// collectGarbageForTest runs a full collection on the engine thread. A
+// FinalizationRegistry callback of a collected object runs from the engine
+// thread's run loop.
+func collectGarbageForTest(r *Runtime) {
+	r.dispatch(r.collectGarbageLocked)
+}
+
 // engineCorpusSkips gives the cases of testdata/<dir>/<corpus> that the
 // engine cannot run, by index, with the reason.
 //
