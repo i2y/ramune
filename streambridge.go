@@ -2,7 +2,6 @@ package ramune
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +17,8 @@ type streamManager struct {
 	streams map[int]*managedStream
 	nextID  int
 	wakeFn  func()
+	// payloads holds the bytes of go2js chunks until the script takes them.
+	payloads *bytePayloadStore
 }
 
 // managedStream represents a single stream bridging Go and JS.
@@ -57,9 +58,11 @@ type managedStream struct {
 }
 
 type streamChunk struct {
-	Data string `json:"data"`           // base64-encoded binary data
-	Done bool   `json:"done,omitempty"` // true when stream ended
-	Err  string `json:"err,omitempty"`  // error message
+	// Payload is the id of the chunk's bytes in the runtime's byte payload
+	// store, which the script takes (__go_stream_bytes).
+	Payload int    `json:"payload,omitempty"`
+	Done    bool   `json:"done,omitempty"` // true when stream ended
+	Err     string `json:"err,omitempty"`  // error message
 	// The cause of an error that gives one (streamCausedError).
 	Cause  any `json:"cause,omitempty"`
 	Timing any `json:"timing,omitempty"`
@@ -108,7 +111,7 @@ func (sm *streamManager) createGoToJSWithTerminal(reader io.Reader, terminalValu
 	// The reader reads at most readAhead chunks ahead of the script: it
 	// waits while chunks the script has not taken fill them, as a fetch is
 	// suspended while its body's stream needs no more data.
-	const readAhead = 8
+	const readAhead = 4
 
 	go func() {
 		defer func() {
@@ -116,7 +119,8 @@ func (sm *streamManager) createGoToJSWithTerminal(reader io.Reader, terminalValu
 				c.Close()
 			}
 		}()
-		buf := make([]byte, 32768) // 32KB chunks
+		// Reads of 64 KiB, as libuv reads a socket in node.
+		buf := make([]byte, 64<<10)
 		for {
 			for {
 				s.mu.Lock()
@@ -141,9 +145,12 @@ func (sm *streamManager) createGoToJSWithTerminal(reader io.Reader, terminalValu
 
 			n, err := reader.Read(buf)
 			if n > 0 {
-				encoded := base64.StdEncoding.EncodeToString(buf[:n])
 				s.mu.Lock()
-				s.chunks = append(s.chunks, streamChunk{Data: encoded})
+				// A cancelled stream delivers no more data.
+				if !s.cancelled {
+					payload := sm.payloads.add(append([]byte(nil), buf[:n]...))
+					s.chunks = append(s.chunks, streamChunk{Payload: payload})
+				}
 				wanted := s.wanted
 				s.mu.Unlock()
 				// Data the script waits for goes to it at once.
@@ -316,6 +323,8 @@ func (sm *streamManager) cancelStream(id int) {
 	if s.direction == "go2js" {
 		s.mu.Lock()
 		s.cancelled = true
+		sm.dropPayloads(s.chunks)
+		s.chunks = terminalValuesOnly(s.chunks)
 		s.mu.Unlock()
 		if s.cancel != nil {
 			s.cancel()
@@ -380,7 +389,7 @@ func (sm *streamManager) processEvents(r *Runtime) {
 			continue
 		}
 		s.mu.Lock()
-		if chunks := s.takeLocked(); len(chunks) > 0 {
+		if chunks := sm.takeLocked(s); len(chunks) > 0 {
 			all = append(all, idChunks{id: id, chunks: chunks})
 		}
 		// A finished stream leaves once its chunks are all taken.
@@ -408,15 +417,17 @@ func (sm *streamManager) processEvents(r *Runtime) {
 // data comes before it, an error at once (it errors the stream, whose
 // queued data is then discarded anyway), and of a cancelled stream only
 // its terminal value. The other chunks wait, read ahead, for a pull.
-func (s *managedStream) takeLocked() []streamChunk {
+func (sm *streamManager) takeLocked(s *managedStream) []streamChunk {
 	if !s.deliverableLocked() {
 		return nil
 	}
 	chunks := s.chunks
 	switch {
 	case s.cancelled:
+		sm.dropPayloads(chunks)
 		chunks = terminalValuesOnly(chunks)
 	case chunks[len(chunks)-1].Err != "":
+		sm.dropPayloads(chunks)
 		chunks = chunks[len(chunks)-1:]
 	}
 	s.chunks = nil
@@ -426,6 +437,15 @@ func (s *managedStream) takeLocked() []streamChunk {
 	default:
 	}
 	return chunks
+}
+
+// dropPayloads discards the bytes of chunks that do not go to the script.
+func (sm *streamManager) dropPayloads(chunks []streamChunk) {
+	for _, c := range chunks {
+		if c.Payload != 0 {
+			sm.payloads.take(c.Payload)
+		}
+	}
 }
 
 // deliverableLocked reports whether a go2js stream has chunks takeLocked
@@ -450,7 +470,7 @@ func (sm *streamManager) pull(id int) []streamChunk {
 	}
 	s.mu.Lock()
 	s.wanted = true
-	chunks := s.takeLocked()
+	chunks := sm.takeLocked(s)
 	finished := s.finished && len(s.chunks) == 0
 	s.mu.Unlock()
 	if finished {
@@ -526,6 +546,7 @@ func (sm *streamManager) closeAll() {
 func (r *Runtime) installStreamBridge() error {
 	r.streamMgr = newStreamManager()
 	r.streamMgr.wakeFn = r.Wake
+	r.streamMgr.payloads = r.bytePayloads
 
 	if err := r.registerFuncLocked("__go_stream_create_js2go", func(args []any) (any, error) {
 		id := r.streamMgr.createJSToGo()
@@ -581,6 +602,17 @@ func (r *Runtime) installStreamBridge() error {
 		return err
 	}
 
+	// The bytes of a go2js chunk, which the script takes once.
+	if err := r.registerFuncLocked("__go_stream_bytes", func(args []any) (any, error) {
+		if len(args) < 1 {
+			return nil, fmt.Errorf("stream_bytes: id required")
+		}
+		id, _ := args[0].(float64)
+		return r.bytePayloads.take(int(id)), nil
+	}); err != nil {
+		return err
+	}
+
 	// The pull of a go2js stream's ReadableStream: the chunks read ahead,
 	// as JSON, or nothing when the next ones come through the event queue.
 	if err := r.registerFuncLocked("__go_stream_pull", func(args []any) (any, error) {
@@ -618,29 +650,6 @@ func (r *Runtime) installStreamBridge() error {
 func streamBridgeJSSource() string {
 	return `
 (function() {
-	// Decode base64 to Uint8Array.
-	function __b64toBytes(b64) {
-		var binary;
-		if (typeof atob === 'function') {
-			binary = atob(b64);
-		} else {
-			var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-			var str = b64.replace(/=+$/, '');
-			binary = '';
-			for (var k = 0; k < str.length; k += 4) {
-				var a = chars.indexOf(str[k]), b2 = chars.indexOf(str[k+1]);
-				var c = str.length > k+2 ? chars.indexOf(str[k+2]) : 64;
-				var d = str.length > k+3 ? chars.indexOf(str[k+3]) : 64;
-				binary += String.fromCharCode((a<<2)|(b2>>4));
-				if (c !== 64) binary += String.fromCharCode(((b2&15)<<4)|(c>>2));
-				if (d !== 64) binary += String.fromCharCode(((c&3)<<6)|d);
-			}
-		}
-		var bytes = new Uint8Array(binary.length);
-		for (var j = 0; j < binary.length; j++) bytes[j] = binary.charCodeAt(j);
-		return bytes;
-	}
-
 	// The ReadableStreams of go2js streams, by stream ID: each one's record
 	// ({streamId, controller, options, ended, delivering, pullWaiting}). A
 	// record is held weakly, so that a stream nobody can read any more is
@@ -665,8 +674,17 @@ func streamBridgeJSSource() string {
 		return new Error(chunk.err);
 	}
 
+	// Discard the bytes of chunks no stream takes.
+	function __streamDropPayloads(chunks) {
+		for (var i = 0; i < chunks.length; i++) {
+			if (chunks[i].payload) __go_stream_bytes(chunks[i].payload);
+		}
+	}
+
 	// Deliver nothing more from Go to a stream.
 	function __streamForget(streamId) {
+		var buffered = __streamBuffered[streamId];
+		if (buffered) __streamDropPayloads(buffered);
 		delete __streamReadables[streamId];
 		delete __streamPulling[streamId];
 		delete __streamBuffered[streamId];
@@ -753,8 +771,9 @@ func streamBridgeJSSource() string {
 				if (drained) __streamEnded(record);
 				return true;
 			}
-			if (chunk.data) {
-				try { controller.enqueue(__b64toBytes(chunk.data)); } catch(e) {}
+			if (chunk.payload) {
+				var bytes = __go_stream_bytes(chunk.payload);
+				try { controller.enqueue(bytes); } catch(e) {}
 			}
 		}
 		return false;
@@ -796,6 +815,7 @@ func streamBridgeJSSource() string {
 				record = ref.deref();
 				if (!record) {
 					// Its ReadableStream was collected.
+					__streamDropPayloads(chunks);
 					__streamForget(id);
 					__go_stream_cancel(+id);
 					continue;
@@ -806,7 +826,7 @@ func streamBridgeJSSource() string {
 				// cancelled stream's chunks carry only its terminal value.
 				for (var k = 0; k < chunks.length; k++) {
 					var chunk = chunks[k];
-					if (!chunk.data && !chunk.done && !chunk.err) continue;
+					if (!chunk.payload && !chunk.done && !chunk.err) continue;
 					if (!__streamBuffered[id]) __streamBuffered[id] = [];
 					__streamBuffered[id].push(chunk);
 				}
