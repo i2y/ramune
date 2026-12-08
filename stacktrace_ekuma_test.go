@@ -93,15 +93,16 @@ func TestPrepareStackTraceCallSites(t *testing.T) {
 }
 
 // Node's errors are formatted by Node's prepareStackTraceCallback, and the
-// frames of Node's own functions are left out (hideStackFrames).
+// frames of Node's own functions are left out (hideStackFrames). path.posix
+// is Node's lib/path.js on every platform (fs on Windows is not Node's yet).
 func TestNodeErrorStackOnEkuma(t *testing.T) {
 	r, err := New(NodeCompat())
 	if err != nil {
 		t.Skipf("New: %v", err)
 	}
 	defer r.Close()
-	got := evalString(t, r, `(() => { try { require('fs').readFileSync({}); } catch (e) { return e.stack.split('\n').slice(0, 2).join('|'); } })()`)
-	if !strings.HasPrefix(got, `TypeError [ERR_INVALID_ARG_TYPE]: The "path" argument must be of type string or an instance of Buffer or URL. Received an instance of Object|    at Object.openSync (node:fs:`) {
+	got := evalString(t, r, `(() => { try { require('path').posix.join({}); } catch (e) { return e.stack.split('\n').slice(0, 2).join('|'); } })()`)
+	if !strings.HasPrefix(got, `TypeError [ERR_INVALID_ARG_TYPE]: The "path" argument must be of type string. Received an instance of Object|    at Object.join (node:path:`) {
 		t.Fatalf("stack = %q", got)
 	}
 	if got := evalString(t, r, `require('vm').runInNewContext('typeof Error.captureStackTrace + typeof Error.stackTraceLimit')`); got != "functionnumber" {
