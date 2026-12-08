@@ -47,6 +47,8 @@ type fsWork struct {
 	// ReadFileJob's AfterThreadPoolWork closes a descriptor it would have
 	// handed back.
 	discard func(result any)
+	// complete, when set, receives the result in place of w.mgr.complete.
+	complete func(w *fsWork, result, record any)
 }
 
 // fsThreadpoolSize is init_threads' thread count: UV_THREADPOOL_SIZE as
@@ -121,7 +123,11 @@ func fsWorker() {
 		w.started = true
 		fsPool.mu.Unlock()
 		result, record := w.run()
-		w.mgr.complete(w, result, record)
+		if w.complete != nil {
+			w.complete(w, result, record)
+		} else {
+			w.mgr.complete(w, result, record)
+		}
 	}
 }
 

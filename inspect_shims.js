@@ -600,6 +600,7 @@ function ensureNodeLoader() {
 			readableStreamCancel: startupReadableStreamCancel,
 			zlibNatives: startupZlibNatives,
 			fsNative: startupFsNative,
+			dnsNative: startupDNSNative,
 			stdioNative: startupStdioNative,
 			nodeURL: startupNodeURL,
 			signalNative: startupSignalNative,
@@ -710,6 +711,7 @@ var startupQueueClose;
 // internal timers, which nodebinding/fs.js's StatWatcher polls with as
 // libuv's uv_fs_poll does: schedule, cancel, setKeepAlive and now.
 var startupFsNative;
+var startupDNSNative;
 var startupStdioNative;
 // The Go native of the url and encoding_binding bindings (url_node.go).
 var startupNodeURL;
@@ -885,6 +887,10 @@ function captureStartupGlobals() {
 	if (typeof globalObject.__go_fs === 'function') {
 		startupFsNative = globalObject.__go_fs;
 		delete globalObject.__go_fs;
+	}
+	if (typeof globalObject.__go_dns === 'function') {
+		startupDNSNative = globalObject.__go_dns;
+		delete globalObject.__go_dns;
 	}
 	// The native of the read handles (stdio_read.go), whose guess(fd) is
 	// uv_guess_handle.

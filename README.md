@@ -1102,7 +1102,7 @@ Linux does not need JIT setup.
 | crypto | 85% (+ crypto.subtle) | | url | 95% (Node's own lib/url.js over Ramune's WHATWG URL) |
 | stream | 95% (Node's own lib/stream.js and internal streams) | | Buffer | 99% (Node's own lib/buffer.js and string_decoder) |
 | http/https | 80% (createServer with streaming response) | | assert | 95% (Node's own lib/assert.js and assert/strict; the message of a failed assert.ok shows the source of the call in the modules the loader compiles, after the CommonJS compile for ES modules and TypeScript; not in eval code) |
-| http2 | 75% (connect, createServer, trailers, multiplexing) | | dns | basic |
+| http2 | 75% (connect, createServer, trailers, multiplexing) | | dns | 95% (Node's own lib/dns.js and dns/promises over ports of cares_wrap and c-ares 1.34.9's query engine: lookup and lookupService through the system's getaddrinfo/getnameinfo, Resolver, setServers/getServers, every resolve type with TTLs, TCP fallback, cancellation) |
 | net/tls | 70% (+ net.createServer) | | readline | 95% (Node's own lib/readline.js and readline/promises) |
 | worker_threads | 90% (Node's Worker and MessagePort API, env option and SHARE_ENV, structured clone, SharedArrayBuffer, Atomics.waitAsync, worker_threads.locks; terminate() stops busy workers; no resource limits) | | querystring | 100% (Node's own lib/querystring.js) |
 | vm | 70% | | perf_hooks | basic |

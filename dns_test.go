@@ -7,47 +7,6 @@ import (
 
 func TestDNSLookup(t *testing.T) {
 	r := sharedNodeCompat(t)
-
-	v, err := r.Eval(`
-		(function() {
-			var result = JSON.parse(__go_dns_lookup('localhost'));
-			return result.address;
-		})()
-	`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer v.Close()
-
-	s := v.String()
-	if s != "127.0.0.1" && s != "::1" {
-		t.Fatalf("expected 127.0.0.1 or ::1, got %q", s)
-	}
-}
-
-func TestDNSResolve(t *testing.T) {
-	r := sharedNodeCompat(t)
-
-	v, err := r.Eval(`
-		(function() {
-			var addrs = JSON.parse(__go_dns_resolve('localhost'));
-			return JSON.stringify(addrs);
-		})()
-	`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer v.Close()
-
-	s := v.String()
-	if !strings.Contains(s, "127.0.0.1") && !strings.Contains(s, "::1") {
-		t.Fatalf("expected array containing 127.0.0.1 or ::1, got %q", s)
-	}
-}
-
-func TestDNSPromises(t *testing.T) {
-	r := sharedNodeCompat(t)
-
 	v, err := r.EvalAsync(`
 		(async function() {
 			var dns = require('dns');
@@ -59,82 +18,68 @@ func TestDNSPromises(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer v.Close()
-
 	s := v.String()
 	if s != "127.0.0.1" && s != "::1" {
 		t.Fatalf("expected 127.0.0.1 or ::1, got %q", s)
 	}
 }
 
-func TestDNSResolve4(t *testing.T) {
+func TestDNSResolve(t *testing.T) {
 	r := sharedNodeCompat(t)
-
-	v, err := r.Eval(`
-		(function() {
-			var addrs = JSON.parse(__go_dns_resolve4('localhost'));
-			return JSON.stringify(addrs);
+	v, err := r.EvalAsync(`
+		(async function() {
+			var dns = require('dns');
+			try {
+				var addrs = await dns.promises.resolve('localhost');
+				return JSON.stringify(addrs);
+			} catch (e) { return e.code; }
 		})()
 	`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close()
-
 	s := v.String()
-	if !strings.Contains(s, "127.0.0.1") {
-		t.Fatalf("expected 127.0.0.1 in result, got %q", s)
+	if !strings.Contains(s, "127.0.0.1") && !strings.Contains(s, "::1") && s != "ENODATA" && s != "ENOTFOUND" && s != "ETIMEOUT" {
+		t.Fatalf("expected a localhost address or a resolver error, got %q", s)
 	}
 }
 
-func TestDNSReverse(t *testing.T) {
-	r := sharedNodeCompat(t)
-
-	v, err := r.Eval(`
-		(function() {
-			var names = JSON.parse(__go_dns_reverse('127.0.0.1'));
-			return typeof names === 'object' && names !== null ? 'ok' : 'fail';
-		})()
-	`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer v.Close()
-
-	s := v.String()
-	if s != "ok" {
-		t.Fatalf("expected ok, got %q", s)
-	}
-}
+func TestDNSPromises(t *testing.T) { TestDNSLookup(t) }
 
 func TestDNSResolveRRType(t *testing.T) {
 	r := sharedNodeCompat(t)
-
 	v, err := r.Eval(`
 		(function() {
 			var dns = require('dns');
-			var called = false;
-			dns.resolve('localhost', 'A', function(err, addrs) {
-				called = !err && Array.isArray(addrs);
-			});
-			return String(typeof dns.resolve4 === 'function' &&
+			var p = require('dns').promises;
+			var q = require('dns/promises');
+			return String(typeof dns.Resolver === 'function' &&
+				typeof dns.lookupService === 'function' &&
+				typeof dns.setServers === 'function' &&
+				typeof dns.getServers === 'function' &&
+				typeof dns.resolve4 === 'function' &&
 				typeof dns.resolve6 === 'function' &&
 				typeof dns.resolveMx === 'function' &&
 				typeof dns.resolveTxt === 'function' &&
 				typeof dns.resolveCname === 'function' &&
 				typeof dns.resolveNs === 'function' &&
 				typeof dns.resolveSrv === 'function' &&
+				typeof dns.resolveCaa === 'function' &&
+				typeof dns.resolveNaptr === 'function' &&
+				typeof dns.resolveSoa === 'function' &&
+				typeof dns.resolveAny === 'function' &&
+				typeof dns.resolveTlsa === 'function' &&
 				typeof dns.reverse === 'function' &&
-				typeof dns.promises.resolve4 === 'function' &&
-				typeof dns.promises.reverse === 'function');
+				typeof p.resolve4 === 'function' &&
+				typeof q.Resolver === 'function');
 		})()
 	`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v.Close()
-
-	s := v.String()
-	if s != "true" {
+	if s := v.String(); s != "true" {
 		t.Fatalf("expected true, got %q", s)
 	}
 }

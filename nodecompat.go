@@ -236,8 +236,8 @@ func (r *Runtime) installNodeCompat() error {
 		return err
 	}
 
-	// Install the dns module (setBuiltinModule, set up above).
-	if err := r.installDNS(); err != nil {
+	// The natives of nodebinding/cares_wrap.js, captured for the lazy graph.
+	if err := r.installDNSNodeLocked(); err != nil {
 		return err
 	}
 
@@ -3401,7 +3401,9 @@ func nodeCompatJSSource() string {
 		'url': true,
 		'assert': true,
 		'assert/strict': true,
-		'os': true
+		'os': true,
+		'dns': true,
+		'dns/promises': true
 	};
 	objectDefineProperty(ramuneUtilBridge, 'defineBuiltinModule', {
 		__proto__: null, value: defineBuiltinModule, writable: false, enumerable: false, configurable: false

@@ -1113,6 +1113,7 @@ function buildModuleSupport() {
 		// The Go native of nodebinding/fs.js and fs_dir.js, fs(op, ...), and
 		// the event loop's internal timers (StatWatcher's).
 		fs: state.fsNative,
+		dns: state.dnsNative,
 		loopTimers: state.loopTimers,
 		// The Go native of nodebinding/signal_wrap.js, signal(op, ...).
 		signal: state.signalNative,
@@ -1162,6 +1163,7 @@ function buildModuleSupport() {
 		string_decoder: 'binding:string_decoder',
 		icu: 'binding:icu',
 		zlib: 'binding:zlib',
+		cares_wrap: 'binding:cares_wrap',
 		uv: 'binding:uv',
 		fs: 'binding:fs',
 		fs_dir: 'binding:fs_dir',
@@ -1681,6 +1683,12 @@ function buildModuleSupport() {
 		'internal/readline/utils': true,
 		'internal/repl/history': true,
 		'zlib': true,
+		'dns': true,
+		'dns/promises': true,
+		'internal/dns/utils': true,
+		'internal/dns/callback_resolver': true,
+		'internal/dns/promises': true,
+		'binding:cares_wrap': true,
 		'binding:string_bytes': true,
 		'binding:buffer': true,
 		'binding:string_decoder': true,
@@ -1783,6 +1791,51 @@ function buildModuleSupport() {
 		'internal/source_map/source_map_cache': sourceMapCacheModule,
 		'internal/crypto/keys': cryptoKeysModule,
 	};
+	shims['internal/net'] = {
+		__proto__: null,
+		isIPv4: function isIPv4(s) { return isIPv4String(s); },
+		isIPv6: function isIPv6(s) { return isIPv6String(s); },
+		isIP: function isIP(s) { return isIPv4String(s) ? 4 : isIPv6String(s) ? 6 : 0; },
+	};
+	shims['internal/perf/observe'] = {
+		__proto__: null,
+		hasObserver: function hasObserver() { return false; },
+		startPerf: function startPerf() {},
+		stopPerf: function stopPerf() {},
+	};
+	function isIPv4String(s) {
+		if (typeof s !== 'string') return false;
+		var p = s.split('.');
+		if (p.length !== 4) return false;
+		for (var i = 0; i < 4; i++) {
+			if (!/^(0|[1-9]\d{0,2})$/.test(p[i]) || +p[i] > 255) return false;
+		}
+		return true;
+	}
+	function isIPv6String(s) {
+		if (typeof s !== 'string' || s.length === 0 || s.length > 45) return false;
+		if (!/^[0-9A-Fa-f:.]+$/.test(s)) return false;
+		if ((s.match(/::/g) || []).length > 1 || s.indexOf(':::') >= 0) return false;
+		var sides = s.split('::');
+		if (sides.length > 2) return false;
+		function half(x) {
+			if (x === '') return [];
+			var h = x.split(':');
+			for (var i = 0; i < h.length; i++) {
+				if (h[i].indexOf('.') >= 0) { if (i !== h.length - 1 || !isIPv4String(h[i])) return null; }
+				else if (!/^[0-9A-Fa-f]{1,4}$/.test(h[i])) return null;
+			}
+			return h;
+		}
+		var a = half(sides[0]);
+		if (a === null) return false;
+		if (sides.length === 1) return a.length === 8 || (a.length === 7 && a[6].indexOf('.') >= 0);
+		var b = half(sides[1]);
+		if (b === null) return false;
+		var n = a.length + b.length;
+		if (b.length && b[b.length - 1].indexOf('.') >= 0) n++;
+		return n < 8;
+	}
 	// The shims built when first required.
 	var shimFactories = {
 		__proto__: null,
