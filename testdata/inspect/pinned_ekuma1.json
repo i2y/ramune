@@ -1,5 +1,4 @@
 {
  "84": "[Object: null prototype] {}",
- "94": "{\n  a: [Getter: <Inspection threw (Error: boom\n      at Object.get a (<eval>:1:21)\n      at formatProperty (node:internal/util/inspect:2722:21)\n      at formatRaw (node:internal/util/inspect:1512:9)\n      at formatValue (node:internal/util/inspect:1255:19)\n      at <eval>:17:32)>]\n}",
- "160": "EVAL-THREW: TypeError"
+ "94": "{\n  a: [Getter: <Inspection threw (Error: boom\n      at Object.get a (<eval>:1:21)\n      at formatProperty (node:internal/util/inspect:2722:21)\n      at formatRaw (node:internal/util/inspect:1512:9)\n      at formatValue (node:internal/util/inspect:1255:19)\n      at <eval>:17:32)>]\n}"
 }

@@ -603,6 +603,7 @@ function ensureNodeLoader() {
 			dnsNative: startupDNSNative,
 			netNative: startupNetNative,
 			httpParserNative: startupHTTPParserNative,
+			stackTraceHooks: startupStackTraceHooks,
 			stdioNative: startupStdioNative,
 			nodeURL: startupNodeURL,
 			signalNative: startupSignalNative,
@@ -726,6 +727,8 @@ var startupDNSNative;
 var startupNetNative;
 // The Go native of the http_parser binding (http_parser_node.go).
 var startupHTTPParserNative;
+// The hooks of V8's stack trace API on Ekuma (stacktrace_ekuma.js).
+var startupStackTraceHooks;
 var startupStdioNative;
 // The Go native of the url and encoding_binding bindings (url_node.go).
 var startupNodeURL;
@@ -913,6 +916,10 @@ function captureStartupGlobals() {
 	if (typeof globalObject.__go_http_parser === 'function') {
 		startupHTTPParserNative = globalObject.__go_http_parser;
 		delete globalObject.__go_http_parser;
+	}
+	if (globalObject.__ramuneStackTrace !== undefined) {
+		startupStackTraceHooks = globalObject.__ramuneStackTrace;
+		delete globalObject.__ramuneStackTrace;
 	}
 	// The native of the read handles (stdio_read.go), whose guess(fd) is
 	// uv_guess_handle.

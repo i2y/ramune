@@ -274,6 +274,13 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 		return
 	}
 
+	// V8's stack trace API, before the console's shims take the built-ins
+	// they use (Error.captureStackTrace among them).
+	if err := r.installStackTraceAPI(r.vm.InitialRealm(), true); err != nil {
+		initErr <- fmt.Errorf("ramune: failed to install the stack trace API: %w", err)
+		return
+	}
+
 	// Install event loop (always — provides working setTimeout/setInterval).
 	if err := r.installEventLoop(); err != nil {
 		initErr <- fmt.Errorf("ramune: failed to install event loop: %w", err)

@@ -497,9 +497,9 @@ const consoleMethods = {
       name: 'Trace',
       message: this[kFormatForStderr](args),
     };
-    // Ramune: neither engine's Error.captureStackTrace writes V8's stack
-    // trace (JSC writes its own lines and no first line, Ekuma has none), so
-    // the binding writes it for the frames that follow this one.
+    // Ramune: JavaScriptCore's Error.captureStackTrace writes its own lines
+    // and no first line, so the binding writes V8's stack trace for the
+    // frames that follow this one (on Ekuma it is Error.captureStackTrace).
     internalBinding('ramune').captureStackTrace(err, trace);
     this.error(err.stack);
   },

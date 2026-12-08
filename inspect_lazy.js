@@ -58,6 +58,11 @@ var isBooleanObject = ctx.isBooleanObject;
 var isBigIntObject = ctx.isBigIntObject;
 var isSymbolObject = ctx.isSymbolObject;
 var consoleBackend = ctx.consoleBackend;
+// The trace that the engine recorded for an error object, which the walkers
+// of raw traces below read: on Ekuma, V8's stack trace API
+// (stacktrace_ekuma.js) formats what stack reads, as V8 does.
+var stackTraceHooks = state.stackTraceHooks;
+var rawErrorStack = stackTraceHooks !== undefined ? stackTraceHooks.rawStack : function(error) { return error.stack; };
 var startupGlobalNames = ctx.startupGlobalNames;
 var SymbolPrototypeGetDescription = ctx.SymbolPrototypeGetDescription;
 var inspectPromiseHook = ctx.inspectPromiseHook;
@@ -655,7 +660,7 @@ function buildModuleSupport() {
 		var userLimit = writable ? limitDescriptor.value : undefined;
 		if (writable) ErrorCtor.stackTraceLimit = limit + 1;
 		try {
-			stack = new ErrorCtor().stack;
+			stack = rawErrorStack(new ErrorCtor());
 		} finally {
 			if (writable) ErrorCtor.stackTraceLimit = userLimit;
 		}
@@ -743,7 +748,7 @@ function buildModuleSupport() {
 	var supportScriptName = null;
 	function moduleSupportScriptName() {
 		if (supportScriptName === null) {
-			var frames = stackCallFrames(new ErrorCtor().stack);
+			var frames = stackCallFrames(rawErrorStack(new ErrorCtor()));
 			supportScriptName = frames.length > 0 && frames[0].name === 'moduleSupportScriptName' ? frames[0].script : undefined;
 		}
 		return supportScriptName;
@@ -762,7 +767,7 @@ function buildModuleSupport() {
 			var stack;
 			if (settable) ErrorCtor.stackTraceLimit = limit;
 			try {
-				stack = new ErrorCtor().stack;
+				stack = rawErrorStack(new ErrorCtor());
 			} finally {
 				if (settable) ErrorCtor.stackTraceLimit = limitDescriptor.value;
 			}
@@ -854,7 +859,7 @@ function buildModuleSupport() {
 	// this binding: the first that follows this script's frames, those of
 	// Node's modules (node:*) and those of native code.
 	function callerFrame() {
-		var frames = stackFrames(new ErrorCtor().stack);
+		var frames = stackFrames(rawErrorStack(new ErrorCtor()));
 		var ownScript = moduleSupportScriptName();
 		var i = 0;
 		while (i < frames.length && frames[i].script === ownScript) i++;
@@ -866,43 +871,33 @@ function buildModuleSupport() {
 	// internal/console/constructor): object.stack is object's
 	// Error.prototype.toString line, then a line for each frame that follows
 	// constructorOpt's, `    at name (location)` or `    at location`.
-	// JavaScriptCore's Error.captureStackTrace finds the frames, and its
-	// `name@location` lines are rewritten as console.trace of
-	// console_runtime.js rewrites them. Ekuma has no Error.captureStackTrace
-	// and writes V8's lines: the frames follow the first of a function named
-	// as constructorOpt.
+	// Ekuma's is V8's (stacktrace_ekuma.js). JavaScriptCore's
+	// Error.captureStackTrace finds the frames, and its `name@location`
+	// lines are rewritten as console.trace of console_runtime.js rewrites
+	// them.
 	function captureStackTrace(object, constructorOpt) {
+		if (consoleBackend === 'ekuma') {
+			P.ErrorCaptureStackTrace(object, constructorOpt);
+			return;
+		}
 		var lines = [];
 		var i;
 		var line;
-		if (consoleBackend === 'ekuma') {
-			var nameDescriptor = typeof constructorOpt === 'function' ? reflectGetOwnPropertyDescriptor(constructorOpt, 'name') : undefined;
-			var name = nameDescriptor === undefined ? undefined : nameDescriptor.value;
-			var all = P.StringPrototypeSplit(new ErrorCtor().stack, '\n');
-			var found = false;
-			for (i = 0; i < all.length; i++) {
-				line = all[i];
-				if (P.StringPrototypeIndexOf(line, '    at ') !== 0) continue;
-				if (found) P.ArrayPrototypePush(lines, line);
-				else if (stackFrames(line)[0].name === name) found = true;
+		var holder = { __proto__: null };
+		P.ErrorCaptureStackTrace(holder, constructorOpt);
+		var stackDescriptor = reflectGetOwnPropertyDescriptor(holder, 'stack');
+		var frames = stackDescriptor !== undefined && typeof stackDescriptor.value === 'string' ? P.StringPrototypeSplit(stackDescriptor.value, '\n') : [];
+		for (i = 0; i < frames.length; i++) {
+			line = frames[i];
+			if (line === '' || line === '@' || line === 'global code' || line === 'global code@') continue;
+			var sign = P.StringPrototypeIndexOf(line, '@');
+			if (sign === -1) {
+				P.ArrayPrototypePush(lines, '    at ' + line);
+				continue;
 			}
-		} else {
-			var holder = { __proto__: null };
-			P.ErrorCaptureStackTrace(holder, constructorOpt);
-			var stackDescriptor = reflectGetOwnPropertyDescriptor(holder, 'stack');
-			var frames = stackDescriptor !== undefined && typeof stackDescriptor.value === 'string' ? P.StringPrototypeSplit(stackDescriptor.value, '\n') : [];
-			for (i = 0; i < frames.length; i++) {
-				line = frames[i];
-				if (line === '' || line === '@' || line === 'global code' || line === 'global code@') continue;
-				var sign = P.StringPrototypeIndexOf(line, '@');
-				if (sign === -1) {
-					P.ArrayPrototypePush(lines, '    at ' + line);
-					continue;
-				}
-				var functionName = P.StringPrototypeSlice(line, 0, sign);
-				var location = P.StringPrototypeSlice(line, sign + 1) || '<unknown>';
-				P.ArrayPrototypePush(lines, '    at ' + (functionName ? functionName + ' (' + location + ')' : location));
-			}
+			var functionName = P.StringPrototypeSlice(line, 0, sign);
+			var location = P.StringPrototypeSlice(line, sign + 1) || '<unknown>';
+			P.ArrayPrototypePush(lines, '    at ' + (functionName ? functionName + ' (' + location + ')' : location));
 		}
 		var text = P.ErrorPrototypeToString(object);
 		for (i = 0; i < lines.length; i++) text += '\n' + lines[i];
@@ -1068,6 +1063,12 @@ function buildModuleSupport() {
 		},
 		getErrorSourcePositions: getErrorSourcePositions,
 		exitCodes: { __proto__: null, kNoFailure: 0 },
+		// V8's PrepareStackTraceCallback, which formats each stack: on Ekuma
+		// the stack trace API's (stacktrace_ekuma.js); JavaScriptCore formats
+		// its stacks itself.
+		setPrepareStackTraceCallback: function setPrepareStackTraceCallback(callback) {
+			if (stackTraceHooks !== undefined) stackTraceHooks.setPrepareStackTraceCallback(callback);
+		},
 	};
 	// internalBinding('constants'), made on first use: os and fs are the
 	// objects of os.constants and fs.constants (nodeConstants in
@@ -2045,6 +2046,11 @@ function buildModuleSupport() {
 		'internal/util/debuglog': function(exports) { exports.initializeDebugEnv(state.process.env.NODE_DEBUG); },
 		// Node's pre-execution adds the extensions of its flags.
 		'internal/modules/esm/get_format': function(exports) { exports.initializeExtensionFormatMap(); },
+		// setupPrepareStackTrace of Node's bootstrap: Node's callback formats
+		// stacks (a Node error's first line has its code). Node also makes
+		// Error.prepareStackTrace its default there, which a lazy graph
+		// cannot do before the module loads.
+		'internal/errors': function(exports) { internalBinding('errors').setPrepareStackTraceCallback(exports.prepareStackTraceCallback); },
 	};
 	function runLoadHooks(id, exports) {
 		var step = bootstrapSteps[id];

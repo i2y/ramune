@@ -572,14 +572,6 @@ func TestUtilInspectNodeExpectations(t *testing.T) {
 				script = fmt.Sprintf("(function(){var value=(0,eval)(\"(\"+%s+\")\");return require('util').inspect(value,%s)})()", strconv.Quote(tc.expr), opts)
 			}
 			v, err := r.Eval(script)
-			if caseIndex == 160 && testBackendEkuma {
-				// Ekuma's Error.prototype.stack setter rejects undefined before
-				// inspection begins.
-				if err == nil || !strings.Contains(err.Error(), "stack setter") {
-					t.Fatalf("expected Ekuma stack setter error, got %v", err)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatalf("Eval: %v", err)
 			}

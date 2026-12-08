@@ -1,6 +1,6 @@
 {
  "32": "<ref *1> [Function: foo] {\n  [length]: 0,\n  [name]: 'foo',\n  [arguments]: [Getter],\n  [caller]: [Getter],\n  [prototype]: { [constructor]: [Circular *1] }\n}",
- "167": "Error: shown hidden\n    at h (h:1:1) {\n  [message]: 'shown hidden',\n  stack: 'Error: shown hidden\\n    at h (h:1:1)'\n}",
+ "167": "Error: shown hidden\n    at h (h:1:1) {\n  [message]: 'shown hidden',\n  [stack]: [Getter/Setter]\n}",
  "188": "[Map Iterator] { <items unknown> }",
  "189": "[Set Iterator] { <items unknown> }",
  "199": "WeakMap { <items unknown> }",

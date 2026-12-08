@@ -32,9 +32,13 @@ func (r *Runtime) installVM() error {
 	r.vmMgr = mgr
 
 	if err := r.registerFuncLocked("__go_vm_create_context", func(args []any) (any, error) {
+		realm := r.vm.NewRealm()
+		if err := r.installStackTraceAPI(realm, false); err != nil {
+			return nil, err
+		}
 		id := mgr.nextID
 		mgr.nextID++
-		mgr.contexts[id] = r.vm.NewRealm()
+		mgr.contexts[id] = realm
 		return float64(id), nil
 	}); err != nil {
 		return err

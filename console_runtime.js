@@ -7,6 +7,11 @@
 'use strict';
 
 var utilBridge = globalThis.__ramuneUtil;
+// Ekuma's trace of an error, which console.trace reads as the engine
+// recorded it (V8's stack trace API, stacktrace_ekuma.js, formats stack
+// reads); JavaScriptCore's is the stack property.
+var stackTraceHooks = globalThis.__ramuneStackTrace;
+var rawErrorStack = stackTraceHooks !== undefined ? stackTraceHooks.rawStack : function(error) { return error.stack; };
 var loadUtilModule = utilBridge.load;
 var inspectTypes = utilBridge.types;
 
@@ -549,7 +554,7 @@ var traceOp = (...args) => {
 	if (args.length) message = 'Trace: ' + message;
 	var e;
 	try { throw new errorCtor(''); } catch (err) { e = err; }
-	var stack = normalizeTrace(e && e.stack);
+	var stack = normalizeTrace(e && rawErrorStack(e));
 	var line = [message + (stack ? '\n' + stack : '')];
 	publish('error', line);
 	printer('stderr', line, true);
