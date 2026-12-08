@@ -1292,6 +1292,16 @@ type testResult struct {
 }
 
 func runTestFile(file string, packages packageList) ([]testResult, error) {
+	return runTestFileWithTimeout(file, packages, 0)
+}
+
+// runTestFileWithTimeout runs a test file in a runtime of its own: the file
+// registers its tests, then the test API runs them, awaiting each, with
+// timeoutMS as the default timeout of a test or hook (0 keeps the API's,
+// 5000 ms; a negative value means none). When the run stops before it ends (a test waits for something
+// nothing can settle), the results so far come back with a failure for the
+// test that was running.
+func runTestFileWithTimeout(file string, packages packageList, timeoutMS int) ([]testResult, error) {
 	code, err := os.ReadFile(file)
 	if err != nil {
 		return nil, err
@@ -1303,7 +1313,14 @@ func runTestFile(file string, packages packageList) ([]testResult, error) {
 	}
 	defer rt.Close()
 
-	rt.Exec(testFrameworkJS)
+	if err := rt.Exec(testFrameworkJS); err != nil {
+		return nil, err
+	}
+	if timeoutMS != 0 {
+		if err := rt.Exec(fmt.Sprintf("__ramuneTest.setDefaultTimeout(%d)", timeoutMS)); err != nil {
+			return nil, err
+		}
+	}
 
 	// Set __filename/__dirname.
 	abs, _ := filepath.Abs(file)
@@ -1327,225 +1344,67 @@ func runTestFile(file string, packages packageList) ([]testResult, error) {
 		return nil, err
 	}
 
-	// Read results.
-	v, err := rt.Eval("JSON.stringify(globalThis.__tests)")
-	if err != nil {
-		return nil, nil
-	}
-	resultsJSON, _ := v.GoString()
-	v.Close()
-
 	var results []testResult
-	json.Unmarshal([]byte(resultsJSON), &results)
-	return results, nil
+	v, runErr := rt.EvalAsync("__ramuneTest.run()")
+	if runErr == nil {
+		resultsJSON, err := v.GoString()
+		v.Close()
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(resultsJSON), &results); err != nil {
+			return nil, err
+		}
+		return results, nil
+	}
+	p, err := rt.Eval("__ramuneTest.partial()")
+	if err != nil {
+		return nil, runErr
+	}
+	partialJSON, _ := p.GoString()
+	p.Close()
+	var partial struct {
+		Results []testResult `json:"results"`
+		Running string       `json:"running"`
+	}
+	if err := json.Unmarshal([]byte(partialJSON), &partial); err != nil {
+		return nil, runErr
+	}
+	name := partial.Running
+	if name == "" {
+		name = filepath.Base(file)
+	}
+	return append(partial.Results, testResult{Name: name, Error: runErr.Error()}), nil
 }
 
-// Test framework JS — injected into each test runtime.
-// Phase 5d: beforeEach/afterEach/beforeAll/afterAll, test.skip/only/todo, async tests.
-const testFrameworkJS = `
-globalThis.__tests = [];
-globalThis.__currentDescribe = '';
-globalThis.__beforeEach = [];
-globalThis.__afterEach = [];
-globalThis.__beforeAll = [];
-globalThis.__afterAll = [];
-globalThis.__hasOnly = false;
-globalThis.__onlyTests = [];
+// testFrameworkJS is ramune test's test API (testframework.js): describe,
+// test, expect and the rest, as globals and as the bun:test module.
+//
+//go:embed testframework.js
+var testFrameworkJS string
 
-globalThis.beforeEach = function(fn) { globalThis.__beforeEach.push(fn); };
-globalThis.afterEach = function(fn) { globalThis.__afterEach.push(fn); };
-globalThis.beforeAll = function(fn) { globalThis.__beforeAll.push(fn); };
-globalThis.afterAll = function(fn) { globalThis.__afterAll.push(fn); };
-
-globalThis.describe = function(name, fn) {
-	var prev = globalThis.__currentDescribe;
-	var prevBE = globalThis.__beforeEach.slice();
-	var prevAE = globalThis.__afterEach.slice();
-	globalThis.__currentDescribe = prev ? prev + ' > ' + name : name;
-	fn();
-	globalThis.__currentDescribe = prev;
-	globalThis.__beforeEach = prevBE;
-	globalThis.__afterEach = prevAE;
-};
-
-function __runTest(name, fn, opts) {
-	var fullName = globalThis.__currentDescribe ? globalThis.__currentDescribe + ' > ' + name : name;
-	if (opts && opts.skip) {
-		globalThis.__tests.push({name: fullName, pass: true, ms: 0, skipped: true});
-		return;
-	}
-	if (opts && opts.todo) {
-		globalThis.__tests.push({name: fullName, pass: true, ms: 0, todo: true});
-		return;
-	}
-	if (opts && opts.only) {
-		globalThis.__hasOnly = true;
-		globalThis.__onlyTests.push(fullName);
-	}
-	var start = Date.now();
-	try {
-		for (var i = 0; i < globalThis.__beforeEach.length; i++) globalThis.__beforeEach[i]();
-		var result = fn();
-		if (result && typeof result.then === 'function') {
-			// Async test — store promise for later resolution.
-			globalThis.__tests.push({name: fullName, pass: true, ms: Date.now() - start, async: true, promise: result});
-		} else {
-			globalThis.__tests.push({name: fullName, pass: true, ms: Date.now() - start});
+// isTestFile reports whether a file is a test file, by bun test's names:
+// *.test, *_test, *.spec or *_spec, with .js, .ts or .tsx.
+func isTestFile(name string) bool {
+	for _, ext := range []string{".js", ".ts", ".tsx"} {
+		base, ok := strings.CutSuffix(name, ext)
+		if !ok {
+			continue
 		}
-		for (var i = 0; i < globalThis.__afterEach.length; i++) globalThis.__afterEach[i]();
-	} catch(e) {
-		globalThis.__tests.push({name: fullName, pass: false, ms: Date.now() - start, error: String(e)});
-		for (var i = 0; i < globalThis.__afterEach.length; i++) try { globalThis.__afterEach[i](); } catch(_) {}
-	}
-}
-
-globalThis.test = globalThis.it = function(name, fn) { __runTest(name, fn); };
-globalThis.test.skip = function(name, fn) { __runTest(name, fn, {skip: true}); };
-globalThis.test.only = function(name, fn) { __runTest(name, fn, {only: true}); };
-globalThis.test.todo = function(name) { __runTest(name, function(){}, {todo: true}); };
-
-globalThis.expect = function(actual) {
-	return {
-		toBe: function(expected) {
-			if (actual !== expected) throw new Error('Expected ' + JSON.stringify(expected) + ' but got ' + JSON.stringify(actual));
-		},
-		toEqual: function(expected) {
-			if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error('Expected ' + JSON.stringify(expected) + ' but got ' + JSON.stringify(actual));
-		},
-		toBeTruthy: function() { if (!actual) throw new Error('Expected truthy but got ' + JSON.stringify(actual)); },
-		toBeFalsy: function() { if (actual) throw new Error('Expected falsy but got ' + JSON.stringify(actual)); },
-		toBeNull: function() { if (actual !== null) throw new Error('Expected null but got ' + JSON.stringify(actual)); },
-		toBeUndefined: function() { if (actual !== undefined) throw new Error('Expected undefined but got ' + JSON.stringify(actual)); },
-		toBeDefined: function() { if (actual === undefined) throw new Error('Expected defined but got undefined'); },
-		toContain: function(item) {
-			if (typeof actual === 'string') { if (actual.indexOf(item) === -1) throw new Error('Expected "' + actual + '" to contain "' + item + '"'); }
-			else if (Array.isArray(actual)) { if (actual.indexOf(item) === -1) throw new Error('Expected array to contain ' + JSON.stringify(item)); }
-		},
-		toThrow: function(expected) {
-			var threw = false, msg = '';
-			try { actual(); } catch(e) { threw = true; msg = String(e); }
-			if (!threw) throw new Error('Expected function to throw');
-			if (expected && msg.indexOf(expected) === -1) throw new Error('Expected error containing "' + expected + '" but got "' + msg + '"');
-		},
-		toBeGreaterThan: function(n) { if (!(actual > n)) throw new Error('Expected ' + actual + ' > ' + n); },
-		toBeGreaterThanOrEqual: function(n) { if (!(actual >= n)) throw new Error('Expected ' + actual + ' >= ' + n); },
-		toBeLessThan: function(n) { if (!(actual < n)) throw new Error('Expected ' + actual + ' < ' + n); },
-		toBeLessThanOrEqual: function(n) { if (!(actual <= n)) throw new Error('Expected ' + actual + ' <= ' + n); },
-		toHaveLength: function(n) { if (actual.length !== n) throw new Error('Expected length ' + n + ' but got ' + actual.length); },
-		toMatch: function(pattern) {
-			if (typeof pattern === 'string') { if (actual.indexOf(pattern) === -1) throw new Error('Expected to match'); }
-			else if (pattern instanceof RegExp) { if (!pattern.test(actual)) throw new Error('Expected to match ' + pattern); }
-		},
-		toBeInstanceOf: function(cls) { if (!(actual instanceof cls)) throw new Error('Expected instance of ' + cls.name); },
-		toBeCloseTo: function(num, digits) {
-			digits = digits === undefined ? 2 : digits;
-			var diff = Math.abs(actual - num);
-			if (diff >= Math.pow(10, -digits) / 2) throw new Error('Expected ' + actual + ' to be close to ' + num);
-		},
-		not: {
-			toBe: function(expected) { if (actual === expected) throw new Error('Expected not ' + JSON.stringify(expected)); },
-			toEqual: function(expected) { if (JSON.stringify(actual) === JSON.stringify(expected)) throw new Error('Expected not equal'); },
-			toContain: function(item) {
-				if (typeof actual === 'string' && actual.indexOf(item) !== -1) throw new Error('Expected not to contain');
-				if (Array.isArray(actual) && actual.indexOf(item) !== -1) throw new Error('Expected not to contain');
-			},
-			toBeNull: function() { if (actual === null) throw new Error('Expected not null'); },
-			toBeUndefined: function() { if (actual === undefined) throw new Error('Expected not undefined'); },
-			toThrow: function() { try { actual(); } catch(e) { throw new Error('Expected not to throw but threw: ' + e); } },
-		},
-		toHaveBeenCalled: function() {
-			if (!actual || !actual._isMockFn || actual.mock.calls.length === 0) throw new Error('Expected function to have been called');
-		},
-		toHaveBeenCalledTimes: function(n) {
-			if (!actual || !actual._isMockFn) throw new Error('Expected a mock function');
-			if (actual.mock.calls.length !== n) throw new Error('Expected ' + n + ' calls but got ' + actual.mock.calls.length);
-		},
-		toHaveBeenCalledWith: function() {
-			if (!actual || !actual._isMockFn) throw new Error('Expected a mock function');
-			var expected = Array.prototype.slice.call(arguments);
-			var found = actual.mock.calls.some(function(call) { return JSON.stringify(call) === JSON.stringify(expected); });
-			if (!found) throw new Error('Expected to have been called with ' + JSON.stringify(expected));
-		},
-		toHaveReturnedWith: function(value) {
-			if (!actual || !actual._isMockFn) throw new Error('Expected a mock function');
-			var found = actual.mock.results.some(function(r) { return r.type === 'return' && JSON.stringify(r.value) === JSON.stringify(value); });
-			if (!found) throw new Error('Expected to have returned with ' + JSON.stringify(value));
-		}
-	};
-};
-
-// --- jest.fn / jest.mock ---
-var _allMocks = [];
-globalThis.jest = {
-	fn: function(impl) {
-		function mockFn() {
-			var args = Array.prototype.slice.call(arguments);
-			mockFn.mock.calls.push(args);
-			mockFn.mock.instances.push(this);
-			try {
-				var fn = mockFn._onceQueue.length > 0 ? mockFn._onceQueue.shift() : mockFn._impl;
-				var result = fn ? fn.apply(this, args) : undefined;
-				mockFn.mock.results.push({ type: 'return', value: result });
-				return result;
-			} catch(e) {
-				mockFn.mock.results.push({ type: 'throw', value: e });
-				throw e;
+		for _, suffix := range []string{".test", "_test", ".spec", "_spec"} {
+			if strings.HasSuffix(base, suffix) {
+				return true
 			}
 		}
-		mockFn._isMockFn = true;
-		_allMocks.push(mockFn);
-		mockFn._impl = impl || null;
-		mockFn._onceQueue = [];
-		mockFn.mock = { calls: [], results: [], instances: [] };
-		mockFn.mockClear = function() { mockFn.mock.calls = []; mockFn.mock.results = []; mockFn.mock.instances = []; return mockFn; };
-		mockFn.mockReset = function() { mockFn.mockClear(); mockFn._impl = null; mockFn._onceQueue = []; return mockFn; };
-		mockFn.mockImplementation = function(fn) { mockFn._impl = fn; return mockFn; };
-		mockFn.mockImplementationOnce = function(fn) { mockFn._onceQueue.push(fn); return mockFn; };
-		mockFn.mockReturnValue = function(val) { mockFn._impl = function() { return val; }; return mockFn; };
-		mockFn.mockReturnValueOnce = function(val) { return mockFn.mockImplementationOnce(function() { return val; }); };
-		mockFn.mockResolvedValue = function(val) { mockFn._impl = function() { return Promise.resolve(val); }; return mockFn; };
-		mockFn.mockResolvedValueOnce = function(val) { return mockFn.mockImplementationOnce(function() { return Promise.resolve(val); }); };
-		mockFn.mockRejectedValue = function(val) { mockFn._impl = function() { return Promise.reject(val); }; return mockFn; };
-		mockFn.mockRejectedValueOnce = function(val) { return mockFn.mockImplementationOnce(function() { return Promise.reject(val); }); };
-		return mockFn;
-	},
-	spyOn: function(obj, method) {
-		var original = obj[method];
-		var spy = globalThis.jest.fn(original);
-		spy.mockRestore = function() { obj[method] = original; };
-		obj[method] = spy;
-		return spy;
-	},
-	mock: function() {},
-	unmock: function() {},
-	clearAllMocks: function() { _allMocks.forEach(function(m) { m.mockClear(); }); },
-	resetAllMocks: function() { _allMocks.forEach(function(m) { m.mockReset(); }); }
-};
-
-(function() {
-	var ramuneUtil = globalThis.__ramuneUtil;
-	if (ramuneUtil && typeof ramuneUtil.setBuiltinModule === 'function') {
-		ramuneUtil.setBuiltinModule('bun:test', {
-			describe: globalThis.describe,
-			test: globalThis.test,
-			it: globalThis.it,
-			expect: globalThis.expect,
-			beforeEach: globalThis.beforeEach,
-			afterEach: globalThis.afterEach,
-			beforeAll: globalThis.beforeAll,
-			afterAll: globalThis.afterAll,
-			jest: globalThis.jest,
-			mock: globalThis.jest.fn,
-			spyOn: globalThis.jest.spyOn
-		});
 	}
-})();
-`
+	return false
+}
 
 func testCmd(args []string) {
 	fset := flag.NewFlagSet("test", flag.ExitOnError)
 	var packages packageList
 	fset.Var(&packages, "p", "npm package to include (repeatable)")
+	timeoutMS := fset.Int("timeout", 5000, "default timeout of each test and hook, in milliseconds (0 = none)")
 	cliflag.Parse(fset, args)
 
 	// Find test files.
@@ -1562,10 +1421,7 @@ func testCmd(args []string) {
 			}
 			return nil
 		}
-		name := info.Name()
-		if strings.HasSuffix(name, ".test.js") || strings.HasSuffix(name, ".test.ts") ||
-			strings.HasSuffix(name, ".spec.js") || strings.HasSuffix(name, ".spec.ts") ||
-			strings.HasSuffix(name, "_test.js") || strings.HasSuffix(name, "_test.ts") {
+		if isTestFile(info.Name()) {
 			testFiles = append(testFiles, path)
 		}
 		return nil
@@ -1584,7 +1440,11 @@ func testCmd(args []string) {
 	for _, file := range testFiles {
 		fmt.Fprintf(os.Stderr, " %s\n", file)
 
-		results, err := runTestFile(file, packages)
+		timeout := *timeoutMS
+		if timeout == 0 {
+			timeout = -1 // no timeout
+		}
+		results, err := runTestFileWithTimeout(file, packages, timeout)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "  error: %v\n", err)
 			totalFail++

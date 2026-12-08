@@ -195,3 +195,160 @@ test("imports", async () => {
 		t.Fatalf("imports result = %#v, want passing", result)
 	}
 }
+
+// The runner runs each test after the file has registered them all, awaits
+// its Promise or done callback, and runs the hooks around it as Jest does.
+func TestRunTestFileAwaitsTestsAndRunsHooks(t *testing.T) {
+	results, err := runTestSource(t, "async.test.js", `
+const log = [];
+beforeAll(() => { log.push("beforeAll"); });
+beforeEach(() => { log.push("beforeEach"); });
+afterEach(() => { log.push("afterEach"); });
+describe("outer", () => {
+	beforeAll(async () => { await new Promise((r) => setTimeout(r, 5)); log.push("outer beforeAll"); });
+	beforeEach(() => { log.push("outer beforeEach"); });
+	afterEach(() => { log.push("outer afterEach"); });
+	afterAll(() => { throw new Error("afterAll ran"); });
+	test("first", () => { log.push("first"); });
+});
+test("order", () => {
+	expect(log).toEqual(["beforeAll", "outer beforeAll", "beforeEach", "outer beforeEach", "first",
+		"outer afterEach", "afterEach", "beforeEach"]);
+});
+test("async failure", async () => {
+	await new Promise((r) => setTimeout(r, 1));
+	expect(1).toBe(2);
+});
+test("rejection", () => Promise.reject(new Error("nope")));
+test("done", (done) => { setTimeout(() => done(), 1); });
+test("done error", (done) => { setTimeout(() => done(new Error("bad")), 1); });
+test("timeout", () => new Promise(() => {}), 50);
+test("resolves and rejects", async () => {
+	await expect(Promise.resolve(3)).resolves.toBe(3);
+	await expect(Promise.reject(new Error("boom"))).rejects.toThrow("boom");
+	await expect(Promise.resolve(1)).rejects.toThrow();
+});
+describe("broken setup", () => {
+	beforeAll(() => { throw new Error("setup"); });
+	test("a", () => {});
+});
+test("equality", () => {
+	expect({ a: 1, b: { c: [1, 2] } }).toEqual({ b: { c: [1, 2] }, a: 1 });
+	expect({ a: 1, u: undefined }).toEqual({ a: 1 });
+	expect({ a: 1, u: undefined }).not.toStrictEqual({ a: 1 });
+	expect(new Map([[1, { x: 1 }]])).toEqual(new Map([[1, { x: 1 }]]));
+	expect(new Map([[1, 1]])).not.toEqual(new Map([[1, 2]]));
+	expect(new Set([1, 2])).toEqual(new Set([2, 1]));
+	expect([1, 2, 3]).not.toEqual([1, 2]);
+	expect({ user: { name: "Ada", age: 36 } }).toMatchObject({ user: { name: "Ada" } });
+	expect({ id: 7, name: "xy" }).toEqual({ id: expect.any(Number), name: expect.stringContaining("x") });
+	expect(NaN).toBe(NaN);
+	class P { constructor() { this.v = 1; } }
+	expect(new P()).toEqual({ v: 1 });
+	expect(new P()).not.toStrictEqual({ v: 1 });
+});
+test.each([[1, 1, 2], [2, 3, 5]])("add(%i, %i) = %i", (a, b, sum) => { expect(a + b).toBe(sum); });
+test.each([{ a: 1, b: 2 }])("obj $a + $b", ({ a, b }) => { expect(a + b).toBe(3); });
+`)
+	if err != nil {
+		t.Fatalf("runTestFile returned file error: %v", err)
+	}
+	want := []struct {
+		name  string
+		pass  bool
+		error string
+	}{
+		{"outer > first", true, ""},
+		{"outer > afterAll", false, "Error: afterAll ran"},
+		{"order", true, ""},
+		{"async failure", false, "Expected 2 but got 1"},
+		{"rejection", false, "Error: nope"},
+		{"done", true, ""},
+		{"done error", false, "Error: bad"},
+		{"timeout", false, "test timed out after 50ms"},
+		{"resolves and rejects", false, "Expected the Promise to reject but it resolved to 1"},
+		{"broken setup > a", false, "beforeAll hook failed: Error: setup"},
+		{"equality", true, ""},
+		{"add(1, 1) = 2", true, ""},
+		{"add(2, 3) = 5", true, ""},
+		{"obj 1 + 2", true, ""},
+	}
+	if len(results) != len(want) {
+		t.Fatalf("got %d results, want %d: %#v", len(results), len(want), results)
+	}
+	for i, w := range want {
+		r := results[i]
+		if r.Name != w.name || r.Pass != w.pass || !strings.Contains(r.Error, w.error) || r.Skipped || r.Todo {
+			t.Errorf("result %d = %#v, want name %q pass %v error containing %q", i, r, w.name, w.pass, w.error)
+		}
+	}
+}
+
+// When a file marks tests or describes only, only those run (a describe
+// skipped stays skipped); the rest are reported as skipped.
+func TestRunTestFileOnlyAndSkip(t *testing.T) {
+	results, err := runTestSource(t, "only.test.ts", `
+test("not focused", () => { throw new Error("ran"); });
+test.only("focused", () => {});
+describe.only("block", () => {
+	test("inside", () => {});
+	test.skip("skipped inside", () => { throw new Error("ran"); });
+});
+describe.skip("skipped block", () => {
+	test.only("only in skip", () => { throw new Error("ran"); });
+});
+test.todo("later");
+`)
+	if err != nil {
+		t.Fatalf("runTestFile returned file error: %v", err)
+	}
+	got := make([]string, 0, len(results))
+	for _, r := range results {
+		state := "pass"
+		switch {
+		case r.Todo:
+			state = "todo"
+		case r.Skipped:
+			state = "skip"
+		case !r.Pass:
+			state = "fail: " + r.Error
+		}
+		got = append(got, r.Name+" "+state)
+	}
+	want := []string{
+		"not focused skip", "focused pass", "block > inside pass", "block > skipped inside skip",
+		"skipped block > only in skip skip", "later todo",
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("results:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// A test that waits for something nothing can settle, with no timeout, ends
+// the file's run: the results so far come back, with that test failed.
+func TestRunTestFileStopsOnUnsettlableTest(t *testing.T) {
+	path := writeTestFile(t, "hang.test.js", `
+test("ok", () => {});
+test("hangs", () => new Promise(() => {}));
+test("never reached", () => {});
+`)
+	results, err := runTestFileWithTimeout(path, nil, -1)
+	if err != nil {
+		t.Fatalf("runTestFile returned file error: %v", err)
+	}
+	if len(results) != 2 || results[0].Name != "ok" || !results[0].Pass ||
+		results[1].Name != "hangs" || results[1].Pass || !strings.Contains(results[1].Error, "did not resolve") {
+		t.Fatalf("results = %#v", results)
+	}
+}
+
+func TestIsTestFile(t *testing.T) {
+	for name, want := range map[string]bool{
+		"a.test.ts": true, "a_test.js": true, "a.spec.tsx": true, "a_spec.ts": true, "a.test.tsx": true,
+		"a.ts": false, "test.ts": false, "a.test.mjs": false, "a.tests.ts": false,
+	} {
+		if got := isTestFile(name); got != want {
+			t.Errorf("isTestFile(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
