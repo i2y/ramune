@@ -740,7 +740,8 @@ func (r *Runtime) reportUnhandledRejections() error {
 		// nested in that call, as entry() runs every reentrant call.
 		ctx, leave := r.entry()
 		defer leave()
-		// notify only queues a task, and reports what goes wrong in it.
+		// notify only queues the rejection for the event loop, and
+		// reports what goes wrong when the loop handles it.
 		_, _ = notify.Invoke(ctx, promise, reason)
 	})
 	return nil

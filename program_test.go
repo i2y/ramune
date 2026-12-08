@@ -98,6 +98,37 @@ throw new Error('top');
 	}
 }
 
+// Rejections nothing handled are handled as Node's processTicksAndRejections
+// handles them: once a callback's ticks and microtasks have run, before any
+// other callback, even a timer already due, and all those a callback left
+// together, before the ticks and microtasks their listeners queue. want is
+// node's output.
+func TestRunFileRejectionsBeforeNextCallback(t *testing.T) {
+	got, err, _ := runProgramFile(t, "main.js", map[string]string{
+		"main.js": `globalThis.__log = [];
+process.on('unhandledRejection', (r) => {
+	__log.push('rejection ' + r);
+	process.nextTick(() => __log.push('tick after rejection ' + r));
+	Promise.resolve().then(() => __log.push('microtask after rejection ' + r));
+});
+setTimeout(() => { __log.push('A'); Promise.reject(1); Promise.reject(2); }, 1);
+setTimeout(() => { __log.push('B'); }, 1);
+setImmediate(() => __log.push('immediate'));
+const start = Date.now();
+while (Date.now() - start < 20);
+Promise.reject(0);
+`,
+	}, "__log.join(' | ')")
+	if err != nil {
+		t.Fatalf("RunFile: %v", err)
+	}
+	want := "rejection 0 | tick after rejection 0 | microtask after rejection 0 | A | rejection 1 | rejection 2 | " +
+		"tick after rejection 1 | tick after rejection 2 | microtask after rejection 1 | microtask after rejection 2 | B | immediate"
+	if got != want {
+		t.Fatalf("events = %q, want %q", got, want)
+	}
+}
+
 // An uncaughtException listener that throws ends the program with that
 // exception, without exit, as Node's process does (exit code 7).
 func TestRunFileUncaughtExceptionListenerThrows(t *testing.T) {

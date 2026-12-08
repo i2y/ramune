@@ -856,6 +856,14 @@ func eventLoopJSSource() string {
 		__tickIndex = 0;
 	}
 
+	// Node.js's processTicksAndRejections handles the rejections nothing
+	// handled once a callback's ticks and microtasks have run, before the
+	// next callback, all those reported by then together. queueRejections
+	// queues steps (see startSteps) that handle them: runTask starts them
+	// before any other task once the ticks have run, unless a task's steps
+	// are paused, which go on to their end first.
+	var __rejectionSteps = [];
+
 	// runTask runs the next task of phase, beginning the phase if it is not
 	// running, and reports whether there was one; for PHASE_TURN, the next
 	// task of the iteration's phases, each begun once the one before has
@@ -868,6 +876,12 @@ func eventLoopJSSource() string {
 	function runTask(phase) {
 		__loopDrainsTicks = true;
 		if (ticksPending()) {
+			runTicks();
+			return true;
+		}
+		if (__rejectionSteps.length > 0 && pausedSteps() === null) {
+			startSteps(__rejectionSteps.shift());
+			__loopDrainsTicks = true;
 			runTicks();
 			return true;
 		}
@@ -946,7 +960,7 @@ func eventLoopJSSource() string {
 	// The timers due are not: the timers keep the event loop alive
 	// themselves.
 	function queuedWorkPending() {
-		return pausedSteps() !== null || ticksPending() || __readySources.length > 0 || __closing.length > 0 ||
+		return pausedSteps() !== null || ticksPending() || __rejectionSteps.length > 0 || __readySources.length > 0 || __closing.length > 0 ||
 			(__checkQueue !== null && __checkIndex < __checkQueue.length) ||
 			(__closeQueue !== null && __closeQueue.length > 0);
 	}
@@ -1039,6 +1053,11 @@ func eventLoopJSSource() string {
 		// each callback (see startSteps).
 		queueSteps: function(stepsFunction, source) {
 			queueSourceTask(source || environmentSource, { steps: stepsFunction });
+		},
+		// queueRejections queues the steps that handle rejections nothing
+		// handled, which run before any other task (see __rejectionSteps).
+		queueRejections: function(stepsFunction) {
+			__rejectionSteps.push(stepsFunction);
 		},
 		// queueTick(fn, args) queues a tick: fn called with args, an array,
 		// or none when undefined (see __ticks).

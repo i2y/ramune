@@ -1406,14 +1406,27 @@ function markPromiseAsHandled(promise) {
 	callFunction(weakSetAdd, handledPromises, promise);
 }
 
-// HTML "notify about rejected promises": the engine reports each rejected
-// promise that still has no handler once the microtask queue is empty. The
-// unhandledrejection event fires in a task, and a rejection that no listener
-// cancels is reported to the console. Neither engine tells when a handler is
-// added later, so rejectionhandled is never fired.
+// The engine reports each rejected promise that still has no handler once
+// the microtask queue is empty. As Node.js's processTicksAndRejections
+// does, the rejections reported by the time the event loop goes on are
+// handled together, before any other task (the event loop's
+// queueRejections; HTML's "notify about rejected promises" queues a task
+// instead): for each, the unhandledrejection event fires, and a rejection
+// that no listener cancels goes to the uncaught hook or, without one, to the
+// console. Neither engine tells when a handler is added later, so
+// rejectionhandled is never fired.
+var pendingRejections = [];
 function notifyUnhandledRejection(promise, reason) {
 	if (callFunction(weakSetHas, handledPromises, promise)) return;
-	queueSteps(function* () {
+	if (pendingRejections.length === 0) globalThis.__eventLoop.queueRejections(rejectionSteps);
+	pendingRejections.push(promise, reason);
+}
+function* rejectionSteps() {
+	var list = pendingRejections;
+	pendingRejections = [];
+	for (var i = 0; i < list.length; i += 2) {
+		var promise = list[i];
+		var reason = list[i + 1];
 		var event = new PromiseRejectionEvent('unhandledrejection', {
 			promise: promise,
 			reason: reason,
@@ -1423,7 +1436,7 @@ function notifyUnhandledRejection(promise, reason) {
 			typeof console !== 'undefined' && console.error) {
 			console.error('Uncaught (in promise)', reason);
 		}
-	});
+	}
 }
 
 defineGlobal('reportError', function reportError(exception) {
