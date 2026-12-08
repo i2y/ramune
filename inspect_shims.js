@@ -627,6 +627,7 @@ function ensureNodeLoader() {
 			reportException: startupReportException,
 			markPromiseAsHandled: startupMarkPromiseAsHandled,
 			cryptoKeySlots: startupCryptoKeySlots,
+			cryptoNodeNative: startupCryptoNodeNative,
 			isAbortSignal: startupIsAbortSignal,
 			intlDateTimeFormat: startupIntlDateTimeFormat,
 			loadHooks: nodeModuleLoadHooks,
@@ -765,7 +766,7 @@ var startupWebGlobalNames = [
 	'WritableStreamDefaultWriter', 'WritableStreamDefaultController',
 	'ByteLengthQueuingStrategy', 'CountQueuingStrategy', 'TextEncoderStream',
 	'TextDecoderStream', 'CompressionStream', 'DecompressionStream', 'URL',
-	'URLSearchParams', 'URLPattern', 'WebSocket', 'CloseEvent', 'MessageEvent',
+	'URLSearchParams', 'URLPattern', 'WebSocket', 'CloseEvent', 'MessageEvent', 'crypto',
 ];
 var startupWebGlobals = objectCreate(null);
 var startupEventTargetStates;
@@ -777,6 +778,7 @@ var startupReportException;
 var startupMarkPromiseAsHandled;
 // The internal slots of a CryptoKey (webcrypto.go), for internal/crypto/keys.
 var startupCryptoKeySlots;
+var startupCryptoNodeNative;
 // The brand check of AbortSignal (webevents.go), for internal/abort_controller.
 var startupIsAbortSignal;
 // The engine's Intl.DateTimeFormat at startup, whose default locale is the
@@ -849,6 +851,9 @@ function captureStartupGlobals() {
 		var webValue = globalObject[webName];
 		if (typeof webValue === 'function') startupWebGlobals[webName] = webValue;
 	}
+	// crypto is the singleton object of Ramune's WebCrypto implementation,
+	// not a constructor.
+	if (globalObject.crypto !== null && typeof globalObject.crypto === 'object') startupWebGlobals.crypto = globalObject.crypto;
 	var symbolConstructor = globalObject.Symbol;
 	if (typeof symbolConstructor === 'function') {
 		if (typeof symbolConstructor.dispose === 'symbol') startupSymbolDispose = symbolConstructor.dispose;
@@ -920,6 +925,10 @@ function captureStartupGlobals() {
 	if (globalObject.__ramuneStackTrace !== undefined) {
 		startupStackTraceHooks = globalObject.__ramuneStackTrace;
 		delete globalObject.__ramuneStackTrace;
+	}
+	if (typeof globalObject.__go_crypto_node === 'function') {
+		startupCryptoNodeNative = globalObject.__go_crypto_node;
+		delete globalObject.__go_crypto_node;
 	}
 	// The native of the read handles (stdio_read.go), whose guess(fd) is
 	// uv_guess_handle.

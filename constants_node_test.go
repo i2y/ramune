@@ -40,6 +40,57 @@ func jsonText(t *testing.T, v any) string {
 	return string(b)
 }
 
+// cryptoConstants are the numeric OpenSSL constants official Node v26.14.0
+// builds copy into lib/constants.js. OPENSSL_VERSION_NUMBER is OpenSSL
+// 3.5.9's, as official builds bundle it, whatever OpenSSL the local oracle
+// links.
+var cryptoConstants = [][2]any{
+	{"OPENSSL_VERSION_NUMBER", int64(810549392)},
+	{"SSL_OP_ALL", int64(2147485760)},
+	{"SSL_OP_ALLOW_NO_DHE_KEX", int64(1024)},
+	{"SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION", int64(262144)},
+	{"SSL_OP_CIPHER_SERVER_PREFERENCE", int64(4194304)},
+	{"SSL_OP_CISCO_ANYCONNECT", int64(32768)},
+	{"SSL_OP_COOKIE_EXCHANGE", int64(8192)},
+	{"SSL_OP_CRYPTOPRO_TLSEXT_BUG", int64(2147483648)},
+	{"SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS", int64(2048)},
+	{"SSL_OP_LEGACY_SERVER_CONNECT", int64(4)},
+	{"SSL_OP_NO_COMPRESSION", int64(131072)},
+	{"SSL_OP_NO_ENCRYPT_THEN_MAC", int64(524288)},
+	{"SSL_OP_NO_QUERY_MTU", int64(4096)},
+	{"SSL_OP_NO_RENEGOTIATION", int64(1073741824)},
+	{"SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION", int64(65536)},
+	{"SSL_OP_NO_SSLv2", int64(0)},
+	{"SSL_OP_NO_SSLv3", int64(33554432)},
+	{"SSL_OP_NO_TICKET", int64(16384)},
+	{"SSL_OP_NO_TLSv1", int64(67108864)},
+	{"SSL_OP_NO_TLSv1_1", int64(268435456)},
+	{"SSL_OP_NO_TLSv1_2", int64(134217728)},
+	{"SSL_OP_NO_TLSv1_3", int64(536870912)},
+	{"SSL_OP_PRIORITIZE_CHACHA", int64(2097152)},
+	{"SSL_OP_TLS_ROLLBACK_BUG", int64(8388608)},
+	{"DH_CHECK_P_NOT_SAFE_PRIME", int64(2)},
+	{"DH_CHECK_P_NOT_PRIME", int64(1)},
+	{"DH_UNABLE_TO_CHECK_GENERATOR", int64(4)},
+	{"DH_NOT_SUITABLE_GENERATOR", int64(8)},
+	{"RSA_PKCS1_PADDING", int64(1)},
+	{"RSA_SSLV23_PADDING", int64(2)},
+	{"RSA_NO_PADDING", int64(3)},
+	{"RSA_PKCS1_OAEP_PADDING", int64(4)},
+	{"RSA_X931_PADDING", int64(5)},
+	{"RSA_PKCS1_PSS_PADDING", int64(6)},
+	{"RSA_PSS_SALTLEN_DIGEST", int64(-1)},
+	{"RSA_PSS_SALTLEN_MAX_SIGN", int64(-2)},
+	{"RSA_PSS_SALTLEN_AUTO", int64(-2)},
+	{"TLS1_VERSION", int64(769)},
+	{"TLS1_1_VERSION", int64(770)},
+	{"TLS1_2_VERSION", int64(771)},
+	{"TLS1_3_VERSION", int64(772)},
+	{"POINT_CONVERSION_COMPRESSED", int64(2)},
+	{"POINT_CONVERSION_UNCOMPRESSED", int64(4)},
+	{"POINT_CONVERSION_HYBRID", int64(6)},
+}
+
 // TestNodeConstants checks os.constants, fs.constants and the constants
 // module against internal/nodeconst's tables of the platform, whose own tests
 // compare them with Node's, and the attributes, prototypes and freezing of
@@ -112,9 +163,9 @@ func TestNodeConstants(t *testing.T) {
 		{"os.constants.signals", got.Signals, nodeConstantPairs(tables.Signals)},
 		{"os.constants.priority", got.Priority, nodeConstantPairs(tables.Priority)},
 		{"fs.constants", got.Fs, nodeConstantPairs(tables.Fs)},
-		// lib/constants.js; Node also copies crypto.constants, OpenSSL's,
-		// which the runtime does not have.
-		{"require('constants')", got.Constants, nodeConstantPairs(tables.Dlopen, tables.Errno, tables.Priority, tables.Signals, tables.Fs)},
+		// lib/constants.js: the operating system, file system and crypto
+		// constants.
+		{"require('constants')", got.Constants, append(nodeConstantPairs(tables.Dlopen, tables.Errno, tables.Priority, tables.Signals, tables.Fs), cryptoConstants...)},
 	} {
 		if g, w := jsonText(t, c.got), jsonText(t, c.want); g != w {
 			t.Errorf("%s:\n got %s\nwant %s", c.name, g, w)

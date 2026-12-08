@@ -100,7 +100,8 @@ const { getOptionValue } = require('internal/options');
 const assert = require('internal/assert');
 const { encodings } = internalBinding('string_decoder');
 
-const noCrypto = !process.versions.openssl;
+// Ramune: crypto is implemented in Go, not OpenSSL, and is always present.
+const noCrypto = false;
 const noTypeScript = !process.versions.amaro;
 
 const isWindows = process.platform === 'win32';

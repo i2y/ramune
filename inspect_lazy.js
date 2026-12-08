@@ -1072,8 +1072,8 @@ function buildModuleSupport() {
 	};
 	// internalBinding('constants'), made on first use: os and fs are the
 	// objects of os.constants and fs.constants (nodeConstants in
-	// inspect_shims.js); crypto has none of OpenSSL's, which the runtime does
-	// not use.
+	// inspect_shims.js); crypto has OpenSSL 3.5.9's constants, what official Node
+	// v26.14.0 builds use.
 	var constantsBinding;
 	function getConstantsBinding() {
 		if (constantsBinding !== undefined) return constantsBinding;
@@ -1082,8 +1082,65 @@ function buildModuleSupport() {
 			__proto__: null,
 			os: shared.os,
 			fs: shared.fs,
-			crypto: { __proto__: null },
+			crypto: {
+			__proto__: null,
+			"OPENSSL_VERSION_NUMBER": 810549392,
+			"SSL_OP_ALL": 2147485760,
+			"SSL_OP_ALLOW_NO_DHE_KEX": 1024,
+			"SSL_OP_ALLOW_UNSAFE_LEGACY_RENEGOTIATION": 262144,
+			"SSL_OP_CIPHER_SERVER_PREFERENCE": 4194304,
+			"SSL_OP_CISCO_ANYCONNECT": 32768,
+			"SSL_OP_COOKIE_EXCHANGE": 8192,
+			"SSL_OP_CRYPTOPRO_TLSEXT_BUG": 2147483648,
+			"SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS": 2048,
+			"SSL_OP_LEGACY_SERVER_CONNECT": 4,
+			"SSL_OP_NO_COMPRESSION": 131072,
+			"SSL_OP_NO_ENCRYPT_THEN_MAC": 524288,
+			"SSL_OP_NO_QUERY_MTU": 4096,
+			"SSL_OP_NO_RENEGOTIATION": 1073741824,
+			"SSL_OP_NO_SESSION_RESUMPTION_ON_RENEGOTIATION": 65536,
+			"SSL_OP_NO_SSLv2": 0,
+			"SSL_OP_NO_SSLv3": 33554432,
+			"SSL_OP_NO_TICKET": 16384,
+			"SSL_OP_NO_TLSv1": 67108864,
+			"SSL_OP_NO_TLSv1_1": 268435456,
+			"SSL_OP_NO_TLSv1_2": 134217728,
+			"SSL_OP_NO_TLSv1_3": 536870912,
+			"SSL_OP_PRIORITIZE_CHACHA": 2097152,
+			"SSL_OP_TLS_ROLLBACK_BUG": 8388608,
+			"DH_CHECK_P_NOT_SAFE_PRIME": 2,
+			"DH_CHECK_P_NOT_PRIME": 1,
+			"DH_UNABLE_TO_CHECK_GENERATOR": 4,
+			"DH_NOT_SUITABLE_GENERATOR": 8,
+			"RSA_PKCS1_PADDING": 1,
+			"RSA_SSLV23_PADDING": 2,
+			"RSA_NO_PADDING": 3,
+			"RSA_PKCS1_OAEP_PADDING": 4,
+			"RSA_X931_PADDING": 5,
+			"RSA_PKCS1_PSS_PADDING": 6,
+			"RSA_PSS_SALTLEN_DIGEST": -1,
+			"RSA_PSS_SALTLEN_MAX_SIGN": -2,
+			"RSA_PSS_SALTLEN_AUTO": -2,
+			"defaultCoreCipherList": "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:DHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA",
+			"TLS1_VERSION": 769,
+			"TLS1_1_VERSION": 770,
+			"TLS1_2_VERSION": 771,
+			"TLS1_3_VERSION": 772,
+			"POINT_CONVERSION_COMPRESSED": 2,
+			"POINT_CONVERSION_UNCOMPRESSED": 4,
+			"POINT_CONVERSION_HYBRID": 6,
+			"defaultCipherList": "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:DHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA"
+		},
 		};
+		// NODE_DEFINE_CONSTANT's properties are read-only and not
+		// configurable.
+		P.ObjectKeys(constantsBinding.crypto).forEach(function(key) {
+			if (key === 'defaultCipherList') return;
+			var d = P.ObjectGetOwnPropertyDescriptor(constantsBinding.crypto, key);
+			P.ObjectDefineProperty(constantsBinding.crypto, key, {
+				__proto__: null, value: d.value, writable: false, enumerable: true, configurable: false,
+			});
+		});
 		// zlib's constants are its binding's (DefineZlibConstants).
 		P.ObjectDefineProperty(constantsBinding, 'zlib', {
 			__proto__: null,
@@ -1142,6 +1199,10 @@ function buildModuleSupport() {
 		// The Go natives of nodebinding/zlib.js, and the task queue where the
 		// completions of its asynchronous writes run.
 		zlib: state.zlibNatives,
+		// The Go native of nodebinding/crypto.js, cryptoNode(op, ...), and the
+		// slots of Ramune's existing WebCrypto CryptoKeys.
+		cryptoNode: state.cryptoNodeNative,
+		cryptoKeySlots: state.cryptoKeySlots,
 		// The Go native of nodebinding/fs.js and fs_dir.js, fs(op, ...), and
 		// the event loop's internal timers (StatWatcher's).
 		fs: state.fsNative,
@@ -1169,6 +1230,7 @@ function buildModuleSupport() {
 		// the Go native of the url and encoding_binding bindings,
 		// nodeURL(op, ...) (goNodeURL in url_node.go).
 		webURL: state.webGlobals.URL,
+		webCrypto: state.webGlobals.crypto,
 		nodeURL: state.nodeURL,
 		// The platform's constants and libuv's errors (nodeConstants in
 		// inspect_shims.js), for binding:uv.
@@ -1205,6 +1267,7 @@ function buildModuleSupport() {
 		icu: 'binding:icu',
 		zlib: 'binding:zlib',
 		cares_wrap: 'binding:cares_wrap',
+		crypto: 'binding:crypto',
 		uv: 'binding:uv',
 		fs: 'binding:fs',
 		fs_dir: 'binding:fs_dir',
@@ -1390,7 +1453,11 @@ function buildModuleSupport() {
 		'--network-family-autoselection': true,
 		'--network-family-autoselection-attempt-timeout': 500,
 		'--no-deprecation': false,
+		'--force-fips': false,
 		'--pending-deprecation': false,
+		'--secure-heap': 0,
+		'--secure-heap-min': 2,
+		'--tls-cipher-list': "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:DHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA",
 		'--redirect-warnings': '',
 		'--use-env-proxy': false,
 		'--zero-fill-buffers': false,
@@ -1753,6 +1820,7 @@ function buildModuleSupport() {
 	var embedded = {
 		__proto__: null,
 		'buffer': true,
+		'crypto': true,
 		'string_decoder': true,
 		'internal/buffer': true,
 		'internal/errors': true,
@@ -1790,6 +1858,7 @@ function buildModuleSupport() {
 		'internal/streams/duplexpair': true,
 		'internal/streams/end-of-stream': true,
 		'internal/streams/from': true,
+		'internal/streams/lazy_transform': true,
 		'internal/streams/legacy': true,
 		'internal/streams/operators': true,
 		'internal/streams/passthrough': true,
@@ -1820,6 +1889,7 @@ function buildModuleSupport() {
 		'binding:string_decoder': true,
 		'binding:icu': true,
 		'binding:zlib': true,
+		'binding:crypto': true,
 		'binding:uv': true,
 		'binding:fs': true,
 		'binding:fs_req': true,
@@ -1909,6 +1979,23 @@ function buildModuleSupport() {
 		'internal/assert/utils': true,
 		'internal/errors/error_source': true,
 		'internal/deps/acorn/acorn/dist/acorn': true,
+		'internal/crypto/argon2': true,
+		'internal/crypto/certificate': true,
+		'internal/crypto/cipher': true,
+		'internal/crypto/diffiehellman': true,
+		'internal/crypto/hash': true,
+		'internal/crypto/hashnames': true,
+		'internal/crypto/hkdf': true,
+		'internal/crypto/kem': true,
+		'internal/crypto/keygen': true,
+		'internal/crypto/keys': true,
+		'internal/crypto/pbkdf2': true,
+		'internal/crypto/provider_mac': true,
+		'internal/crypto/random': true,
+		'internal/crypto/scrypt': true,
+		'internal/crypto/sig': true,
+		'internal/crypto/util': true,
+		'internal/crypto/x509': true,
 	};
 	var shims = {
 		__proto__: null,
@@ -1941,7 +2028,6 @@ function buildModuleSupport() {
 		'internal/timers': internalTimersModule(),
 		'internal/watchdog': watchdogModule,
 		'internal/source_map/source_map_cache': sourceMapCacheModule,
-		'internal/crypto/keys': cryptoKeysModule,
 	};
 	// The parts of undici that lib/http.js reads: the WebSocket client and
 	// its events, which are the runtime's (websocketclient.go). Ramune's

@@ -59,6 +59,7 @@ test:
 	go test -count=1 -timeout 120s ./internal/nodeos
 	go test -count=1 -timeout 120s ./internal/nodepath
 	go test -count=1 -timeout 120s ./internal/llhttp
+	go test -count=1 -timeout 120s ./internal/bigmod
 
 # The tests on JavaScriptCore (-tags jsc). The toolchain tests build the
 # ramune binary with the same tags, so lint configs are evaluated on

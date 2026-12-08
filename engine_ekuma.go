@@ -81,6 +81,7 @@ type Runtime struct {
 	poolHandleFn       ekuma.Value // __poolHandleFast, once a RuntimePool looks it up
 	customTickMgrs     []TickManager
 	nodeNetMgr         TickManager        // Node's net handles (net_node_unix.go), polled by HTTP handlers too
+	cryptoNodeMgr      *cryptoNodeManager // Node's crypto jobs on the file system pool (crypto_node.go)
 	readHandles        *readHandleManager // process.stdin and tty.ReadStream (stdio_read.go)
 	env, procEnv       *envStore          // process.env's environment and the process's (env.go)
 	timeOrigin         time.Time          // shared High Resolution Time origin
@@ -92,6 +93,9 @@ type Runtime struct {
 	packageConfigs     *packageConfigCache // the package.json files the module loaders read (nodemodules.go)
 	stdout             io.Writer
 	stderr             io.Writer
+
+	// winterSockMgr holds the WinterTC Sockets API's connections (sockets.go).
+	winterSockMgr *winterSocketManager
 
 	// OnReady hook: fn is invoked once when the event loop first
 	// observes no pending work during a RunEventLoop[For] call.
@@ -348,6 +352,7 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 			{"SharedArrayBuffer", r.installSharedArrayBuffer},
 			{"Web Streams", r.installWebStreams},
 			{"stream bridge", r.installStreamBridge},
+			{"WinterTC sockets", r.installSockets},
 			{"Web Crypto", r.installWebCrypto},
 			{"Bun compat", r.installBunCompat},
 			{"CSRF", r.installCSRF},
@@ -565,6 +570,9 @@ func (r *Runtime) Close() error {
 		}
 		if r.wsClientMgr != nil {
 			r.wsClientMgr.closeAll()
+		}
+		if r.winterSockMgr != nil {
+			r.winterSockMgr.closeAll()
 		}
 		if r.streamMgr != nil {
 			r.streamMgr.closeAll()

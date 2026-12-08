@@ -174,6 +174,7 @@ type Runtime struct {
 	bunSrv             *bunServerState     // Bun.serve() state
 	customTickMgrs     []TickManager       // user-registered event loop managers
 	nodeNetMgr         TickManager         // Node's net handles (net_node_unix.go), polled by HTTP handlers too
+	cryptoNodeMgr      *cryptoNodeManager  // Node's crypto jobs on the file system pool (crypto_node.go)
 	readHandles        *readHandleManager  // process.stdin and tty.ReadStream (stdio_read.go)
 	env, procEnv       *envStore           // process.env's environment and the process's (env.go)
 	timeOrigin         time.Time           // shared High Resolution Time origin
@@ -184,6 +185,9 @@ type Runtime struct {
 	stdout             io.Writer           // console.log output
 	stderr             io.Writer           // console.error output
 	poolHandleFn       uintptr             // cached __poolHandleFast JSObjectRef (for RuntimePool)
+
+	// winterSockMgr holds the WinterTC Sockets API's connections (sockets.go).
+	winterSockMgr *winterSocketManager
 
 	// sabMgr runs the Atomics waits on SharedArrayBuffers (sharedbuf_jsc.go).
 	sabMgr *sharedMemoryManager
@@ -515,6 +519,11 @@ func (r *Runtime) jscLoop(cfg config, initErr chan<- error) {
 			initErr <- fmt.Errorf("ramune: failed to install stream bridge: %w", err)
 			return
 		}
+		if err := r.installSockets(); err != nil {
+			releaseCtx()
+			initErr <- fmt.Errorf("ramune: failed to install WinterTC sockets: %w", err)
+			return
+		}
 		if err := r.installWebCrypto(); err != nil {
 			releaseCtx()
 			initErr <- fmt.Errorf("ramune: failed to install Web Crypto: %w", err)
@@ -748,6 +757,9 @@ func (r *Runtime) Close() error {
 		}
 		if r.wsClientMgr != nil {
 			r.wsClientMgr.closeAll()
+		}
+		if r.winterSockMgr != nil {
+			r.winterSockMgr.closeAll()
 		}
 		if r.streamMgr != nil {
 			r.streamMgr.closeAll()

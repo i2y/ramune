@@ -187,6 +187,9 @@ func (r *Runtime) tickManagers() {
 	if r.wsClientMgr != nil {
 		r.wsClientMgr.processEvents(r)
 	}
+	if r.winterSockMgr != nil {
+		r.winterSockMgr.processEvents(r)
+	}
 	if r.streamMgr != nil {
 		r.streamMgr.processEvents(r)
 	}
@@ -434,6 +437,9 @@ func (r *Runtime) hasPendingLocked() bool {
 	}
 	// Check for active streams.
 	if r.streamMgr != nil && r.streamMgr.hasActive() {
+		return true
+	}
+	if r.winterSockMgr != nil && r.winterSockMgr.hasActive() {
 		return true
 	}
 	// Check for active fetch requests.

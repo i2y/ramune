@@ -542,6 +542,7 @@ Also: TextEncoder/TextDecoder, AbortController/AbortSignal, Symbol.dispose/async
 | `URL` / `URLSearchParams` / `URLPattern` | Supported |
 | `location` / `WorkerLocation` | Supported with `WithLocation(url)` or `--location <url>`, which give the runtime a URL and an origin |
 | `WebSocket` / `CloseEvent` | Supported (WHATWG client; server-side via Ramune.serve) |
+| `connect` (WinterTC Sockets API) | Supported under `NodeCompat()`, exported by `ramune:sockets` and `cloudflare:sockets`, which are the same module object, through require, import() and static imports (TCP as byte streams; `secureTransport` off/on/starttls, `startTls()` upgrading a plaintext socket to a TLS one over the same connection; `allowHalfOpen`; `opened`'s SocketInfo carries the connection's actual remote and local endpoints and the negotiated ALPN) |
 | `Performance` / `performance.now` | Supported (mark, measure, getEntries, PerformanceObserver, timeOrigin, resource timing of `fetch()` with Server-Timing) |
 | `SharedArrayBuffer` / `Atomics` | Supported (shared with worker threads; `Atomics.wait`, `notify` and `waitAsync`; growable only on Ekuma) |
 | `structuredClone` | Supported (HTML structured serialization; transfers ArrayBuffers and MessagePorts) |

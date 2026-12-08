@@ -102,6 +102,9 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.installZlibLocked(); err != nil {
 		return err
 	}
+	if err := r.installCryptoNodeLocked(); err != nil {
+		return err
+	}
 	if err := r.installFsLocked(); err != nil {
 		return err
 	}
@@ -162,39 +165,6 @@ func (r *Runtime) installNodeCompat() error {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_hrtime", goHrtime); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_crypto_cipher", goCryptoCipher); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_crypto_decipher", goCryptoDecipher); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_crypto_random_int", goCryptoRandomInt); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_crypto_scrypt", goCryptoScrypt); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_crypto_pbkdf2", goCryptoPbkdf2); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_crypto_random_bytes", goCryptoRandomBytes); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_crypto_hash", goCryptoHash); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_crypto_hmac", goCryptoHmac); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_crypto_sign", goCryptoSign); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_crypto_verify", goCryptoVerify); err != nil {
-		return err
-	}
-	if err := r.registerFuncLocked("__go_crypto_generate_key_pair", goCryptoGenerateKeyPair); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_tty_isatty", goTTYIsatty); err != nil {
@@ -2924,135 +2894,6 @@ func nodeCompatJSSource() string {
 		globalThis.queueMicrotask = function(fn) { Promise.resolve().then(fn); };
 	}
 
-	// --- crypto ---
-	var crypto = {
-		randomBytes: function(n) {
-			return bufferFromUint8(__go_crypto_random_bytes(n));
-		},
-		randomUUID: function() {
-			var hexStr = bufferFromUint8(__go_crypto_random_bytes(16)).toString('hex');
-			var h = hexStr.split('');
-			// Set version (4) and variant (8-b).
-			h[12] = '4';
-			h[16] = ((parseInt(h[16], 16) & 0x3) | 0x8).toString(16);
-			return h.slice(0,8).join('') + '-' + h.slice(8,12).join('') + '-' +
-				h.slice(12,16).join('') + '-' + h.slice(16,20).join('') + '-' +
-				h.slice(20,32).join('');
-		},
-		createHash: function(algorithm) {
-			var chunks = [];
-			return {
-				update: function(data, inputEncoding) {
-					chunks.push(bytesForWrite(data, inputEncoding));
-					return this;
-				},
-				digest: function(encoding) {
-					var input = nodeBufferClass().concat(chunks);
-					var out = bufferFromUint8(__go_crypto_hash(algorithm, input));
-					return encoding ? out.toString(encoding) : out;
-				}
-			};
-		},
-		createHmac: function(algorithm, key) {
-			var chunks = [];
-			return {
-				update: function(data, inputEncoding) { chunks.push(bytesForWrite(data, inputEncoding)); return this; },
-				digest: function(encoding) {
-					var input = nodeBufferClass().concat(chunks);
-					var out = bufferFromUint8(__go_crypto_hmac(algorithm, input, bytesForWrite(key)));
-					return encoding ? out.toString(encoding) : out;
-				}
-			};
-		},
-		scryptSync: function(password, salt, keylen) {
-			return bufferFromUint8(__go_crypto_scrypt(bytesForWrite(password), bytesForWrite(salt), keylen));
-		},
-		pbkdf2Sync: function(password, salt, iterations, keylen, digest) {
-			return bufferFromUint8(__go_crypto_pbkdf2(bytesForWrite(password), bytesForWrite(salt), iterations, keylen, digest || 'sha1'));
-		},
-		createCipheriv: function(algorithm, key, iv) {
-			var chunks = [];
-			return {
-				update: function(data, inputEnc, outputEnc) {
-					chunks.push(bytesForWrite(data, inputEnc));
-					return outputEnc ? '' : bufferFromUint8(new Uint8Array(0));
-				},
-				final: function(encoding) {
-					var input = nodeBufferClass().concat(chunks);
-					var out = bufferFromUint8(__go_crypto_cipher(algorithm, bytesForWrite(key), bytesForWrite(iv), input));
-					return encoding ? out.toString(encoding) : out;
-				},
-				setAutoPadding: function() { return this; }
-			};
-		},
-		createDecipheriv: function(algorithm, key, iv) {
-			var chunks = [];
-			return {
-				update: function(data, inputEnc) {
-					chunks.push(bytesForWrite(data, inputEnc));
-					return bufferFromUint8(new Uint8Array(0));
-				},
-				final: function(encoding) {
-					var input = nodeBufferClass().concat(chunks);
-					var out = bufferFromUint8(__go_crypto_decipher(algorithm, bytesForWrite(key), bytesForWrite(iv), input));
-					return encoding ? out.toString(encoding) : out;
-				},
-				setAutoPadding: function() { return this; }
-			};
-		},
-		randomInt: function(min, max) {
-			if (max === undefined) { max = min; min = 0; }
-			return __go_crypto_random_int(min, max);
-		},
-		// As crypto_timing.cc: two BufferSources of the same byte length.
-		timingSafeEqual: function(a, b) {
-			function bytesOf(v, name) {
-				if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
-				if (v instanceof ArrayBuffer || (typeof SharedArrayBuffer === 'function' && v instanceof SharedArrayBuffer)) return new Uint8Array(v);
-				var err = new TypeError('The "' + name + '" argument must be an instance of ArrayBuffer, Buffer, TypedArray, or DataView.');
-				err.code = 'ERR_INVALID_ARG_TYPE';
-				throw err;
-			}
-			var aa = bytesOf(a, 'buf1'), bb = bytesOf(b, 'buf2');
-			if (aa.length !== bb.length) {
-				var lengthErr = new RangeError('Input buffers must have the same byte length');
-				lengthErr.code = 'ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH';
-				throw lengthErr;
-			}
-			var diff = 0;
-			for (var i = 0; i < aa.length; i++) diff |= aa[i] ^ bb[i];
-			return diff === 0;
-		},
-		createSign: function(algorithm) {
-			var chunks = [];
-			return {
-				update: function(data, inputEncoding) { chunks.push(bytesForWrite(data, inputEncoding)); return this; },
-				sign: function(privateKey, encoding) {
-					var keyPEM = typeof privateKey === 'string' ? privateKey : (privateKey.key || String(privateKey));
-					var input = nodeBufferClass().concat(chunks);
-					var out = bufferFromUint8(__go_crypto_sign(algorithm, input, keyPEM));
-					return encoding ? out.toString(encoding) : out;
-				}
-			};
-		},
-		createVerify: function(algorithm) {
-			var chunks = [];
-			return {
-				update: function(data, inputEncoding) { chunks.push(bytesForWrite(data, inputEncoding)); return this; },
-				verify: function(publicKey, signature, encoding) {
-					var keyPEM = typeof publicKey === 'string' ? publicKey : (publicKey.key || String(publicKey));
-					var input = nodeBufferClass().concat(chunks);
-					return __go_crypto_verify(algorithm, input, keyPEM, bytesForWrite(signature, encoding));
-				}
-			};
-		},
-		generateKeyPairSync: function(type, options) {
-			var optsStr = options ? JSON.stringify(options) : '{}';
-			var result = __go_crypto_generate_key_pair(type, optsStr);
-			return JSON.parse(result);
-		}
-	};
-
 	// --- Symbol.dispose / Symbol.asyncDispose (ECMAScript's explicit resource management) ---
 	// Where the engine has none (JavaScriptCore), well-known symbols as
 	// ECMAScript defines them: properties of the Symbol constructor that are
@@ -3392,6 +3233,7 @@ func nodeCompatJSSource() string {
 	var nodeLibModules = {
 		__proto__: null,
 		'buffer': true,
+		'crypto': true,
 		'string_decoder': true,
 		'util/types': true,
 		'events': true,
@@ -3439,7 +3281,6 @@ func nodeCompatJSSource() string {
 	var _modules = {
 		'async_hooks': async_hooks,
 		'child_process': child_process,
-		'crypto': crypto,
 		'process': globalThis.process,
 		'tty': {
 			isatty: ttyIsatty,
@@ -3477,12 +3318,12 @@ func nodeCompatJSSource() string {
 	});
 	defineBuiltinModule('dns/promises', function() { return builtinModuleExports('dns').promises; });
 	// The constants module (lib/constants.js): os.constants' dlopen, errno,
-	// priority and signals, and fs.constants, frozen. Node also copies
-	// crypto.constants, OpenSSL's, which the runtime does not have.
+	// priority and signals, fs.constants and crypto.constants, frozen.
 	defineBuiltinModule('constants', function() {
 		var constants = ramuneUtilBridge.nodeConstants();
 		var exports = {};
-		objectAssign(exports, constants.os.dlopen, constants.os.errno, constants.os.priority, constants.os.signals, constants.fs);
+		objectAssign(exports, constants.os.dlopen, constants.os.errno, constants.os.priority, constants.os.signals, constants.fs,
+			ramuneUtilBridge.requireNode('crypto').constants);
 		return objectFreeze(exports);
 	});
 

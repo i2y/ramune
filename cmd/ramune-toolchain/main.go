@@ -802,7 +802,7 @@ func bundleForCompile(absPath string, minify bool) (string, bool) {
 		Format:      api.FormatCommonJS,
 		Platform:    api.PlatformNode,
 		Write:       false,
-		External:    append(append([]string{}, ramune.NodeBuiltins...), "bun:sqlite", "native:*"),
+		External:    append(append([]string{}, ramune.NodeBuiltins...), "bun:sqlite", "ramune:sockets", "cloudflare:sockets", "native:*"),
 		// importcall.Build can build twice: the messages printed are those
 		// of the build whose result it returns.
 		LogLevel:   api.LogLevelSilent,

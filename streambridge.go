@@ -55,6 +55,10 @@ type managedStream struct {
 	// waits for the script to take the chunks it read ahead.
 	wanted bool
 	paused bool
+	// socket marks a WinterTC socket's readable: its reader blocks in a
+	// connection read that no data may ever end, so only a pull or a
+	// delivery keeps the event loop running, never the read itself.
+	socket bool
 }
 
 type streamChunk struct {
@@ -92,6 +96,16 @@ func (sm *streamManager) createGoToJS(reader io.Reader) int {
 // createGoToJSWithTerminal is createGoToJS with metadata attached to the
 // terminal chunk. terminalValue runs in the reader goroutine at end of body.
 func (sm *streamManager) createGoToJSWithTerminal(reader io.Reader, terminalValue func() any) int {
+	return sm.createGoToJSStream(reader, terminalValue, false)
+}
+
+// createGoToJSSocket is createGoToJS for a WinterTC socket's connection,
+// whose reads do not keep the event loop running while nothing pulls them.
+func (sm *streamManager) createGoToJSSocket(reader io.Reader) int {
+	return sm.createGoToJSStream(reader, nil, true)
+}
+
+func (sm *streamManager) createGoToJSStream(reader io.Reader, terminalValue func() any, socket bool) int {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	sm.mu.Lock()
@@ -104,6 +118,7 @@ func (sm *streamManager) createGoToJSWithTerminal(reader io.Reader, terminalValu
 		cancel:        cancel,
 		drain:         make(chan struct{}, 1),
 		terminalValue: terminalValue,
+		socket:        socket,
 	}
 	sm.streams[id] = s
 	sm.mu.Unlock()
@@ -511,7 +526,7 @@ func (sm *streamManager) hasActive() bool {
 			return true
 		}
 		s.mu.Lock()
-		active := s.wanted || !s.finished && !s.paused || s.deliverableLocked()
+		active := s.wanted || s.deliverableLocked() || !s.socket && !s.finished && !s.paused
 		s.mu.Unlock()
 		if active {
 			return true

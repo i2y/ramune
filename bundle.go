@@ -237,7 +237,7 @@ func bundlePackages(dir string, pkgs []string, nodeCompat bool) (string, error) 
 	var external []string
 	if nodeCompat {
 		platform = api.PlatformNode
-		external = NodeBuiltins
+		external = append(append([]string{}, NodeBuiltins...), "ramune:sockets", "cloudflare:sockets")
 	}
 
 	result := api.Build(api.BuildOptions{

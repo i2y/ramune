@@ -222,7 +222,7 @@ func transformTypeScriptForRun(filename string, code []byte) ([]byte, error) {
 
 func bundleESMForRun(filename string, code []byte) ([]byte, bool, error) {
 	external := append([]string{}, NodeBuiltins...)
-	external = append(external, "bun:sqlite", "native:*")
+	external = append(external, "bun:sqlite", "ramune:sockets", "cloudflare:sockets", "native:*")
 
 	buildOptions := esbuild.BuildOptions{
 		EntryPoints: []string{filename},

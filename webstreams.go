@@ -4913,7 +4913,11 @@ var exports = {};
             const promise = ReadableStreamPipeTo(stream, identity._writable, false, false, false, undefined);
             setPromiseIsHandledToTrue(promise);
             return identity._readable;
-        }
+        },
+        // https://streams.spec.whatwg.org/#writable-stream-abort
+        abort: (stream, reason) => WritableStreamAbort(stream, reason),
+        // https://streams.spec.whatwg.org/#writable-stream-close
+        close: (stream) => WritableStreamClose(stream)
     };
 })(exports);
 var names = [

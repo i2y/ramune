@@ -93,8 +93,8 @@ func generateWebcryptoKey(alg string, length, bits int, expb []byte, hashName, c
 		return map[string]any{"type": "secret", "key": key, "length": float64(length)}, nil
 	case "RSASSA-PKCS1-v1_5", "RSA-PSS", "RSA-OAEP":
 		exponent := new(big.Int).SetBytes(expb)
-		if !exponent.IsInt64() || (exponent.Int64() != 3 && exponent.Int64() != 65537) {
-			return nil, wcOpError("publicExponent must be 3 or 65537")
+		if !exponent.IsInt64() || exponent.Int64() < 3 || exponent.Int64()%2 == 0 || exponent.Int64() > 0x7fffffff {
+			return nil, wcOpError("algorithm.publicExponent must be at least 3")
 		}
 		// crypto/rsa makes keys of 1024 bits or more; above 16384 bits the
 		// prime search would hold the engine thread for minutes or hours.
@@ -356,6 +356,9 @@ func rsaVerifyPSSWebcrypto(pub *rsa.PublicKey, hashName string, digest, sig []by
 // e: crypto/rsa for 65537, which is the only exponent it makes, and the same
 // construction with the given exponent otherwise.
 func generateRSAKey(bits, e int) (*rsa.PrivateKey, error) {
+	if e < 3 || e%2 == 0 {
+		return nil, rsaOpenSSLError("020000B2", "ERR_OSSL_RSA_PUB_EXPONENT_OUT_OF_RANGE", "pub exponent out of range")
+	}
 	if e == 65537 {
 		return rsa.GenerateKey(rand.Reader, bits)
 	}

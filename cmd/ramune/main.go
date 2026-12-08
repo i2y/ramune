@@ -1184,7 +1184,7 @@ func bundleESM(filename string, code []byte) ([]byte, bool, error) {
 		os.WriteFile(entryPoint, code, 0o644)
 	}
 
-	external := append(ramune.NodeBuiltins, "bun:sqlite", "native:*")
+	external := append(append([]string{}, ramune.NodeBuiltins...), "bun:sqlite", "ramune:sockets", "cloudflare:sockets", "native:*")
 
 	// Each module of the bundle has its own import.meta, the entry's that
 	// of the program's entry.
