@@ -454,6 +454,17 @@ ${sy.c("#     fib(float64) float64")}` },
                 ))}
               </div>
             </div>
+            {/* CC BY 4.0 asks for the credit where the work is used: the hero
+                and the logo are both drawn from the Go Gopher. */}
+            <div style={{
+              fontFamily: "JetBrains Mono, monospace", fontSize: 11.5, color: "rgba(10,22,40,.5)",
+              textAlign: "right", maxWidth: 460, lineHeight: 1.6,
+            }}>
+              {tr(
+                <span>The gopher artwork includes the Go Gopher, originally designed by <a href="https://reneefrench.blogspot.com/" target="_blank" rel="noopener" style={{ color: "inherit" }}>Renée French</a>, licensed under <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener" style={{ color: "inherit" }}>Creative Commons Attribution 4.0</a>.</span>,
+                <span>ゴーファーの絵には、もともと <a href="https://reneefrench.blogspot.com/" target="_blank" rel="noopener" style={{ color: "inherit" }}>Renée French</a> がデザインした Go Gopher を使っています。ライセンスは <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener" style={{ color: "inherit" }}>Creative Commons Attribution 4.0</a> です。</span>
+              )}
+            </div>
             <div style={{ fontFamily: "JetBrains Mono, monospace", fontSize: 11.5, color: "rgba(10,22,40,.5)" }}>
               MIT · © 2026 · <a href={GITHUB_URL} target="_blank" rel="noopener" style={{ color: "inherit", textDecoration: "none" }}>github.com/i2y/ramune</a>
             </div>
