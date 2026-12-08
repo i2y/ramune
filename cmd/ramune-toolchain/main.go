@@ -25,6 +25,7 @@ import (
 	"github.com/i2y/ramune/internal/gotranspiler/composer"
 	"github.com/i2y/ramune/internal/importcall"
 	"github.com/i2y/ramune/internal/tsgo/ast"
+	"github.com/i2y/ramune/internal/tsgo/bundled"
 	"github.com/i2y/ramune/internal/tsgo/compiler"
 	"github.com/i2y/ramune/internal/tsgo/core"
 	"github.com/i2y/ramune/internal/tsgo/format"
@@ -233,12 +234,19 @@ func collectFiles(targets []string, filter func(string) bool, normalize bool) ([
 // given normalized absolute paths, emitting each diagnostic via emit.
 func typeCheckFiles(normalizedPaths []string, emit func(string)) {
 	cwd, _ := os.Getwd()
-	fs := osvfs.FS()
-	host := compiler.NewCachedFSCompilerHost(cwd, fs, "", nil, nil)
+	// TypeScript's lib.*.d.ts files are embedded in the binary: the bundled
+	// FS serves them at bundled.LibPath(). Without it no lib loads, and
+	// every built-in (console, Array, Promise) is an error.
+	fs := bundled.WrapFS(osvfs.FS())
+	host := compiler.NewCachedFSCompilerHost(cwd, fs, bundled.LibPath(), nil, nil)
 
 	opts := &core.CompilerOptions{
 		NoEmit: core.TSTrue,
 		Strict: core.TSTrue,
+		// ESNext, the target ramune run compiles TypeScript for.
+		Target: core.ScriptTargetESNext,
+		// Ramune's loader takes imports that name a .ts file.
+		AllowImportingTsExtensions: core.TSTrue,
 		// Match `ramune run` / `runfile.go` defaults so .tsx files
 		// don't fail with TS17004 "Cannot use JSX unless --jsx is
 		// provided". The factory dotted name is resolved by tsgo at
