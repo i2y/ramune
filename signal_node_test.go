@@ -26,7 +26,7 @@ func init() {
 		return
 	}
 	// The program may end by SIGQUIT, whose default action writes a core.
-	_ = syscall.Setrlimit(syscall.RLIMIT_CORE, &syscall.Rlimit{})
+	disableCoreDumps()
 	code, err := os.ReadFile(path)
 	if err != nil {
 		os.Exit(100)
