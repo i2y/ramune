@@ -1157,7 +1157,7 @@ func bundleESM(filename string, code []byte) ([]byte, bool, error) {
 		Write:       false,
 		External:    external,
 		LogLevel:    api.LogLevelSilent,
-		MainFields:  []string{"module", "main"},
+		MainFields:  importcall.NodeMainFields(),
 		Conditions:  importcall.NodeConditions(),
 		Plugins:     []api.Plugin{importcall.MetaPlugin(entryPoint, metaName, metaMain)},
 	}

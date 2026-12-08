@@ -29,6 +29,7 @@ func buildFixture(t *testing.T, entry string, files map[string]string) esbuild.B
 		Format:      esbuild.FormatCommonJS,
 		Platform:    esbuild.PlatformNode,
 		LogLevel:    esbuild.LogLevelSilent,
+		MainFields:  NodeMainFields(),
 		Conditions:  NodeConditions(),
 	}
 }

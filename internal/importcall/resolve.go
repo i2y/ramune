@@ -17,6 +17,14 @@ func NodeConditions() []string {
 	return []string{"node", "module-sync"}
 }
 
+// NodeMainFields returns the package.json fields from which the bundle of a
+// program takes the entry of a package that has no exports: Node's, "main"
+// alone. A "module" field, which bundlers read and Node does not, would give
+// a require() of the package its ES module.
+func NodeMainFields() []string {
+	return []string{"main"}
+}
+
 // Build runs esbuild.Build with options. Node resolves a require() when it
 // runs, so a require() of a package that is missing, or whose exports have
 // no entry for require(), throws only if it runs, where esbuild fails the

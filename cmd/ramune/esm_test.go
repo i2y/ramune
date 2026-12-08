@@ -94,17 +94,19 @@ globalThis.__result = JSON.stringify([import.meta.url === pathToFileURL(cwd).hre
 // dual has an "import" and a "require" entry, sync a "module-sync" and a
 // "default" one, and importonly only an "import" one; not-installed is
 // missing. wrapper requires the last two in functions the entry calls.
+// mainmodule has no exports, and a "main" and a "module" field.
 // entry-tla.mjs, with top-level await, is bundled as an ES module.
 func packageResolutionFixtures() map[string]string {
 	entry := `import dualESM from "dual";
 import { v as syncESM } from "sync";
 import w from "wrapper";
+import mainESM from "mainmodule";
 @await@
 let importOnly;
 try { w.importOnly(); importOnly = "loaded"; } catch (e) { importOnly = e.code; }
 let missing;
 try { w.missing(); missing = "loaded"; } catch (e) { missing = e.code; }
-globalThis.__result = JSON.stringify([dualESM, w.dual, syncESM, w.sync, importOnly, missing]);
+globalThis.__result = JSON.stringify([dualESM, w.dual, syncESM, w.sync, importOnly, missing, mainESM, w.main]);
 `
 	return map[string]string{
 		"node_modules/dual/package.json":       `{"name":"dual","exports":{"import":"./esm.mjs","require":"./cjs.cjs"}}`,
@@ -115,11 +117,15 @@ globalThis.__result = JSON.stringify([dualESM, w.dual, syncESM, w.sync, importOn
 		"node_modules/sync/default.cjs":        `exports.v = "default";`,
 		"node_modules/importonly/package.json": `{"name":"importonly","exports":{"import":"./index.mjs"}}`,
 		"node_modules/importonly/index.mjs":    `export default "import";`,
+		"node_modules/mainmodule/package.json": `{"name":"mainmodule","main":"index.cjs","module":"index.mjs"}`,
+		"node_modules/mainmodule/index.cjs":    `module.exports = "main";`,
+		"node_modules/mainmodule/index.mjs":    `export default "module";`,
 		"node_modules/wrapper/package.json":    `{"name":"wrapper","main":"index.js"}`,
 		"node_modules/wrapper/index.js": `exports.dual = require("dual");
 exports.sync = require("sync").v;
 exports.importOnly = function () { return require("importonly"); };
 exports.missing = function () { return require("not-installed"); };
+exports.main = require("mainmodule");
 `,
 		"entry.mjs":     strings.Replace(entry, "@await@\n", "", 1),
 		"entry-tla.mjs": strings.Replace(entry, "@await@", "await Promise.resolve();", 1),
@@ -131,8 +137,10 @@ exports.missing = function () { return require("not-installed"); };
 // one; the "module-sync" entry is on for imports and require() calls; and a
 // require() of a package whose exports have only an "import" entry, or of a
 // package that is not installed, throws when it runs and does not keep the
-// program from being bundled.
-const nodePackageResolution = `["import","require","module-sync","module-sync","ERR_PACKAGE_PATH_NOT_EXPORTED","MODULE_NOT_FOUND"]`
+// program from being bundled; and imports and require() calls of a package
+// without exports take its "main" field, not its "module" one, which Node
+// does not read.
+const nodePackageResolution = `["import","require","module-sync","module-sync","ERR_PACKAGE_PATH_NOT_EXPORTED","MODULE_NOT_FOUND","main","main"]`
 
 // TestRunModuleResolvesPackagesAsNodeDoes checks how bundleESM resolves
 // packages (nodePackageResolution).

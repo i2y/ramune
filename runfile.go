@@ -232,7 +232,7 @@ func bundleESMForRun(filename string, code []byte) ([]byte, bool, error) {
 		Write:       false,
 		External:    external,
 		LogLevel:    esbuild.LogLevelSilent,
-		MainFields:  []string{"module", "main"},
+		MainFields:  importcall.NodeMainFields(),
 		Conditions:  importcall.NodeConditions(),
 		// Each module of the bundle has its own import.meta, the entry's
 		// that of the program's entry.
