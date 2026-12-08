@@ -435,18 +435,21 @@ func (h *nodeNetHandle) startConnectLocked(req int) {
 	go h.connectWait(h.rc, req)
 }
 
-// nodeNetConnectStatus is what uv__stream_connect reads of a connect in
-// progress: the socket's error, and whether the connect still runs.
+// nodeNetConnectStatus is what uv__stream_connect learns of a connect in
+// progress when its POLLOUT watcher fires: whether the connect still runs
+// (the socket is not writable yet), and then the socket's error. The error
+// is read only once the socket is writable: reading it clears it, and a
+// connect still in progress has none.
 func nodeNetConnectStatus(fd int) (int64, bool) {
+	if !nodeNetPollReady(fd, unix.POLLOUT) {
+		return 0, true
+	}
 	v, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
 	if err != nil {
 		return uvErrno(err), false
 	}
 	switch e := syscall.Errno(v); e {
 	case 0:
-		if _, err := unix.Getpeername(fd); err == unix.ENOTCONN {
-			return 0, true
-		}
 		return 0, false
 	case unix.EINPROGRESS, unix.EALREADY:
 		return 0, true
@@ -498,16 +501,15 @@ func (h *nodeNetHandle) finishConnectLocked(status int64) []any {
 // empty a pending shutdown shuts the socket's write side (uv__drain).
 func (h *nodeNetHandle) streamIOLocked() []any {
 	if h.connectReq != 0 {
-		status := h.delayedError
-		if status != 0 {
-			h.delayedError = 0
-		} else {
-			var pending bool
-			status, pending = nodeNetConnectStatus(h.sysfd)
-			if pending {
-				return nil
-			}
+		// uv__stream_connect: an error the connect had at once is fed
+		// here (uv__tcp_connect, uv_pipe_connect2). Any other connect ends
+		// when its POLLOUT watcher, connectWait, sees it end: it alone
+		// reads the socket's error.
+		if h.delayedError == 0 {
+			return nil
 		}
+		status := h.delayedError
+		h.delayedError = 0
 		return h.finishConnectLocked(status)
 	}
 	if len(h.writeQueue) != 0 {

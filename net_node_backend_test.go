@@ -277,6 +277,49 @@ func closedTCPPort(t *testing.T) int {
 	return port
 }
 
+// A connect the peer refuses ends with ECONNREFUSED however soon its status
+// is read. The status is the socket's error once the socket is writable, as
+// libuv's POLLOUT watcher reads it; on macOS getpeername fails with EINVAL,
+// not ENOTCONN, once a refused socket is torn down, so it cannot tell a
+// connect in progress from one that ended.
+func TestNodeNetConnectStatusRefused(t *testing.T) {
+	sa := &unix.SockaddrInet4{Port: closedTCPPort(t), Addr: [4]byte{127, 0, 0, 1}}
+	for i := 0; i < 1000; i++ {
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.SetNonblock(fd, true); err != nil {
+			unix.Close(fd)
+			t.Fatal(err)
+		}
+		status := int64(0)
+		switch err := unix.Connect(fd, sa); err {
+		case unix.ECONNREFUSED:
+			status = -int64(unix.ECONNREFUSED)
+		case unix.EINPROGRESS:
+			for {
+				s, pending := nodeNetConnectStatus(fd)
+				if !pending {
+					status = s
+					break
+				}
+				if _, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}, 5000); err != nil && err != unix.EINTR {
+					unix.Close(fd)
+					t.Fatal(err)
+				}
+			}
+		default:
+			unix.Close(fd)
+			t.Fatalf("connect %d: %v", i, err)
+		}
+		unix.Close(fd)
+		if status != -int64(unix.ECONNREFUSED) {
+			t.Fatalf("connect %d ended with %d, want ECONNREFUSED (%d)", i, status, -int64(unix.ECONNREFUSED))
+		}
+	}
+}
+
 func TestNodeNetBackendConnectErrorAndReadStop(t *testing.T) {
 	out := runNetBackendScript(t, `
 const net = require('net');
