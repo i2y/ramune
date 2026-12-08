@@ -25,5 +25,57 @@
       ]
     ],
     "reason": "fetch's network errors are TypeErrors with the error's own message; undici's are TypeError('fetch failed') with the error as its cause"
+  },
+  "29": {
+    "result": [
+      [
+        0,
+        [
+          "TypeError",
+          "bad port"
+        ]
+      ],
+      [
+        1,
+        [
+          "TypeError",
+          "bad port"
+        ]
+      ],
+      [
+        25,
+        [
+          "TypeError",
+          "bad port"
+        ]
+      ],
+      [
+        6000,
+        [
+          "TypeError",
+          "bad port"
+        ]
+      ],
+      [
+        10080,
+        [
+          "TypeError",
+          "bad port"
+        ]
+      ],
+      [
+        "redirect",
+        [
+          "TypeError",
+          "bad port"
+        ]
+      ],
+      [
+        "manual",
+        302,
+        "http://127.0.0.1:25/"
+      ]
+    ],
+    "reason": "The Fetch Standard's bad ports include 0, which undici's list does not have, so node connects (and fails with EADDRNOTAVAIL)"
   }
 }

@@ -317,4 +317,37 @@ add(() => {
   });
 });
 
+// 29: a bad port blocks a fetch, and a redirect to one; a manual redirect
+// only names it. Port 0 is in the standard's list, not in undici's.
+add(() => serve((req, res) => {
+  res.writeHead(302, { location: 'http://127.0.0.1:25/' });
+  res.end();
+}, async (origin) => {
+  // What stopped a fetch: the bad port, or the code of the error that
+  // connecting gave.
+  const outcome = (e) => {
+    const cause = e.cause !== null && typeof e.cause === 'object' ? e.cause : null;
+    if ((cause ? cause.message : e.message) === 'bad port') return [e.name, 'bad port'];
+    return [e.name, cause && cause.code !== undefined ? cause.code : 'other'];
+  };
+  const out = [];
+  for (const port of [0, 1, 25, 6000, 10080]) {
+    try {
+      await fetch('http://127.0.0.1:' + port + '/');
+      out.push([port, 'fulfilled']);
+    } catch (e) {
+      out.push([port, outcome(e)]);
+    }
+  }
+  try {
+    await fetch(origin);
+    out.push(['redirect', 'fulfilled']);
+  } catch (e) {
+    out.push(['redirect', outcome(e)]);
+  }
+  const manual = await fetch(origin, { redirect: 'manual' });
+  out.push(['manual', manual.status, manual.headers.get('location')]);
+  return out;
+}));
+
 module.exports = cases;

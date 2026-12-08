@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -681,6 +682,9 @@ func (r *Runtime) installFetch() error {
 					if len(via) >= 10 {
 						return fmt.Errorf("too many redirects")
 					}
+					if fetchPortBlocked(req.URL.Scheme, req.URL.Port()) {
+						return errFetchBadPort
+					}
 					if err := r.perms.CheckNet(urlAddress(req.URL)); err != nil {
 						return err
 					}
@@ -691,8 +695,17 @@ func (r *Runtime) installFetch() error {
 				}
 			}
 
+			// Main fetch: a request for a bad port is a network error, and
+			// so is a redirect to one.
+			if fetchPortBlocked(req.URL.Scheme, req.URL.Port()) {
+				fail(errFetchBadPort)
+				return
+			}
 			resp, err := client.Do(req)
 			if err != nil {
+				if errors.Is(err, errFetchBadPort) {
+					err = errFetchBadPort
+				}
 				fail(err)
 				return
 			}

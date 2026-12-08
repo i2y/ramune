@@ -497,6 +497,12 @@ func (c *wsClientConn) runHandshake(perms *Permissions, u *webURL, opts wsConnec
 	if u.hasPort {
 		port = fmt.Sprint(u.port)
 	}
+	// The connection is fetch's, whose main fetch fails for a bad port
+	// before it connects.
+	if u.hasPort && fetchPortBlocked("http", port) {
+		failConnecting()
+		return
+	}
 	address := net.JoinHostPort(hostname, port)
 	if err := perms.CheckNet(address); err != nil {
 		failConnecting()

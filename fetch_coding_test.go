@@ -7,6 +7,7 @@ import (
 	"compress/zlib"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -348,5 +349,61 @@ func TestFetchCancelAbortsRequest(t *testing.T) {
 	case <-closed:
 	case <-time.After(5 * time.Second):
 		t.Error("the server's request was not cancelled after the body was")
+	}
+}
+
+// TestFetchBlocksBadPorts checks port blocking: fetch rejects a URL with a
+// bad port, and a redirect to one, without connecting, and a WebSocket
+// connection, which fetch makes, fails the same way.
+func TestFetchBlocksBadPorts(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:10080")
+	if err != nil {
+		t.Skipf("port 10080 is not free: %v", err)
+	}
+	defer ln.Close()
+	accepted := make(chan struct{}, 1)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case accepted <- struct{}{}:
+			default:
+			}
+			c.Close()
+		}
+	}()
+	srv := httptest.NewServer(http.RedirectHandler("http://127.0.0.1:10080/", http.StatusFound))
+	defer srv.Close()
+	r := newFetchRuntime(t)
+
+	var got []string
+	evalFetchJSON(t, r, fmt.Sprintf(`(async function() {
+		function outcome(promise) {
+			return promise.then(function() { return 'fulfilled'; }, function(e) { return e.name + ': ' + e.message; });
+		}
+		var out = [];
+		out.push(await outcome(fetch('http://127.0.0.1:10080/')));
+		out.push(await outcome(fetch('%s')));
+		var manual = await fetch('%s', {redirect: 'manual'});
+		out.push(manual.status + ' ' + manual.headers.get('location'));
+		out.push(await new Promise(function(resolve) {
+			var events = [];
+			var ws = new WebSocket('ws://127.0.0.1:10080/');
+			ws.onerror = function() { events.push('error'); };
+			ws.onclose = function(e) { events.push('close ' + e.code); resolve(events.join(', ')); };
+		}));
+		return JSON.stringify(out);
+	})()`, srv.URL, srv.URL), &got)
+	want := []string{"TypeError: bad port", "TypeError: bad port", "302 http://127.0.0.1:10080/", "error, close 1006"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	select {
+	case <-accepted:
+		t.Error("a connection reached the bad port")
+	default:
 	}
 }
