@@ -477,6 +477,17 @@ func TestConsoleTrace(t *testing.T) {
 	}
 }
 
+// The frames of console.trace's caller stay whatever its name, trace too.
+func TestConsoleTraceKeepsCallerNamedTrace(t *testing.T) {
+	_, stderr := execConsoleScript(t, `function trace() { console.trace('x'); }
+function outer() { trace(); }
+outer();`)
+	lines := strings.Split(strings.TrimSuffix(stderr, "\n"), "\n")
+	if len(lines) < 3 || lines[0] != "Trace: x" || !strings.HasPrefix(lines[1], "    at trace ") || !strings.HasPrefix(lines[2], "    at outer ") {
+		t.Fatalf("trace frames = %q", stderr)
+	}
+}
+
 func inspectCaseIndex(tc inspectNodeCase) int {
 	n, _ := strconv.Atoi(strings.TrimPrefix(tc.name, "case "))
 	return n

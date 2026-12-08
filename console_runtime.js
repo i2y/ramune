@@ -240,23 +240,34 @@ function regexpTest(re, string) {
 	return regExpExec(re, string) !== null;
 }
 function normalizeTrace(stack) {
+	// The frames of the caller of console.trace and of its callers, as V8
+	// writes them. stack is that of an Error made in traceOp, whose own frame
+	// is the first: Ekuma writes V8's lines after an "Error" line, and
+	// JavaScriptCore writes "name@location" lines. Frames without a location
+	// (global code@, @) run the runtime's own scripts.
 	if (typeof stack !== 'string') return '';
 	var lines = stringSplit(stack, '\n');
 	var out = [];
+	var ownFrame = true;
 	for (var i = 0; i < lines.length; i++) {
 		var line = lines[i];
-		if (!line) continue;
-		if (regexpTest(/^(trace|console\.trace|global code)?@?$/, line)) continue;
-		if (regexpTest(/^\s*at (?:console\.)?trace(?:Op)?\b/, line)) continue;
-		if (regexpTest(/^(?:trace|traceOp)@/, line)) continue;
-		if (regexpTest(/^\s+at\s/, line)) arrayPush(out, line);
-		else {
-			var at = stringIndexOf(line, '@');
-			if (at !== -1) {
-				var fn = stringSlice(line, 0, at), loc = stringSlice(line, at + 1) || '<unknown>';
-				if (!regexpTest(/^(?:console\.)?trace(?:Op)?$/, fn)) arrayPush(out, '    at ' + (fn ? fn + ' (' + loc + ')' : loc));
-			} else if (i !== 0 || !regexpTest(/^Error/, line)) arrayPush(out, '    at ' + line);
+		if (!line || (i === 0 && regexpTest(/^Error/, line))) continue;
+		if (ownFrame) {
+			ownFrame = false;
+			continue;
 		}
+		if (regexpTest(/^\s+at\s/, line)) {
+			arrayPush(out, line);
+			continue;
+		}
+		if (regexpTest(/^(global code)?@?$/, line)) continue;
+		var at = stringIndexOf(line, '@');
+		if (at === -1) {
+			arrayPush(out, '    at ' + line);
+			continue;
+		}
+		var fn = stringSlice(line, 0, at), loc = stringSlice(line, at + 1) || '<unknown>';
+		arrayPush(out, '    at ' + (fn ? fn + ' (' + loc + ')' : loc));
 	}
 	return arrayJoin(out, '\n');
 }
