@@ -1,12 +1,17 @@
 package ramune
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http/httptrace"
 	"net/url"
+	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/i2y/ramune/internal/nodeconst"
 )
@@ -28,16 +33,21 @@ const fetchMaxRedirects = 20
 // (undici) makes it: an Error, or one of undici's errors, whose own
 // properties after its message are Props, in Node's order.
 type fetchCause struct {
-	// Class names the cause's constructor: empty for Error, or
-	// "SocketError" for undici's (fetchJSSource has it).
-	Class   string   `json:"class,omitempty"`
-	Message string   `json:"message"`
+	// Class names the cause's constructor: empty for Error, or one of
+	// undici's error classes fetchJSSource has.
+	Class string `json:"class,omitempty"`
+	// Message is the message the cause is constructed with, if any.
+	Message string   `json:"message,omitempty"`
 	Props   [][2]any `json:"props,omitempty"`
 }
 
 // newFetchCause is the cause for err, the error fetching a response, or
 // reading its body, failed with.
 func newFetchCause(err error) *fetchCause {
+	var timeout *fetchTimeoutError
+	if errors.As(err, &timeout) {
+		return timeout.cause()
+	}
 	var coding *fetchCodingError
 	if errors.As(err, &coding) {
 		// lib/zlib.js's error: errno, then code.
@@ -171,3 +181,173 @@ func (e *fetchBodyError) Unwrap() error { return e.err }
 
 // streamErrorCause gives the stream bridge the cause.
 func (e *fetchBodyError) streamErrorCause() any { return newFetchCause(e.err) }
+
+// undici's timeouts, which every fetch has: connecting, TLS included, may
+// take 10 seconds, the response's head may take 300 seconds after the
+// request was written, and each read of the body may wait 300 seconds for
+// data. The fetch manager holds them, so that tests can shorten them.
+const (
+	fetchConnectTimeout = 10 * time.Second
+	fetchHeadersTimeout = 300 * time.Second
+	fetchBodyTimeout    = 300 * time.Second
+)
+
+// A fetchTimeoutError is one of undici's timeout errors:
+// ConnectTimeoutError, HeadersTimeoutError or BodyTimeoutError.
+type fetchTimeoutError struct {
+	class   string
+	code    string
+	message string
+}
+
+func (e *fetchTimeoutError) Error() string { return e.message }
+
+// cause is the error as undici makes it: a ConnectTimeoutError has the
+// message it was constructed with, the others assign theirs after name and
+// code.
+func (e *fetchTimeoutError) cause() *fetchCause {
+	if e.class == "ConnectTimeoutError" {
+		return &fetchCause{Class: e.class, Message: e.message, Props: [][2]any{{"name", e.class}, {"code", e.code}}}
+	}
+	return &fetchCause{Class: e.class, Props: [][2]any{{"name", e.class}, {"code", e.code}, {"message", e.message}}}
+}
+
+var (
+	errFetchHeadersTimeout = &fetchTimeoutError{class: "HeadersTimeoutError", code: "UND_ERR_HEADERS_TIMEOUT", message: "Headers Timeout Error"}
+	errFetchBodyTimeout    = &fetchTimeoutError{class: "BodyTimeoutError", code: "UND_ERR_BODY_TIMEOUT", message: "Body Timeout Error"}
+)
+
+// fetchTimeoutCause is the timeout that cancelled ctx, or nil.
+func fetchTimeoutCause(ctx context.Context) error {
+	var timeout *fetchTimeoutError
+	if errors.As(context.Cause(ctx), &timeout) {
+		return timeout
+	}
+	return nil
+}
+
+// fetchTimers runs undici's connect and headers timeouts over the round
+// trips of a fetch, its redirects' included: a timeout cancels the fetch's
+// context with its error as the cause.
+type fetchTimers struct {
+	cancel         context.CancelCauseFunc
+	connectTimeout time.Duration
+	headersTimeout time.Duration
+
+	mu    sync.Mutex
+	timer *time.Timer
+	// The round trip's host and port, as GetConn names them, the number of
+	// distinct addresses the host resolved to, and the addresses connected
+	// to, as lib/net.js writes them.
+	host, port string
+	addresses  int
+	attempted  []string
+}
+
+// arm stops the running timer and starts one that cancels the fetch with
+// timeout's error after d.
+func (t *fetchTimers) arm(d time.Duration, timeout func() error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.timer != nil {
+		t.timer.Stop()
+	}
+	t.timer = time.AfterFunc(d, func() { t.cancel(timeout()) })
+}
+
+// disarm stops the running timer.
+func (t *fetchTimers) disarm() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
+	}
+}
+
+// connectError is undici's ConnectTimeoutError for a connection that took
+// longer than d: it names the host and port, or, when the host resolved to
+// more than one address, the addresses attempted (lib/net.js's
+// autoSelectFamilyAttemptedAddresses).
+func (t *fetchTimers) connectError(d time.Duration) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	message := "Connect Timeout Error"
+	if t.addresses > 1 {
+		message += " (attempted addresses: " + strings.Join(t.attempted, ", ") + ","
+	} else {
+		message += " (attempted address: " + t.host + ":" + t.port + ","
+	}
+	message += fmt.Sprintf(" timeout: %dms)", d.Milliseconds())
+	return &fetchTimeoutError{class: "ConnectTimeoutError", code: "UND_ERR_CONNECT_TIMEOUT", message: message}
+}
+
+// trace has the hooks that run the timers: getting a connection (dialing,
+// resolving and the TLS handshake, or taking an idle one) may take the
+// connect timeout, and once the request is written, its response's head
+// the headers timeout.
+func (t *fetchTimers) trace() *httptrace.ClientTrace {
+	return &httptrace.ClientTrace{
+		GetConn: func(hostPort string) {
+			host, port, err := net.SplitHostPort(hostPort)
+			if err != nil {
+				host = hostPort
+			}
+			t.mu.Lock()
+			t.host, t.port, t.addresses, t.attempted = host, port, 0, nil
+			t.mu.Unlock()
+			d := t.connectTimeout
+			t.arm(d, func() error { return t.connectError(d) })
+		},
+		DNSDone: func(info httptrace.DNSDoneInfo) {
+			distinct := map[string]bool{}
+			for _, addr := range info.Addrs {
+				distinct[addr.String()] = true
+			}
+			t.mu.Lock()
+			t.addresses = len(distinct)
+			t.mu.Unlock()
+		},
+		ConnectStart: func(network, addr string) {
+			if host, port, err := net.SplitHostPort(addr); err == nil {
+				addr = host + ":" + port
+			}
+			t.mu.Lock()
+			t.attempted = append(t.attempted, addr)
+			t.mu.Unlock()
+		},
+		GotConn: func(httptrace.GotConnInfo) { t.disarm() },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				t.arm(t.headersTimeout, func() error { return errFetchHeadersTimeout })
+			}
+		},
+	}
+}
+
+// fetchIdleBody is a response body each of whose reads may wait timeout
+// for data, as undici's body timeout: the time between reads, while nobody
+// wants more of the body, does not count.
+type fetchIdleBody struct {
+	io.ReadCloser
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+	timeout time.Duration
+	timer   *time.Timer
+}
+
+func (b *fetchIdleBody) Read(p []byte) (int, error) {
+	if b.timer == nil {
+		b.timer = time.AfterFunc(b.timeout, func() { b.cancel(errFetchBodyTimeout) })
+	} else {
+		b.timer.Reset(b.timeout)
+	}
+	n, err := b.ReadCloser.Read(p)
+	b.timer.Stop()
+	if err != nil && err != io.EOF {
+		if timeout := fetchTimeoutCause(b.ctx); timeout != nil {
+			err = timeout
+		}
+	}
+	return n, err
+}

@@ -8,11 +8,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"reflect"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // TestFetchCause checks the causes of network errors against the shapes
@@ -52,6 +54,12 @@ func TestFetchCause(t *testing.T) {
 		{"body cut short", &fetchBodyError{io.ErrUnexpectedEOF},
 			&fetchCause{Class: "SocketError", Message: "other side closed", Props: [][2]any{{"name", "SocketError"}, {"code", "UND_ERR_SOCKET"}}}},
 		{"another error", do(errors.New("malformed HTTP response")), &fetchCause{Message: "malformed HTTP response"}},
+		{"headers timeout", do(errFetchHeadersTimeout),
+			&fetchCause{Class: "HeadersTimeoutError", Props: [][2]any{{"name", "HeadersTimeoutError"}, {"code", "UND_ERR_HEADERS_TIMEOUT"}, {"message", "Headers Timeout Error"}}}},
+		{"body timeout", &fetchBodyError{errFetchBodyTimeout},
+			&fetchCause{Class: "BodyTimeoutError", Props: [][2]any{{"name", "BodyTimeoutError"}, {"code", "UND_ERR_BODY_TIMEOUT"}, {"message", "Body Timeout Error"}}}},
+		{"connect timeout", do(&fetchTimeoutError{class: "ConnectTimeoutError", code: "UND_ERR_CONNECT_TIMEOUT", message: "Connect Timeout Error (attempted address: example.test:443, timeout: 10000ms)"}),
+			&fetchCause{Class: "ConnectTimeoutError", Message: "Connect Timeout Error (attempted address: example.test:443, timeout: 10000ms)", Props: [][2]any{{"name", "ConnectTimeoutError"}, {"code", "UND_ERR_CONNECT_TIMEOUT"}}}},
 	} {
 		if got := newFetchCause(c.err); !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: %+v, want %+v", c.name, got, c.want)
@@ -168,6 +176,127 @@ func TestFetchNetworkErrors(t *testing.T) {
 		append([]any{"TypeError", "fetch failed"}, socketError[2:]...),
 		append([]any{"TypeError", "terminated"}, socketError[2:]...),
 		[]any{"TypeError", "terminated", "Error", true, map[string]any{"message": "read ECONNRESET", "errno": float64(resetErrno), "code": "ECONNRESET", "syscall": "read"}},
+	}
+	for i := range want {
+		if i >= len(got) || !reflect.DeepEqual(got[i], want[i]) {
+			t.Errorf("case %d: got %v, want %v", i, got[min(i, len(got)-1)], want[i])
+		}
+	}
+}
+
+// TestFetchConnectTimeoutMessage checks the addresses ConnectTimeoutError
+// names: the host and port, or the addresses attempted when the host
+// resolved to more than one, as lib/net.js lists them.
+func TestFetchConnectTimeoutMessage(t *testing.T) {
+	timers := &fetchTimers{cancel: func(error) {}, connectTimeout: time.Hour}
+	trace := timers.trace()
+	trace.GetConn("example.test:443")
+	trace.DNSDone(httptrace.DNSDoneInfo{Addrs: []net.IPAddr{{IP: net.ParseIP("192.0.2.1")}}})
+	trace.ConnectStart("tcp", "192.0.2.1:443")
+	if got, want := timers.connectError(10*time.Second).Error(), "Connect Timeout Error (attempted address: example.test:443, timeout: 10000ms)"; got != want {
+		t.Errorf("one address: %q, want %q", got, want)
+	}
+	trace.GetConn("localhost:8080")
+	trace.DNSDone(httptrace.DNSDoneInfo{Addrs: []net.IPAddr{{IP: net.IPv6loopback}, {IP: net.IPv4(127, 0, 0, 1)}, {IP: net.IPv6loopback}}})
+	trace.ConnectStart("tcp", "[::1]:8080")
+	trace.ConnectStart("tcp", "127.0.0.1:8080")
+	if got, want := timers.connectError(300*time.Millisecond).Error(), "Connect Timeout Error (attempted addresses: ::1:8080, 127.0.0.1:8080, timeout: 300ms)"; got != want {
+		t.Errorf("two addresses: %q, want %q", got, want)
+	}
+	timers.disarm()
+}
+
+// TestFetchTimeouts checks undici's timeouts, shortened: connecting (here
+// the TLS handshake), the response's head and a read of the body each fail
+// with their errors, while a body nobody reads for longer stays whole.
+func TestFetchTimeouts(t *testing.T) {
+	r, err := New(WithFetch())
+	if err != nil {
+		t.Skipf("runtime unavailable: %v", err)
+	}
+	defer r.Close()
+	const timeout = 200 * time.Millisecond
+	r.fetchMgr.connectTimeout = timeout
+	r.fetchMgr.headersTimeout = timeout
+	r.fetchMgr.bodyTimeout = timeout
+
+	held := make(chan struct{})
+	defer close(held)
+	silentHead := rawFetchServer(t, func(c *net.TCPConn) { <-held })
+	silentBody := rawFetchServer(t, func(c *net.TCPConn) {
+		c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nfirst"))
+		<-held
+	})
+	big := 4 << 20
+	unread := rawFetchServer(t, func(c *net.TCPConn) {
+		c.Write([]byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", big)))
+		c.Write(make([]byte, big))
+	})
+	// A TLS server that never answers the handshake.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				<-held
+			}()
+		}
+	}()
+	tlsPort := ln.Addr().(*net.TCPAddr).Port
+
+	v, err := r.EvalAsync(fmt.Sprintf(`(async function() {
+		function cause(e) {
+			var c = e.cause, keys = [], values = {};
+			Object.getOwnPropertyNames(c).forEach(function(k) {
+				if (k === 'stack' || k === 'line' || k === 'column' || k === 'sourceURL') return;
+				keys.push(k);
+				values[k] = c[k];
+			});
+			return [e.name, e.message, c.constructor.name, c instanceof Error, keys, values];
+		}
+		async function rejection(url) {
+			try { await fetch(url); return 'fulfilled'; } catch (e) { return cause(e); }
+		}
+		async function bodyError(url) {
+			var response = await fetch(url);
+			try { await response.text(); return 'read'; } catch (e) { return cause(e); }
+		}
+		var response = await fetch(%q);
+		await new Promise(function(resolve) { setTimeout(resolve, %d); });
+		var length = (await response.arrayBuffer()).byteLength;
+		return JSON.stringify([
+			await rejection('https://127.0.0.1:%d/'),
+			await rejection(%q),
+			await bodyError(%q),
+			length
+		]);
+	})()`, unread, 3*timeout.Milliseconds(), tlsPort, silentHead, silentBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	text, _ := v.GoString()
+	var got []any
+	if err := json.Unmarshal([]byte(text), &got); err != nil {
+		t.Fatalf("%v: %s", err, text)
+	}
+	connectMessage := fmt.Sprintf("Connect Timeout Error (attempted address: 127.0.0.1:%d, timeout: 200ms)", tlsPort)
+	want := []any{
+		[]any{"TypeError", "fetch failed", "ConnectTimeoutError", true, []any{"message", "name", "code"},
+			map[string]any{"message": connectMessage, "name": "ConnectTimeoutError", "code": "UND_ERR_CONNECT_TIMEOUT"}},
+		[]any{"TypeError", "fetch failed", "HeadersTimeoutError", true, []any{"name", "code", "message"},
+			map[string]any{"message": "Headers Timeout Error", "name": "HeadersTimeoutError", "code": "UND_ERR_HEADERS_TIMEOUT"}},
+		[]any{"TypeError", "terminated", "BodyTimeoutError", true, []any{"name", "code", "message"},
+			map[string]any{"message": "Body Timeout Error", "name": "BodyTimeoutError", "code": "UND_ERR_BODY_TIMEOUT"}},
+		float64(big),
 	}
 	for i := range want {
 		if i >= len(got) || !reflect.DeepEqual(got[i], want[i]) {

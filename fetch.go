@@ -28,6 +28,9 @@ func WithFetch() Option {
 
 // fetchManager tracks in-flight streaming fetch requests.
 type fetchManager struct {
+	// undici's timeouts, which the fetches have.
+	connectTimeout, headersTimeout, bodyTimeout time.Duration
+
 	mu       sync.Mutex
 	requests map[int]*fetchRequest
 	// The cancel functions of response bodies still being read, by request.
@@ -426,9 +429,12 @@ func wrapFetchResponseBody(raw io.ReadCloser, decoders []string, timing *fetchTi
 
 func newFetchManager() *fetchManager {
 	return &fetchManager{
-		requests: make(map[int]*fetchRequest),
-		bodies:   make(map[int]context.CancelFunc),
-		nextID:   1,
+		connectTimeout: fetchConnectTimeout,
+		headersTimeout: fetchHeadersTimeout,
+		bodyTimeout:    fetchBodyTimeout,
+		requests:       make(map[int]*fetchRequest),
+		bodies:         make(map[int]context.CancelFunc),
+		nextID:         1,
 	}
 }
 
@@ -566,18 +572,23 @@ func (r *Runtime) installFetch() error {
 		fetchStart := time.Now()
 		timing := newFetchTimingInfo(fetchStart)
 		// A timeout the script gives covers the whole exchange, body
-		// included; without one, only the wait for the response headers is
-		// limited, to 30 seconds, so that long bodies (event streams) work.
-		var ctx context.Context
-		var cancel context.CancelFunc
-		if opts.Timeout > 0 {
-			ctx, cancel = context.WithTimeout(context.Background(), time.Duration(opts.Timeout)*time.Millisecond)
-		} else {
-			ctx, cancel = context.WithCancel(context.Background())
-		}
-		ctx = httptrace.WithClientTrace(ctx, timing.trace())
-
+		// included. Each fetch also has undici's timeouts (fetchTimers,
+		// fetchIdleBody), which cancel its context with their errors.
 		fm := r.fetchMgr
+		var ctx context.Context = context.Background()
+		stopDeadline := func() {}
+		if opts.Timeout > 0 {
+			ctx, stopDeadline = context.WithTimeout(ctx, time.Duration(opts.Timeout)*time.Millisecond)
+		}
+		ctx, cancelCause := context.WithCancelCause(ctx)
+		cancel := func() {
+			cancelCause(nil)
+			stopDeadline()
+		}
+		timers := &fetchTimers{cancel: cancelCause, connectTimeout: fm.connectTimeout, headersTimeout: fm.headersTimeout}
+		ctx = httptrace.WithClientTrace(ctx, timing.trace())
+		ctx = httptrace.WithClientTrace(ctx, timers.trace())
+
 		fm.mu.Lock()
 		reqID := fm.nextID
 		fm.nextID++
@@ -606,14 +617,11 @@ func (r *Runtime) installFetch() error {
 			// cancel is this goroutine's until the response body takes it.
 			bodyOwnsCancel := false
 			defer func() {
+				timers.disarm()
 				if !bodyOwnsCancel {
 					cancel()
 				}
 			}()
-			if opts.Timeout <= 0 {
-				headerTimer := time.AfterFunc(30*time.Second, cancel)
-				defer headerTimer.Stop()
-			}
 
 			bodyReader := body
 			if opts.BodyFile != "" {
@@ -712,7 +720,11 @@ func (r *Runtime) installFetch() error {
 				return
 			}
 			resp, err := client.Do(req)
+			timers.disarm()
 			if err != nil {
+				if timeout := fetchTimeoutCause(ctx); timeout != nil {
+					err = timeout
+				}
 				fail(err)
 				return
 			}
@@ -740,7 +752,8 @@ func (r *Runtime) installFetch() error {
 			fm.mu.Lock()
 			fm.bodies[reqID] = cancel
 			fm.mu.Unlock()
-			responseBody := wrapFetchResponseBody(resp.Body, decoders, timing, func() {
+			idleBody := &fetchIdleBody{ReadCloser: resp.Body, ctx: ctx, cancel: cancelCause, timeout: fm.bodyTimeout}
+			responseBody := wrapFetchResponseBody(idleBody, decoders, timing, func() {
 				cancel()
 				fm.mu.Lock()
 				delete(fm.bodies, reqID)
@@ -947,14 +960,23 @@ func fetchJSSource() string {
 		return pending;
 	}
 
-	// undici's SocketError, which some causes are.
+	// undici's errors, which some causes are.
 	class SocketError extends Error {}
+	class ConnectTimeoutError extends Error {}
+	class HeadersTimeoutError extends Error {}
+	class BodyTimeoutError extends Error {}
 
 	// The cause Go describes (fetchCause): an Error, or one of undici's
 	// errors, with the own properties Node's have.
 	function __fetchCause(description) {
-		var Class = description.class === 'SocketError' ? SocketError : Error;
-		var cause = new Class(description.message);
+		var Class = Error;
+		switch (description.class) {
+		case 'SocketError': Class = SocketError; break;
+		case 'ConnectTimeoutError': Class = ConnectTimeoutError; break;
+		case 'HeadersTimeoutError': Class = HeadersTimeoutError; break;
+		case 'BodyTimeoutError': Class = BodyTimeoutError; break;
+		}
+		var cause = description.message !== undefined ? new Class(description.message) : new Class();
 		var props = description.props || [];
 		for (var i = 0; i < props.length; i++) cause[props[i][0]] = props[i][1];
 		return cause;
