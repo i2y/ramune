@@ -36,6 +36,7 @@ import (
 	"github.com/evanw/esbuild/pkg/api"
 	"github.com/fsnotify/fsnotify"
 	"github.com/i2y/ramune"
+	"github.com/i2y/ramune/internal/cliflag"
 	"github.com/i2y/ramune/internal/importcall"
 	"github.com/i2y/ramune/internal/registry"
 	"github.com/i2y/ramune/internal/runmain"
@@ -1545,7 +1546,7 @@ func testCmd(args []string) {
 	fset := flag.NewFlagSet("test", flag.ExitOnError)
 	var packages packageList
 	fset.Var(&packages, "p", "npm package to include (repeatable)")
-	fset.Parse(args)
+	cliflag.Parse(fset, args)
 
 	// Find test files.
 	pattern := "."
@@ -1936,7 +1937,7 @@ func benchCmd(args []string) {
 	fset := flag.NewFlagSet("bench", flag.ExitOnError)
 	var packages packageList
 	fset.Var(&packages, "p", "npm package to include (repeatable)")
-	fset.Parse(args)
+	cliflag.Parse(fset, args)
 
 	pattern := "."
 	if fset.NArg() > 0 {
@@ -2057,7 +2058,7 @@ func buildCmd(args []string) {
 	fs.BoolVar(&minify, "minify", false, "minify output")
 	fs.BoolVar(&bundle, "bundle", false, "bundle dependencies")
 	fs.BoolVar(&sourcemap, "sourcemap", false, "generate source maps")
-	fs.Parse(args)
+	cliflag.Parse(fs, args)
 
 	entries := fs.Args()
 	if len(entries) == 0 {

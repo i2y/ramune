@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/i2y/ramune"
+	"github.com/i2y/ramune/internal/cliflag"
 	"github.com/i2y/ramune/workers"
 )
 
@@ -55,7 +56,7 @@ func serveCmd(args []string) {
 	fs.StringVar(&allowNet, "allow-net", "", "allow network access (comma-separated hosts)")
 	fs.StringVar(&allowEnv, "allow-env", "", "allow env access (comma-separated vars)")
 	fs.StringVar(&allowRun, "allow-run", "", "allow subprocess execution (comma-separated cmds)")
-	fs.Parse(args)
+	cliflag.Parse(fs, args)
 
 	if fs.NArg() < 1 {
 		fmt.Fprintln(os.Stderr, "usage: ramune serve <entry.ts> [options]")

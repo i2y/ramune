@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/i2y/ramune/internal/cliflag"
 	rslintconfig "github.com/i2y/ramune/internal/rslint/config"
 	"github.com/i2y/ramune/internal/rslint/config/discovery"
 	configlint "github.com/i2y/ramune/internal/rslint/config/lint"
@@ -30,7 +31,7 @@ func lintCmd(args []string) {
 	fset := flag.NewFlagSet("lint", flag.ExitOnError)
 	fix := fset.Bool("fix", false, "automatically fix lint issues")
 	initConfig := fset.Bool("init", false, "create rslint.config.ts, or migrate rslint.json to it")
-	fset.Parse(args)
+	cliflag.Parse(fset, args)
 	if *initConfig {
 		cwd, err := os.Getwd()
 		if err == nil {

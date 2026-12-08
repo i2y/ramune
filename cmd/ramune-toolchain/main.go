@@ -21,6 +21,7 @@ import (
 
 	"github.com/evanw/esbuild/pkg/api"
 	"github.com/i2y/ramune"
+	"github.com/i2y/ramune/internal/cliflag"
 	"github.com/i2y/ramune/internal/gotranspiler"
 	"github.com/i2y/ramune/internal/gotranspiler/composer"
 	"github.com/i2y/ramune/internal/importcall"
@@ -325,7 +326,7 @@ func runTypeCheck(filename string) error {
 func fmtCmd(args []string) {
 	fset := flag.NewFlagSet("fmt", flag.ExitOnError)
 	checkOnly := fset.Bool("check", false, "check formatting without writing changes")
-	fset.Parse(args)
+	cliflag.Parse(fset, args)
 
 	targets := fset.Args()
 	if len(targets) == 0 {
@@ -407,7 +408,7 @@ func transpileCmd(args []string) {
 	fs.StringVar(&outDir, "o", "", "output directory (or binary name with --compile)")
 	fs.StringVar(&moduleName, "module", "", "Go module name (default: derived from entry file)")
 	fs.BoolVar(&doCompile, "compile", false, "compile to binary after transpilation")
-	fs.Parse(args)
+	cliflag.Parse(fs, args)
 
 	if fs.NArg() < 1 {
 		fmt.Fprintln(os.Stderr, "usage: ramune transpile <files...> [-o output] [--compile] [--module name]")
@@ -501,7 +502,7 @@ func typegenCmd(args []string) {
 	fs := flag.NewFlagSet("typegen", flag.ExitOnError)
 	var outFile string
 	fs.StringVar(&outFile, "o", "go.d.ts", "output .d.ts file")
-	fs.Parse(args)
+	cliflag.Parse(fs, args)
 
 	if fs.NArg() < 1 {
 		fmt.Fprintln(os.Stderr, "usage: ramune typegen <go:pkg...> [-o output.d.ts]")
@@ -836,7 +837,7 @@ func compileCmd(args []string) {
 	fs.StringVar(&buildTags, "tags", "", "comma-separated Go build tags for the embedded runtime (e.g. jsc for JavaScriptCore)")
 	fs.StringVar(&hybridBackend, "hybrid-backend", "", "emit Go for backend: \"go\" (default, drags ramune host) or \"tinygo\" (jsbridge.Func interface, TinyGo-compat). Empty = \"go\".")
 	fs.StringVar(&target, "target", "", "build target: empty (default, native binary with JS runtime) or \"wasm-wasi\" (TinyGo standalone .wasm of picker-extracted Go, no JS runtime). \"wasm-wasi\" implies --hybrid --hybrid-backend tinygo and requires `tinygo` on PATH.")
-	fs.Parse(args)
+	cliflag.Parse(fs, args)
 	if hybridReport {
 		hybrid = true
 	}
