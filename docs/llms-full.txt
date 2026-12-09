@@ -371,7 +371,7 @@ workers.Register(rt, "w.ts", src,
 - `ctx.waitUntil(p)` keeps the executor alive post-response until `p` settles or `WithWaitUntilTimeout` fires.
 - `env.SECRETS` is a frozen map of env vars matching `WithSecretsPrefix` (default `RAMUNE_SECRET_`).
 - `WithSQLite` is a convenience — `sqliteKV` / `sqliteSQLBackend` satisfy the same `KVBackend` / `DBBackend` interfaces as user-supplied backends (`sqliteSQLBackend` is also a `DBRowsBackend`).
-- A fetch handler's uncaught exception answers `500 Internal Server Error` and goes to `console.error`; `WithErrorStacks()` puts its stack in the body (development).
+- A fetch handler's uncaught exception answers `500 Internal Server Error` and goes to `console.error`; `WithErrorStacks()` puts its stack in the body (development). On Ekuma the stack shows the positions in the module's source and ends with the handler's frames, without the dispatcher's.
 - `workers.LoadRamuneTOML(path)` + `workers.ApplyRamuneTOML(toml)` parse the same `[dependencies]` / `[permissions]` / `[[kv_namespaces]]` schema the CLI uses.
 - `workers.ExtractModuleConfig(rt)` inspects the default export's `route` / `cron` / `fetch` / `scheduled` fields (skips framework methods like Hono's `.route()`).
 - TypeScript declarations live in `workers/workers.d.ts` (`Env`, `WorkersHandler`, `ExecutionContext`, `D1Database`, `KVNamespace`, `Secrets`, `ScheduledEvent`).
@@ -597,7 +597,7 @@ test("mock", () => {
 - Multi-core via RuntimePool (N independent runtimes on separate goroutines; JSC's pinned to OS threads)
 - JSC: map/slice conversion uses JSON.parse to avoid JSC structure table corruption from rapid C API calls
 - Async handlers support setTimeout via real-time tick loop
-- Ekuma backend (the default): [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in pure Go (nearly all of ES2026, with `Intl`; `WebAssembly` runs on wazero's interpreter). Runs on the same dispatch goroutine model as JSC because an Ekuma VM is not goroutine-safe. `WithResourceLimits` honors `MaxExecutionTime` (counted from `New`), and `EvalWithContext` stops a running script when its context ends; memory, stack and GC limits are ignored. JSC ignores `ResourceLimits`.
+- Ekuma backend (the default): [Ekuma](https://github.com/hajimehoshi/ekuma), a bytecode interpreter written in pure Go (nearly all of ES2026, with `Intl`; `WebAssembly` runs on wazero's interpreter). Runs on the same dispatch goroutine model as JSC because an Ekuma VM is not goroutine-safe. `WithResourceLimits` honors `MaxExecutionTime` (counted from `New`), and `EvalWithContext` stops a running script when its context ends; memory, stack and GC limits are ignored. JSC ignores `ResourceLimits`. Ekuma's traces show source positions; the runtime's own frames are `node:internal/ramune` frames, which inspect dims as Node dims its internal frames, and the code passed to `Exec` and `Eval` is `<eval>`; JSC's frames of the runtime's code have no file name.
 - Backend selected at build time: Ekuma by default, JSC with `-tags jsc` (`-tags ekuma`, from earlier releases, still builds Ekuma).
 
 ## Performance

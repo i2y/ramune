@@ -54,7 +54,7 @@ export default {
 :   A Go [`http.ServeMux`](https://pkg.go.dev/net/http#ServeMux) pattern such as `/api/hello`, `/posts/{id}` or `/files/{rest...}`. Other paths answer `404 page not found`. Without `route`, the handler gets every path.
 
 `fetch(request, env, ctx)`
-:   Gets a standard `Request` and returns a `Response` (or a Promise of one). An exception answers `500 Internal Server Error` and goes to standard error with its stack. `--error-stacks` puts the error and its stack in the response's body instead, for development: the stack shows file paths and code to whoever sent the request. A streamed body that fails after its status went out ends the response before its end, so the client cannot take it for complete.
+:   Gets a standard `Request` and returns a `Response` (or a Promise of one). An exception answers `500 Internal Server Error` and goes to standard error with its stack, which on Ekuma, the default engine, ends with your handler's frames, without those of the runtime that called it. `--error-stacks` puts the error and its stack in the response's body instead, for development: the stack shows file paths and code to whoever sent the request. A streamed body that fails after its status went out ends the response before its end, so the client cannot take it for complete.
 
 `scheduled(event, env, ctx)` and `cron`
 :   Run on a schedule; see [Run code on a schedule](#run-code-on-a-schedule).

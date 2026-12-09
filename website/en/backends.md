@@ -138,7 +138,7 @@ Most code runs the same on both. These are the differences you can notice:
 | `EvalWithContext` | Stops a running script when the context ends | Checks the context only before the script starts |
 | Growable `SharedArrayBuffer` | Supported | Not supported |
 | Garbage collection | Go's collector, which `GCPercent` tunes | JavaScriptCore's own; `GCInterval` adds full collections |
-| Stack traces | V8's stack trace API (`Error.captureStackTrace`, `Error.prepareStackTrace` with call sites) over traces of at most 16 calls; frames give lines and columns in your source files, TypeScript and ES modules included | JavaScriptCore's; frames give positions in the JavaScript that Ramune compiled, for TypeScript the emitted code |
+| Stack traces | V8's stack trace API (`Error.captureStackTrace`, `Error.prepareStackTrace` with call sites) over traces of at most 16 calls; frames give lines and columns in your source files, TypeScript and ES modules included; the runtime's own frames are `node:internal/ramune` frames, which colored output dims as Node dims the frames of its internal modules | JavaScriptCore's; frames give positions in the JavaScript that Ramune compiled, for TypeScript the emitted code; the runtime's own frames have no file name |
 | `console.log(promise)` | Shows the state or value: `Promise { 42 }`, `Promise { <pending> }` | Always `Promise { <unknown> }` |
 
 On Linux, WebKitGTK and WPE before 2.52 (Ubuntu 22.04's `libjavascriptcoregtk-4.0`, for one) cannot stop a worker thread that loops only in microtasks. See [Limitations](reference/limitations.md).
