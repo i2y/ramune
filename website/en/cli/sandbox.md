@@ -54,6 +54,9 @@ Separate several values with commas: `--allow-net=api.example.com,cdn.example.co
 - Ramune compares paths after resolving symbolic links, so a link inside an allowed directory does not open a file outside it.
 - The sandbox also checks the files your program imports or requires. A program of several files needs read access to them: `ramune run --sandbox --allow-read=. app.ts`.
 
+!!! warning "Use 0.24.2 or later"
+    Ramune 0.24.1 and earlier did not follow a link to a file that does not exist yet, and checked the target of a new relative link against the current directory instead of the link's own directory. Through such links, a sandboxed program could write outside the directories it was allowed to write to. 0.24.2 fixes both.
+
 ### Hosts
 
 ```ts title="net.ts"
