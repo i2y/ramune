@@ -61,7 +61,7 @@ func fetchRegistryMetadata(name string) (*registryMetadata, error) {
 		encodedName = "@" + url.PathEscape(name[1:])
 	}
 
-	resp, err := registryClient.Get(npmRegistryURL + "/" + encodedName)
+	resp, err := registryClient.Get(registryBaseURL() + "/" + encodedName)
 	if err != nil {
 		return nil, fmt.Errorf("ramune: registry request failed for %s: %w", name, err)
 	}
@@ -79,6 +79,18 @@ func fetchRegistryMetadata(name string) (*registryMetadata, error) {
 		return nil, fmt.Errorf("ramune: failed to parse registry response for %s: %w", name, err)
 	}
 	return &meta, nil
+}
+
+// registryBaseURL is the npm registry's URL, or npm_config_registry's
+// when that is set, as npm and Bun read it (any case, as npm reads
+// NPM_CONFIG_REGISTRY too).
+func registryBaseURL() string {
+	for _, key := range []string{"npm_config_registry", "NPM_CONFIG_REGISTRY"} {
+		if u := os.Getenv(key); u != "" {
+			return strings.TrimRight(u, "/")
+		}
+	}
+	return npmRegistryURL
 }
 
 // ResolvePackage resolves a package name and version range to a specific version.
@@ -221,6 +233,116 @@ func ResolveAndInstall(specs []string, nodeModulesDir string) (map[string]*Resol
 	}
 
 	resolved, err := resolveAll(specMap)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := os.MkdirAll(nodeModulesDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	pkgs := make([]*ResolvedPackage, 0, len(resolved))
+	for _, p := range resolved {
+		pkgs = append(pkgs, p)
+	}
+	return resolved, downloadAll(pkgs, nodeModulesDir)
+}
+
+// lockEntryFor returns the lockfile's entry for name, if it pins one.
+func lockEntryFor(lf *Lockfile, name string) (LockfileEntry, bool) {
+	if lf == nil {
+		return LockfileEntry{}, false
+	}
+	prefix := name + "@"
+	for key, entry := range lf.Packages {
+		if strings.HasPrefix(key, prefix) && entry.Name == name {
+			return entry, true
+		}
+	}
+	return LockfileEntry{}, false
+}
+
+// LockSatisfies reports whether the lockfile pins a version of name that
+// satisfies the version range.
+func LockSatisfies(lf *Lockfile, name, versionRange string) bool {
+	entry, ok := lockEntryFor(lf, name)
+	if !ok {
+		return false
+	}
+	rng := versionRange
+	if rng == "" || rng == "*" || rng == "latest" {
+		return true // any pin satisfies the unconstrained range
+	}
+	_, err := bestMatch([]string{entry.Version}, rng)
+	return err == nil
+}
+
+// resolveAllWithLock resolves all transitive dependencies via BFS, reusing
+// the versions lf pins where they satisfy the required range instead of
+// resolving those packages again.
+func resolveAllWithLock(specs map[string]string, lf *Lockfile) (map[string]*ResolvedPackage, error) {
+	resolved := make(map[string]*ResolvedPackage)
+	var queue []queueItem
+
+	for name, rng := range specs {
+		queue = append(queue, queueItem{name, rng, false})
+	}
+
+	for len(queue) > 0 {
+		item := queue[0]
+		queue = queue[1:]
+
+		if _, exists := resolved[item.name]; exists {
+			continue
+		}
+
+		var pkg *ResolvedPackage
+		if entry, ok := lockEntryFor(lf, item.name); ok && LockSatisfies(lf, item.name, item.rng) {
+			// The lockfile's pin satisfies the range: keep it, as npm does,
+			// rather than resolving the package again.
+			pkg = &ResolvedPackage{
+				Name:         entry.Name,
+				Version:      entry.Version,
+				Integrity:    entry.Integrity,
+				Tarball:      entry.Tarball,
+				Dependencies: entry.Dependencies,
+				Optional:     item.optional,
+			}
+		} else {
+			fresh, err := ResolvePackage(item.name, item.rng)
+			if err != nil {
+				if item.optional {
+					continue // skip optional deps that fail (wrong platform, not found, etc.)
+				}
+				return nil, err
+			}
+			fresh.Optional = item.optional
+			pkg = fresh
+		}
+		resolved[item.name] = pkg
+
+		for depName, depRange := range pkg.Dependencies {
+			if _, exists := resolved[depName]; !exists {
+				queue = append(queue, queueItem{depName, depRange, item.optional})
+			}
+		}
+		for depName, depRange := range pkg.OptionalDependencies {
+			if _, exists := resolved[depName]; !exists {
+				queue = append(queue, queueItem{depName, depRange, true})
+			}
+		}
+	}
+
+	return resolved, nil
+}
+
+// ResolveAndInstallWithLock resolves the packages specs name, preferring
+// the versions lf pins where they satisfy the specs, installs every package
+// of the closure to nodeModulesDir, and returns the closure. The closure
+// has the lockfile's entries for the packages it pins, so a lockfile
+// written from it keeps their versions.
+func ResolveAndInstallWithLock(specs map[string]string, lf *Lockfile, nodeModulesDir string) (map[string]*ResolvedPackage, error) {
+	resolved, err := resolveAllWithLock(specs, lf)
 	if err != nil {
 		return nil, err
 	}

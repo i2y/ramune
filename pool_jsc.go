@@ -2,12 +2,6 @@
 
 package ramune
 
-import (
-	"encoding/json"
-	"strconv"
-	"strings"
-)
-
 // workerLoop processes requests from the worker's dedicated channel.
 // Batches up to 256 requests per dispatch to minimize overhead.
 func (p *RuntimePool) workerLoop(rt *Runtime, ch <-chan poolHTTPReq) {
@@ -92,20 +86,14 @@ func (p *RuntimePool) handleRequest(r *Runtime, req poolHTTPReq) httpResponse {
 
 	raw := r.jsValueToGoString(result)
 
-	parts := strings.SplitN(raw, "\n", 3)
-	resp := httpResponse{Status: 200}
-	if len(parts) >= 1 {
-		if n, err := strconv.Atoi(parts[0]); err == nil {
-			resp.Status = n
-		}
+	// Async path: __poolHandleFast handed over the record of the handler's
+	// result. Run event loop turns until it is done, as the single-runtime
+	// server does for its async handlers.
+	if raw == "__async__" {
+		raw = awaitResultRecordJSC(r, "__poolResult", "__poolPendingResult")
 	}
-	if len(parts) >= 2 && parts[1] != "" {
-		json.Unmarshal([]byte(parts[1]), &resp.Headers)
-	}
-	if len(parts) >= 3 {
-		resp.Body = parts[2]
-	}
-	return resp
+
+	return parseHTTPResponse(raw, r.bytePayloads)
 }
 
 func (p *RuntimePool) cacheHandlerRef(r *Runtime) {

@@ -22,6 +22,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,7 +35,6 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/ergochat/readline"
 	"github.com/evanw/esbuild/pkg/api"
-	"github.com/fsnotify/fsnotify"
 	"github.com/i2y/ramune"
 	"github.com/i2y/ramune/internal/cliflag"
 	"github.com/i2y/ramune/internal/importcall"
@@ -282,6 +282,47 @@ func createRuntimeFromOpts(opts []ramune.Option) (*ramune.Runtime, error) {
 	return rt, nil
 }
 
+// poolServeInterceptorJS replaces Ramune.serve in multi-worker mode with a
+// stub capturing the fetch handler, the port and the hostname. The server
+// it returns reports them as Ramune.serve's does: without a hostname the
+// pool listens on every interface and reports localhost.
+const poolServeInterceptorJS = `
+var __workerPort = 3000;
+var __workerHostname = "";
+var __origServe = Ramune.serve;
+Ramune.serve = function(opts) {
+	if (opts.port) __workerPort = opts.port;
+	if (opts.hostname) __workerHostname = String(opts.hostname);
+	globalThis.__bunFetchHandler = opts.fetch;
+	var shown = __workerHostname || "localhost";
+	var urlHost = shown.indexOf(":") >= 0 && shown.charAt(0) !== "[" ? "[" + shown + "]" : shown;
+	return { port: __workerPort, hostname: shown, url: new URL("http://" + urlHost + ":" + __workerPort + "/"), stop: function(){} };
+};
+Bun.serve = Ramune.serve;
+`
+
+// poolServeHandlerJS defines __poolHandle, which returns the fetch
+// handler's Response or its Promise. Serialization happens in
+// __poolSerializeSync through __bunExtract, the same code the
+// single-runtime server uses, so binary bodies and error responses behave
+// the same in both modes.
+const poolServeHandlerJS = `
+globalThis.__poolHandle = function(req) {
+	if (!globalThis.__bunFetchHandler) return { status: 500, body: "no handler" };
+	var init = {
+		method: req.method,
+		headers: req.headers,
+		body: req.method !== "GET" && req.method !== "HEAD" ? req.body : undefined
+	};
+	// req.href is the request's URL, already parsed and serialized.
+	var wi = globalThis.__ramuneWebInternal;
+	var request = wi && typeof wi.createRequest === "function" && typeof req.href === "string"
+		? wi.createRequest(req.href, init)
+		: new Request("http://localhost" + req.url, init);
+	return globalThis.__bunFetchHandler(request);
+};
+`
+
 func runCmd(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	var packages packageList
@@ -315,6 +356,22 @@ func runCmd(args []string) {
 	var location string
 	fs.StringVar(&location, "location", "", locationUsage)
 	fs.Parse(args)
+
+	// Watch mode supervises a child process (Node's watch_mode.js design):
+	// it never runs the program itself. The branch is early: the watcher
+	// needs no runtime, no permissions, nothing but the watch root.
+	if watch {
+		watchRoot := "."
+		if fs.NArg() >= 1 && fs.Arg(0) != "-" {
+			if abs, err := filepath.Abs(fs.Arg(0)); err == nil {
+				watchRoot = filepath.Dir(abs)
+			}
+		} else if cwd, err := os.Getwd(); err == nil {
+			watchRoot = cwd
+		}
+		runWatchMode(watchRoot, watchChildArgs(args))
+		return
+	}
 
 	// Load .env file(s).
 	loadDotEnv(envFile)
@@ -521,54 +578,8 @@ func runCmd(args []string) {
 
 		// Intercept Ramune.serve(): replace with a stub that captures
 		// the handler, then use Pool's Go HTTP server for dispatch.
-		interceptor := `
-		var __workerPort = 3000;
-		var __origServe = Ramune.serve;
-		Ramune.serve = function(opts) {
-			if (opts.port) __workerPort = opts.port;
-			globalThis.__bunFetchHandler = opts.fetch;
-			return { port: opts.port || 3000, stop: function(){} };
-		};
-		Bun.serve = Ramune.serve;
-		`
-
-		handler := `
-		globalThis.__poolHandle = function(req) {
-			if (!globalThis.__bunFetchHandler) return { status: 500, body: "no handler" };
-			var init = {
-				method: req.method,
-				headers: req.headers,
-				body: req.method !== "GET" && req.method !== "HEAD" ? req.body : undefined
-			};
-			// req.href is the request's URL, already parsed and serialized.
-			var wi = globalThis.__ramuneWebInternal;
-			var request = wi && typeof wi.createRequest === "function" && typeof req.href === "string"
-				? wi.createRequest(req.href, init)
-				: new Request("http://localhost" + req.url, init);
-			var resp = globalThis.__bunFetchHandler(request);
-			if (!resp) return { status: 200, body: "" };
-			// A Response of this runtime: its headers as [name, value] pairs
-			// and its buffered body (the pool carries text only).
-			var __webInternal = globalThis.__ramuneWebInternal;
-			var __pairs = __webInternal ? __webInternal.headerPairs(resp) : null;
-			if (__pairs !== null) {
-				var __snapshot = __webInternal.bodySnapshot(resp);
-				var __body = "";
-				if (__snapshot.kind === "text") __body = __snapshot.text;
-				else if (__snapshot.kind === "bytes") __body = new TextDecoder().decode(__snapshot.bytes);
-				return { status: resp.status, headers: __pairs, body: __body };
-			}
-			// Handle plain objects {status, body, headers}.
-			if (resp.body !== undefined && typeof resp.body !== "object") {
-				return { status: resp.status || 200, body: String(resp.body) };
-			}
-			// Handle string return.
-			if (typeof resp === "string") {
-				return { status: 200, body: resp };
-			}
-			return { status: resp.status || 200, body: JSON.stringify(resp.body || resp) };
-		};
-		`
+		interceptor := poolServeInterceptorJS
+		handler := poolServeHandlerJS
 
 		// Install interceptor, run user code, install pool handler. An ES
 		// module's bundle runs in a function of its own.
@@ -584,18 +595,28 @@ func runCmd(args []string) {
 			os.Exit(1)
 		}
 
-		// Get port from first worker.
+		// Get the listen address from the first worker.
 		portVal, _ := pool.Eval("__workerPort")
-		port := ":3000"
+		portNum := 3000
 		if portVal != nil {
 			if f, err := portVal.Float64(); err == nil && f > 0 {
-				port = fmt.Sprintf(":%d", int(f))
+				portNum = int(f)
 			}
 			portVal.Close()
 		}
+		hostname := "0.0.0.0"
+		hostVal, _ := pool.Eval("__workerHostname")
+		if hostVal != nil {
+			if h, err := hostVal.GoString(); err == nil && strings.TrimSpace(h) != "" {
+				// An IPv6 literal may be written in brackets.
+				hostname = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(h), "["), "]")
+			}
+			hostVal.Close()
+		}
+		addr := net.JoinHostPort(hostname, fmt.Sprintf("%d", portNum))
 
-		fmt.Printf("Ramune multi-worker server (%d workers) on %s\n", workers, port)
-		if err := pool.ListenAndServe(port, ""); err != nil {
+		fmt.Printf("Ramune multi-worker server (%d workers) on %s\n", workers, addr)
+		if err := pool.ListenAndServe(addr, ""); err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
 			os.Exit(1)
 		}
@@ -618,55 +639,11 @@ func runCmd(args []string) {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
-	if exitCode != 0 && !watch {
+	if exitCode != 0 {
 		os.Exit(exitCode)
 	}
+	return
 
-	if !watch {
-		return
-	}
-
-	// Watch mode: restart on file changes.
-	rt.Close()
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "watch error: %v\n", err)
-		os.Exit(1)
-	}
-	defer watcher.Close()
-
-	absFilename := filename
-	if !filepath.IsAbs(absFilename) {
-		cwd, _ := os.Getwd()
-		absFilename = filepath.Join(cwd, absFilename)
-	}
-	watcher.Add(absFilename)
-	watcher.Add(filepath.Dir(absFilename))
-
-	fmt.Fprintf(os.Stderr, "[watch] watching %s\n", absFilename)
-
-	for {
-		select {
-		case event := <-watcher.Events:
-			if event.Op&(fsnotify.Write|fsnotify.Create) == 0 {
-				continue
-			}
-			ext := filepath.Ext(event.Name)
-			if ext != ".js" && ext != ".ts" && ext != ".tsx" && ext != ".mjs" && ext != ".json" {
-				continue
-			}
-			// Debounce.
-			time.Sleep(100 * time.Millisecond)
-			for len(watcher.Events) > 0 {
-				<-watcher.Events
-			}
-			fmt.Fprintf(os.Stderr, "\n[watch] %s changed, restarting...\n\n", filepath.Base(event.Name))
-			runCmd(args)
-			return
-		case err := <-watcher.Errors:
-			fmt.Fprintf(os.Stderr, "watch error: %v\n", err)
-		}
-	}
 }
 
 func replCmd(args []string) {
@@ -1727,21 +1704,32 @@ func installCmd() {
 		return
 	}
 
-	// Check for lockfile.
+	// Check for lockfile. It covers the dependencies when it pins a
+	// version of each that satisfies package.json's range; then the
+	// install needs no resolution, as npm's does.
 	lf, _ := registry.ReadLockfile("ramune.lock")
-	if lf != nil && len(lf.Packages) > 0 {
+	covered := lf != nil && len(lf.Packages) > 0
+	if covered {
+		for name, version := range allDeps {
+			if !registry.LockSatisfies(lf, name, version) {
+				covered = false
+				break
+			}
+		}
+	}
+	if covered {
 		fmt.Println("Installing from ramune.lock...")
 		if err := registry.InstallFromLockfile(lf, "node_modules"); err != nil {
 			fmt.Fprintf(os.Stderr, "install failed: %v\n", err)
 			os.Exit(1)
 		}
 	} else {
+		// Resolve what the lockfile lacks (or everything, without one),
+		// keeping the versions it pins where they satisfy the ranges, and
+		// write the closure back: the lockfile gains the new packages and
+		// keeps the old pins.
 		fmt.Println("Resolving packages...")
-		specs := make([]string, 0, len(allDeps))
-		for name, version := range allDeps {
-			specs = append(specs, name+"@"+version)
-		}
-		resolved, err := registry.ResolveAndInstall(specs, "node_modules")
+		resolved, err := registry.ResolveAndInstallWithLock(allDeps, lf, "node_modules")
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "install failed: %v\n", err)
 			os.Exit(1)
