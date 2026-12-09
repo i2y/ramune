@@ -4943,6 +4943,33 @@ func nodeCompatJSSource() string {
 		if (compiled[3] !== undefined) mapSet(moduleAwaitPoints, key, compiled[3]);
 		return compiled;
 	}
+	// A ReferenceError for one of the names a CommonJS module's wrapper binds,
+	// which an ES module uses without declaring it, says where the name is
+	// not defined, as Node's ModuleJob says it of the errors a module's
+	// evaluation throws (lib/internal/modules/esm/module_job.js). The module's
+	// own uses of the name took a fresh one (internal/importcall's scope.go),
+	// which the engine's message names in its own words.
+	var commonJSNameErrorPattern = /^(?:(exports|require|module|__filename|__dirname)\$\d* is not defined|Can't find variable: (exports|require|module|__filename|__dirname)\$\d*)$/;
+	var jsFileURLPattern = /\.js(\?[^#]*)?(#.*)?$/;
+	function decorateCommonJSNameError(error, filename, url) {
+		if (error === null || typeof error !== 'object' || error.name !== 'ReferenceError' || typeof error.message !== 'string') return;
+		var match = regExpExec(commonJSNameErrorPattern, error.message);
+		if (match === null) return;
+		var name = match[1] !== undefined ? match[1] : match[2];
+		var message = name + ' is not defined in ES module scope';
+		if (name === 'require') message += ', you can use import instead';
+		var moduleURL = url !== undefined ? url : moduleURLOf(filename);
+		if (stringStartsWith(moduleURL, 'file://') && regExpExec(jsFileURLPattern, moduleURL) !== null) {
+			var packageConfig = getPackageScopeConfig(moduleURL);
+			if (packageConfig.type === 'module') {
+				message += '\nThis file is being treated as an ES module because it has a ' +
+					"'.js' file extension and '" + packageConfig.pjsonPath + "' contains " +
+					'"type": "module". To treat it as a CommonJS script, rename it ' +
+					"to use the '.cjs' file extension.";
+			}
+		}
+		error.message = message;
+	}
 	// evaluateModuleCode runs compiled, the code of module whose file is
 	// filename (compileModuleSource), as Module.prototype._compile does,
 	// and returns what the module's function returns. url is as
@@ -5005,7 +5032,18 @@ func nodeCompatJSSource() string {
 			if (requireDepth === 0) statCache = new resolutionMapConstructor();
 			module[kIsExecuting] = true;
 			try {
-				return reflectApply(compiledWrapper, thisValue, [exports, require, module, filename, dirname]);
+				var result = reflectApply(compiledWrapper, thisValue, [exports, require, module, filename, dirname]);
+				// An async module's evaluation fails through its Promise.
+				if (async) {
+					result = reflectApply(modulePromiseThen, result, [undefined, function(error) {
+						decorateCommonJSNameError(error, filename, url);
+						throw error;
+					}]);
+				}
+				return result;
+			} catch (error) {
+				if (esm) decorateCommonJSNameError(error, filename, url);
+				throw error;
 			} finally {
 				module[kIsExecuting] = false;
 				if (requireDepth === 0) statCache = null;

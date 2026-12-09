@@ -58,21 +58,24 @@ func Rewrite(source, fileName string) string {
 	if !candidate.MatchString(source) {
 		return source
 	}
-	return rewrite(source, fileName, true, false, "")
+	return rewrite(source, fileName, true, false, false, "")
 }
 
 // RewriteModule returns source, the source of the ES module of the file
-// fileName, with its import() calls rewritten as Rewrite rewrites them and
+// fileName, with its import() calls rewritten as Rewrite rewrites them,
 // each import.meta replaced by a call of MetaBinding with metaArguments, the
-// source text of the call's arguments (empty for none). A source that has
-// MetaBinding in it keeps its import.meta, and one that has Binding in it
-// its import() calls; one that does not parse is returned as it is.
+// source text of the call's arguments (empty for none), and its own uses of
+// the names a CommonJS module's wrapper binds (exports, require, module,
+// __filename, __dirname) renamed, as an ES module has none of those
+// bindings (scope.go). A source that has MetaBinding in it keeps its
+// import.meta, and one that has Binding in it its import() calls; one that
+// does not parse is returned as it is.
 func RewriteModule(source, fileName, metaArguments string) string {
-	calls, meta := candidate.MatchString(source), metaCandidate.MatchString(source)
-	if !calls && !meta {
+	calls, meta, scope := candidate.MatchString(source), metaCandidate.MatchString(source), commonJSCandidate.MatchString(source)
+	if !calls && !meta && !scope {
 		return source
 	}
-	return rewrite(source, fileName, calls, meta, metaArguments)
+	return rewrite(source, fileName, calls, meta, scope, metaArguments)
 }
 
 // RewriteMeta returns source, the source of the ES module of the file
@@ -83,7 +86,7 @@ func RewriteMeta(source, fileName, metaArguments string) string {
 	if !metaCandidate.MatchString(source) {
 		return source
 	}
-	return rewrite(source, fileName, false, true, metaArguments)
+	return rewrite(source, fileName, false, true, false, metaArguments)
 }
 
 // UsesImportMeta reports whether source, the source of the file fileName,
@@ -118,16 +121,21 @@ type edit struct {
 }
 
 // rewrite returns source with the keyword of each import() call replaced
-// by Binding, when calls is true, and each import.meta by a call of
-// MetaBinding with metaArguments, when meta is true; a binding's name in
-// source turns its replacements off.
-func rewrite(source, fileName string, calls, meta bool, metaArguments string) string {
+// by Binding, when calls is true, each import.meta by a call of MetaBinding
+// with metaArguments, when meta is true, and the module's own uses of the
+// CommonJS names renamed, when scope is true; a binding's name in source
+// turns its replacements off.
+func rewrite(source, fileName string, calls, meta, scope bool, metaArguments string) string {
 	calls = calls && !strings.Contains(source, Binding)
 	meta = meta && !strings.Contains(source, MetaBinding)
-	if !calls && !meta {
+	var fresh map[string]string
+	if scope {
+		fresh = freshNames(source)
+	}
+	if !calls && !meta && fresh == nil {
 		return source
 	}
-	edits := findEdits(source, fileName, calls, meta, MetaBinding+"("+metaArguments+")")
+	edits := findEdits(source, fileName, calls, meta, MetaBinding+"("+metaArguments+")", fresh)
 	if len(edits) == 0 {
 		return source
 	}
@@ -170,15 +178,19 @@ func parse(source, fileName string) *ast.SourceFile {
 }
 
 // findEdits returns the replacements, in increasing order of offset, of
-// the keyword of each import() call, when calls is true, and of each
-// import.meta with metaCall, when meta is true; none when source does not
-// parse.
-func findEdits(source, fileName string, calls, meta bool, metaCall string) []edit {
+// the keyword of each import() call, when calls is true, of each
+// import.meta with metaCall, when meta is true, and of the module's own
+// uses of the CommonJS names that fresh renames (scopeEdits); none when
+// source does not parse.
+func findEdits(source, fileName string, calls, meta bool, metaCall string, fresh map[string]string) []edit {
 	file := parse(source, fileName)
 	if file == nil {
 		return nil
 	}
 	var edits []edit
+	if fresh != nil {
+		edits = scopeEdits(file, source, fresh)
+	}
 	var visit func(*ast.Node) bool
 	visit = func(node *ast.Node) bool {
 		switch {

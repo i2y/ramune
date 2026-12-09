@@ -310,7 +310,7 @@ func TestBufferESMIdentity(t *testing.T) {
 	defer r.Close()
 	dir := t.TempDir()
 	filename := filepath.Join(dir, "buffer-user.mjs")
-	if err := os.WriteFile(filename, []byte("import { Buffer as ImportedBuffer } from 'node:buffer';\nexport default ImportedBuffer === require('buffer').Buffer && ImportedBuffer === globalThis.Buffer;\n"), 0o644); err != nil {
+	if err := os.WriteFile(filename, []byte("import { Buffer as ImportedBuffer } from 'node:buffer';\nimport { createRequire } from 'node:module';\n// An ES module has no require of its own, as in Node.\nconst require = createRequire(import.meta.url);\nexport default ImportedBuffer === require('buffer').Buffer && ImportedBuffer === globalThis.Buffer;\n"), 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 	v, err := r.Eval(`require(` + strconv.Quote(filename) + `)`)

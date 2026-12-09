@@ -346,6 +346,18 @@ module.exports = [
       return e.code;
     }
   })),
+  // An ES module has none of the bindings of a CommonJS module's wrapper: it may declare
+  // exports, require, module, __filename and __dirname itself, and where it does not,
+  // they are not defined.
+  async () => {
+    const ns = await import('./fixtures/cjs_names.mjs');
+    const free = await import('./fixtures/cjs_names_free.mjs');
+    const typed = await import('./fixtures/cjs_names.mts');
+    return [keys(ns), mask(ns.dirname), mask(ns.filename), ns.requireType, ns.sep, ns.module, ns.exports,
+      ns.shorthand, ns.inner({ exports: 1 }), free.types, free.callRequire(), typed.dirnameIsFixtures];
+  },
+  // The ReferenceError of such a use that a module's evaluation throws says so.
+  () => Promise.all(['./fixtures/cjs_names_require.mjs', './fixtures/cjs_names_module.mjs'].map((file) => attempt(() => import(file)))),
 ];
 // Windows's ESM loader rejects Windows absolute paths and file: URLs whose
 // path is not a Windows absolute path. Node gives these failures there, so

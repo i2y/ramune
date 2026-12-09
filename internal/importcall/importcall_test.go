@@ -208,3 +208,48 @@ func TestUsesImportMeta(t *testing.T) {
 		}
 	}
 }
+
+// TestRewriteModuleCommonJSNames checks the renaming of an ES module's own
+// uses of the names a CommonJS module's wrapper binds: every use of a name in
+// the module's scopes takes the same fresh name, a property's name or another
+// module's export name stays, and what the module exports keeps its name.
+func TestRewriteModuleCommonJSNames(t *testing.T) {
+	tests := []struct {
+		name, fileName, source, want string
+	}{
+		{"declarations", "a.mjs",
+			"const __filename = f(import.meta.url);\nconst __dirname = d(__filename);\nconst require = c(import.meta.url);\nrequire('x');",
+			"const __filename$ = f(__ramuneMeta().url);\nconst __dirname$ = d(__filename$);\nconst require$ = c(__ramuneMeta().url);\nrequire$('x');"},
+		{"free uses and properties", "a.mjs",
+			"if (typeof module !== 'undefined' && module.exports) module.exports = 1;\nconst o = { module, require: 1, exports() {} };\no.module; o?.require;",
+			"if (typeof module$ !== 'undefined' && module$.exports) module$.exports = 1;\nconst o = { module: module$, require: 1, exports() {} };\no.module; o?.require;"},
+		{"exports", "a.mjs",
+			"export const require = 1, x = 2;\nexport function module() {}\nexport { exports };\nlet exports = 3;\nexport { exports as e, x as module2 };\nexport { module as m } from 'y';\nexport * as module3 from 'z';",
+			" const require$ = 1, x = 2;\n function module$() {}\nexport { exports$ as exports };\nlet exports$ = 3;\nexport { exports$ as e, x as module2 };\nexport { module as m } from 'y';\nexport * as module3 from 'z';\nexport { require$ as require, x, module$ as module };\n"},
+		{"imports, patterns and labels", "a.mjs",
+			"import module, { require, a as exports, __dirname as d } from 'x';\nconst { module: mm, require: rr = 1, exports: { __filename } } = o;\nconst [module2, ...__dirname] = arr;\nmodule: for (;;) { continue module; }",
+			"import module$, { require as require$, a as exports$, __dirname as d } from 'x';\nconst { module: mm, require: rr = 1, exports: { __filename: __filename$ } } = o;\nconst [module2, ...__dirname$] = arr;\nmodule: for (;;) { continue module; }"},
+		{"class members and a default export", "a.mjs",
+			"export default function require() {}\nclass C { module = 1; require() {} get exports() { return 1 } static __dirname = 2 }",
+			"export default function require$() {}\nclass C { module = 1; require() {} get exports() { return 1 } static __dirname = 2 }"},
+		{"jsx", "a.jsx",
+			"const el = <module require={1}><require.x /></module>;\nconst el2 = <__dirname></__dirname>;",
+			"const el = <module require={1}><require$.x /></module>;\nconst el2 = <__dirname$></__dirname$>;"},
+		{"typescript", "a.mts",
+			"declare const __dirname: string;\nlet t: typeof module;\nimport fs = require('fs');",
+			"declare const __dirname$: string;\nlet t: typeof module$;\nimport fs = require('fs');"},
+		{"a fresh name the source has", "a.mjs",
+			"const module = 1; const module$ = 2;",
+			"const module$1 = 1; const module$ = 2;"},
+		{"names only in strings", "a.mjs",
+			"import { createRequire } from 'module';",
+			"import { createRequire } from 'module';"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := RewriteModule(tt.source, tt.fileName, ""); got != tt.want {
+				t.Fatalf("RewriteModule(%q) =\n%q\nwant\n%q", tt.source, got, tt.want)
+			}
+		})
+	}
+}
