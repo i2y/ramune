@@ -440,7 +440,7 @@ func signatureFromP1363(sig []byte) (r, s *big.Int) {
 }
 
 func pssMaxSalt(pub *rsa.PublicKey, h crypto.Hash) int {
-	return (pub.N.BitLen()+7)/8 - h.Size() - 2
+	return (pub.N.BitLen()-1+7)/8 - h.Size() - 2
 }
 
 func pssSaltForKey(k *nodeAsymKey, salt int, h crypto.Hash, signing bool, pub *rsa.PublicKey) (int, error) {
@@ -462,16 +462,11 @@ func pssSaltForKey(k *nodeAsymKey, salt int, h crypto.Hash, signing bool, pub *r
 	switch salt {
 	case -1:
 		return h.Size(), nil
-	case -2:
+	case -2, -3, -4:
 		if signing {
 			return pssMaxSalt(pub, h), nil
 		}
-		return rsa.PSSSaltLengthAuto, nil
-	case -3, -4:
-		if signing {
-			return pssMaxSalt(pub, h), nil
-		}
-		return rsa.PSSSaltLengthAuto, nil
+		return rsaPSSSaltAuto, nil
 	}
 	if salt < 0 {
 		return 0, providerRSAError("1C8000A8", "ERR_OSSL_INVALID_PADDING_MODE", "invalid padding mode")
@@ -648,14 +643,17 @@ func nodeSignOrVerify(signing bool, k *nodeAsymKey, data, sig []byte, algorithm 
 				if err != nil {
 					return nil, err
 				}
-				opts := &rsa.PSSOptions{SaltLength: salt, Hash: h}
-				sig, err := rsa.SignPSS(crand.Reader, priv, h, digest, opts)
+				sig, err := rsaSignPSS(crand.Reader, priv, h, digest, salt)
 				if err != nil {
 					return nil, rsaDataTooLargeForKey()
 				}
 				return sig, nil
 			}
-			return rsa.SignPKCS1v15(crand.Reader, priv, h, digest)
+			sig, err := rsaSignPKCS1v15(crand.Reader, priv, h, digest)
+			if errors.Is(err, rsact.ErrMessageTooLong) {
+				return nil, rsaOpenSSLError("02000070", "ERR_OSSL_RSA_DIGEST_TOO_BIG_FOR_RSA_KEY", "digest too big for rsa key")
+			}
+			return sig, err
 		}
 		if pub == nil {
 			return nil, keyOperationError("The key is not a public key")
@@ -665,10 +663,9 @@ func nodeSignOrVerify(signing bool, k *nodeAsymKey, data, sig []byte, algorithm 
 			if err != nil {
 				return nil, err
 			}
-			opts := &rsa.PSSOptions{SaltLength: salt, Hash: h}
-			return rsa.VerifyPSS(pub, h, digest, sig, opts) == nil, nil
+			return rsaVerifyPSS(pub, h, digest, sig, salt) == nil, nil
 		}
-		return rsa.VerifyPKCS1v15(pub, h, digest, sig) == nil, nil
+		return rsaVerifyPKCS1v15(pub, h, digest, sig) == nil, nil
 	case "ec":
 		var priv *ecdsa.PrivateKey
 		var pub *ecdsa.PublicKey
@@ -766,15 +763,27 @@ func nodeSignOrVerify(signing bool, k *nodeAsymKey, data, sig []byte, algorithm 
 }
 
 func rsaConstantTimePrivateKey(priv *rsa.PrivateKey) (*rsact.PrivateKey, error) {
-	priv.Precompute()
+	if priv == nil || priv.N == nil {
+		return nil, errors.New("crypto/rsa: missing public modulus")
+	}
+	if priv.D == nil {
+		return nil, errors.New("crypto/rsa: missing private exponent")
+	}
 	n := priv.N.Bytes()
 	d := priv.D.Bytes()
-	if len(priv.Primes) == 2 && priv.Precomputed.Dp != nil && priv.Precomputed.Dq != nil && priv.Precomputed.Qinv != nil {
-		return rsact.NewPrivateKey(n, priv.E, d,
-			priv.Primes[0].Bytes(), priv.Primes[1].Bytes(),
-			priv.Precomputed.Dp.Bytes(), priv.Precomputed.Dq.Bytes(), priv.Precomputed.Qinv.Bytes())
+	if len(priv.Primes) == 2 {
+		if priv.Primes[0] == nil || priv.Primes[1] == nil {
+			return nil, errors.New("crypto/rsa: prime factor is nil")
+		}
+		p := priv.Primes[0].Bytes()
+		q := priv.Primes[1].Bytes()
+		if priv.Precomputed.Dp != nil && priv.Precomputed.Dq != nil && priv.Precomputed.Qinv != nil {
+			return rsact.NewPrivateKeyWithPrecomputation(n, priv.E, d, p, q,
+				priv.Precomputed.Dp.Bytes(), priv.Precomputed.Dq.Bytes(), priv.Precomputed.Qinv.Bytes())
+		}
+		return rsact.NewPrivateKey(n, priv.E, d, p, q)
 	}
-	return rsact.NewPrivateKey(n, priv.E, d, nil, nil, nil, nil, nil)
+	return rsact.NewPrivateKeyWithoutCRT(n, priv.E, d)
 }
 
 func rsaCryptPrimitive(pub *rsa.PublicKey, priv *rsa.PrivateKey, input []byte, decryptPrivate bool) ([]byte, error) {
@@ -977,9 +986,9 @@ func nodeRSACrypt(privateOperation, encrypt bool, k *nodeAsymKey, data []byte, p
 				return nil, rsaDataTooLargeForKey()
 			}
 			if privateOperation {
-				return rsa.SignPKCS1v15(nil, priv, 0, data)
+				return rsaSignPKCS1v15(nil, priv, 0, data)
 			}
-			return rsa.EncryptPKCS1v15(crand.Reader, pub, data)
+			return rsaEncryptPKCS1v15(crand.Reader, pub, data)
 		}
 		if privateOperation {
 			return rsaImplicitRejectOpenSSL(priv, data)
@@ -1030,9 +1039,9 @@ func nodeRSACrypt(privateOperation, encrypt bool, k *nodeAsymKey, data []byte, p
 			if len(data) > num-2*hid.Size()-2 {
 				return nil, rsaDataTooLargeForKey()
 			}
-			return rsa.EncryptOAEPWithOptions(crand.Reader, pub, data, opts)
+			return rsaEncryptOAEP(crand.Reader, pub, data, opts)
 		}
-		out, err := priv.Decrypt(nil, data, opts)
+		out, err := rsaDecryptOAEP(priv, data, opts)
 		if err != nil {
 			e := rsaOpenSSLError("02000079", "ERR_OSSL_RSA_OAEP_DECODING_ERROR", "oaep decoding error")
 			e.noStack = true

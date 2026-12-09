@@ -96,10 +96,13 @@ func generateWebcryptoKey(alg string, length, bits int, expb []byte, hashName, c
 		if !exponent.IsInt64() || exponent.Int64() < 3 || exponent.Int64()%2 == 0 || exponent.Int64() > 0x7fffffff {
 			return nil, wcOpError("algorithm.publicExponent must be at least 3")
 		}
-		// crypto/rsa makes keys of 1024 bits or more; above 16384 bits the
+		// Node accepts RSA keys of 512 bits or more; above 16384 bits the
 		// prime search would hold the engine thread for minutes or hours.
-		if bits < 1024 || bits > 16384 {
-			return nil, wcOpError("modulusLength must be from 1024 to 16384")
+		if bits < 512 {
+			return nil, wcOpError("algorithm.modulusLength must be at least 512")
+		}
+		if bits > 16384 {
+			return nil, wcOpError("modulusLength must be from 512 to 16384")
 		}
 		k, err := generateRSAKey(bits, int(exponent.Int64()))
 		if err != nil {
@@ -157,199 +160,29 @@ func generateWebcryptoKey(alg string, length, bits int, expb []byte, hashName, c
 	return nil, fmt.Errorf("NotSupportedError: unsupported algorithm")
 }
 
-func mgf1XOR(out, seed []byte, hf func() hash.Hash) {
-	h := hf()
-	var counter [4]byte
-	for off := 0; off < len(out); off += h.Size() {
-		h.Reset()
-		h.Write(seed)
-		h.Write(counter[:])
-		d := h.Sum(nil)
-		for i := 0; i < len(d) && off+i < len(out); i++ {
-			out[off+i] ^= d[i]
-		}
-		for i := 3; i >= 0; i-- {
-			counter[i]++
-			if counter[i] != 0 {
-				break
-			}
-		}
-	}
-}
-
-// rsaSignPSSWebcrypto signs with RSASSA-PSS (RFC 8017 section 8.1). A
-// salt of one byte or more goes through crypto/rsa; its PSSOptions cannot
-// express an empty salt (0 means as long as possible), so for saltLength 0
-// the encoding is made here and signed with rsaPrivateBlinded.
+// rsaSignPSSWebcrypto signs with RSASSA-PSS (RFC 8017 section 8.1) and a
+// salt of exactly saltLen bytes.
 func rsaSignPSSWebcrypto(priv *rsa.PrivateKey, hashName string, digest []byte, saltLen int) ([]byte, error) {
-	nf, ch, err := wcHashNew(hashName)
+	_, ch, err := wcHashNew(hashName)
 	if err != nil {
 		return nil, err
 	}
-	if saltLen > 0 {
-		sig, err := rsa.SignPSS(rand.Reader, priv, ch, digest, &rsa.PSSOptions{SaltLength: saltLen, Hash: ch})
-		if err != nil {
-			return nil, wcOpError(err.Error())
-		}
-		return sig, nil
-	}
-	// EMSA-PSS-ENCODE (RFC 8017 section 9.1.1) with an empty salt.
-	hLen := nf().Size()
-	emBits := priv.N.BitLen() - 1
-	emLen := (emBits + 7) / 8
-	if len(digest) != hLen || emLen < hLen+2 {
-		return nil, wcOpError("invalid RSA-PSS parameters")
-	}
-	h := nf()
-	h.Write(make([]byte, 8))
-	h.Write(digest)
-	H := h.Sum(nil)
-	db := make([]byte, emLen-hLen-1)
-	db[len(db)-1] = 1
-	mgf1XOR(db, H, nf)
-	db[0] &= byte(0xff >> (8*emLen - emBits))
-	em := make([]byte, 0, emLen)
-	em = append(em, db...)
-	em = append(em, H...)
-	em = append(em, 0xbc)
-	s, err := rsaPrivateBlinded(priv, new(big.Int).SetBytes(em))
+	sig, err := rsaSignPSS(rand.Reader, priv, ch, digest, saltLen)
 	if err != nil {
-		return nil, wcOpError(err.Error())
+		return nil, wcOpError("The operation failed for an operation-specific reason")
 	}
-	out := make([]byte, (priv.N.BitLen()+7)/8)
-	return s.FillBytes(out), nil
-}
-
-// rsaPrivateBlinded returns m^d mod n, for 0 <= m < n. math/big is not
-// constant time, so the base is blinded with r^e for a random r, and each
-// exponent with a random multiple of its group order, making the timing and
-// memory accesses of the exponentiation independent of the message and of
-// the private exponent. The result is checked with the public key, as
-// crypto/rsa does, so that a fault cannot reveal a factor.
-func rsaPrivateBlinded(priv *rsa.PrivateKey, m *big.Int) (*big.Int, error) {
-	n := priv.N
-	if m.Sign() < 0 || m.Cmp(n) >= 0 {
-		return nil, fmt.Errorf("message representative out of range")
-	}
-	e := big.NewInt(int64(priv.E))
-	var r, rInv *big.Int
-	for {
-		var err error
-		if r, err = rand.Int(rand.Reader, n); err != nil {
-			return nil, err
-		}
-		if r.Sign() == 0 {
-			continue
-		}
-		if rInv = new(big.Int).ModInverse(r, n); rInv != nil {
-			break
-		}
-	}
-	blinded := new(big.Int).Exp(r, e, n)
-	blinded.Mul(blinded, m).Mod(blinded, n)
-	var s *big.Int
-	if len(priv.Primes) == 2 {
-		if priv.Precomputed.Dp == nil {
-			priv.Precompute()
-		}
-		p, q := priv.Primes[0], priv.Primes[1]
-		dp, err := blindExponent(priv.Precomputed.Dp, new(big.Int).Sub(p, big.NewInt(1)))
-		if err != nil {
-			return nil, err
-		}
-		dq, err := blindExponent(priv.Precomputed.Dq, new(big.Int).Sub(q, big.NewInt(1)))
-		if err != nil {
-			return nil, err
-		}
-		s1 := new(big.Int).Exp(blinded, dp, p)
-		s2 := new(big.Int).Exp(blinded, dq, q)
-		// Garner: s = s2 + q * (qInv * (s1 - s2) mod p).
-		t := new(big.Int).Sub(s1, s2)
-		t.Mul(t, priv.Precomputed.Qinv).Mod(t, p)
-		s = t.Mul(t, q).Add(t, s2)
-	} else {
-		phi := big.NewInt(1)
-		for _, prime := range priv.Primes {
-			phi.Mul(phi, new(big.Int).Sub(prime, big.NewInt(1)))
-		}
-		d, err := blindExponent(priv.D, phi)
-		if err != nil {
-			return nil, err
-		}
-		s = new(big.Int).Exp(blinded, d, n)
-	}
-	s.Mul(s, rInv).Mod(s, n)
-	if new(big.Int).Exp(s, e, n).Cmp(m) != 0 {
-		return nil, fmt.Errorf("RSA private key operation failed")
-	}
-	return s, nil
-}
-
-// blindExponent returns d + k*order for a random 64-bit k: the same power
-// modulo a number whose multiplicative group order divides order.
-func blindExponent(d, order *big.Int) (*big.Int, error) {
-	k, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 64))
-	if err != nil {
-		return nil, err
-	}
-	return k.Mul(k, order).Add(k, d), nil
+	return sig, nil
 }
 
 // rsaVerifyPSSWebcrypto verifies an RSASSA-PSS signature with exactly
-// saltLen bytes of salt (RFC 8017 sections 8.1.2 and 9.1.2); crypto/rsa
-// cannot be told to require an empty salt. It reports false, never an
-// error, for any signature.
+// saltLen bytes of salt (RFC 8017 sections 8.1.2 and 9.1.2). It reports
+// false, never an error, for any signature.
 func rsaVerifyPSSWebcrypto(pub *rsa.PublicKey, hashName string, digest, sig []byte, saltLen int) bool {
-	nf, _, err := wcHashNew(hashName)
-	if err != nil || pub.E < 3 {
+	_, ch, err := wcHashNew(hashName)
+	if err != nil || saltLen < 0 {
 		return false
 	}
-	hLen := nf().Size()
-	k := (pub.N.BitLen() + 7) / 8
-	if len(sig) != k || saltLen < 0 {
-		return false
-	}
-	// RSAVP1: the signature representative must be less than n.
-	s := new(big.Int).SetBytes(sig)
-	if s.Cmp(pub.N) >= 0 {
-		return false
-	}
-	emBits := pub.N.BitLen() - 1
-	emLen := (emBits + 7) / 8
-	if len(digest) != hLen || emLen < hLen+saltLen+2 {
-		return false
-	}
-	m := new(big.Int).Exp(s, big.NewInt(int64(pub.E)), pub.N)
-	// I2OSP(m, emLen): a representative too large is an invalid signature.
-	if (m.BitLen()+7)/8 > emLen {
-		return false
-	}
-	em := m.FillBytes(make([]byte, emLen))
-	if em[emLen-1] != 0xbc {
-		return false
-	}
-	dbLen := emLen - hLen - 1
-	db := append([]byte(nil), em[:dbLen]...)
-	H := em[dbLen : dbLen+hLen]
-	if db[0]&byte(0xff<<(8-(8*emLen-emBits))) != 0 {
-		return false
-	}
-	mgf1XOR(db, H, nf)
-	db[0] &= byte(0xff >> (8*emLen - emBits))
-	psLen := dbLen - saltLen - 1
-	for i := 0; i < psLen; i++ {
-		if db[i] != 0 {
-			return false
-		}
-	}
-	if db[psLen] != 1 {
-		return false
-	}
-	h := nf()
-	h.Write(make([]byte, 8))
-	h.Write(digest)
-	h.Write(db[len(db)-saltLen:])
-	return hmac.Equal(h.Sum(nil), H)
+	return rsaVerifyPSS(pub, ch, digest, sig, saltLen) == nil
 }
 
 // generateRSAKey makes an RSA key of exactly bits bits with public exponent
@@ -360,7 +193,7 @@ func generateRSAKey(bits, e int) (*rsa.PrivateKey, error) {
 		return nil, rsaOpenSSLError("020000B2", "ERR_OSSL_RSA_PUB_EXPONENT_OUT_OF_RANGE", "pub exponent out of range")
 	}
 	if e == 65537 {
-		return rsa.GenerateKey(rand.Reader, bits)
+		return rsaGenerateKey(rand.Reader, bits)
 	}
 	one := big.NewInt(1)
 	exponent := big.NewInt(int64(e))
@@ -435,7 +268,7 @@ func signWebcrypto(k *webcryptoKey, alg string, data []byte, hashName string, sa
 		if err != nil {
 			return nil, err
 		}
-		return rsa.SignPKCS1v15(rand.Reader, k.rsaPriv, ch, d)
+		return rsaSignPKCS1v15(rand.Reader, k.rsaPriv, ch, d)
 	case "RSA-PSS":
 		if k.rsaPriv == nil {
 			return nil, wcOpError("not an RSA private key")
@@ -481,7 +314,7 @@ func verifyWebcrypto(k *webcryptoKey, alg string, sig, data []byte, hashName str
 		if err != nil {
 			return false, err
 		}
-		return rsa.VerifyPKCS1v15(k.rsaPub, ch, d, sig) == nil, nil
+		return rsaVerifyPKCS1v15(k.rsaPub, ch, d, sig) == nil, nil
 	case "RSA-PSS":
 		d, _, err := wcHashDigest(hashName, data)
 		if err != nil {
@@ -713,23 +546,26 @@ func cryptWebcrypto(k *webcryptoKey, alg string, data, p1, p2 []byte, length, ta
 }
 
 func rsaOAEPWebcrypto(k *webcryptoKey, data, label []byte, hashName string, enc bool) ([]byte, error) {
-	nf, _, err := wcHashNew(hashName)
+	_, ch, err := wcHashNew(hashName)
 	if err != nil {
 		return nil, err
 	}
-	h := nf()
 	if enc {
 		if k.rsaPub == nil {
 			return nil, wcOpError("not an RSA public key")
 		}
-		return rsa.EncryptOAEP(h, rand.Reader, k.rsaPub, data, label)
+		out, e := rsaEncryptOAEP(rand.Reader, k.rsaPub, data, &rsa.OAEPOptions{Hash: ch, Label: label})
+		if e != nil {
+			return nil, wcOpError("The operation failed for an operation-specific reason")
+		}
+		return out, nil
 	}
 	if k.rsaPriv == nil {
 		return nil, wcOpError("not an RSA private key")
 	}
-	out, e := rsa.DecryptOAEP(h, rand.Reader, k.rsaPriv, data, label)
+	out, e := rsaDecryptOAEP(k.rsaPriv, data, &rsa.OAEPOptions{Hash: ch, Label: label})
 	if e != nil {
-		return nil, wcOpError("decryption failed")
+		return nil, wcOpError("The operation failed for an operation-specific reason")
 	}
 	return out, nil
 }

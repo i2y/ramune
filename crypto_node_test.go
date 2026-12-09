@@ -23,6 +23,14 @@ func TestCryptoNodeCorpus2(t *testing.T) {
 	}
 }
 
+func TestCryptoNodeCorpus3(t *testing.T) {
+	if testBackendEkuma {
+		runNodeCorpus(t, "crypto", "cases3.js", "node3.json", "pinned_ekuma3.json")
+	} else {
+		runNodeCorpus(t, "crypto", "cases3.js", "node3.json", "pinned_jsc3.json")
+	}
+}
+
 // Streaming objects release their Go state when JavaScript collects them
 // before digest() or final(). The callbacks themselves are the engines'
 // FinalizationRegistry callbacks (runloop_test.go); this test checks that
