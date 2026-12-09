@@ -563,7 +563,7 @@ function BackendTable() {
     { k: "JIT", jsc: "✓", ek: "—" },
     { k: tr("Platforms","対応OS"), jsc: "macOS · Linux", ek: "macOS · Linux · Windows" },
     { k: tr("System deps","システム依存"), jsc: tr("mac: none · linux: libjsc","mac: 無 · linux: libjsc"), ek: tr("none","無") },
-    { k: tr("Spec coverage","仕様準拠"), jsc: "ES2023", ek: tr("nearly all ES2026 · no Intl","ES2026 のほぼ全部 · Intl 無し") },
+    { k: tr("Spec coverage","仕様準拠"), jsc: "ES2023", ek: tr("nearly all ES2026 · Intl","ES2026 のほぼ全部 · Intl あり") },
     { k: tr("Best for","最適用途"), jsc: tr("throughput · HTTP","スループット · HTTP"), ek: tr("portability · scratch img · time limits","ポータビリティ · scratch image · 実行時間制限") },
   ];
   const colHead = (name, tag, hi) => (

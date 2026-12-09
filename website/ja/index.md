@@ -152,7 +152,7 @@ Go のプログラムに組み込んだり、Workers 形式のハンドラを自
 | プラットフォーム | macOS、Linux、Windows（Go のすべてのターゲット） | macOS、Linux |
 | ビルド時の cgo | 不要 | 不要 |
 | システムのライブラリ | OS 自身のもの以外は不要（Linux の `ramune` CLI は glibc） | macOS：不要。Linux：`libjavascriptcoregtk-4.1` |
-| 言語 | ES2026 のほぼすべて。`Intl` はなし | ES2023 |
+| 言語 | ES2026 のほぼすべて。`Intl` あり | ES2023 |
 | WebAssembly | [wazero](https://github.com/tetratelabs/wazero) のインタプリタ。共有メモリはなし | JavaScriptCore 自身のもの。JIT あり |
 | 実行時間の制限 | `MaxExecutionTime` が効く | 無視される |
 | Fibonacci(35)（Apple M4 Max） | 388 ms | 30 ms |

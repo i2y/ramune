@@ -162,7 +162,7 @@ Pick the engine at build time; your code and the Go API stay the same.
 | Platforms | macOS, Linux, Windows (every Go target) | macOS, Linux |
 | cgo at build time | Not needed | Not needed |
 | System libraries | None beyond the OS's own (the `ramune` CLI on Linux: glibc) | macOS: none. Linux: `libjavascriptcoregtk-4.1` |
-| Language | Nearly all of ES2026; no `Intl` | ES2023 |
+| Language | Nearly all of ES2026, with `Intl` | ES2023 |
 | WebAssembly | [wazero](https://github.com/tetratelabs/wazero)'s interpreter, without shared memories | JavaScriptCore's, with its JIT |
 | Execution time limits | `MaxExecutionTime` is honored | Ignored |
 | Fibonacci(35), Apple M4 Max | 388 ms | 30 ms |
