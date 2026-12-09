@@ -4,9 +4,6 @@ package ramune
 
 import (
 	"context"
-	"encoding/json"
-	"strconv"
-	"strings"
 
 	"github.com/hajimehoshi/ekuma"
 )
@@ -62,20 +59,22 @@ func (p *RuntimePool) handleRequest(r *Runtime, req poolHTTPReq) httpResponse {
 		return httpResponse{Status: 500, Body: "handler error"}
 	}
 	raw := r.toGoString(result)
-	parts := strings.SplitN(raw, "\n", 3)
-	resp := httpResponse{Status: 200}
-	if len(parts) >= 1 {
-		if n, err := strconv.Atoi(parts[0]); err == nil {
-			resp.Status = n
+
+	// Async path: __poolHandleFast handed over the record of the handler's
+	// result. Run event loop turns until it is done, as the single-runtime
+	// server does for its async handlers.
+	if raw == "__async__" {
+		raw = "500\n[]\nasync setup failed"
+		global := r.vm.Global()
+		ctx := context.Background()
+		record, err := global.Get(ctx, "__poolPendingResult")
+		global.Delete(ctx, "__poolPendingResult")
+		if err == nil && record.Type() == ekuma.TypeObject {
+			raw = awaitResultRecord(r, record)
 		}
 	}
-	if len(parts) >= 2 && parts[1] != "" {
-		json.Unmarshal([]byte(parts[1]), &resp.Headers)
-	}
-	if len(parts) >= 3 {
-		resp.Body = parts[2]
-	}
-	return resp
+
+	return parseHTTPResponse(raw, r.bytePayloads)
 }
 
 // cacheHandlerRef looks up __poolHandleFast for handleRequest.

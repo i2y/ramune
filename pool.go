@@ -268,16 +268,19 @@ func (p *RuntimePool) Close() error {
 func poolHandlerJS() string {
 	return `
 (function() {
-	// req.url is the request target; req.href is the request's URL, parsed
-	// and serialized, for __ramuneWebInternal.createRequest.
-	globalThis.__poolHandleFast = function(method, url, body, headers, href) {
-		var req = { method: method, url: url, href: href, body: body, headers: headers || {} };
-		var result = globalThis.__poolHandle(req);
+	// __poolSerializeSync serializes a handler's result into the wire
+	// format parseHTTPResponse reads: a Response of this runtime through
+	// __bunExtract (which carries binary bodies through the payload store),
+	// a string as a text body, or a plain { status, headers, body } object.
+	globalThis.__poolSerializeSync = function(result) {
 		if (result === null || result === undefined) {
 			return "200\n[]\n";
 		}
 		if (typeof result === 'string') {
 			return "200\n[]\n" + result;
+		}
+		if (typeof globalThis.__bunExtract === 'function') {
+			return globalThis.__bunExtract(result);
 		}
 		var status = result.status || 200;
 		var respHeaders = result.headers || {};
@@ -293,6 +296,40 @@ func poolHandlerJS() string {
 		if (Array.isArray(respHeaders)) pairs = respHeaders;
 		else for (var name in respHeaders) pairs.push([name, String(respHeaders[name])]);
 		return String(status) + '\n' + JSON.stringify(pairs) + '\n' + respBody;
+	};
+
+	// req.url is the request target; req.href is the request's URL, parsed
+	// and serialized, for __ramuneWebInternal.createRequest.
+	//
+	// An async handler's result is a record its Promise's reactions fill
+	// in, as the single-runtime server's __bunAwaitResult makes it: the
+	// reactions are attached inside this call, so a rejection answered
+	// with a 500 is never reported as unhandled, and the Go side runs
+	// event loop turns until the record handed over in
+	// globalThis.__poolPendingResult is done. A worker handles one request
+	// at a time; a record outlives a request that timed out without
+	// touching the next.
+	globalThis.__poolHandleFast = function(method, url, body, headers, href) {
+		var req = { method: method, url: url, href: href, body: body, headers: headers || {} };
+		var result = globalThis.__poolHandle(req);
+		if (result && typeof result.then === 'function') {
+			var record = { done: false, raw: '' };
+			var fail = function(e) {
+				var text;
+				try { text = String(e); } catch (_) { text = 'Error'; }
+				record.raw = '500\n[]\n' + text;
+				record.done = true;
+			};
+			result.then(function(v) {
+				var raw;
+				try { raw = globalThis.__poolSerializeSync(v); } catch (e) { fail(e); return; }
+				record.raw = raw;
+				record.done = true;
+			}, fail);
+			globalThis.__poolPendingResult = record;
+			return '__async__';
+		}
+		return globalThis.__poolSerializeSync(result);
 	};
 })();
 `
