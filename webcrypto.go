@@ -110,6 +110,9 @@ var go = {
 	deriveBits: goOperation('__go_wc_derive'),
 	importKey: goOperation('__go_wc_import'),
 	exportKey: goOperation('__go_wc_export'),
+	encapsulate: goOperation('__go_wc_encapsulate'),
+	decapsulate: goOperation('__go_wc_decapsulate'),
+	publicMaterial: goOperation('__go_wc_public_material'),
 	randomFill: goOperation('__go_crypto_random_fill')
 };
 
@@ -262,7 +265,8 @@ function algorithmIdentifier(value) {
 	return isObject(value) ? value : webIDLString(value);
 }
 
-var keyUsageValues = ['encrypt', 'decrypt', 'sign', 'verify', 'deriveKey', 'deriveBits', 'wrapKey', 'unwrapKey'];
+var keyUsageValues = ['encrypt', 'decrypt', 'sign', 'verify', 'deriveKey', 'deriveBits', 'wrapKey', 'unwrapKey',
+	'encapsulateKey', 'encapsulateBits', 'decapsulateKey', 'decapsulateBits'];
 
 function keyUsage(value) {
 	var usage = webIDLString(value);
@@ -274,7 +278,7 @@ function keyUsages(value) {
 	return sequence(value, 'keyUsages', keyUsage);
 }
 
-var keyFormatValues = ['raw', 'spki', 'pkcs8', 'jwk'];
+var keyFormatValues = ['raw', 'raw-public', 'raw-private', 'raw-seed', 'raw-secret', 'spki', 'pkcs8', 'jwk'];
 
 function keyFormat(value) {
 	var format = webIDLString(value);
@@ -288,7 +292,7 @@ var jsonWebKeyMembers = [
 	['alg', 'string'], ['crv', 'string'], ['d', 'string'], ['dp', 'string'], ['dq', 'string'], ['e', 'string'],
 	['ext', 'boolean'], ['k', 'string'], ['key_ops', 'strings'], ['kty', 'string'], ['n', 'string'],
 	['oth', 'primes'], ['p', 'string'], ['q', 'string'], ['qi', 'string'], ['use', 'string'], ['x', 'string'],
-	['y', 'string']
+	['y', 'string'], ['pub', 'string'], ['priv', 'string']
 ];
 var otherPrimesInfoMembers = ['d', 'r', 't'];
 
@@ -412,26 +416,43 @@ function parseJWK(bytes) {
 // https://w3c.github.io/webcrypto/#dfn-supportedAlgorithms: the algorithms
 // registered for each operation, with the dictionary type of their
 // parameters.
-var aesCipher = { 'AES-CTR': 'AesCtrParams', 'AES-CBC': 'AesCbcParams', 'AES-GCM': 'AesGcmParams' };
+var aesCipher = { 'AES-CTR': 'AesCtrParams', 'AES-CBC': 'AesCbcParams', 'AES-GCM': 'AesGcmParams', 'AES-OCB': 'AeadParams' };
 var cipherAlgorithms = {
 	'RSA-OAEP': 'RsaOaepParams',
 	'AES-CTR': aesCipher['AES-CTR'],
 	'AES-CBC': aesCipher['AES-CBC'],
-	'AES-GCM': aesCipher['AES-GCM']
+	'AES-GCM': aesCipher['AES-GCM'],
+	'AES-OCB': 'AeadParams',
+	'ChaCha20-Poly1305': 'AeadParams'
 };
 var signatureAlgorithms = {
 	'RSASSA-PKCS1-v1_5': 'Algorithm',
 	'RSA-PSS': 'RsaPssParams',
 	'ECDSA': 'EcdsaParams',
 	'HMAC': 'Algorithm',
-	'Ed25519': 'Algorithm'
+	'Ed25519': 'Algorithm',
+	'KMAC128': 'KmacParams',
+	'KMAC256': 'KmacParams',
+	'ML-DSA-44': 'ContextParams',
+	'ML-DSA-65': 'ContextParams',
+	'ML-DSA-87': 'ContextParams'
+};
+var kemAlgorithms = {
+	'ML-KEM-768': 'Algorithm', 'ML-KEM-1024': 'Algorithm',
+	'MLKEM768-P256': 'Algorithm', 'MLKEM768-X25519': 'Algorithm', 'MLKEM1024-P384': 'Algorithm'
 };
 var supportedAlgorithms = {
 	encrypt: cipherAlgorithms,
 	decrypt: cipherAlgorithms,
 	sign: signatureAlgorithms,
 	verify: signatureAlgorithms,
-	digest: { 'SHA-1': 'Algorithm', 'SHA-256': 'Algorithm', 'SHA-384': 'Algorithm', 'SHA-512': 'Algorithm' },
+	digest: {
+		'SHA-1': 'Algorithm', 'SHA-256': 'Algorithm', 'SHA-384': 'Algorithm', 'SHA-512': 'Algorithm',
+		'SHA3-256': 'Algorithm', 'SHA3-384': 'Algorithm', 'SHA3-512': 'Algorithm',
+		'cSHAKE128': 'CShakeParams', 'cSHAKE256': 'CShakeParams',
+		'TurboSHAKE128': 'TurboShakeParams', 'TurboSHAKE256': 'TurboShakeParams',
+		'KT128': 'KangarooTwelveParams', 'KT256': 'KangarooTwelveParams'
+	},
 	generateKey: {
 		'RSASSA-PKCS1-v1_5': 'RsaHashedKeyGenParams',
 		'RSA-PSS': 'RsaHashedKeyGenParams',
@@ -444,13 +465,28 @@ var supportedAlgorithms = {
 		'AES-KW': 'AesKeyGenParams',
 		'HMAC': 'HmacKeyGenParams',
 		'Ed25519': 'Algorithm',
-		'X25519': 'Algorithm'
+		'X25519': 'Algorithm',
+		'AES-OCB': 'AesKeyGenParams',
+		'ChaCha20-Poly1305': 'Algorithm',
+		'KMAC128': 'KmacKeyGenParams',
+		'KMAC256': 'KmacKeyGenParams',
+		'ML-DSA-44': 'Algorithm',
+		'ML-DSA-65': 'Algorithm',
+		'ML-DSA-87': 'Algorithm',
+		'ML-KEM-768': 'Algorithm',
+		'ML-KEM-1024': 'Algorithm',
+		'MLKEM768-P256': 'Algorithm',
+		'MLKEM768-X25519': 'Algorithm',
+		'MLKEM1024-P384': 'Algorithm'
 	},
 	deriveBits: {
 		'ECDH': 'EcdhKeyDeriveParams',
 		'X25519': 'EcdhKeyDeriveParams',
 		'HKDF': 'HkdfParams',
-		'PBKDF2': 'Pbkdf2Params'
+		'PBKDF2': 'Pbkdf2Params',
+		'Argon2d': 'Argon2Params',
+		'Argon2i': 'Argon2Params',
+		'Argon2id': 'Argon2Params'
 	},
 	importKey: {
 		'RSASSA-PKCS1-v1_5': 'RsaHashedImportParams',
@@ -466,7 +502,22 @@ var supportedAlgorithms = {
 		'Ed25519': 'Algorithm',
 		'X25519': 'Algorithm',
 		'HKDF': 'Algorithm',
-		'PBKDF2': 'Algorithm'
+		'PBKDF2': 'Algorithm',
+		'Argon2d': 'Algorithm',
+		'Argon2i': 'Algorithm',
+		'Argon2id': 'Algorithm',
+		'AES-OCB': 'Algorithm',
+		'ChaCha20-Poly1305': 'Algorithm',
+		'KMAC128': 'KmacImportParams',
+		'KMAC256': 'KmacImportParams',
+		'ML-DSA-44': 'Algorithm',
+		'ML-DSA-65': 'Algorithm',
+		'ML-DSA-87': 'Algorithm',
+		'ML-KEM-768': 'Algorithm',
+		'ML-KEM-1024': 'Algorithm',
+		'MLKEM768-P256': 'Algorithm',
+		'MLKEM768-X25519': 'Algorithm',
+		'MLKEM1024-P384': 'Algorithm'
 	},
 	'get key length': {
 		'AES-CTR': 'AesDerivedKeyParams',
@@ -475,10 +526,25 @@ var supportedAlgorithms = {
 		'AES-KW': 'AesDerivedKeyParams',
 		'HMAC': 'HmacImportParams',
 		'HKDF': 'Algorithm',
-		'PBKDF2': 'Algorithm'
+		'PBKDF2': 'Algorithm',
+		'AES-OCB': 'AesDerivedKeyParams',
+		'ChaCha20-Poly1305': 'Algorithm',
+		'KMAC128': 'KmacImportParams',
+		'KMAC256': 'KmacImportParams'
 	},
-	wrapKey: { 'AES-KW': 'Algorithm' },
-	unwrapKey: { 'AES-KW': 'Algorithm' }
+	wrapKey: { 'AES-KW': 'Algorithm', 'AES-OCB': 'AeadParams', 'ChaCha20-Poly1305': 'AeadParams' },
+	unwrapKey: { 'AES-KW': 'Algorithm', 'AES-OCB': 'AeadParams', 'ChaCha20-Poly1305': 'AeadParams' },
+	encapsulateKey: kemAlgorithms,
+	encapsulateBits: kemAlgorithms,
+	decapsulateKey: kemAlgorithms,
+	decapsulateBits: kemAlgorithms,
+	getPublicKey: {
+		'RSASSA-PKCS1-v1_5': 'Algorithm', 'RSA-PSS': 'Algorithm', 'RSA-OAEP': 'Algorithm',
+		'ECDSA': 'Algorithm', 'ECDH': 'Algorithm', 'Ed25519': 'Algorithm', 'X25519': 'Algorithm',
+		'ML-DSA-44': 'Algorithm', 'ML-DSA-65': 'Algorithm', 'ML-DSA-87': 'Algorithm',
+		'ML-KEM-768': 'Algorithm', 'ML-KEM-1024': 'Algorithm',
+		'MLKEM768-P256': 'Algorithm', 'MLKEM768-X25519': 'Algorithm', 'MLKEM1024-P384': 'Algorithm'
+	}
 };
 
 // The parameter dictionaries: the dictionary each inherits from, and the
@@ -525,6 +591,35 @@ var dictionaries = {
 		members: [['modulusLength', 'unsigned long', true], ['publicExponent', 'BigInteger', true]]
 	},
 	RsaOaepParams: { parent: 'Algorithm', members: [['label', 'BufferSource', false]] },
+	AeadParams: {
+		parent: 'Algorithm',
+		members: [['additionalData', 'BufferSource', false], ['iv', 'BufferSource', true], ['tagLength', 'octet', false]]
+	},
+	Argon2Params: {
+		parent: 'Algorithm',
+		members: [['associatedData', 'BufferSource', false], ['memory', 'unsigned long', true], ['nonce', 'BufferSource', true],
+			['parallelism', 'unsigned long', true], ['passes', 'unsigned long', true], ['secretValue', 'BufferSource', false],
+			['version', 'octet', false]]
+	},
+	ContextParams: { parent: 'Algorithm', members: [['context', 'BufferSource', false]] },
+	CShakeParams: {
+		parent: 'Algorithm',
+		members: [['customization', 'BufferSource', false], ['functionName', 'BufferSource', false], ['outputLength', 'unsigned long', true]]
+	},
+	KangarooTwelveParams: {
+		parent: 'Algorithm',
+		members: [['customization', 'BufferSource', false], ['outputLength', 'unsigned long', true]]
+	},
+	KmacImportParams: { parent: 'Algorithm', members: [['length', 'unsigned long', false]] },
+	KmacKeyGenParams: { parent: 'Algorithm', members: [['length', 'unsigned long', false]] },
+	KmacParams: {
+		parent: 'Algorithm',
+		members: [['customization', 'BufferSource', false], ['outputLength', 'unsigned long', true]]
+	},
+	TurboShakeParams: {
+		parent: 'Algorithm',
+		members: [['domainSeparation', 'octet', false], ['outputLength', 'unsigned long', true]]
+	},
 	RsaPssParams: { parent: 'Algorithm', members: [['saltLength', 'unsigned long', true]] }
 };
 
@@ -619,7 +714,14 @@ var secretUsages = {
 	'AES-KW': ['wrapKey', 'unwrapKey'],
 	'HMAC': ['sign', 'verify'],
 	'HKDF': ['deriveKey', 'deriveBits'],
-	'PBKDF2': ['deriveKey', 'deriveBits']
+	'PBKDF2': ['deriveKey', 'deriveBits'],
+	'Argon2d': ['deriveKey', 'deriveBits'],
+	'Argon2i': ['deriveKey', 'deriveBits'],
+	'Argon2id': ['deriveKey', 'deriveBits'],
+	'AES-OCB': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
+	'ChaCha20-Poly1305': ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey'],
+	'KMAC128': ['sign', 'verify'],
+	'KMAC256': ['sign', 'verify']
 };
 var publicUsages = {
 	'RSASSA-PKCS1-v1_5': ['verify'],
@@ -628,7 +730,15 @@ var publicUsages = {
 	'ECDSA': ['verify'],
 	'ECDH': [],
 	'Ed25519': ['verify'],
-	'X25519': []
+	'X25519': [],
+	'ML-DSA-44': ['verify'],
+	'ML-DSA-65': ['verify'],
+	'ML-DSA-87': ['verify'],
+	'ML-KEM-768': ['encapsulateKey', 'encapsulateBits'],
+	'ML-KEM-1024': ['encapsulateKey', 'encapsulateBits'],
+	'MLKEM768-P256': ['encapsulateKey', 'encapsulateBits'],
+	'MLKEM768-X25519': ['encapsulateKey', 'encapsulateBits'],
+	'MLKEM1024-P384': ['encapsulateKey', 'encapsulateBits']
 };
 var privateUsages = {
 	'RSASSA-PKCS1-v1_5': ['sign'],
@@ -637,34 +747,59 @@ var privateUsages = {
 	'ECDSA': ['sign'],
 	'ECDH': ['deriveKey', 'deriveBits'],
 	'Ed25519': ['sign'],
-	'X25519': ['deriveKey', 'deriveBits']
+	'X25519': ['deriveKey', 'deriveBits'],
+	'ML-DSA-44': ['sign'],
+	'ML-DSA-65': ['sign'],
+	'ML-DSA-87': ['sign'],
+	'ML-KEM-768': ['decapsulateKey', 'decapsulateBits'],
+	'ML-KEM-1024': ['decapsulateKey', 'decapsulateBits'],
+	'MLKEM768-P256': ['decapsulateKey', 'decapsulateBits'],
+	'MLKEM768-X25519': ['decapsulateKey', 'decapsulateBits'],
+	'MLKEM1024-P384': ['decapsulateKey', 'decapsulateBits']
 };
 
 // The formats each algorithm imports keys from.
 var rsaFormats = ['spki', 'pkcs8', 'jwk'];
-var curveFormats = ['spki', 'pkcs8', 'jwk', 'raw'];
+var curveFormats = ['spki', 'pkcs8', 'jwk', 'raw', 'raw-public'];
 var importFormats = {
-	'AES-CTR': ['raw', 'jwk'],
-	'AES-CBC': ['raw', 'jwk'],
-	'AES-GCM': ['raw', 'jwk'],
-	'AES-KW': ['raw', 'jwk'],
-	'HMAC': ['raw', 'jwk'],
-	'HKDF': ['raw'],
-	'PBKDF2': ['raw'],
+	'AES-CTR': ['raw', 'raw-secret', 'jwk'],
+	'AES-CBC': ['raw', 'raw-secret', 'jwk'],
+	'AES-GCM': ['raw', 'raw-secret', 'jwk'],
+	'AES-KW': ['raw', 'raw-secret', 'jwk'],
+	'HMAC': ['raw', 'raw-secret', 'jwk'],
+	'HKDF': ['raw', 'raw-secret'],
+	'PBKDF2': ['raw', 'raw-secret'],
 	'RSASSA-PKCS1-v1_5': rsaFormats,
 	'RSA-PSS': rsaFormats,
 	'RSA-OAEP': rsaFormats,
 	'ECDSA': curveFormats,
 	'ECDH': curveFormats,
 	'Ed25519': curveFormats,
-	'X25519': curveFormats
+	'X25519': curveFormats,
+	'AES-OCB': ['raw', 'raw-secret', 'jwk'],
+	'ChaCha20-Poly1305': ['raw', 'raw-secret', 'jwk'],
+	'KMAC128': ['raw', 'raw-secret', 'jwk'],
+	'KMAC256': ['raw', 'raw-secret', 'jwk'],
+	'Argon2d': ['raw', 'raw-secret'],
+	'Argon2i': ['raw', 'raw-secret'],
+	'Argon2id': ['raw', 'raw-secret'],
+	'ML-DSA-44': ['spki', 'pkcs8', 'jwk', 'raw-public', 'raw-seed'],
+	'ML-DSA-65': ['spki', 'pkcs8', 'jwk', 'raw-public', 'raw-seed'],
+	'ML-DSA-87': ['spki', 'pkcs8', 'jwk', 'raw-public', 'raw-seed'],
+	'ML-KEM-768': ['spki', 'pkcs8', 'jwk', 'raw-public', 'raw-seed'],
+	'ML-KEM-1024': ['spki', 'pkcs8', 'jwk', 'raw-public', 'raw-seed'],
+	'MLKEM768-P256': ['jwk', 'raw-public', 'raw-seed'],
+	'MLKEM768-X25519': ['jwk', 'raw-public', 'raw-seed'],
+	'MLKEM1024-P384': ['jwk', 'raw-public', 'raw-seed']
 };
 
 // The formats each algorithm exports keys to, with the type of key a format
 // holds (null: any).
-var secretExport = { raw: 'secret', jwk: 'secret' };
+var secretExport = { raw: 'secret', 'raw-secret': 'secret', jwk: 'secret' };
 var rsaExport = { spki: 'public', pkcs8: 'private', jwk: null };
-var curveExport = { spki: 'public', pkcs8: 'private', jwk: null, raw: 'public' };
+var curveExport = { spki: 'public', pkcs8: 'private', jwk: null, raw: 'public', 'raw-public': 'public' };
+var modernMLExport = { spki: 'public', pkcs8: 'private', jwk: null, 'raw-public': 'public', 'raw-seed': 'private' };
+var hybridKEMExport = { jwk: null, 'raw-public': 'public', 'raw-seed': 'private' };
 var exportFormats = {
 	'AES-CTR': secretExport,
 	'AES-CBC': secretExport,
@@ -677,7 +812,19 @@ var exportFormats = {
 	'ECDSA': curveExport,
 	'ECDH': curveExport,
 	'Ed25519': curveExport,
-	'X25519': curveExport
+	'X25519': curveExport,
+	'AES-OCB': secretExport,
+	'ChaCha20-Poly1305': secretExport,
+	'KMAC128': secretExport,
+	'KMAC256': secretExport,
+	'ML-DSA-44': modernMLExport,
+	'ML-DSA-65': modernMLExport,
+	'ML-DSA-87': modernMLExport,
+	'ML-KEM-768': modernMLExport,
+	'ML-KEM-1024': modernMLExport,
+	'MLKEM768-P256': hybridKEMExport,
+	'MLKEM768-X25519': hybridKEMExport,
+	'MLKEM1024-P384': hybridKEMExport
 };
 
 // The usage intersection of usages and allowed, in the order of the
@@ -888,7 +1035,9 @@ function deriveBits(normalized, slots, length) {
 	}
 	var hash = normalized.hash !== undefined ? normalized.hash.name : '';
 	return go.deriveBits(name, slots.type, slots.material, length === null ? -1 : length, hash,
-		normalized.salt || emptyBytes, normalized.info || emptyBytes, normalized.iterations || 0, publicMaterial);
+		normalized.salt || normalized.nonce || emptyBytes, normalized.info || emptyBytes, normalized.iterations || 0, publicMaterial,
+		normalized.secretValue || emptyBytes, normalized.associatedData || emptyBytes, normalized.parallelism || 0,
+		normalized.memory || 0, normalized.passes || 0, normalized.version || 0);
 }
 
 // The get key length operation of a derived key's algorithm: null for HKDF
@@ -899,9 +1048,17 @@ function keyLength(normalized) {
 	case 'AES-CBC':
 	case 'AES-GCM':
 	case 'AES-KW':
+	case 'AES-OCB':
 		if (normalized.length !== 128 && normalized.length !== 192 && normalized.length !== 256) {
 			throw domException('OperationError', 'The AES key length must be 128, 192 or 256');
 		}
+		return normalized.length;
+	case 'ChaCha20-Poly1305':
+		return 256;
+	case 'KMAC128':
+	case 'KMAC256':
+		if (normalized.length === undefined) return null;
+		if (normalized.length === 0) throw typeError('The KMAC key length must not be zero');
 		return normalized.length;
 	case 'HMAC':
 		if (normalized.length === undefined) {
@@ -920,7 +1077,7 @@ function keyLength(normalized) {
 // the key data: the checks of the format and the usages, in its order.
 function checkImport(name, format, data, extractable, usages) {
 	var formats = importFormats[name];
-	if (name === 'HKDF' || name === 'PBKDF2') {
+	if (name === 'HKDF' || name === 'PBKDF2' || name === 'Argon2d' || name === 'Argon2i' || name === 'Argon2id') {
 		if (formats.indexOf(format) < 0) {
 			throw domException('NotSupportedError', name + ' keys cannot be imported from ' + format);
 		}
@@ -938,7 +1095,8 @@ function checkImport(name, format, data, extractable, usages) {
 	if (formats.indexOf(format) < 0) {
 		throw domException('NotSupportedError', name + ' keys cannot be imported from ' + format);
 	}
-	var isPrivate = format === 'pkcs8' || (format === 'jwk' && data.d !== undefined);
+	var isPrivate = format === 'pkcs8' || format === 'raw-seed' || format === 'raw-private' ||
+		(format === 'jwk' && (data.d !== undefined || data.priv !== undefined));
 	checkUsages(usages, isPrivate ? privateUsages[name] : publicUsages[name], name);
 }
 
@@ -1066,9 +1224,10 @@ subtleMethod('sign', 3, function(algorithm, key, data) {
 	var normalized = normalizeAlgorithm('sign', algorithm);
 	var bytes = copyBytes(data);
 	var slots = checkKeyFor(key, normalized, 'sign');
-	if (normalized.name !== 'HMAC') checkKeyType(slots, 'private');
+	if (normalized.name !== 'HMAC' && normalized.name !== 'KMAC128' && normalized.name !== 'KMAC256') checkKeyType(slots, 'private');
 	return arrayBuffer(go.sign(normalized.name, slots.type, slots.material, bytes, signatureHash(normalized, slots),
-		normalized.saltLength || 0));
+		normalized.saltLength || 0, normalized.customization || emptyBytes, normalized.context || emptyBytes,
+		normalized.outputLength || 0));
 });
 
 // https://w3c.github.io/webcrypto/#SubtleCrypto-method-verify
@@ -1081,9 +1240,10 @@ subtleMethod('verify', 4, function(algorithm, key, signature, data) {
 	var signatureBytes = copyBytes(signature);
 	var bytes = copyBytes(data);
 	var slots = checkKeyFor(key, normalized, 'verify');
-	if (normalized.name !== 'HMAC') checkKeyType(slots, 'public');
+	if (normalized.name !== 'HMAC' && normalized.name !== 'KMAC128' && normalized.name !== 'KMAC256') checkKeyType(slots, 'public');
 	return !!go.verify(normalized.name, slots.type, slots.material, signatureBytes, bytes,
-		signatureHash(normalized, slots), normalized.saltLength || 0);
+		signatureHash(normalized, slots), normalized.saltLength || 0, normalized.customization || emptyBytes,
+		normalized.context || emptyBytes, normalized.outputLength || 0);
 });
 
 // https://w3c.github.io/webcrypto/#SubtleCrypto-method-digest
@@ -1091,7 +1251,9 @@ subtleMethod('digest', 2, function(algorithm, data) {
 	algorithm = algorithmIdentifier(algorithm);
 	bufferSource(data, 'data');
 	var normalized = normalizeAlgorithm('digest', algorithm);
-	return arrayBuffer(go.digest(normalized.name, copyBytes(data)));
+	return arrayBuffer(go.digest(normalized.name, copyBytes(data), normalized.functionName || emptyBytes,
+		normalized.customization || emptyBytes, normalized.outputLength || 0,
+		normalized.domainSeparation === undefined ? 0x1f : normalized.domainSeparation));
 });
 
 // https://w3c.github.io/webcrypto/#SubtleCrypto-method-generateKey
@@ -1151,7 +1313,7 @@ subtleMethod('deriveKey', 5, function(algorithm, baseKey, derivedKeyType, extrac
 subtleMethod('deriveBits', 2, function(algorithm, baseKey, length) {
 	algorithm = algorithmIdentifier(algorithm);
 	cryptoKey(baseKey, 'baseKey');
-	length = length === undefined || length === null ? null : unsignedLong(length);
+	length = length === undefined || length === null ? null : enforceRange(length, 4294967295, 'length');
 	var normalized = normalizeAlgorithm('deriveBits', algorithm);
 	var slots = checkKeyFor(baseKey, normalized, 'deriveBits');
 	return arrayBuffer(deriveBits(normalized, slots, length));
@@ -1227,6 +1389,74 @@ subtleMethod('unwrapKey', 7, function(format, wrappedKey, unwrappingKey, unwrapA
 	var bytes = cipher(normalized, unwrapping, wrapped, false);
 	var data = format === 'jwk' ? parseJWK(bytes) : bytes;
 	return importKey(format, data, normalizedKeyAlgorithm, extractable, usages);
+});
+
+// https://wicg.github.io/webcrypto-modern-algos/#SubtleCrypto-method-encapsulateBits
+subtleMethod('encapsulateBits', 2, function(algorithm, encapsulationKey) {
+	algorithm = algorithmIdentifier(algorithm);
+	cryptoKey(encapsulationKey, 'encapsulationKey');
+	var normalized = normalizeAlgorithm('encapsulateBits', algorithm);
+	var slots = checkKeyFor(encapsulationKey, normalized, 'encapsulateBits');
+	checkKeyType(slots, 'public');
+	var result = go.encapsulate(normalized.name, slots.type, slots.material);
+	return { sharedKey: arrayBuffer(result[0]), ciphertext: arrayBuffer(result[1]) };
+});
+
+// https://wicg.github.io/webcrypto-modern-algos/#SubtleCrypto-method-decapsulateBits
+subtleMethod('decapsulateBits', 3, function(algorithm, decapsulationKey, ciphertext) {
+	algorithm = algorithmIdentifier(algorithm);
+	cryptoKey(decapsulationKey, 'decapsulationKey');
+	bufferSource(ciphertext, 'ciphertext');
+	var normalized = normalizeAlgorithm('decapsulateBits', algorithm);
+	var bytes = copyBytes(ciphertext);
+	var slots = checkKeyFor(decapsulationKey, normalized, 'decapsulateBits');
+	checkKeyType(slots, 'private');
+	return arrayBuffer(go.decapsulate(normalized.name, slots.type, slots.material, bytes));
+});
+
+subtleMethod('encapsulateKey', 5, function(algorithm, encapsulationKey, sharedKeyAlgorithm, extractable, usageValues) {
+	algorithm = algorithmIdentifier(algorithm);
+	cryptoKey(encapsulationKey, 'encapsulationKey');
+	sharedKeyAlgorithm = algorithmIdentifier(sharedKeyAlgorithm);
+	extractable = !!extractable;
+	usageValues = keyUsages(usageValues);
+	var normalized = normalizeAlgorithm('encapsulateKey', algorithm);
+	var shared = normalizeAlgorithm('importKey', sharedKeyAlgorithm);
+	var slots = checkKeyFor(encapsulationKey, normalized, 'encapsulateKey');
+	checkKeyType(slots, 'public');
+	var result = go.encapsulate(normalized.name, slots.type, slots.material);
+	return { sharedKey: importKey('raw', result[0], shared, extractable, usageValues), ciphertext: arrayBuffer(result[1]) };
+});
+
+subtleMethod('decapsulateKey', 6, function(algorithm, decapsulationKey, ciphertext, sharedKeyAlgorithm, extractable, usageValues) {
+	algorithm = algorithmIdentifier(algorithm);
+	cryptoKey(decapsulationKey, 'decapsulationKey');
+	bufferSource(ciphertext, 'ciphertext');
+	sharedKeyAlgorithm = algorithmIdentifier(sharedKeyAlgorithm);
+	extractable = !!extractable;
+	usageValues = keyUsages(usageValues);
+	var normalized = normalizeAlgorithm('decapsulateKey', algorithm);
+	var shared = normalizeAlgorithm('importKey', sharedKeyAlgorithm);
+	var bytes = copyBytes(ciphertext);
+	var slots = checkKeyFor(decapsulationKey, normalized, 'decapsulateKey');
+	checkKeyType(slots, 'private');
+	var secret = go.decapsulate(normalized.name, slots.type, slots.material, bytes);
+	return importKey('raw', secret, shared, extractable, usageValues);
+});
+
+subtleMethod('getPublicKey', 2, function(key, usageValues) {
+	cryptoKey(key, 'key');
+	usageValues = keyUsages(usageValues);
+	var slots = keySlots(key);
+	if (slots.type !== 'private') {
+		if (slots.type === 'public') throw domException('InvalidAccessError', 'The key is not a private key');
+		throw domException('NotSupportedError', slots.algorithm.name + ' keys do not have public keys');
+	}
+	var allowed = publicUsages[slots.algorithm.name];
+	if (allowed === undefined) throw domException('NotSupportedError', slots.algorithm.name + ' keys do not have public keys');
+	checkUsages(usageValues, allowed, slots.algorithm.name);
+	return createKey('public', true, slots.algorithm, usageIntersection(usageValues, allowed),
+		go.publicMaterial(slots.algorithm.name, slots.material));
 });
 
 // --- Crypto ---

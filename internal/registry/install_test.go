@@ -47,8 +47,10 @@ func newFakeRegistry(t *testing.T) *fakeRegistry {
 	r := &fakeRegistry{t: t, pkgs: map[string]map[string]*fakePkg{}, tags: map[string]map[string]string{}, requests: map[string]int{}}
 	r.srv = httptest.NewServer(http.HandlerFunc(r.serve))
 	t.Cleanup(r.srv.Close)
+	// Both spellings, as the client reads either; on Windows they are one
+	// variable, whose names are case-insensitive.
+	t.Setenv("NPM_CONFIG_REGISTRY", r.srv.URL)
 	t.Setenv("npm_config_registry", r.srv.URL)
-	t.Setenv("NPM_CONFIG_REGISTRY", "")
 	return r
 }
 

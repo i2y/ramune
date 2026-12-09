@@ -52,6 +52,13 @@ func goWCDigest(args []any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(args) >= 6 {
+		fn, _ := wcBytes(args[2])
+		custom, _ := wcBytes(args[3])
+		if out, modern, err := modernDigest(wcString(args[0]), data, fn, custom, int(wcNumber(args[4])), int(wcNumber(args[5]))); modern {
+			return out, err
+		}
+	}
 	out, _, err := wcHashDigest(wcString(args[0]), data)
 	return out, err
 }
@@ -61,6 +68,9 @@ func goWCDigest(args []any) (any, error) {
 // determines.
 func generateWebcryptoKey(alg string, length, bits int, expb []byte, hashName, curveName string) (map[string]any,
 	error) {
+	if res, modern, err := generateModernKey(alg, length); modern {
+		return res, err
+	}
 	switch alg {
 	case "AES-CTR", "AES-CBC", "AES-GCM", "AES-KW":
 		if length != 128 && length != 192 && length != 256 {
@@ -251,6 +261,13 @@ func validateRSAPublic(n, e *big.Int) (int, error) {
 }
 
 func signWebcrypto(k *webcryptoKey, alg string, data []byte, hashName string, saltLen int) ([]byte, error) {
+	return signWebcryptoModern(k, alg, data, hashName, saltLen, 0, nil, nil)
+}
+
+func signWebcryptoModern(k *webcryptoKey, alg string, data []byte, hashName string, saltLen, outputLength int, customization, context []byte) ([]byte, error) {
+	if out, modern, err := signModern(k, alg, data, customization, context, outputLength); modern {
+		return out, err
+	}
 	switch alg {
 	case "HMAC":
 		nf, _, err := wcHashNew(hashName)
@@ -305,6 +322,13 @@ func signWebcrypto(k *webcryptoKey, alg string, data []byte, hashName string, sa
 }
 
 func verifyWebcrypto(k *webcryptoKey, alg string, sig, data []byte, hashName string, saltLen int) (bool, error) {
+	return verifyWebcryptoModern(k, alg, sig, data, hashName, saltLen, 0, nil, nil)
+}
+
+func verifyWebcryptoModern(k *webcryptoKey, alg string, sig, data []byte, hashName string, saltLen, outputLength int, customization, context []byte) (bool, error) {
+	if ok, modern, err := verifyModern(k, alg, sig, data, customization, context, outputLength); modern {
+		return ok, err
+	}
 	switch alg {
 	case "HMAC":
 		want, err := signWebcrypto(k, alg, data, hashName, saltLen)
@@ -529,6 +553,9 @@ func cryptWebcrypto(k *webcryptoKey, alg string, data, p1, p2 []byte, length, ta
 	if e != nil {
 		return nil, e
 	}
+	if out, modern, err := cryptModern(k, alg, data, p1, p2, tagLen, enc); modern {
+		return out, err
+	}
 	switch alg {
 	case "AES-GCM":
 		return aesGCM(block, p1, p2, data, tagLen, enc)
@@ -589,6 +616,14 @@ const webcryptoMaxPBKDF2Bytes = 65536
 // public key for ECDH and X25519.
 func deriveWebcrypto(k *webcryptoKey, alg string, length int, hashName string, salt, info []byte, iterations int,
 	pub *webcryptoKey) ([]byte, error) {
+	return deriveWebcryptoParams(k, alg, length, hashName, salt, info, iterations, pub, nil, nil, 0, 0, 0, 0)
+}
+
+func deriveWebcryptoParams(k *webcryptoKey, alg string, length int, hashName string, salt, info []byte, iterations int,
+	pub *webcryptoKey, secretValue, associatedData []byte, parallelism, memory, passes, version int) ([]byte, error) {
+	if alg == "Argon2d" || alg == "Argon2i" || alg == "Argon2id" {
+		return deriveArgon(alg, k.secret, salt, secretValue, associatedData, length, parallelism, memory, passes, version)
+	}
 	switch alg {
 	case "HKDF", "PBKDF2":
 		if length < 0 || length%8 != 0 {
@@ -665,6 +700,36 @@ func secretKeyResult(raw []byte, length int) map[string]any {
 }
 
 func importSecretKey(alg string, raw []byte, hmacLen int) (map[string]any, error) {
+	if alg == "KMAC128" || alg == "KMAC256" {
+		l := len(raw) * 8
+		if l == 0 {
+			return nil, wcDataError("the KMAC key data is empty")
+		}
+		if hmacLen >= 0 {
+			if hmacLen > l || hmacLen <= l-8 {
+				return nil, wcDataError("the KMAC length does not match the key data")
+			}
+			l = hmacLen
+			raw = truncateHMACKey(raw, l)
+		}
+		return secretKeyResult(raw, l), nil
+	}
+	if alg == "AES-OCB" {
+		l := len(raw) * 8
+		if l != 128 && l != 192 && l != 256 {
+			return nil, wcDataError("invalid AES key length")
+		}
+		return secretKeyResult(raw, l), nil
+	}
+	if alg == "ChaCha20-Poly1305" {
+		if len(raw) != 32 {
+			return nil, wcDataError("invalid ChaCha20-Poly1305 key length")
+		}
+		return map[string]any{"type": "secret", "key": &webcryptoKey{secret: append([]byte(nil), raw...)}}, nil
+	}
+	if alg == "Argon2d" || alg == "Argon2i" || alg == "Argon2id" {
+		return map[string]any{"type": "secret", "key": &webcryptoKey{secret: append([]byte(nil), raw...)}}, nil
+	}
 	switch alg {
 	case "AES-CTR", "AES-CBC", "AES-GCM", "AES-KW":
 		l := len(raw) * 8
@@ -884,6 +949,12 @@ func importOKPJWK(alg string, j map[string]any) (map[string]any, error) {
 
 func importWebcrypto(format string, keyData any, alg, hashName, curveName string, hmacLen int, extractable bool,
 	usagesCSV string) (map[string]any, error) {
+	if res, modern, err := importModern(format, keyData, alg); modern {
+		if err != nil {
+			return nil, err
+		}
+		return res, nil
+	}
 	if (alg == "ECDSA" || alg == "ECDH") && curveByName(curveName) == nil {
 		return nil, wcDataError("the namedCurve is not a supported named curve")
 	}
@@ -909,8 +980,8 @@ func importWebcrypto(format string, keyData any, alg, hashName, curveName string
 				if av, _ := jwkString(j, "alg"); av != "" && av != hmacAlgExpected(hashName) {
 					return nil, wcDataError("JWK alg does not match the algorithm")
 				}
-			} else if strings.HasPrefix(alg, "AES") {
-				if av, _ := jwkString(j, "alg"); av != "" && av != aesAlgExpected(alg, bits) {
+			} else if strings.HasPrefix(alg, "AES") || alg == "ChaCha20-Poly1305" || alg == "KMAC128" || alg == "KMAC256" {
+				if av, _ := jwkString(j, "alg"); av != "" && av != symmetricJWKAlgExpected(alg, bits) {
 					return nil, wcDataError("JWK alg does not match the algorithm")
 				}
 			}
@@ -962,7 +1033,7 @@ func importWebcrypto(format string, keyData any, alg, hashName, curveName string
 		return nil, err
 	}
 	switch format {
-	case "raw":
+	case "raw", "raw-secret", "raw-public", "raw-seed", "raw-private":
 		if alg == "ECDSA" || alg == "ECDH" {
 			pub, e := ecParsePublic(curveByName(curveName), raw)
 			if e != nil {
@@ -1056,8 +1127,11 @@ func jwkOps(usagesCSV string) []any {
 // the public keys of curves) or as a JWK. The spki and pkcs8 exports are the
 // material of a public and a private key (see webcryptoGoCallbacks).
 func exportWebcrypto(typ string, k *webcryptoKey, format, alg, hashName, curveName, usagesCSV string) (any, error) {
+	if out, modern, err := exportModern(typ, k, format, alg, usagesCSV); modern {
+		return out, err
+	}
 	switch format {
-	case "raw":
+	case "raw", "raw-secret", "raw-public":
 		return exportRawKey(typ, k)
 	case "jwk":
 		return exportJWK(typ, k, alg, hashName, curveName, usagesCSV)
@@ -1090,7 +1164,7 @@ func exportJWK(typ string, k *webcryptoKey, alg, hashName, curveName, usagesCSV 
 		if alg == "HMAC" {
 			j["alg"] = hmacAlgExpected(hashName)
 		} else {
-			j["alg"] = aesAlgExpected(alg, len(k.secret)*8)
+			j["alg"] = symmetricJWKAlgExpected(alg, len(k.secret)*8)
 		}
 	case k.rsaPub != nil || k.rsaPriv != nil:
 		pub := k.rsaPub
@@ -1214,7 +1288,9 @@ func webcryptoGoCallbacks(r *Runtime) error {
 		if err != nil {
 			return nil, err
 		}
-		return signWebcrypto(k, alg, data, wcString(a[4]), int(wcNumber(a[5])))
+		custom, _ := wcBytes(a[6])
+		context, _ := wcBytes(a[7])
+		return signWebcryptoModern(k, alg, data, wcString(a[4]), int(wcNumber(a[5])), int(wcNumber(a[8])), custom, context)
 	}); err != nil {
 		return err
 	}
@@ -1233,7 +1309,9 @@ func webcryptoGoCallbacks(r *Runtime) error {
 		if err != nil {
 			return nil, err
 		}
-		return verifyWebcrypto(k, alg, sig, data, wcString(a[5]), int(wcNumber(a[6])))
+		custom, _ := wcBytes(a[7])
+		context, _ := wcBytes(a[8])
+		return verifyWebcryptoModern(k, alg, sig, data, wcString(a[5]), int(wcNumber(a[6])), int(wcNumber(a[9])), custom, context)
 	}); err != nil {
 		return err
 	}
@@ -1298,7 +1376,14 @@ func webcryptoGoCallbacks(r *Runtime) error {
 				return nil, err
 			}
 		}
-		return deriveWebcrypto(k, alg, int(wcNumber(a[3])), wcString(a[4]), salt, info, int(wcNumber(a[7])), pub)
+		var secretValue, associatedData []byte
+		parallelism, memory, passes, version := 0, 0, 0, 0
+		if len(a) > 13 {
+			secretValue, _ = wcBytes(a[9])
+			associatedData, _ = wcBytes(a[10])
+			parallelism, memory, passes, version = int(wcNumber(a[11])), int(wcNumber(a[12])), int(wcNumber(a[13])), int(wcNumber(a[14]))
+		}
+		return deriveWebcryptoParams(k, alg, int(wcNumber(a[3])), wcString(a[4]), salt, info, int(wcNumber(a[7])), pub, secretValue, associatedData, parallelism, memory, passes, version)
 	}); err != nil {
 		return err
 	}
@@ -1319,8 +1404,10 @@ func webcryptoGoCallbacks(r *Runtime) error {
 	if err := reg("__go_wc_export", func(a []any) (any, error) {
 		format, typ, alg := wcString(a[0]), wcString(a[1]), wcString(a[3])
 		// The material of a public key is its SubjectPublicKeyInfo, and
-		// that of a private key its PKCS #8 PrivateKeyInfo.
-		if (format == "spki" && typ == "public") || (format == "pkcs8" && typ == "private") {
+		// that of a private key its PKCS #8 PrivateKeyInfo. Modern
+		// algorithms have their own opaque material, so they always go
+		// through exportWebcrypto.
+		if !modernWebcryptoAlgorithm(alg) && ((format == "spki" && typ == "public") || (format == "pkcs8" && typ == "private")) {
 			return decodeWebcryptoMaterial(wcString(a[2]))
 		}
 		k, err := key(a, 1, alg)
@@ -1328,6 +1415,72 @@ func webcryptoGoCallbacks(r *Runtime) error {
 			return nil, err
 		}
 		return exportWebcrypto(typ, k, format, alg, wcString(a[4]), wcString(a[5]), wcString(a[6]))
+	}); err != nil {
+		return err
+	}
+
+	// encapsulate(name, type, material); decapsulate(name, type, material,
+	// ciphertext); publicMaterial(name, material).
+	if err := reg("__go_wc_encapsulate", func(a []any) (any, error) {
+		alg := wcString(a[0])
+		k, err := key(a, 1, alg)
+		if err != nil {
+			return nil, err
+		}
+		shared, ciphertext, err := kemEncap(alg, k)
+		if err != nil {
+			return nil, err
+		}
+		return jsArray{shared, ciphertext}, nil
+	}); err != nil {
+		return err
+	}
+	if err := reg("__go_wc_decapsulate", func(a []any) (any, error) {
+		alg := wcString(a[0])
+		k, err := key(a, 1, alg)
+		if err != nil {
+			return nil, err
+		}
+		ciphertext, err := wcBytes(a[3])
+		if err != nil {
+			return nil, err
+		}
+		return kemDecap(alg, k, ciphertext)
+	}); err != nil {
+		return err
+	}
+	if err := reg("__go_wc_public_material", func(a []any) (any, error) {
+		alg := wcString(a[0])
+		material, err := decodeWebcryptoMaterial(wcString(a[1]))
+		if err != nil {
+			return nil, err
+		}
+		k, err := parseWebcryptoMaterial("private", alg, material)
+		if err != nil {
+			return nil, err
+		}
+		var pub *webcryptoKey
+		if modern, ok := k.modern.(modernPrivate); ok && (isMLDSA(alg) || isKEM(alg)) {
+			raw, err := publicRawModern(alg, modern.seed)
+			if err != nil {
+				return nil, wcOpError(err.Error())
+			}
+			pub = &webcryptoKey{modern: modernPublic{raw: raw}}
+		} else {
+			switch {
+			case k.rsaPriv != nil:
+				pub = &webcryptoKey{rsaPub: &k.rsaPriv.PublicKey}
+			case k.ecdsaPriv != nil:
+				pub = &webcryptoKey{ecdsaPub: &k.ecdsaPriv.PublicKey}
+			case k.ecdhPriv != nil:
+				pub = &webcryptoKey{ecdhPub: k.ecdhPriv.PublicKey()}
+			case len(k.edPriv) != 0:
+				pub = &webcryptoKey{edPub: k.edPriv.Public().(ed25519.PublicKey)}
+			default:
+				return nil, fmt.Errorf("NotSupportedError: the key does not have a public key")
+			}
+		}
+		return cache.materialOf("public", alg, pub)
 	}); err != nil {
 		return err
 	}

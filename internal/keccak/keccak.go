@@ -64,6 +64,12 @@ func New(rate, outputLen int, dsbyte byte) *State {
 	return &State{rate: rate, outputLen: outputLen, dsbyte: dsbyte}
 }
 
+// New12 returns a sponge whose permutation is the 12-round Keccak-p[1600]
+// of RFC 9861.
+func New12(rate, outputLen int, dsbyte byte) *State {
+	return &State{rate: rate, outputLen: outputLen, dsbyte: dsbyte, rounds12: true}
+}
+
 // spongeDirection indicates the direction bytes are flowing through the sponge.
 type spongeDirection int
 
@@ -99,6 +105,7 @@ type State struct {
 
 	outputLen int             // the default output size in bytes
 	state     spongeDirection // whether the sponge is absorbing or squeezing
+	rounds12  bool            // use Keccak-p[1600,12] rather than Keccak-f[1600]
 }
 
 // BlockSize returns the rate of sponge underlying this hash function.
@@ -141,7 +148,11 @@ func (d *State) permute() {
 		a = (*[25]uint64)(unsafe.Pointer(&d.a))
 	}
 
-	keccakF1600(a)
+	if d.rounds12 {
+		keccakP1600_12(a)
+	} else {
+		keccakF1600(a)
+	}
 	d.n = 0
 
 	if cpu.IsBigEndian {

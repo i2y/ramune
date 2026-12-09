@@ -80,8 +80,10 @@ func newFakeRegistry(t *testing.T, packages map[string]fakePackage) *fakeRegistr
 		w.Write(bytes.ReplaceAll(data, []byte("PLACEHOLDER"), []byte(f.server.URL)))
 	}))
 	t.Cleanup(f.server.Close)
+	// Both spellings, as the client reads either; on Windows they are one
+	// variable, whose names are case-insensitive.
+	t.Setenv("NPM_CONFIG_REGISTRY", f.server.URL)
 	t.Setenv("npm_config_registry", f.server.URL)
-	t.Setenv("NPM_CONFIG_REGISTRY", "")
 	return f
 }
 

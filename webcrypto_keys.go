@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -27,6 +28,7 @@ type webcryptoKey struct {
 	ecdhPub   *ecdh.PublicKey
 	edPriv    ed25519.PrivateKey
 	edPub     ed25519.PublicKey
+	modern    any
 
 	// edPubValid tells whether edPub is a point Ed25519 verification accepts
 	// (see validEd25519PublicPoint), decided once per key.
@@ -96,6 +98,9 @@ func decodeWebcryptoMaterial(material string) ([]byte, error) {
 // algorithm alg. ECDSA and ECDH keys on the same curve share their encoding,
 // so alg tells which of the two the key is.
 func parseWebcryptoMaterial(typ, alg string, material []byte) (*webcryptoKey, error) {
+	if modernWebcryptoAlgorithm(alg) {
+		return parseModernWebcryptoMaterial(typ, alg, material)
+	}
 	switch typ {
 	case "secret":
 		return &webcryptoKey{secret: material}, nil
@@ -228,6 +233,15 @@ func (c *webcryptoKeyCache) evict() {
 // materialOf returns the material of k, a new key of type typ, and caches
 // k for the operations that will use it.
 func (c *webcryptoKeyCache) materialOf(typ, alg string, k *webcryptoKey) (string, error) {
+	if modernWebcryptoAlgorithm(alg) {
+		der, err := modernWebcryptoMaterial(typ, alg, k)
+		if err != nil {
+			return "", err
+		}
+		material := base64.StdEncoding.EncodeToString(der)
+		c.add(typ, alg, material, k)
+		return material, nil
+	}
 	der, err := webcryptoMaterial(typ, k)
 	if err != nil {
 		return "", wcOpError(err.Error())
@@ -577,6 +591,22 @@ func rsaAlgExpected(alg, hash string) string {
 		return "RSA-OAEP-" + bits
 	}
 	return ""
+}
+
+func symmetricJWKAlgExpected(alg string, bits int) string {
+	if alg == "AES-OCB" {
+		return "A" + strconv.Itoa(bits) + "OCB"
+	}
+	if alg == "ChaCha20-Poly1305" {
+		return "C20P"
+	}
+	if alg == "KMAC128" {
+		return "K128"
+	}
+	if alg == "KMAC256" {
+		return "K256"
+	}
+	return aesAlgExpected(alg, bits)
 }
 
 func aesAlgExpected(alg string, bits int) string {

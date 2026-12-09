@@ -64,12 +64,20 @@ var rc = [24]uint64{
 
 // keccakF1600 applies the Keccak permutation to a 1600b-wide
 // state represented as a slice of 25 uint64s.
-func keccakF1600(a *[25]uint64) {
+func keccakF1600(a *[25]uint64) { keccakP1600(a, 0) }
+
+// keccakP1600_12 applies the 12-round Keccak-p[1600] of TurboSHAKE and
+// KangarooTwelve (RFC 9861): rounds 12 through 23 of Keccak-f[1600].
+func keccakP1600_12(a *[25]uint64) { keccakP1600(a, 12) }
+
+// keccakP1600 applies rounds first through 23 of Keccak-f[1600]; first is
+// a multiple of 4, as the rounds are unrolled four at a time.
+func keccakP1600(a *[25]uint64, first int) {
 	// Implementation translated from Keccak-inplace.c
 	// in the keccak reference code.
 	var t, bc0, bc1, bc2, bc3, bc4, d0, d1, d2, d3, d4 uint64
 
-	for i := 0; i < 24; i += 4 {
+	for i := first; i < 24; i += 4 {
 		// Combines the 5 steps in each round into 2 steps.
 		// Unrolls 4 rounds per loop and spreads some steps across rounds.
 
