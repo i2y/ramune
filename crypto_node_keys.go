@@ -11,7 +11,6 @@ import (
 	"crypto/elliptic"
 	"crypto/md5"
 	"crypto/mldsa"
-	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -75,6 +74,7 @@ var (
 	oidMLDSA44       = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 17}
 	oidMLDSA65       = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 18}
 	oidMLDSA87       = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 3, 19}
+	oidMLKEM512      = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 4, 1}
 	oidMLKEM768      = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 4, 2}
 	oidMLKEM1024     = asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 4, 3}
 	oidP224          = asn1.ObjectIdentifier{1, 3, 132, 0, 33}
@@ -330,7 +330,7 @@ func parsePKCS8NodeKey(der []byte) (*nodeAsymKey, error) {
 		return parseDSAPKCS8(p8)
 	case oid.Equal(oidDH):
 		return parseDHPKCS8(p8)
-	case oid.Equal(oidMLKEM768), oid.Equal(oidMLKEM1024):
+	case oid.Equal(oidMLKEM512), oid.Equal(oidMLKEM768), oid.Equal(oidMLKEM1024):
 		return makeMLKEMPrivate(oid, mlkemPKCS8Seed(p8.PrivateKey))
 	}
 	return nil, keyErr("unsupported private key algorithm")
@@ -375,7 +375,7 @@ func parseSPKINodeKey(der []byte) (*nodeAsymKey, error) {
 		return parseDSASPKI(spki)
 	case oid.Equal(oidDH):
 		return parseDHSPKI(spki)
-	case oid.Equal(oidMLKEM768), oid.Equal(oidMLKEM1024):
+	case oid.Equal(oidMLKEM512), oid.Equal(oidMLKEM768), oid.Equal(oidMLKEM1024):
 		return makeMLKEMPublic(oid, spki.PublicKey.Bytes)
 	}
 	return nil, keyErr("unsupported public key algorithm")
@@ -437,6 +437,8 @@ func simpleTypeOID(oid asn1.ObjectIdentifier) string {
 		return "ml-dsa-65"
 	case oid.Equal(oidMLDSA87):
 		return "ml-dsa-87"
+	case oid.Equal(oidMLKEM512):
+		return "ml-kem-512"
 	case oid.Equal(oidMLKEM768):
 		return "ml-kem-768"
 	case oid.Equal(oidMLKEM1024):
@@ -457,6 +459,8 @@ func oidSimpleType(typ string) asn1.ObjectIdentifier {
 		return oidMLDSA65
 	case "ml-dsa-87":
 		return oidMLDSA87
+	case "ml-kem-512":
+		return oidMLKEM512
 	case "ml-kem-768":
 		return oidMLKEM768
 	case "ml-kem-1024":
@@ -635,13 +639,7 @@ func makeDHKey(p, g, q, x, y *big.Int) (*nodeAsymKey, error) {
 
 func makeMLKEMPublic(oid asn1.ObjectIdentifier, raw []byte) (*nodeAsymKey, error) {
 	typ := simpleTypeOID(oid)
-	var pub any
-	var err error
-	if typ == "ml-kem-768" {
-		pub, err = mlkem.NewEncapsulationKey768(raw)
-	} else {
-		pub, err = mlkem.NewEncapsulationKey1024(raw)
-	}
+	pub, err := newMLKEMEncapsulationKey(typ, raw)
 	if err != nil {
 		return nil, err
 	}
@@ -664,29 +662,11 @@ func mlkemPKCS8Seed(content []byte) []byte {
 
 // makeMLKEMPrivate makes the ML-KEM private key of a 64-byte seed.
 func makeMLKEMPrivate(oid asn1.ObjectIdentifier, seed []byte) (*nodeAsymKey, error) {
-	typ := simpleTypeOID(oid)
-	var pubraw []byte
-	var priv any
-	var err error
-	if typ == "ml-kem-768" {
-		k, e := mlkem.NewDecapsulationKey768(seed)
-		err = e
-		if e == nil {
-			priv = k
-			pubraw = k.EncapsulationKey().Bytes()
-		}
-	} else {
-		k, e := mlkem.NewDecapsulationKey1024(seed)
-		err = e
-		if e == nil {
-			priv = k
-			pubraw = k.EncapsulationKey().Bytes()
-		}
-	}
+	priv, err := newMLKEMDecapsulationKey(simpleTypeOID(oid), seed)
 	if err != nil {
 		return nil, err
 	}
-	pub, e := makeMLKEMPublic(oid, pubraw)
+	pub, e := makeMLKEMPublic(oid, priv.Encapsulator().Bytes())
 	if e != nil {
 		return nil, e
 	}
@@ -786,7 +766,7 @@ func makeRawPublicNodeKey(typ, curveName string, raw []byte) (*nodeAsymKey, erro
 			return nil, e
 		}
 		return makeSimplePublicKey(k, oidSimpleType(typ))
-	case "ml-kem-768", "ml-kem-1024":
+	case "ml-kem-512", "ml-kem-768", "ml-kem-1024":
 		return makeMLKEMPublic(oidSimpleType(typ), raw)
 	}
 	return nil, unsupportedKeyFeature(typ)
@@ -835,7 +815,7 @@ func makeRawPrivateNodeKey(typ, curve string, raw []byte, seedForm bool) (*nodeA
 			return nil, e
 		}
 		return makeSimplePrivateKey(k, oidSimpleType(typ))
-	case "ml-kem-768", "ml-kem-1024":
+	case "ml-kem-512", "ml-kem-768", "ml-kem-1024":
 		return makeMLKEMPrivate(oidSimpleType(typ), raw)
 	}
 	return nil, unsupportedKeyFeature(typ)

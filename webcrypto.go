@@ -438,7 +438,7 @@ var signatureAlgorithms = {
 	'ML-DSA-87': 'ContextParams'
 };
 var kemAlgorithms = {
-	'ML-KEM-768': 'Algorithm', 'ML-KEM-1024': 'Algorithm',
+	'ML-KEM-512': 'Algorithm', 'ML-KEM-768': 'Algorithm', 'ML-KEM-1024': 'Algorithm',
 	'MLKEM768-P256': 'Algorithm', 'MLKEM768-X25519': 'Algorithm', 'MLKEM1024-P384': 'Algorithm'
 };
 var supportedAlgorithms = {
@@ -473,6 +473,7 @@ var supportedAlgorithms = {
 		'ML-DSA-44': 'Algorithm',
 		'ML-DSA-65': 'Algorithm',
 		'ML-DSA-87': 'Algorithm',
+		'ML-KEM-512': 'Algorithm',
 		'ML-KEM-768': 'Algorithm',
 		'ML-KEM-1024': 'Algorithm',
 		'MLKEM768-P256': 'Algorithm',
@@ -513,6 +514,7 @@ var supportedAlgorithms = {
 		'ML-DSA-44': 'Algorithm',
 		'ML-DSA-65': 'Algorithm',
 		'ML-DSA-87': 'Algorithm',
+		'ML-KEM-512': 'Algorithm',
 		'ML-KEM-768': 'Algorithm',
 		'ML-KEM-1024': 'Algorithm',
 		'MLKEM768-P256': 'Algorithm',
@@ -545,7 +547,7 @@ var supportedAlgorithms = {
 		'RSASSA-PKCS1-v1_5': 'Algorithm', 'RSA-PSS': 'Algorithm', 'RSA-OAEP': 'Algorithm',
 		'ECDSA': 'Algorithm', 'ECDH': 'Algorithm', 'Ed25519': 'Algorithm', 'X25519': 'Algorithm',
 		'ML-DSA-44': 'Algorithm', 'ML-DSA-65': 'Algorithm', 'ML-DSA-87': 'Algorithm',
-		'ML-KEM-768': 'Algorithm', 'ML-KEM-1024': 'Algorithm',
+		'ML-KEM-512': 'Algorithm', 'ML-KEM-768': 'Algorithm', 'ML-KEM-1024': 'Algorithm',
 		'MLKEM768-P256': 'Algorithm', 'MLKEM768-X25519': 'Algorithm', 'MLKEM1024-P384': 'Algorithm'
 	}
 };
@@ -737,6 +739,7 @@ var publicUsages = {
 	'ML-DSA-44': ['verify'],
 	'ML-DSA-65': ['verify'],
 	'ML-DSA-87': ['verify'],
+	'ML-KEM-512': ['encapsulateKey', 'encapsulateBits'],
 	'ML-KEM-768': ['encapsulateKey', 'encapsulateBits'],
 	'ML-KEM-1024': ['encapsulateKey', 'encapsulateBits'],
 	'MLKEM768-P256': ['encapsulateKey', 'encapsulateBits'],
@@ -754,6 +757,7 @@ var privateUsages = {
 	'ML-DSA-44': ['sign'],
 	'ML-DSA-65': ['sign'],
 	'ML-DSA-87': ['sign'],
+	'ML-KEM-512': ['decapsulateKey', 'decapsulateBits'],
 	'ML-KEM-768': ['decapsulateKey', 'decapsulateBits'],
 	'ML-KEM-1024': ['decapsulateKey', 'decapsulateBits'],
 	'MLKEM768-P256': ['decapsulateKey', 'decapsulateBits'],
@@ -791,6 +795,7 @@ var importFormats = {
 	'ML-DSA-44': ['spki', 'pkcs8', 'jwk', 'raw-public', 'raw-seed'],
 	'ML-DSA-65': ['spki', 'pkcs8', 'jwk', 'raw-public', 'raw-seed'],
 	'ML-DSA-87': ['spki', 'pkcs8', 'jwk', 'raw-public', 'raw-seed'],
+	'ML-KEM-512': ['spki', 'pkcs8', 'jwk', 'raw-public', 'raw-seed'],
 	'ML-KEM-768': ['spki', 'pkcs8', 'jwk', 'raw-public', 'raw-seed'],
 	'ML-KEM-1024': ['spki', 'pkcs8', 'jwk', 'raw-public', 'raw-seed'],
 	'MLKEM768-P256': ['jwk', 'raw-public', 'raw-seed'],
@@ -826,6 +831,7 @@ var exportFormats = {
 	'ML-DSA-44': modernMLExport,
 	'ML-DSA-65': modernMLExport,
 	'ML-DSA-87': modernMLExport,
+	'ML-KEM-512': modernMLExport,
 	'ML-KEM-768': modernMLExport,
 	'ML-KEM-1024': modernMLExport,
 	'MLKEM768-P256': hybridKEMExport,

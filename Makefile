@@ -60,7 +60,7 @@ test:
 	go test -count=1 -timeout 120s ./internal/nodepath
 	go test -count=1 -timeout 120s ./internal/llhttp
 	go test -count=1 -timeout 120s ./internal/bigmod
-	go test -count=1 -timeout 120s ./internal/keccak ./internal/ocb ./internal/turboshake
+	go test -count=1 -timeout 120s ./internal/keccak ./internal/ocb ./internal/turboshake ./internal/mlkem512
 	go test -count=1 -timeout 120s ./internal/argon2
 	go test -count=1 -timeout 120s ./internal/registry
 	go test -count=1 -timeout 120s ./tsgotranspile

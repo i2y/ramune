@@ -359,6 +359,7 @@ add(() => failure(() => crypto.createPrivateKey(kemfix.mlkem768.priv).toCryptoKe
 add(async () => {
   const out = [];
   for (const [name, algorithm, privateUsages, publicUsages] of [
+    ['mlkem512', 'ML-KEM-512', ['decapsulateKey'], ['encapsulateBits']],
     ['mlkem768', 'ML-KEM-768', ['decapsulateBits'], ['encapsulateBits']],
     ['mlkem1024', 'ML-KEM-1024', ['decapsulateKey'], ['encapsulateKey']],
   ]) {
@@ -383,6 +384,7 @@ add(async () => {
 add(async () => {
   const out = [];
   for (const [algorithm, usages] of [['ML-DSA-44', ['sign', 'verify']], ['ML-DSA-87', ['sign', 'verify']],
+    ['ML-KEM-512', ['encapsulateBits', 'decapsulateBits']],
     ['ML-KEM-768', ['encapsulateBits', 'decapsulateBits']], ['MLKEM768-X25519', ['encapsulateBits', 'decapsulateBits']],
     ['MLKEM768-P256', ['encapsulateBits', 'decapsulateBits']], ['MLKEM1024-P384', ['encapsulateBits', 'decapsulateBits']]]) {
     const pair = await crypto.subtle.generateKey(algorithm, true, usages);

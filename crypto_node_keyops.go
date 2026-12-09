@@ -2,12 +2,12 @@ package ramune
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/mldsa"
-	"crypto/mlkem"
 	"crypto/rsa"
 	"crypto/subtle"
 	"crypto/x509"
@@ -388,12 +388,8 @@ func nodeRawPublic(k *nodeAsymKey, form int) ([]byte, error) {
 		if pub, ok := k.pub.(*mldsa.PublicKey); ok {
 			return pub.Bytes(), nil
 		}
-	case "ml-kem-768":
-		if pub, ok := k.pub.(*mlkem.EncapsulationKey768); ok {
-			return pub.Bytes(), nil
-		}
-	case "ml-kem-1024":
-		if pub, ok := k.pub.(*mlkem.EncapsulationKey1024); ok {
+	case "ml-kem-512", "ml-kem-768", "ml-kem-1024":
+		if pub, ok := k.pub.(crypto.Encapsulator); ok {
 			return pub.Bytes(), nil
 		}
 	}
@@ -424,10 +420,8 @@ func nodeRawSeed(k *nodeAsymKey) ([]byte, error) {
 	switch k.typ {
 	case "ml-dsa-44", "ml-dsa-65", "ml-dsa-87":
 		return append([]byte(nil), k.priv.(*mldsa.PrivateKey).Bytes()...), nil
-	case "ml-kem-768":
-		return append([]byte(nil), k.priv.(*mlkem.DecapsulationKey768).Bytes()...), nil
-	case "ml-kem-1024":
-		return append([]byte(nil), k.priv.(*mlkem.DecapsulationKey1024).Bytes()...), nil
+	case "ml-kem-512", "ml-kem-768", "ml-kem-1024":
+		return append([]byte(nil), k.priv.(mlkemDecapsulationKey).Bytes()...), nil
 	}
 	return nil, incompatibleKeyEncodingError()
 }
@@ -540,7 +534,7 @@ func exportNodeJWK(k *nodeAsymKey, publicOnly bool) (map[string]any, error) {
 			j["d"] = b64urlRaw(priv)
 		}
 		return j, nil
-	case "ml-dsa-44", "ml-dsa-65", "ml-dsa-87", "ml-kem-768", "ml-kem-1024":
+	case "ml-dsa-44", "ml-dsa-65", "ml-dsa-87", "ml-kem-512", "ml-kem-768", "ml-kem-1024":
 		pub, _, seed := nodeKeyRawMaterial(k)
 		alg := strings.ToUpper(k.typ)
 		j := map[string]any{"kty": "AKP", "alg": alg, "pub": b64urlRaw(pub)}
@@ -695,7 +689,7 @@ func parseJWKOKP(j map[string]any, wantPrivate bool) (*nodeAsymKey, error) {
 
 func parseJWKAKP(j map[string]any, wantPrivate bool) (*nodeAsymKey, error) {
 	alg := strings.ToLower(jwkStringField(j, "alg"))
-	if alg != "ml-dsa-44" && alg != "ml-dsa-65" && alg != "ml-dsa-87" && alg != "ml-kem-768" && alg != "ml-kem-1024" {
+	if alg != "ml-dsa-44" && alg != "ml-dsa-65" && alg != "ml-dsa-87" && alg != "ml-kem-512" && alg != "ml-kem-768" && alg != "ml-kem-1024" {
 		return nil, invalidJWK("Unsupported JWK AKP \"alg\"")
 	}
 	pubraw, okp := decodeJWKString(jwkStringField(j, "pub"))

@@ -94,6 +94,12 @@ func cryptoPanicKeyset(t *testing.T) []cryptoPanicKey {
 	}
 	kemNode, kemErr := makeMLKEMPrivate(oidMLKEM768, kemPriv.Bytes())
 	add("ml-kem-768", kemNode, kemErr)
+	kem512, err := generateMLKEMKey("ml-kem-512")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kem512Node, kem512Err := makeMLKEMPrivate(oidMLKEM512, kem512.Bytes())
+	add("ml-kem-512", kem512Node, kem512Err)
 	return out
 }
 

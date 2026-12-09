@@ -10,7 +10,6 @@ import (
 	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/mldsa"
-	"crypto/mlkem"
 	crand "crypto/rand"
 	"crypto/rsa"
 	"crypto/sha1"
@@ -270,19 +269,13 @@ func generateNodeNamed(name string) (*nodeAsymKey, error) {
 			return nil, err
 		}
 		return makeSimplePrivateKey(priv, oidSimpleType(name))
-	case "ml-kem-768":
-		priv, err := mlkem.GenerateKey768()
+	case "ml-kem-512", "ml-kem-768", "ml-kem-1024":
+		priv, err := generateMLKEMKey(name)
 		if err != nil {
 			return nil, err
 		}
-		return makeMLKEMPrivate(oidMLKEM768, priv.Bytes())
-	case "ml-kem-1024":
-		priv, err := mlkem.GenerateKey1024()
-		if err != nil {
-			return nil, err
-		}
-		return makeMLKEMPrivate(oidMLKEM1024, priv.Bytes())
-	case "ed448", "x448", "ml-kem-512":
+		return makeMLKEMPrivate(oidSimpleType(name), priv.Bytes())
+	case "ed448", "x448":
 		return nil, unsupportedKeyFeature(name)
 	default:
 		if len(name) >= 7 && name[:7] == "slh-dsa" {

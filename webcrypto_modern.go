@@ -14,6 +14,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"fmt"
+	"strings"
 
 	"github.com/i2y/ramune/internal/argon2"
 	"github.com/i2y/ramune/internal/ocb"
@@ -23,14 +24,20 @@ import (
 
 func modernWebcryptoAlgorithm(alg string) bool {
 	switch alg {
-	case "SHA3-256", "SHA3-384", "SHA3-512", "cSHAKE128", "cSHAKE256", "TurboSHAKE128", "TurboSHAKE256", "KT128", "KT256", "KMAC128", "KMAC256", "AES-OCB", "ChaCha20-Poly1305", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "ML-KEM-768", "ML-KEM-1024", "MLKEM768-P256", "MLKEM768-X25519", "MLKEM1024-P384", "Argon2d", "Argon2i", "Argon2id":
+	case "SHA3-256", "SHA3-384", "SHA3-512", "cSHAKE128", "cSHAKE256", "TurboSHAKE128", "TurboSHAKE256", "KT128", "KT256", "KMAC128", "KMAC256", "AES-OCB", "ChaCha20-Poly1305", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87", "ML-KEM-512", "ML-KEM-768", "ML-KEM-1024", "MLKEM768-P256", "MLKEM768-X25519", "MLKEM1024-P384", "Argon2d", "Argon2i", "Argon2id":
 		return true
 	}
 	return false
 }
 
 func isMLDSA(alg string) bool { return alg == "ML-DSA-44" || alg == "ML-DSA-65" || alg == "ML-DSA-87" }
-func isMLKEM(alg string) bool { return alg == "ML-KEM-768" || alg == "ML-KEM-1024" }
+func isMLKEM(alg string) bool {
+	return alg == "ML-KEM-512" || alg == "ML-KEM-768" || alg == "ML-KEM-1024"
+}
+
+// mlkemType is the parameter set of an ML-KEM algorithm as Node's
+// asymmetricKeyType names it, which the mlkem_params.go helpers take.
+func mlkemType(alg string) string { return strings.ToLower(alg) }
 func isHybridKEM(alg string) bool {
 	return alg == "MLKEM768-P256" || alg == "MLKEM768-X25519" || alg == "MLKEM1024-P384"
 }
@@ -319,18 +326,12 @@ func generateModernKey(alg string, length int) (map[string]any, bool, error) {
 			return nil, true, wcOpError(e.Error())
 		}
 		return map[string]any{"publicKey": &webcryptoKey{modern: modernPublic{raw: k.PublicKey().Bytes()}}, "privateKey": &webcryptoKey{modern: modernPrivate{seed: k.Bytes()}}}, true, nil
-	case alg == "ML-KEM-768":
-		k, e := mlkem.GenerateKey768()
+	case isMLKEM(alg):
+		k, e := generateMLKEMKey(mlkemType(alg))
 		if e != nil {
 			return nil, true, wcOpError(e.Error())
 		}
-		return map[string]any{"publicKey": &webcryptoKey{modern: modernPublic{raw: k.EncapsulationKey().Bytes()}}, "privateKey": &webcryptoKey{modern: modernPrivate{seed: k.Bytes()}}}, true, nil
-	case alg == "ML-KEM-1024":
-		k, e := mlkem.GenerateKey1024()
-		if e != nil {
-			return nil, true, wcOpError(e.Error())
-		}
-		return map[string]any{"publicKey": &webcryptoKey{modern: modernPublic{raw: k.EncapsulationKey().Bytes()}}, "privateKey": &webcryptoKey{modern: modernPrivate{seed: k.Bytes()}}}, true, nil
+		return map[string]any{"publicKey": &webcryptoKey{modern: modernPublic{raw: k.Encapsulator().Bytes()}}, "privateKey": &webcryptoKey{modern: modernPrivate{seed: k.Bytes()}}}, true, nil
 	case isHybridKEM(alg):
 		kem := hybridKEMGo(alg)
 		priv, e := kem.GenerateKey()
@@ -583,15 +584,7 @@ func kemEncap(alg string, k *webcryptoKey) ([]byte, []byte, error) {
 	if isHybridKEM(alg) {
 		return hybridEncap(alg, p.raw)
 	}
-	if alg == "ML-KEM-768" {
-		x, e := mlkem.NewEncapsulationKey768(p.raw)
-		if e != nil {
-			return nil, nil, wcOpError("invalid encapsulation key")
-		}
-		ss, ct := x.Encapsulate()
-		return ss, ct, nil
-	}
-	x, e := mlkem.NewEncapsulationKey1024(p.raw)
+	x, e := newMLKEMEncapsulationKey(mlkemType(alg), p.raw)
 	if e != nil {
 		return nil, nil, wcOpError("invalid encapsulation key")
 	}
@@ -606,21 +599,11 @@ func kemDecap(alg string, k *webcryptoKey, ct []byte) ([]byte, error) {
 	if isHybridKEM(alg) {
 		return hybridDecap(alg, p.seed, ct)
 	}
-	var ss []byte
-	var e error
-	if alg == "ML-KEM-768" {
-		x, xerr := mlkem.NewDecapsulationKey768(p.seed)
-		if xerr != nil {
-			return nil, wcOpError("invalid decapsulation key")
-		}
-		ss, e = x.Decapsulate(ct)
-	} else {
-		x, xerr := mlkem.NewDecapsulationKey1024(p.seed)
-		if xerr != nil {
-			return nil, wcOpError("invalid decapsulation key")
-		}
-		ss, e = x.Decapsulate(ct)
+	x, xerr := newMLKEMDecapsulationKey(mlkemType(alg), p.seed)
+	if xerr != nil {
+		return nil, wcOpError("invalid decapsulation key")
 	}
+	ss, e := x.Decapsulate(ct)
 	if e != nil {
 		return nil, wcOpError("decapsulation failed")
 	}
@@ -637,12 +620,7 @@ type wcPKCS8 struct {
 	PrivateKey []byte
 }
 
-func mlkemOID(alg string) asn1.ObjectIdentifier {
-	if alg == "ML-KEM-1024" {
-		return oidMLKEM1024
-	}
-	return oidMLKEM768
-}
+func mlkemOID(alg string) asn1.ObjectIdentifier { return oidSimpleType(mlkemType(alg)) }
 func marshalMLKEMSPKI(alg string, raw []byte) ([]byte, error) {
 	return asn1.Marshal(wcSPKI{pkix.AlgorithmIdentifier{Algorithm: mlkemOID(alg)}, asn1.BitString{Bytes: raw, BitLength: len(raw) * 8}})
 }
@@ -753,21 +731,11 @@ func importModernRaw(alg string, pub, seed []byte, private bool) (map[string]any
 			}
 		}
 		if isMLKEM(alg) {
-			var ek []byte
-			if alg == "ML-KEM-768" {
-				k, e := mlkem.NewDecapsulationKey768(seed)
-				if e != nil {
-					return nil, true, wcDataError("invalid ML-KEM seed")
-				}
-				ek = k.EncapsulationKey().Bytes()
-			} else {
-				k, e := mlkem.NewDecapsulationKey1024(seed)
-				if e != nil {
-					return nil, true, wcDataError("invalid ML-KEM seed")
-				}
-				ek = k.EncapsulationKey().Bytes()
+			k, e := newMLKEMDecapsulationKey(mlkemType(alg), seed)
+			if e != nil {
+				return nil, true, wcDataError("invalid ML-KEM seed")
 			}
-			if len(pub) > 0 && string(ek) != string(pub) {
+			if len(pub) > 0 && string(k.Encapsulator().Bytes()) != string(pub) {
 				return nil, true, wcDataError("private key does not match public key")
 			}
 		}
@@ -789,13 +757,7 @@ func importModernRaw(alg string, pub, seed []byte, private bool) (map[string]any
 		}
 	}
 	if isMLKEM(alg) {
-		var e error
-		if alg == "ML-KEM-768" {
-			_, e = mlkem.NewEncapsulationKey768(pub)
-		} else {
-			_, e = mlkem.NewEncapsulationKey1024(pub)
-		}
-		if e != nil {
+		if _, e := newMLKEMEncapsulationKey(mlkemType(alg), pub); e != nil {
 			return nil, true, wcDataError("invalid ML-KEM public key")
 		}
 	}
@@ -849,19 +811,12 @@ func publicRawModern(alg string, seed []byte) ([]byte, error) {
 		}
 		return k.PublicKey().Bytes(), nil
 	}
-	if alg == "ML-KEM-768" {
-		k, e := mlkem.NewDecapsulationKey768(seed)
+	if isMLKEM(alg) {
+		k, e := newMLKEMDecapsulationKey(mlkemType(alg), seed)
 		if e != nil {
 			return nil, e
 		}
-		return k.EncapsulationKey().Bytes(), nil
-	}
-	if alg == "ML-KEM-1024" {
-		k, e := mlkem.NewDecapsulationKey1024(seed)
-		if e != nil {
-			return nil, e
-		}
-		return k.EncapsulationKey().Bytes(), nil
+		return k.Encapsulator().Bytes(), nil
 	}
 	if isHybridKEM(alg) {
 		pq, t, e := hybridKeysFromSeed(alg, seed)

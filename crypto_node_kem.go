@@ -1,10 +1,10 @@
 package ramune
 
 import (
+	"crypto"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/hkdf"
-	"crypto/mlkem"
 	crand "crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -226,15 +226,8 @@ func kemDecapsulateRSA(priv *rsa.PrivateKey, ciphertext []byte) ([]byte, error) 
 
 func nodeKEMEncapsulate(k *nodeAsymKey) (any, error) {
 	switch k.typ {
-	case "ml-kem-768":
-		pub, ok := k.pub.(*mlkem.EncapsulationKey768)
-		if !ok {
-			return nil, kemEncapsulationFailed()
-		}
-		shared, ct := pub.Encapsulate()
-		return jsArray{shared, ct}, nil
-	case "ml-kem-1024":
-		pub, ok := k.pub.(*mlkem.EncapsulationKey1024)
+	case "ml-kem-512", "ml-kem-768", "ml-kem-1024":
+		pub, ok := k.pub.(crypto.Encapsulator)
 		if !ok {
 			return nil, kemEncapsulationFailed()
 		}
@@ -262,18 +255,8 @@ func nodeKEMEncapsulate(k *nodeAsymKey) (any, error) {
 
 func nodeKEMDecapsulate(k *nodeAsymKey, ciphertext []byte) (any, error) {
 	switch k.typ {
-	case "ml-kem-768":
-		priv, ok := k.priv.(*mlkem.DecapsulationKey768)
-		if !ok {
-			return nil, kemDecapsulationFailed()
-		}
-		shared, err := priv.Decapsulate(ciphertext)
-		if err != nil {
-			return nil, kemDecapsulationFailed()
-		}
-		return shared, nil
-	case "ml-kem-1024":
-		priv, ok := k.priv.(*mlkem.DecapsulationKey1024)
+	case "ml-kem-512", "ml-kem-768", "ml-kem-1024":
+		priv, ok := k.priv.(crypto.Decapsulator)
 		if !ok {
 			return nil, kemDecapsulationFailed()
 		}
