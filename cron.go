@@ -3,15 +3,15 @@ package ramune
 import (
 	"encoding/json"
 	"fmt"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
+
+	"github.com/i2y/ramune/internal/cronexpr"
 )
 
 type cronEntry struct {
 	name     string
-	schedule cronSchedule
+	schedule cronexpr.Schedule
 	next     time.Time
 }
 
@@ -32,7 +32,7 @@ func (cm *cronManager) ProcessEvents(r *Runtime) {
 	for i := range cm.entries {
 		if !cm.entries[i].next.IsZero() && now.After(cm.entries[i].next) {
 			cm.fired = append(cm.fired, cm.entries[i].name)
-			cm.entries[i].next = cm.entries[i].schedule.nextAfter(now)
+			cm.entries[i].next = cm.entries[i].schedule.NextAfter(now)
 		}
 	}
 	fired := cm.fired
@@ -58,7 +58,7 @@ func (cm *cronManager) Close() {
 }
 
 func (cm *cronManager) add(name, schedule string) error {
-	s, err := parseCron(schedule)
+	s, err := cronexpr.Parse(schedule)
 	if err != nil {
 		return err
 	}
@@ -66,129 +66,10 @@ func (cm *cronManager) add(name, schedule string) error {
 	cm.entries = append(cm.entries, cronEntry{
 		name:     name,
 		schedule: s,
-		next:     s.nextAfter(time.Now()),
+		next:     s.NextAfter(time.Now()),
 	})
 	cm.mu.Unlock()
 	return nil
-}
-
-// cronSchedule represents a parsed cron expression (minute, hour, day, month, weekday).
-type cronSchedule struct {
-	minute  []int // 0-59
-	hour    []int // 0-23
-	day     []int // 1-31
-	month   []int // 1-12
-	weekday []int // 0-6 (Sunday=0)
-}
-
-func (s cronSchedule) nextAfter(t time.Time) time.Time {
-	t = t.Add(time.Minute).Truncate(time.Minute)
-	for i := 0; i < 525600; i++ { // scan up to 1 year
-		if s.matches(t) {
-			return t
-		}
-		t = t.Add(time.Minute)
-	}
-	return time.Time{} // should not happen
-}
-
-func (s cronSchedule) matches(t time.Time) bool {
-	return cronFieldMatches(s.minute, t.Minute()) &&
-		cronFieldMatches(s.hour, t.Hour()) &&
-		cronFieldMatches(s.day, t.Day()) &&
-		cronFieldMatches(s.month, int(t.Month())) &&
-		cronFieldMatches(s.weekday, int(t.Weekday()))
-}
-
-func cronFieldMatches(set []int, val int) bool {
-	if len(set) == 0 {
-		return true // wildcard
-	}
-	for _, v := range set {
-		if v == val {
-			return true
-		}
-	}
-	return false
-}
-
-func parseCron(expr string) (cronSchedule, error) {
-	fields := strings.Fields(expr)
-	if len(fields) != 5 {
-		return cronSchedule{}, fmt.Errorf("cron: expected 5 fields, got %d", len(fields))
-	}
-	minute, err := parseCronField(fields[0], 0, 59)
-	if err != nil {
-		return cronSchedule{}, fmt.Errorf("cron minute: %w", err)
-	}
-	hour, err := parseCronField(fields[1], 0, 23)
-	if err != nil {
-		return cronSchedule{}, fmt.Errorf("cron hour: %w", err)
-	}
-	day, err := parseCronField(fields[2], 1, 31)
-	if err != nil {
-		return cronSchedule{}, fmt.Errorf("cron day: %w", err)
-	}
-	month, err := parseCronField(fields[3], 1, 12)
-	if err != nil {
-		return cronSchedule{}, fmt.Errorf("cron month: %w", err)
-	}
-	weekday, err := parseCronField(fields[4], 0, 6)
-	if err != nil {
-		return cronSchedule{}, fmt.Errorf("cron weekday: %w", err)
-	}
-	return cronSchedule{minute: minute, hour: hour, day: day, month: month, weekday: weekday}, nil
-}
-
-func parseCronField(field string, min, max int) ([]int, error) {
-	if field == "*" {
-		return nil, nil // wildcard
-	}
-	var result []int
-	for _, part := range strings.Split(field, ",") {
-		if strings.Contains(part, "/") {
-			// step: */N or M-N/S
-			parts := strings.SplitN(part, "/", 2)
-			step, err := strconv.Atoi(parts[1])
-			if err != nil || step <= 0 {
-				return nil, fmt.Errorf("invalid step: %s", part)
-			}
-			start, end := min, max
-			if parts[0] != "*" {
-				rng := strings.SplitN(parts[0], "-", 2)
-				start, err = strconv.Atoi(rng[0])
-				if err != nil {
-					return nil, fmt.Errorf("invalid range: %s", part)
-				}
-				if len(rng) == 2 {
-					end, err = strconv.Atoi(rng[1])
-					if err != nil {
-						return nil, fmt.Errorf("invalid range: %s", part)
-					}
-				}
-			}
-			for i := start; i <= end; i += step {
-				result = append(result, i)
-			}
-		} else if strings.Contains(part, "-") {
-			rng := strings.SplitN(part, "-", 2)
-			lo, err1 := strconv.Atoi(rng[0])
-			hi, err2 := strconv.Atoi(rng[1])
-			if err1 != nil || err2 != nil {
-				return nil, fmt.Errorf("invalid range: %s", part)
-			}
-			for i := lo; i <= hi; i++ {
-				result = append(result, i)
-			}
-		} else {
-			v, err := strconv.Atoi(part)
-			if err != nil {
-				return nil, fmt.Errorf("invalid value: %s", part)
-			}
-			result = append(result, v)
-		}
-	}
-	return result, nil
 }
 
 func goBunCronAdd(cm *cronManager) func([]any) (any, error) {
