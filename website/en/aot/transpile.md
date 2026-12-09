@@ -62,6 +62,7 @@ package main
 
 import (
 	fmt "fmt"
+	"github.com/i2y/ramune/jsrt"
 	"math"
 )
 
@@ -97,7 +98,7 @@ func first[T any](xs []T) T {
 }
 
 func dist(a Point, b Point) float64 {
-	return math.Sqrt(math.Pow((a.X-b.X), 2) + math.Pow((a.Y-b.Y), 2))
+	return math.Sqrt(jsrt.Pow((a.X-b.X), 2) + jsrt.Pow((a.Y-b.Y), 2))
 }
 
 func main() {
@@ -112,7 +113,7 @@ func main() {
 }
 ```
 
-The interface became a struct, the string enum a typed constant block, the class a struct with a constructor and methods, and the generic function a Go generic function.
+The interface became a struct, the string enum a typed constant block, the class a struct with a constructor and methods, and the generic function a Go generic function. `**` became `jsrt.Pow` from Ramune's runtime helpers, which follows JavaScript's rules where Go's `math.Pow` does not (`1 ** NaN` is `NaN`).
 
 ## Build a binary
 

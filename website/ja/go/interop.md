@@ -46,7 +46,7 @@ sum([1, 2, 3]);         // 6
 try { div(1, 0) } catch (e) { String(e) } // "Error: division by zero"
 ```
 
-引数に使える型は、`float32`、`float64`、`int`、`int8` から `int64` まで、`uint` と `uint8` から `uint64` まで、`string`、`bool`、`map[string]any`、`[]any`、`any`、`*ramune.JSFunc`、これらのスライス（`[]int`、`[]string`、`[]byte`）、構造体、構造体へのポインタです。構造体の各フィールドには、JavaScript のオブジェクトのうち、`json` タグと同じ名前のプロパティの値が入ります。タグがなければ、先頭を小文字にしたフィールド名のプロパティを使います。
+引数に使える型は、`float32`、`float64`、`int`、`int8` から `int64` まで、`uint` と `uint8` から `uint64` まで、`string`、`bool`、`map[string]any`、`[]any`、`any`、`*ramune.JSFunc`、これらのスライス（`[]int`、`[]string`、`[]byte`）、構造体、構造体へのポインタ、数値の型と `string`、`bool` へのポインタ（`*float64`、`*string`、`*bool` など）です。数値などへのポインタは、`null` か `undefined` なら `nil` になります。構造体の各フィールドには、JavaScript のオブジェクトのうち、`json` タグと同じ名前のプロパティの値が入ります。タグがなければ、先頭を小文字にしたフィールド名のプロパティを使います。
 
 戻り値として使えるのは、戻り値なし、値 1 つ、`error` 1 つ、値と `error` の組のいずれかです。関数の中で panic が起きると、JavaScript の例外になります。
 

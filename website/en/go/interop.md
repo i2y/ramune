@@ -46,7 +46,7 @@ sum([1, 2, 3]);         // 6
 try { div(1, 0) } catch (e) { String(e) } // "Error: division by zero"
 ```
 
-Supported parameter types: `float32`, `float64`, `int`, `int8` to `int64`, `uint` and `uint8` to `uint64`, `string`, `bool`, `map[string]any`, `[]any`, `any`, `*ramune.JSFunc`, slices of these (`[]int`, `[]string`, `[]byte`), structs and pointers to structs. A struct is filled from a JavaScript object: each field takes its `json` tag name, or its name with the first letter in lower case.
+Supported parameter types: `float32`, `float64`, `int`, `int8` to `int64`, `uint` and `uint8` to `uint64`, `string`, `bool`, `map[string]any`, `[]any`, `any`, `*ramune.JSFunc`, slices of these (`[]int`, `[]string`, `[]byte`), structs and pointers to structs, and pointers to the number, `string` and `bool` types (`*float64`, `*string`, `*bool`, ...), which are `nil` for `null` or `undefined`. A struct is filled from a JavaScript object: each field takes its `json` tag name, or its name with the first letter in lower case.
 
 Supported results: nothing, one value, one `error`, or a value and an error. A panic inside the function becomes a JavaScript exception.
 

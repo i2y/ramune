@@ -564,7 +564,7 @@ Also: TextEncoder/TextDecoder, AbortController/AbortSignal, Symbol.dispose/async
 - REPL accepts TypeScript syntax
 - `ramune eval` handles TypeScript expressions
 - `ramune check` uses tsgo (TypeScript 7, 10x faster than tsc)
-- ESM files bundled via esbuild Build API with full import resolution
+- ESM files load through the module loader, which resolves, links and evaluates them as Node does (esbuild bundles for `ramune build`, `ramune compile` and `Ramune.build`)
 
 ## Test Runner
 

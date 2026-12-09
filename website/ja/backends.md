@@ -138,7 +138,7 @@ $ ramune version
 | `EvalWithContext` | コンテキストが終わると、実行中のスクリプトを止める | スクリプトの開始前にだけコンテキストを確かめる |
 | 伸長可能な `SharedArrayBuffer` | 対応 | 非対応 |
 | ガベージコレクション | Go のガベージコレクタ。`GCPercent` で調整する | JavaScriptCore 自身のもの。`GCInterval` でフルコレクションを追加する |
-| スタックトレース | V8 のスタックトレース API（`Error.captureStackTrace`、CallSite オブジェクトを使う `Error.prepareStackTrace`）。トレースに残る呼び出しは最大 16 個 | JavaScriptCore 自身のもの |
+| スタックトレース | V8 のスタックトレース API（`Error.captureStackTrace`、CallSite オブジェクトを使う `Error.prepareStackTrace`）。トレースに残る呼び出しは最大 16 個。フレームの行と列は、TypeScript や ES モジュールでも元のソースファイルのもの | JavaScriptCore 自身のもの。フレームの位置は Ramune がコンパイルした JavaScript のもので、TypeScript なら変換後のコードの位置 |
 | `console.log(promise)` | 状態か値を表示する（`Promise { 42 }`、`Promise { <pending> }`） | 常に `Promise { <unknown> }` |
 
 Linux では、2.52 より前の WebKitGTK と WPE（たとえば Ubuntu 22.04 の `libjavascriptcoregtk-4.0`）が、マイクロタスクだけでループするワーカースレッドを止められません。「[動作要件と制限](reference/limitations.md)」を参照してください。

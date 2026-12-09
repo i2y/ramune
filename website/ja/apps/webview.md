@@ -171,7 +171,7 @@ ramune run shot.js
 | `reload()` | ページを再読み込みする |
 | `cdp(method, params)` | 任意の DevTools Protocol のコマンドを送り、その結果で解決する |
 
-`close()` は Chrome を止めます。`using wv = new Bun.WebView()` と書けばブロックの終わりで閉じ（Ekuma の場合。JSC には `using` 宣言がないので、`wv[Symbol.dispose]()` か `close()` を呼びます）、`Bun.WebView.closeAll()` はすべてのビューを閉じます。Chrome は、プログラムがどのように終わっても、一緒に終わります。Chrome はそれぞれ専用の一時ディレクトリにプロファイルを置きます。macOS と Linux では、Chrome が終了するときにそのディレクトリを消します。
+`close()` は Chrome を止めます。`using wv = new Bun.WebView()` と書けばブロックの終わりで閉じ（Ekuma の場合。JSC には `using` 宣言がないので、`wv[Symbol.dispose]()` か `close()` を呼びます）、`Bun.WebView.closeAll()` はすべてのビューを閉じます。Chrome は、プログラムがどのように終わっても、一緒に終わります。Chrome はそれぞれ専用の一時ディレクトリにプロファイルを置きます。macOS と Linux では、`close()` やプログラムの終了で Chrome が通常どおり終わるときに、Chrome がそのディレクトリを消します。プログラムが強制終了された（`SIGKILL`）ときも Chrome は終わりますが、ディレクトリは一時フォルダに残ります。
 
 ビューが今どのページにいて、読み込み中かどうかは、`wv.url`、`wv.title`、`wv.loading` でわかります。`wv.title` は、ページのタイトルが変わるとそれに合わせて変わります。ページの移動を追うには、`wv.onNavigated = (url, title) => ...` と `wv.onNavigationFailed = (err) => ...` を設定します。
 

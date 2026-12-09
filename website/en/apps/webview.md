@@ -171,7 +171,7 @@ Each `Bun.WebView` starts its own headless Chrome (the default size is 1280 × 7
 | `reload()` | Reloads the page |
 | `cdp(method, params)` | Sends any DevTools Protocol command and resolves with its result |
 
-`close()` stops Chrome. With `using wv = new Bun.WebView()`, it closes at the end of the block (on Ekuma; JSC has no `using` declarations, so call `wv[Symbol.dispose]()` or `close()` there), and `Bun.WebView.closeAll()` closes every one. Chrome also ends with your program, however the program ends. Each Chrome keeps its profile in a temporary directory of its own; on macOS and Linux, Chrome removes the directory when it shuts down.
+`close()` stops Chrome. With `using wv = new Bun.WebView()`, it closes at the end of the block (on Ekuma; JSC has no `using` declarations, so call `wv[Symbol.dispose]()` or `close()` there), and `Bun.WebView.closeAll()` closes every one. Chrome also ends with your program, however the program ends. Each Chrome keeps its profile in a temporary directory of its own, which Chrome removes on macOS and Linux when it closes normally: by `close()` or when your program ends. If your program is killed (`SIGKILL`), Chrome still ends, but the directory stays in the temporary folder.
 
 `wv.url`, `wv.title` and `wv.loading` tell where the view is; `wv.title` follows the page's title as it changes. Set `wv.onNavigated = (url, title) => ...` and `wv.onNavigationFailed = (err) => ...` to follow navigations.
 

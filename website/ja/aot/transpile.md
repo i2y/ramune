@@ -62,6 +62,7 @@ package main
 
 import (
 	fmt "fmt"
+	"github.com/i2y/ramune/jsrt"
 	"math"
 )
 
@@ -97,7 +98,7 @@ func first[T any](xs []T) T {
 }
 
 func dist(a Point, b Point) float64 {
-	return math.Sqrt(math.Pow((a.X-b.X), 2) + math.Pow((a.Y-b.Y), 2))
+	return math.Sqrt(jsrt.Pow((a.X-b.X), 2) + jsrt.Pow((a.Y-b.Y), 2))
 }
 
 func main() {
@@ -112,7 +113,7 @@ func main() {
 }
 ```
 
-interface は構造体に、文字列の enum は型付きの定数のブロックになりました。クラスはコンストラクタとメソッドを持つ構造体に、ジェネリック関数は Go のジェネリック関数になっています。
+interface は構造体に、文字列の enum は型付きの定数のブロックになりました。クラスはコンストラクタとメソッドを持つ構造体に、ジェネリック関数は Go のジェネリック関数になっています。`**` は Ramune のランタイムヘルパーの `jsrt.Pow` になりました。Go の `math.Pow` と違い、JavaScript の規則に従います（`1 ** NaN` は `NaN`）。
 
 ## バイナリをビルドする {#build-a-binary}
 
