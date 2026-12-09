@@ -120,7 +120,7 @@ $ ramune version
   ┏━┓┏━┓┏┳┓╻ ╻┏┓╻┏━╸  ○
   ┣┳┛┣━┫┃┃┃┃ ┃┃┗┫┣╸ ○
   ╹┗╸╹ ╹╹ ╹┗━┛╹ ╹┗━╸ 。
-  0.26.1 · JS/TS runtime for Go (Ekuma)
+  0.27.0 · JS/TS runtime for Go (Ekuma)
 
 ```
 
