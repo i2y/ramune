@@ -3,6 +3,7 @@
 package ramune
 
 import (
+	"errors"
 	"os"
 	"sync"
 	"syscall"
@@ -53,38 +54,39 @@ func guessHandle(fd int) int {
 	return handleTypeUnknown
 }
 
-// uvErrorCode is libuv's code for a system error (uv_translate_sys_error),
-// for the errors the read handles and uv_kill report and the socket errors
-// of fetch (fetch_errors.go).
+// uvErrorCode is libuv's uv_translate_sys_error (src/win/error.c) for a
+// Windows system or Winsock error. A negative input is already a libuv error;
+// a positive error the translation does not list is UV_UNKNOWN. Errors libuv
+// produces itself, without a system call (EINVAL for an argument, for
+// example), are uvNamedCode's, not input to this function.
 func uvErrorCode(errno syscall.Errno) int {
-	name := "EIO"
-	switch errno {
-	case windows.WSAECONNREFUSED, windows.ERROR_CONNECTION_REFUSED:
-		name = "ECONNREFUSED"
-	case windows.WSAECONNRESET, windows.ERROR_NETNAME_DELETED:
-		name = "ECONNRESET"
-	case windows.WSAECONNABORTED:
-		name = "ECONNABORTED"
-	case windows.WSAETIMEDOUT:
-		name = "ETIMEDOUT"
-	case windows.WSAEHOSTUNREACH:
-		name = "EHOSTUNREACH"
-	case windows.WSAENETUNREACH:
-		name = "ENETUNREACH"
-	case windows.WSAEADDRNOTAVAIL:
-		name = "EADDRNOTAVAIL"
-	case syscall.EINVAL, windows.ERROR_INVALID_PARAMETER:
-		name = "EINVAL"
-	case syscall.EBADF, windows.ERROR_INVALID_HANDLE:
-		name = "EBADF"
-	case windows.ERROR_NOT_SUPPORTED:
-		name = "ENOTSUP"
-	case windows.ERROR_ACCESS_DENIED:
-		name = "EPERM"
-	case syscall.ENOSYS:
-		name = "ENOSYS"
+	if errno <= 0 {
+		return int(errno)
 	}
-	return uvNamedCode(name)
+	// syscall's own values for POSIX errors (its invented errnos, from
+	// APPLICATION_ERROR up), which Go's packages return without a Windows
+	// error behind them, translate by their names.
+	switch errno {
+	case syscall.EINVAL:
+		return uvNamedCode("EINVAL")
+	case syscall.EBADF:
+		return uvNamedCode("EBADF")
+	case syscall.ENOSYS:
+		return uvNamedCode("ENOSYS")
+	}
+	if name, ok := uvWindowsErrorName(uint32(errno)); ok {
+		return uvNamedCode(name)
+	}
+	return uvNamedCode("UNKNOWN")
+}
+
+// uvSystemCode is libuv's code for a Windows error.
+func uvSystemCode(err error) int {
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return uvNamedCode("UNKNOWN")
+	}
+	return uvErrorCode(errno)
 }
 
 // uvNamedCode is the value of libuv's error code UV_<name> on Windows.
@@ -104,7 +106,7 @@ func uvNamedCode(name string) int {
 // a read of zero bytes has waited for data, and a console's input events.
 func openReadFile(fd int, tty bool) (readFile, int) {
 	if fd != 0 {
-		return nil, uvErrorCode(syscall.EBADF)
+		return nil, uvNamedCode("EBADF")
 	}
 	return &blockingReadFile{file: os.Stdin, fd: 0, shared: true}, 0
 }
@@ -134,7 +136,7 @@ func (t *ttyHandle) setMode(mode int) int {
 	}
 	h, ok := osHandle(t.fd)
 	if !ok {
-		return uvErrorCode(syscall.EBADF)
+		return uvNamedCode("EBADF")
 	}
 	var flags uint32
 	switch mode {
@@ -147,7 +149,7 @@ func (t *ttyHandle) setMode(mode int) int {
 	case ttyModeIO:
 		return uvErrorCode(windows.ERROR_NOT_SUPPORTED)
 	default:
-		return uvErrorCode(syscall.EINVAL)
+		return uvNamedCode("EINVAL")
 	}
 	if t.mode == ttyModeNormal {
 		var orig uint32

@@ -91,7 +91,7 @@ func (r *Runtime) installNodeCompat() error {
 		if len(args) >= 1 {
 			if p, ok := args[0].(string); ok {
 				if err := r.perms.CheckRead(p); err != nil {
-					return nil, err
+					return nodeFSDenied(err, "FileSystemRead", p), nil
 				}
 			}
 		}
@@ -407,7 +407,33 @@ func nodeCompatJSSource() string {
 	// require('net') is Node's lib/net.js where net_node_unix.go ports
 	// libuv's Unix streams; elsewhere it is the runtime's implementation.
 	var nodeNetPorted = __NODE_NET__;
+	// fsNativeResult turns a legacy fs native's permission record into
+	// Node's ERR_ACCESS_DENIED; accessDenied is the helper below, hoisted here.
+	function fsNativeResult(value) {
+		if (Array.isArray(value) && value[0] === '\x00ramune-fs-denied') throw accessDenied(value[1], value[2], value[3]);
+		return value;
+	}
 	function fsPolyfill() {
+		function fsNative(fn) {
+			return function() { return fsNativeResult(fn.apply(null, arguments)); };
+		}
+		var fsNativeReadFile = fsNative(__go_read_file);
+		var fsNativeWriteFile = fsNative(__go_write_file);
+		var fsNativeAppendFile = fsNative(__go_append_file);
+		var fsNativeFileExists = fsNative(__go_file_exists);
+		var fsNativeMkdir = fsNative(__go_mkdir);
+		var fsNativeMkdtemp = fsNative(__go_mkdtemp);
+		var fsNativeReaddir = fsNative(__go_readdir);
+		var fsNativeStat = fsNative(__go_stat);
+		var fsNativeRealpath = fsNative(__go_realpath);
+		var fsNativeAccess = fsNative(__go_access);
+		var fsNativeCopyFile = fsNative(__go_copy_file);
+		var fsNativeRm = fsNative(__go_rm);
+		var fsNativeChmod = fsNative(__go_chmod);
+		var fsNativeSymlink = fsNative(__go_symlink);
+		var fsNativeReadlink = fsNative(__go_readlink);
+		var fsNativeRename = fsNative(__go_rename);
+		var fsNativeCpSync = fsNative(__go_cp_sync);
 		// fsEncodingOption returns the encoding of the options of an fs
 		// function, a string or an object with encoding, as Node's getOptions
 		// and assertEncoding check them.
@@ -453,7 +479,7 @@ func nodeCompatJSSource() string {
 		}
 		var fs = {
 			readFileSync: function(p, opts) {
-				var bytes = __go_read_file(String(p));
+				var bytes = fsNativeReadFile(String(p));
 				var buf = bufferFromUint8(bytes);
 				var encoding = typeof opts === 'string' ? opts : (opts && opts.encoding);
 				if (encoding) return buf.toString(encoding);
@@ -461,29 +487,29 @@ func nodeCompatJSSource() string {
 			},
 			writeFileSync: function(p, data, opts) {
 				var encoding = typeof opts === 'string' ? opts : (opts && opts.encoding);
-				__go_write_file(String(p), bytesForWrite(data, encoding));
+				fsNativeWriteFile(String(p), bytesForWrite(data, encoding));
 			},
 			appendFileSync: function(p, data, opts) {
 				var encoding = typeof opts === 'string' ? opts : (opts && opts.encoding);
-				__go_append_file(String(p), bytesForWrite(data, encoding));
+				fsNativeAppendFile(String(p), bytesForWrite(data, encoding));
 			},
 			existsSync: function(p) {
-				return __go_file_exists(String(p));
+				return fsNativeFileExists(String(p));
 			},
 			mkdirSync: function(p, opts) {
-				__go_mkdir(String(p));
+				fsNativeMkdir(String(p));
 			},
 			// mkdtempSync(prefix, options) creates a directory whose name is
 			// prefix and six random characters, and returns its path.
 			mkdtempSync: function(prefix, opts) {
 				var encoding = fsEncodingOption(opts);
-				var created = __go_mkdtemp(mkdtempPrefix(prefix));
+				var created = fsNativeMkdtemp(mkdtempPrefix(prefix));
 				if (encoding === 'buffer') return Buffer.from(created);
 				return encoding ? Buffer.from(created).toString(encoding) : created;
 			},
 			readdirSync: function(p, opts) {
 				var withFileTypes = opts && opts.withFileTypes;
-				var raw = __go_readdir(String(p), withFileTypes ? 'true' : 'false');
+				var raw = fsNativeReaddir(String(p), withFileTypes ? 'true' : 'false');
 				var entries = JSON.parse(raw);
 				if (withFileTypes) {
 					return entries.map(function(e) {
@@ -505,7 +531,7 @@ func nodeCompatJSSource() string {
 			},
 			statSync: function(p) {
 				try {
-					var raw = __go_stat(String(p));
+					var raw = fsNativeStat(String(p));
 					var s = JSON.parse(raw);
 					return {
 						isFile: function() { return s.isFile; },
@@ -534,25 +560,25 @@ func nodeCompatJSSource() string {
 				}
 			},
 			lstatSync: function(p) { return this.statSync(p); },
-			unlinkSync: function(p) { __go_rm(String(p), 'false'); },
+			unlinkSync: function(p) { fsNativeRm(String(p), 'false'); },
 			realpathSync: (function() {
-				var f = function(p) { return __go_realpath(String(p)); };
+				var f = function(p) { return fsNativeRealpath(String(p)); };
 				f.native = f;
 				return f;
 			})(),
-			accessSync: function(p) { __go_access(String(p)); },
-			copyFileSync: function(src, dest) { __go_copy_file(String(src), String(dest)); },
+			accessSync: function(p) { fsNativeAccess(String(p)); },
+			copyFileSync: function(src, dest) { fsNativeCopyFile(String(src), String(dest)); },
 			rmSync: function(p, opts) {
 				var recursive = (opts && opts.recursive) ? 'true' : 'false';
-				__go_rm(String(p), recursive);
+				fsNativeRm(String(p), recursive);
 			},
 			rmdirSync: function(p, opts) {
 				var recursive = (opts && opts.recursive) ? 'true' : 'false';
-				__go_rm(String(p), recursive);
+				fsNativeRm(String(p), recursive);
 			},
-			chmodSync: function(p, mode) { __go_chmod(String(p), mode); },
-			symlinkSync: function(target, p) { __go_symlink(String(target), String(p)); },
-			readlinkSync: function(p) { return __go_readlink(String(p)); },
+			chmodSync: function(p, mode) { fsNativeChmod(String(p), mode); },
+			symlinkSync: function(target, p) { fsNativeSymlink(String(target), String(p)); },
+			readlinkSync: function(p) { return fsNativeReadlink(String(p)); },
 			// The bytes start to end (inclusive) of the file, in chunks of
 			// highWaterMark bytes (64 KiB, as Node's ReadStream), as strings when
 			// an encoding is given.
@@ -561,7 +587,7 @@ func nodeCompatJSSource() string {
 				var rs = new (nodeStream().Readable)({ read: function() {}, encoding: opts && opts.encoding });
 				var content;
 				try {
-					content = bufferFromUint8(__go_read_file(String(p)));
+					content = bufferFromUint8(fsNativeReadFile(String(p)));
 				} catch (e) {
 					// Node opens the file asynchronously and reports a failure then.
 					queueMicrotask(function() { rs.destroy(e); });
@@ -581,15 +607,15 @@ func nodeCompatJSSource() string {
 				var flags = (opts && typeof opts === 'object' && opts.flags) || 'w';
 				var openError = null;
 				try {
-					if (flags[0] === 'a') __go_append_file(path, new Uint8Array(0));
-					else __go_write_file(path, new Uint8Array(0));
+					if (flags[0] === 'a') fsNativeAppendFile(path, new Uint8Array(0));
+					else fsNativeWriteFile(path, new Uint8Array(0));
 				} catch (e) {
 					openError = e;
 				}
 				var ws = new (nodeStream().Writable)({
 					write: function(chunk, encoding, cb) {
 						try {
-							__go_append_file(path, bytesForWrite(chunk, encoding));
+							fsNativeAppendFile(path, bytesForWrite(chunk, encoding));
 						} catch (e) {
 							cb(e);
 							return;
@@ -604,10 +630,10 @@ func nodeCompatJSSource() string {
 				return ws;
 			},
 			renameSync: function(oldPath, newPath) {
-				__go_rename(String(oldPath), String(newPath));
+				fsNativeRename(String(oldPath), String(newPath));
 			},
 			cpSync: function(src, dest) {
-				__go_cp_sync(String(src), String(dest));
+				fsNativeCpSync(String(src), String(dest));
 			}
 		};
 		// fs.constants is Node's internalBinding('constants').fs, a read-only
@@ -3696,7 +3722,7 @@ func nodeCompatJSSource() string {
 	var moduleCompileNative = __go_module_compile;
 	delete globalThis.__go_module_read;
 	delete globalThis.__go_module_compile;
-	var statNative = __go_stat;
+	var statNative = function(path) { return fsNativeResult(__go_stat(path)); };
 	var compileFunctionNative = __go_compile_function;
 	delete globalThis.__go_compile_function;
 	var cjsParseNative = __go_cjs_parse;

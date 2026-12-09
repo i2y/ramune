@@ -161,7 +161,7 @@ func (m *readHandleManager) call(op string, args []any) (any, error) {
 	}
 	h := m.handle(goFuncIntArg(args, 0))
 	if h == nil {
-		return float64(uvErrorCode(syscall.EBADF)), nil
+		return float64(uvErrorNumber("EBADF")), nil
 	}
 	switch op {
 	case "readStart":
@@ -187,7 +187,7 @@ func (m *readHandleManager) call(op string, args []any) (any, error) {
 		return h.refed && !h.closed, nil
 	case "setMode":
 		if h.tty == nil {
-			return float64(uvErrorCode(syscall.EINVAL)), nil
+			return float64(uvErrorNumber("EINVAL")), nil
 		}
 		return float64(h.tty.setMode(goFuncIntArg(args, 1))), nil
 	case "close":
@@ -200,7 +200,7 @@ func (m *readHandleManager) call(op string, args []any) (any, error) {
 func (m *readHandleManager) open(fd int, tty bool) int {
 	kind := guessHandle(fd)
 	if tty && (kind == handleTypeFile || kind == handleTypeUnknown) {
-		return uvErrorCode(syscall.EINVAL)
+		return uvErrorNumber("EINVAL")
 	}
 	file, code := openReadFile(fd, tty && kind == handleTypeTTY)
 	if file == nil {
@@ -214,7 +214,7 @@ func (m *readHandleManager) open(fd int, tty bool) int {
 	if m.closed {
 		m.mu.Unlock()
 		file.close()
-		return uvErrorCode(syscall.EBADF)
+		return uvErrorNumber("EBADF")
 	}
 	m.nextID++
 	h.id = m.nextID
@@ -336,7 +336,7 @@ func readErrorCode(err error) int {
 	if errors.As(err, &errno) {
 		return uvErrorCode(errno)
 	}
-	return uvErrorCode(syscall.EIO)
+	return uvErrorNumber("EIO")
 }
 
 // ProcessEvents gives the script the reads of the handles that read, one

@@ -100,7 +100,7 @@ func runSyncChild(payloads *bytePayloadStore, command string, args []string, opt
 			mu.Unlock()
 			if !alreadyExited {
 				errno := signalChild(cmd.Process, opts.KillSignal)
-				if errno != 0 && errno != uvErrorCode(syscall.ESRCH) {
+				if errno != 0 && errno != uvErrorNumber("ESRCH") {
 					setError(errno)
 					// An invalid or unsupported kill signal falls back to
 					// SIGKILL, as SyncProcessRunner.Kill does.
@@ -170,7 +170,7 @@ func runSyncChild(payloads *bytePayloadStore, command string, args []string, opt
 					over := maxBuffer > 0 && buffered > maxBuffer
 					mu.Unlock()
 					if over {
-						setError(uvErrorCode(syscall.ENOBUFS))
+						setError(uvErrorNumber("ENOBUFS"))
 						kill()
 					}
 				}
@@ -215,7 +215,7 @@ func runSyncChild(payloads *bytePayloadStore, command string, args []string, opt
 		timer := time.NewTimer(time.Duration(timeout) * time.Millisecond)
 		select {
 		case <-timer.C:
-			setError(uvErrorCode(syscall.ETIMEDOUT))
+			setError(uvErrorNumber("ETIMEDOUT"))
 			kill()
 			<-done
 		case <-done:

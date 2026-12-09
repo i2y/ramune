@@ -37,7 +37,7 @@ func parsePasswdLine(line string) (Passwd, bool) {
 		return Passwd{}, false
 	}
 	return Passwd{
-		UID: uint32(uid), GID: uint32(gid), Username: parts[0],
+		UID: int64(uid), GID: int64(gid), Username: parts[0],
 		HomeDir: parts[5], Shell: parts[6], ShellValid: true,
 	}, true
 }
@@ -45,7 +45,7 @@ func parsePasswdLine(line string) (Passwd, bool) {
 func lookupPasswdUID(contents string, uid uint32) (Passwd, bool) {
 	for line := range strings.Lines(contents) {
 		entry, ok := parsePasswdLine(line)
-		if ok && entry.UID == uid {
+		if ok && entry.UID == int64(uid) {
 			return entry, true
 		}
 	}

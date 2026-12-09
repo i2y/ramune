@@ -30,11 +30,23 @@ func getwd() (string, error) {
 	}
 }
 
-// uvErrorOf is the libuv error code of err, a system call's error.
+// uvCodeError is an error libuv itself returns, used where no system error
+// carries its code.
+type uvCodeError int
+
+func (e uvCodeError) Error() string { return "libuv error" }
+func (e uvCodeError) UVError() int  { return int(e) }
+
+// uvErrorOf is the libuv error code of err, a system call's error or an
+// error libuv itself returns.
 func uvErrorOf(err error) int {
+	var coded interface{ UVError() int }
+	if errors.As(err, &coded) {
+		return coded.UVError()
+	}
 	var errno syscall.Errno
 	if !errors.As(err, &errno) {
-		errno = syscall.EIO
+		return uvErrorNumber("EIO")
 	}
 	return uvErrorCode(errno)
 }

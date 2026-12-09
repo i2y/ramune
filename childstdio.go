@@ -99,7 +99,7 @@ func childErrnoOf(err error) int {
 	if errors.As(err, &errno) {
 		return uvErrorCode(errno)
 	}
-	return uvErrorCode(syscall.EINVAL)
+	return uvErrorNumber("EINVAL")
 }
 
 // parentStdioFile is the file a child inherits for fd, which is not
@@ -185,7 +185,7 @@ func setupChildStdio(cmd *exec.Cmd, stdio []childStdioSpec) (*childStdioSetup, e
 			if !spec.Readable && !spec.Writable {
 				_ = readEnd.Close()
 				_ = writeEnd.Close()
-				return fail(&childSpawnError{errno: uvErrorCode(syscall.EINVAL), what: "child stdio pipe is neither readable nor writable"})
+				return fail(&childSpawnError{errno: uvErrorNumber("EINVAL"), what: "child stdio pipe is neither readable nor writable"})
 			}
 			var childEnd, parentEnd *os.File
 			if spec.Readable && !spec.Writable {
@@ -225,7 +225,7 @@ func setupChildStdio(cmd *exec.Cmd, stdio []childStdioSpec) (*childStdioSetup, e
 		}
 		if spec.Type == "fd" && fd == -1 {
 			// uv__process_init_stdio refuses the descriptor -1.
-			return fail(&childSpawnError{errno: uvErrorCode(syscall.EINVAL), what: "child stdio fd -1: invalid argument"})
+			return fail(&childSpawnError{errno: uvErrorNumber("EINVAL"), what: "child stdio fd -1: invalid argument"})
 		}
 		var file *os.File
 		switch {
@@ -255,7 +255,7 @@ func setupChildStdio(cmd *exec.Cmd, stdio []childStdioSpec) (*childStdioSetup, e
 				setup.rememberAfterStart(file)
 			}
 		default:
-			return fail(&childSpawnError{errno: uvErrorCode(syscall.EINVAL), what: "child stdio: unknown type " + spec.Type})
+			return fail(&childSpawnError{errno: uvErrorNumber("EINVAL"), what: "child stdio: unknown type " + spec.Type})
 		}
 
 		switch i {

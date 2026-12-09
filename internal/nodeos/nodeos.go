@@ -2,6 +2,18 @@
 // process primitives that Node's os module and process object use.
 package nodeos
 
+import "strconv"
+
+// uvError is an error libuv itself returns, rather than one translated from
+// a system error. Its type is unexported; the runtime recognizes it through
+// UVError and reports code to JavaScript.
+type uvError int
+
+func (e uvError) Error() string { return "libuv error " + strconv.Itoa(int(e)) }
+
+// UVError is libuv's negative error code.
+func (e uvError) UVError() int { return int(e) }
+
 // Utsname is uv_utsname_t.
 type Utsname struct {
 	Sysname string
@@ -42,8 +54,8 @@ type InterfaceAddress struct {
 // Passwd is uv_passwd_t. ShellValid distinguishes a null shell from the
 // empty string.
 type Passwd struct {
-	UID        uint32
-	GID        uint32
+	UID        int64
+	GID        int64
 	Username   string
 	HomeDir    string
 	Shell      string

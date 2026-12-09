@@ -40,7 +40,7 @@ func UserUID(name string) (uint32, bool) {
 		return 0, false
 	}
 	entry, ok := lookupPasswdName(contents, name)
-	return entry.UID, ok
+	return uint32(entry.UID), ok
 }
 
 // UserName resolves a uid through /etc/passwd.

@@ -5,6 +5,7 @@
 const ramune = internalBinding('ramune');
 const native = ramune.processMethods;
 const errors = require('internal/errors');
+const { UV_ENOENT } = internalBinding('uv');
 
 function posixError(failure) {
   const { 0: errno, 1: syscallName, 2: text, 3: path } = {
@@ -117,7 +118,7 @@ module.exports = {
     try {
       content = fs.readFileSync(name);
     } catch (e) {
-      throw new errors.UVException({ errno: -2, syscall: 'open', path: name });
+      throw new errors.UVException({ errno: UV_ENOENT, syscall: 'open', path: name });
     }
     const parsed = dotenv.parseEnv(content);
     if (parsed === undefined) {

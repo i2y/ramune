@@ -14,7 +14,7 @@ import (
 func signalStartError(signum int) int {
 	if signum <= 0 || signum >= signalCount || signum == int(syscall.SIGKILL) ||
 		signum == int(syscall.SIGSTOP) || libcSignal(signum) {
-		return uvErrorCode(syscall.EINVAL)
+		return uvErrorNumber("EINVAL")
 	}
 	return 0
 }
@@ -28,7 +28,7 @@ func uvKill(pid, sig int) int {
 		if errno, ok := err.(syscall.Errno); ok {
 			return uvErrorCode(errno)
 		}
-		return uvErrorCode(syscall.EINVAL)
+		return uvErrorNumber("EINVAL")
 	}
 	return 0
 }
@@ -68,13 +68,13 @@ func signalChild(p *os.Process, sig int) int {
 		return 0
 	}
 	if errors.Is(err, os.ErrProcessDone) {
-		return uvErrorCode(syscall.ESRCH)
+		return uvErrorNumber("ESRCH")
 	}
 	var errno syscall.Errno
 	if errors.As(err, &errno) {
 		return uvErrorCode(errno)
 	}
-	return uvErrorCode(syscall.EINVAL)
+	return uvErrorNumber("EINVAL")
 }
 
 // childExit is the exit of a child as libuv's uv__wait_children reports it:

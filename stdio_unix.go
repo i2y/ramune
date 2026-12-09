@@ -332,7 +332,7 @@ func (t *ttyHandle) setMode(mode int) int {
 		mode = ttyModeRaw
 	}
 	if mode != ttyModeNormal && mode != ttyModeRaw && mode != ttyModeIO {
-		return uvErrorCode(syscall.EINVAL)
+		return uvErrorNumber("EINVAL")
 	}
 	if t.mode == mode {
 		return 0

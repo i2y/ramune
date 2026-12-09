@@ -12,7 +12,7 @@ import (
 // its NSIG, SIGWINCH + 1 (uv__signal_start), and report the ones it emulates.
 func signalStartError(signum int) int {
 	if signum <= 0 || signum >= 29 {
-		return uvErrorCode(syscall.EINVAL)
+		return uvNamedCode("EINVAL")
 	}
 	return 0
 }
@@ -62,7 +62,7 @@ func uvKill(pid, sig int) int {
 // not.)
 func uvKillProcess(process windows.Handle, sig int) int {
 	if sig < 0 || sig >= 29 {
-		return uvErrorCode(syscall.EINVAL)
+		return uvNamedCode("EINVAL")
 	}
 	switch sig {
 	case 3, 15, 9, 2:
@@ -104,15 +104,6 @@ func uvKillProcess(process windows.Handle, sig int) int {
 	return uvNamedCode("ENOSYS")
 }
 
-// uvSystemCode is libuv's code for a Windows error (uv_translate_sys_error).
-func uvSystemCode(err error) int {
-	var errno syscall.Errno
-	if errors.As(err, &errno) {
-		return uvErrorCode(errno)
-	}
-	return uvNamedCode("UNKNOWN")
-}
-
 // signalReachesSelf: uv_kill(0, sig) is the process itself.
 func signalReachesSelf(pid int) bool { return pid == 0 || pid == os.Getpid() }
 
@@ -129,7 +120,7 @@ func dieBySignal(signum int) { os.Exit(128 + signum) }
 // os.Process.Kill does.
 func signalChild(p *os.Process, sig int) int {
 	if sig < 0 || sig >= 29 {
-		return uvErrorCode(syscall.EINVAL)
+		return uvNamedCode("EINVAL")
 	}
 	switch sig {
 	case 3, 15, 9, 2:

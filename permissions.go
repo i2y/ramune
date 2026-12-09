@@ -351,6 +351,55 @@ func (r *Runtime) checkPathArg(args []any, a pathAccess) error {
 	return nil
 }
 
+// nodeFSDeniedMarker starts the array a legacy fs native returns when the
+// permission policy refuses an operation. The JavaScript polyfill turns the
+// record into Node's ERR_ACCESS_DENIED.
+const nodeFSDeniedMarker = "\x00ramune-fs-denied"
+
+// nodeFSDenied is the legacy fs natives' permission failure record: the
+// marker, the refusal's message, Node's permission name (FileSystemRead or
+// FileSystemWrite) and the resource.
+func nodeFSDenied(err error, permission, resource string) []any {
+	return []any{nodeFSDeniedMarker, err.Error(), permission, resource}
+}
+
+// withNodeFSPathChecks is withPathChecks for the legacy Node fs natives: a
+// refusal crosses as a record the polyfill can shape, rather than as a plain
+// Go error.
+func (r *Runtime) withNodeFSPathChecks(fn GoFunc, accesses ...pathAccess) GoFunc {
+	return func(args []any) (any, error) {
+		for _, a := range accesses {
+			if failure := r.checkNodeFSPathArg(args, a); failure != nil {
+				return failure, nil
+			}
+		}
+		return fn(args)
+	}
+}
+
+// checkNodeFSPathArg is checkPathArg with its failure as a record, which
+// names the permission that was refused.
+func (r *Runtime) checkNodeFSPathArg(args []any, a pathAccess) []any {
+	if a.arg >= len(args) {
+		return nil
+	}
+	path, ok := args[a.arg].(string)
+	if !ok {
+		return nil
+	}
+	if a.read {
+		if err := r.perms.CheckRead(path); err != nil {
+			return nodeFSDenied(err, "FileSystemRead", path)
+		}
+	}
+	if a.write {
+		if err := r.perms.CheckWrite(path); err != nil {
+			return nodeFSDenied(err, "FileSystemWrite", path)
+		}
+	}
+	return nil
+}
+
 // withRunCheck wraps fn, whose first argument is the command it runs, so
 // that it runs only commands the Runtime's policy allows.
 func (r *Runtime) withRunCheck(fn GoFunc) GoFunc {

@@ -24,7 +24,7 @@ func (r *Runtime) installFsPolyfillLocked() error {
 		}
 		path, _ := args[0].(string)
 		if err := r.perms.CheckRead(path); err != nil {
-			return nil, err
+			return nodeFSDenied(err, "FileSystemRead", path), nil
 		}
 		return goReadFile(args)
 	}); err != nil {
@@ -36,33 +36,33 @@ func (r *Runtime) installFsPolyfillLocked() error {
 		}
 		path, _ := args[0].(string)
 		if err := r.perms.CheckWrite(path); err != nil {
-			return nil, err
+			return nodeFSDenied(err, "FileSystemWrite", path), nil
 		}
 		return goWriteFile(args)
 	}); err != nil {
 		return err
 	}
-	// existsSync reports a path it may not read as missing, as it does
-	// every other failure.
+	// existsSync of a path the policy does not let the program read throws
+	// ERR_ACCESS_DENIED, as Node's permission model does in ExistsSync.
 	if err := r.registerFuncLocked("__go_file_exists", func(args []any) (any, error) {
-		if r.checkPathArg(args, pathAccess{arg: 0, read: true}) != nil {
-			return false, nil
+		if failure := r.checkNodeFSPathArg(args, pathAccess{arg: 0, read: true}); failure != nil {
+			return failure, nil
 		}
 		return goFileExists(args)
 	}); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_mkdir", r.withPathChecks(goMkdir, pathAccess{arg: 0, write: true})); err != nil {
+	if err := r.registerFuncLocked("__go_mkdir", r.withNodeFSPathChecks(goMkdir, pathAccess{arg: 0, write: true})); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_mkdtemp", r.withPathChecks(goMkdtemp, pathAccess{arg: 0, write: true})); err != nil {
+	if err := r.registerFuncLocked("__go_mkdtemp", r.withNodeFSPathChecks(goMkdtemp, pathAccess{arg: 0, write: true})); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_readdir", func(args []any) (any, error) {
 		if len(args) >= 1 {
 			if p, ok := args[0].(string); ok {
 				if err := r.perms.CheckRead(p); err != nil {
-					return nil, err
+					return nodeFSDenied(err, "FileSystemRead", p), nil
 				}
 			}
 		}
@@ -74,7 +74,7 @@ func (r *Runtime) installFsPolyfillLocked() error {
 		if len(args) >= 1 {
 			if p, ok := args[0].(string); ok {
 				if err := r.perms.CheckRead(p); err != nil {
-					return nil, err
+					return nodeFSDenied(err, "FileSystemRead", p), nil
 				}
 			}
 		}
@@ -86,7 +86,7 @@ func (r *Runtime) installFsPolyfillLocked() error {
 		if len(args) >= 1 {
 			if p, ok := args[0].(string); ok {
 				if err := r.perms.CheckRead(p); err != nil {
-					return nil, err
+					return nodeFSDenied(err, "FileSystemRead", p), nil
 				}
 			}
 		}
@@ -98,14 +98,14 @@ func (r *Runtime) installFsPolyfillLocked() error {
 		if len(args) >= 1 {
 			if p, ok := args[0].(string); ok {
 				if err := r.perms.CheckRead(p); err != nil {
-					return nil, err
+					return nodeFSDenied(err, "FileSystemRead", p), nil
 				}
 			}
 		}
 		if len(args) >= 2 {
 			if p, ok := args[1].(string); ok {
 				if err := r.perms.CheckWrite(p); err != nil {
-					return nil, err
+					return nodeFSDenied(err, "FileSystemWrite", p), nil
 				}
 			}
 		}
@@ -117,7 +117,7 @@ func (r *Runtime) installFsPolyfillLocked() error {
 		if len(args) >= 1 {
 			if p, ok := args[0].(string); ok {
 				if err := r.perms.CheckWrite(p); err != nil {
-					return nil, err
+					return nodeFSDenied(err, "FileSystemWrite", p), nil
 				}
 			}
 		}
@@ -129,7 +129,7 @@ func (r *Runtime) installFsPolyfillLocked() error {
 		if len(args) >= 1 {
 			if p, ok := args[0].(string); ok {
 				if err := r.perms.CheckWrite(p); err != nil {
-					return nil, err
+					return nodeFSDenied(err, "FileSystemWrite", p), nil
 				}
 			}
 		}
@@ -137,24 +137,24 @@ func (r *Runtime) installFsPolyfillLocked() error {
 	}); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_chmod", r.withPathChecks(goChmod, pathAccess{arg: 0, write: true})); err != nil {
+	if err := r.registerFuncLocked("__go_chmod", r.withNodeFSPathChecks(goChmod, pathAccess{arg: 0, write: true})); err != nil {
 		return err
 	}
 	// Renaming makes a file readable at its new path: it needs read access
 	// to the old path as well.
-	if err := r.registerFuncLocked("__go_rename", r.withPathChecks(goRename,
+	if err := r.registerFuncLocked("__go_rename", r.withNodeFSPathChecks(goRename,
 		pathAccess{arg: 0, read: true, write: true}, pathAccess{arg: 1, write: true})); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_cp_sync", r.withPathChecks(goCpSync,
+	if err := r.registerFuncLocked("__go_cp_sync", r.withNodeFSPathChecks(goCpSync,
 		pathAccess{arg: 0, read: true}, pathAccess{arg: 1, write: true})); err != nil {
 		return err
 	}
 	// A symbolic link opens its target to whoever may use the link, so
 	// making one needs read and write access to the target too.
 	if err := r.registerFuncLocked("__go_symlink", func(args []any) (any, error) {
-		if err := r.checkPathArg(args, pathAccess{arg: 1, write: true}); err != nil {
-			return nil, err
+		if failure := r.checkNodeFSPathArg(args, pathAccess{arg: 1, write: true}); failure != nil {
+			return failure, nil
 		}
 		if len(args) >= 2 {
 			target, _ := args[0].(string)
@@ -162,15 +162,15 @@ func (r *Runtime) installFsPolyfillLocked() error {
 			// The file system resolves a relative target below the
 			// link's directory, each ".." after the links before it.
 			target = symlinkTargetPath(target, link)
-			if err := r.checkPathArg([]any{target}, pathAccess{arg: 0, read: true, write: true}); err != nil {
-				return nil, err
+			if failure := r.checkNodeFSPathArg([]any{target}, pathAccess{arg: 0, read: true, write: true}); failure != nil {
+				return failure, nil
 			}
 		}
 		return goSymlink(args)
 	}); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_readlink", r.withPathChecks(goReadlink, pathAccess{arg: 0, read: true})); err != nil {
+	if err := r.registerFuncLocked("__go_readlink", r.withNodeFSPathChecks(goReadlink, pathAccess{arg: 0, read: true})); err != nil {
 		return err
 	}
 	return nil

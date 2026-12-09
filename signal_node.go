@@ -156,13 +156,13 @@ func (m *signalManager) call(op string, args []any) (any, error) {
 // be installed for.
 func (m *signalManager) start(id, signum int) int {
 	if signum == 0 {
-		return uvErrorCode(syscall.EINVAL)
+		return uvErrorNumber("EINVAL")
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	w := m.watches[id]
 	if w == nil || m.closed {
-		return uvErrorCode(syscall.EINVAL)
+		return uvErrorNumber("EINVAL")
 	}
 	// A handle that watches signum already goes on watching it; one that
 	// watches another signal stops watching that first.

@@ -21,15 +21,20 @@ type fsManager struct {
 }
 
 type fsEvent struct {
-	ID        int    `json:"id"`
-	Kind      string `json:"kind"`                // "readFile", "writeFile", "stat", "readdir"
-	Data      string `json:"data"`                // result data or error message
-	PayloadID int    `json:"payloadId,omitempty"` // readFile bytes in the payload store
-	Err       bool   `json:"err"`                 // true if error
-	Code      string `json:"code,omitempty"`      // error code: "ENOENT", "EACCES", etc.
+	ID         int    `json:"id"`
+	Kind       string `json:"kind"`                // "readFile", "writeFile", "stat", "readdir"
+	Data       string `json:"data"`                // result data or error message
+	PayloadID  int    `json:"payloadId,omitempty"` // readFile bytes in the payload store
+	Err        bool   `json:"err"`                 // true if error
+	Code       string `json:"code,omitempty"`      // error code: "ENOENT", "EACCES", etc.
+	Permission string `json:"permission,omitempty"`
+	Resource   string `json:"resource,omitempty"`
 }
 
 func fsErrorCode(err error) string {
+	if name, ok := uvErrorName(uvErrorOf(err)); ok && name != "EIO" {
+		return name
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return "ENOENT"
 	}
@@ -48,9 +53,9 @@ func newFSManager(payloads *bytePayloadStore) *fsManager {
 
 // deny delivers err, a refusal of the Runtime's permission policy, as the
 // result of operation id instead of running it.
-func (fm *fsManager) deny(id int, kind string, err error) {
+func (fm *fsManager) deny(id int, kind, permission, path string, err error) {
 	fm.mu.Lock()
-	fm.events = append(fm.events, fsEvent{ID: id, Kind: kind, Err: true, Data: err.Error(), Code: "ERR_ACCESS_DENIED"})
+	fm.events = append(fm.events, fsEvent{ID: id, Kind: kind, Err: true, Data: err.Error(), Code: "ERR_ACCESS_DENIED", Permission: permission, Resource: path})
 	fm.mu.Unlock()
 	if fm.wakeFn != nil {
 		fm.wakeFn()
@@ -186,7 +191,7 @@ func (r *Runtime) installAsyncFS() error {
 		id := int(args[0].(float64))
 		path, _ := args[1].(string)
 		if err := r.perms.CheckRead(path); err != nil {
-			fm.deny(id, "readFile", err)
+			fm.deny(id, "readFile", "FileSystemRead", path, err)
 			return nil, nil
 		}
 		fm.readFile(id, path)
@@ -202,7 +207,7 @@ func (r *Runtime) installAsyncFS() error {
 		path, _ := args[1].(string)
 		data, _ := args[2].([]byte)
 		if err := r.perms.CheckWrite(path); err != nil {
-			fm.deny(id, "writeFile", err)
+			fm.deny(id, "writeFile", "FileSystemWrite", path, err)
 			return nil, nil
 		}
 		fm.writeFile(id, path, data)
@@ -217,7 +222,7 @@ func (r *Runtime) installAsyncFS() error {
 		id := int(args[0].(float64))
 		path, _ := args[1].(string)
 		if err := r.perms.CheckRead(path); err != nil {
-			fm.deny(id, "stat", err)
+			fm.deny(id, "stat", "FileSystemRead", path, err)
 			return nil, nil
 		}
 		fm.stat(id, path)
@@ -232,7 +237,7 @@ func (r *Runtime) installAsyncFS() error {
 		id := int(args[0].(float64))
 		path, _ := args[1].(string)
 		if err := r.perms.CheckRead(path); err != nil {
-			fm.deny(id, "readdir", err)
+			fm.deny(id, "readdir", "FileSystemRead", path, err)
 			return nil, nil
 		}
 		fm.readdir(id, path)
@@ -255,20 +260,25 @@ func asyncFSJSSource() string {
 	globalThis.__fsDeliverEvents = function(eventsJSON) {
 		var events = JSON.parse(eventsJSON);
 		for (var i = 0; i < events.length; i++) {
-			var ev = events[i];
-			var cb = _fsCallbacks[ev.id];
-			if (!cb) {
-				if (ev.payloadId) takeBytePayload(ev.payloadId);
-				continue;
-			}
-			delete _fsCallbacks[ev.id];
-			if (ev.err) {
-				var err = new Error(ev.data);
-				err.code = ev.code || 'ERR';
-				cb.reject(err);
-			} else {
-				cb.resolve(ev.payloadId ? takeBytePayload(ev.payloadId) : ev.data);
-			}
+			(function(ev) {
+				globalThis.__eventLoop.queueTask(function() {
+					var cb = _fsCallbacks[ev.id];
+					if (!cb) {
+						if (ev.payloadId) takeBytePayload(ev.payloadId);
+						return;
+					}
+					delete _fsCallbacks[ev.id];
+					if (ev.err) {
+						var err = new Error(ev.data);
+						err.code = ev.code || 'ERR';
+						if (ev.permission !== undefined) err.permission = ev.permission;
+						if (ev.resource !== undefined) err.resource = ev.resource;
+						cb.reject(err);
+					} else {
+						cb.resolve(ev.payloadId ? takeBytePayload(ev.payloadId) : ev.data);
+					}
+				});
+			})(events[i]);
 		}
 	};
 

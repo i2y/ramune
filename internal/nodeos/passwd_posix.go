@@ -17,7 +17,7 @@ func passwdFromMemory(pwd []byte) Passwd {
 	if runtime.GOOS == "linux" {
 		homeOff, shellOff = 32, 40
 	}
-	return Passwd{UID: u32(16), GID: u32(20), Username: cStringAt(ptr(0)), HomeDir: cStringAt(ptr(homeOff)), Shell: cStringAt(ptr(shellOff)), ShellValid: ptr(shellOff) != 0}
+	return Passwd{UID: int64(u32(16)), GID: int64(u32(20)), Username: cStringAt(ptr(0)), HomeDir: cStringAt(ptr(homeOff)), Shell: cStringAt(ptr(shellOff)), ShellValid: ptr(shellOff) != 0}
 }
 
 // PasswdEntry is uv_os_get_passwd2: getpwuid_r, retrying EINTR and doubling

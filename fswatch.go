@@ -156,7 +156,7 @@ func (r *Runtime) installFSWatch() error {
 		}
 		path, _ := args[0].(string)
 		if err := r.perms.CheckRead(path); err != nil {
-			return nil, err
+			return nodeFSDenied(err, "FileSystemRead", path), nil
 		}
 		id, err := wm.watch(path)
 		if err != nil {
@@ -190,9 +190,12 @@ func fsWatchJSSource() string {
 	globalThis.__fsWatchDeliverEvents = function(eventsJSON) {
 		var events = JSON.parse(eventsJSON);
 		for (var i = 0; i < events.length; i++) {
-			var ev = events[i];
-			var cb = _watchCallbacks[ev.id];
-			if (cb) cb(ev.event, ev.filename);
+			(function(ev) {
+				globalThis.__eventLoop.queueTask(function() {
+					var cb = _watchCallbacks[ev.id];
+					if (cb) cb(ev.event, ev.filename);
+				});
+			})(events[i]);
 		}
 	};
 
@@ -203,6 +206,13 @@ func fsWatchJSSource() string {
 		if (typeof opts === 'function') { listener = opts; opts = {}; }
 		opts = opts || {};
 		var id = __go_fs_watch(String(path));
+		if (Array.isArray(id) && id[0] === '\x00ramune-fs-denied') {
+			var denied = new Error(id[1]);
+			denied.code = 'ERR_ACCESS_DENIED';
+			denied.permission = id[2];
+			denied.resource = id[3];
+			throw denied;
+		}
 		if (listener) _watchCallbacks[id] = listener;
 
 		var watcher = new (requireNode('events'))();

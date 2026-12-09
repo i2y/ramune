@@ -207,12 +207,12 @@ func childStartErrno(err error) int {
 		return uvErrorCode(errno)
 	}
 	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
-		return uvErrorCode(syscall.ENOENT)
+		return uvErrorNumber("ENOENT")
 	}
 	if errors.Is(err, fs.ErrPermission) {
-		return uvErrorCode(syscall.EACCES)
+		return uvErrorNumber("EACCES")
 	}
-	return uvErrorCode(syscall.EINVAL)
+	return uvErrorNumber("EINVAL")
 }
 
 // drainEvents returns and clears pending events for a process.
@@ -298,13 +298,13 @@ func (pm *processManager) killProcess(id, sig int) int {
 	proc, ok := pm.processes[id]
 	pm.mu.Unlock()
 	if !ok {
-		return uvErrorCode(syscall.ESRCH)
+		return uvErrorNumber("ESRCH")
 	}
 	proc.mu.Lock()
 	exited := proc.exited
 	proc.mu.Unlock()
 	if exited {
-		return uvErrorCode(syscall.ESRCH)
+		return uvErrorNumber("ESRCH")
 	}
 	err := signalChild(proc.cmd.Process, sig)
 	if err == 0 {

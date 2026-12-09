@@ -2,6 +2,7 @@ package ramune
 
 import (
 	"errors"
+	goruntime "runtime"
 	"strconv"
 	"syscall"
 	"unsafe"
@@ -59,12 +60,22 @@ func (r *Runtime) osNativeCall(op string, args []any) (any, error) {
 		}
 		return v, nil
 	case "home":
-		if err := r.perms.CheckEnv("HOME"); err != nil {
+		// uv_os_homedir reads HOME with uv_os_getenv's rule on Unix: a set
+		// but empty HOME is the answer; only an unset one falls back to
+		// passwd. On Windows it reads USERPROFILE instead, whose value must
+		// be long enough to be an absolute path, then the profile directory
+		// of the process token.
+		homeVar := "HOME"
+		if goruntime.GOOS == "windows" {
+			homeVar = "USERPROFILE"
+		}
+		if err := r.perms.CheckEnv(homeVar); err != nil {
 			return "\x00ramune-permission:" + err.Error(), nil
 		}
-		// uv_os_homedir reads HOME with uv_os_getenv's rule: a set but
-		// empty HOME is the answer; only an unset one falls back to passwd.
-		if v, ok := r.procEnv.get("HOME"); ok {
+		if v, ok := r.procEnv.get(homeVar); ok {
+			if goruntime.GOOS == "windows" && len(v) < 3 {
+				return uvFailure(uvCodeError(uvErrorNumber("ENOENT")), "uv_os_homedir"), nil
+			}
 			return v, nil
 		}
 		_, euid, _, _, _ := nodeos.Credentials()

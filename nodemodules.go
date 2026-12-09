@@ -9,6 +9,8 @@ import (
 	"sync"
 	"syscall"
 	"unicode/utf8"
+
+	"github.com/i2y/ramune/internal/nodeconst"
 )
 
 // The file system side of Node's module resolution, for the resolution in
@@ -105,30 +107,20 @@ func (r *Runtime) getPackageJSON(path string) (*packageConfig, *packageConfigFai
 	return c, nil
 }
 
-// uvErrorMessage returns libuv's uv_strerror message for the errno of err,
-// for the errors reading a file can give, or err's own message.
+// uvErrorMessage returns libuv's uv_strerror message for the error err
+// carries, or err's own message when it carries no system error.
 func uvErrorMessage(err error) string {
 	var errno syscall.Errno
 	if !errors.As(err, &errno) {
 		return err.Error()
 	}
-	switch errno {
-	case syscall.EACCES:
-		return "permission denied"
-	case syscall.EPERM:
-		return "operation not permitted"
-	case syscall.EIO:
-		return "i/o error"
-	case syscall.ELOOP:
-		return "too many symbolic links encountered"
-	case syscall.ENAMETOOLONG:
-		return "name too long"
-	case syscall.EMFILE:
-		return "too many open files"
-	case syscall.ENFILE:
-		return "file table overflow"
-	case syscall.ENOMEM:
-		return "not enough memory"
+	code := uvErrorCode(errno)
+	if t := nodeconst.Current(); t != nil {
+		for _, uv := range t.UV {
+			if int(uv.Value) == code {
+				return uv.Message
+			}
+		}
 	}
 	return errno.Error()
 }
