@@ -599,6 +599,11 @@ function defineInterface(cls, name) {
 	Object.defineProperty(globalThis, name, { value: cls, writable: true, enumerable: false, configurable: true });
 }
 
+// Node's util.inspect of the two classes (lib/internal/webstreams/
+// compression.js), through the Web Streams' customInspect.
+var customInspectSymbol = Symbol.for('nodejs.util.inspect.custom');
+var customInspect = webInternal.streams.customInspect;
+
 class CompressionStream {
 	#transform;
 	constructor(format) {
@@ -613,6 +618,12 @@ class CompressionStream {
 	}
 	get writable() {
 		return this.#transform.writable;
+	}
+	[customInspectSymbol](depth, options) {
+		return customInspect(depth, options, 'CompressionStream', {
+			readable: this.#transform.readable,
+			writable: this.#transform.writable,
+		});
 	}
 }
 
@@ -630,6 +641,12 @@ class DecompressionStream {
 	}
 	get writable() {
 		return this.#transform.writable;
+	}
+	[customInspectSymbol](depth, options) {
+		return customInspect(depth, options, 'DecompressionStream', {
+			readable: this.#transform.readable,
+			writable: this.#transform.writable,
+		});
 	}
 }
 

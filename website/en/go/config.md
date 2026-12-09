@@ -23,7 +23,7 @@ Both options take any `io.Writer`, so you can send output to a logger, a file or
 
 `console` implements the Console Standard on both backends, with or without Node.js compatibility. All 19 operations are there: `log`, `info`, `debug`, `error`, `warn`, `assert`, `clear`, `count`, `countReset`, `dir`, `dirxml`, `group`, `groupCollapsed`, `groupEnd`, `table`, `time`, `timeLog`, `timeEnd` and `trace`. `profile`, `profileEnd` and `timeStamp` exist as well, as in browsers and Node.js. They report to a profiler, which Ramune does not have, so they do nothing.
 
-Objects are printed with the same Node.js-compatible inspector as `util.inspect`. A format string follows the Console Standard, not `util.format`, so `console.log('%d', 42.5)` prints `42`, and `console.log('%s', { a: 1 })` prints `[object Object]`. `util.format` gives `42.5` and `{ a: 1 }`.
+Objects are printed with the same Node.js-compatible inspector as `util.inspect`. Objects of the web platform's classes, such as `URL`, `Headers`, `Request`, `Response`, `Blob`, the Web Streams and `CryptoKey`, print as in Node.js, through the same `util.inspect.custom` methods as Node's and undici's. A format string follows the Console Standard, not `util.format`, so `console.log('%d', 42.5)` prints `42`, and `console.log('%s', { a: 1 })` prints `[object Object]`. `util.format` gives `42.5` and `{ a: 1 }`.
 
 Inspected values are colored as Node.js colors them: when the output they go to (standard output, or standard error for `error`, `warn`, `trace` and `assert`) is a terminal with more than two colors, or when `FORCE_COLOR` asks for colors. The output is a terminal when its writer is `os.Stdout` or `os.Stderr` (the defaults) on a terminal, or an `*os.File` on a terminal that you give to `WithStdout` or `WithStderr`. Any other `io.Writer`, such as a `bytes.Buffer`, is not a terminal, whatever the process's own output is, and with `NodeCompat()` `process.stdout.isTTY` and `process.stderr.isTTY` follow the same rule. `FORCE_COLOR` set to an empty string, `1` or `true` gives 16 colors, `2` gives 256 and `3` 16 million, also when the output is not a terminal; any other value turns colors off. Without `FORCE_COLOR`, a non-empty `NO_COLOR` or `NODE_DISABLE_COLORS`, or `TERM=dumb`, turns colors off, and the rest of the color depth comes from the terminal variables Node.js reads (`TERM`, `COLORTERM`, `TERM_PROGRAM`, `TMUX` and those of CI services). The console reads them from the Go process's environment, or from `process.env` with `NodeCompat()`.
 
@@ -41,6 +41,10 @@ With `NodeCompat()` the console also gets:
     - WeakMap and WeakSet entries print `<items unknown>`, even with `showHidden`.
     - Replacing an instance's prototype with `null` loses the original class name, so Node's `[A: null prototype]` becomes `[Object: null prototype]`.
     - Error stack frame text comes from the host engine, so it is not byte-identical to V8's. JavaScriptCore's frames are converted to V8's shape before inspection.
+    - `Headers` show their names in lowercase. Node.js keeps the case of each name's first header.
+    - A `PerformanceMark` or `PerformanceMeasure` shows the standard's `toJSON()` result, which has `navigationId` and no `detail`.
+    - An `AbortSignal` or a `Blob` nested deeper than `depth` prints as `AbortSignal {}` or `Blob {}`, not `[AbortSignal]` or `[Blob]`.
+    - An HMAC `CryptoKey`'s `algorithm` lists `hash` before `length`, in Web IDL's order for the dictionary, and `Blob.prototype` lists `size` before `type`, in the File API's order.
 
 ## Tune the garbage collector
 

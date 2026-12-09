@@ -57,6 +57,17 @@ function defineClass(name, ctor, proto, length) {
 	Object.defineProperty(proto, Symbol.toStringTag, { value: name, writable: false, enumerable: false, configurable: true });
 	defineGlobal(name, ctor);
 }
+// Node's util.inspect and formatWithOptions, which the classes'
+// inspect.custom methods call as Node's and undici's call theirs (the
+// inspect module loads on first use).
+var ramuneUtil = globalThis.__ramuneUtil;
+var customInspectSymbol = Symbol.for('nodejs.util.inspect.custom');
+// The inspect.custom method of methods, as a class method of proto.
+function defineInspect(proto, methods) {
+	Object.defineProperty(proto, customInspectSymbol, {
+		value: methods[customInspectSymbol], writable: true, enumerable: false, configurable: true
+	});
+}
 function webIDLString(value) {
 	if (typeof value === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
 	return String(value);
@@ -303,6 +314,23 @@ defineAccessor(Blob.prototype, 'size', function size() {
 defineAccessor(Blob.prototype, 'type', function type() {
 	return blobStateOf(this, 'Blob type getter').type;
 });
+// Node's (lib/internal/blob.js).
+defineInspect(Blob.prototype, {
+	[customInspectSymbol](depth, options) {
+		if (depth < 0)
+			return this;
+
+		var opts = {
+			...options,
+			depth: options.depth == null ? null : options.depth - 1,
+		};
+
+		return 'Blob ' + ramuneUtil.load().inspect({
+			size: this.size,
+			type: this.type,
+		}, opts);
+	}
+});
 defineMethod(Blob.prototype, 'slice', 0, function slice(start, end, contentType) {
 	var state = blobStateOf(this, 'Blob slice');
 	var size = state.bytes.length;
@@ -373,6 +401,29 @@ defineAccessor(File.prototype, 'lastModified', function lastModified() {
 	if (!state) throw new TypeError('File lastModified getter called on an incompatible object');
 	return state.lastModified;
 });
+// Node's (lib/internal/file.js).
+defineInspect(File.prototype, {
+	[customInspectSymbol](depth, options) {
+		if (depth < 0)
+			return this;
+
+		var opts = {
+			...options,
+			depth: options.depth == null ? null : options.depth - 1,
+		};
+
+		var size = this.size;
+		var type = this.type;
+		var state = fileStates.get(this);
+		if (!state) throw new TypeError('File inspect called on an incompatible object');
+		return 'File ' + ramuneUtil.load().inspect({
+			size: size,
+			type: type,
+			name: state.name,
+			lastModified: state.lastModified,
+		}, opts);
+	}
+});
 
 function formDataStateOf(object, operation) {
 	var state = formDataStates.get(object);
@@ -437,6 +488,33 @@ function FormData(form, submitter) {
 FormData.prototype = Object.create(Object.prototype);
 defineClass('FormData', FormData, FormData.prototype, 0);
 
+// undici's (lib/web/fetch/formdata.js): the entries by name, a name's
+// values as an array when there are more.
+defineInspect(FormData.prototype, {
+	[customInspectSymbol](depth, options) {
+		var state = formDataStateOf(this, 'FormData inspect').entries.reduce(function(a, b) {
+			if (a[b.name]) {
+				if (Array.isArray(a[b.name])) {
+					a[b.name].push(b.value);
+				} else {
+					a[b.name] = [a[b.name], b.value];
+				}
+			} else {
+				a[b.name] = b.value;
+			}
+
+			return a;
+		}, { __proto__: null });
+
+		options.depth ??= depth;
+		options.colors ??= true;
+
+		var output = ramuneUtil.load().formatWithOptions(options, state);
+
+		// remove [Object null prototype]
+		return 'FormData ' + output.slice(output.indexOf(']') + 2);
+	}
+});
 defineMethod(FormData.prototype, 'append', 2, function append(name, value, filename) {
 	if (arguments.length < 2) throw new TypeError("Failed to execute 'append' on 'FormData': 2 arguments required");
 	formDataAppend(formDataStateOf(this, 'FormData append'), name, value, filename);
@@ -706,6 +784,8 @@ internal.defineGlobal = defineGlobal;
 internal.defineMethod = defineMethod;
 internal.defineAccessor = defineAccessor;
 internal.defineClass = defineClass;
+internal.defineInspect = defineInspect;
+internal.customInspectSymbol = customInspectSymbol;
 internal.iteratorBase = iteratorBase;
 internal.objectToString = objectToString;
 })();

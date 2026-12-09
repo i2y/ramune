@@ -4860,7 +4860,134 @@ var exports = {};
         stream = CreateReadableByteStream(startAlgorithm, pullAlgorithm, cancelAlgorithm);
         return stream;
     }
+    // Node's util.inspect of the stream classes: each shows what Node's
+    // inspect.custom shows (lib/internal/webstreams). customInspect is Node's
+    // (webstreams/util.js), called without a receiver, so past the depth it
+    // returns undefined, which inspect shows as undefined, as in Node. The
+    // inspect module loads on first use.
+    const ramuneUtil = globalThis.__ramuneUtil;
+    const customInspectSymbol = Symbol.for('nodejs.util.inspect.custom');
+    function customInspect(depth, options, name, data) {
+        if (depth < 0)
+            return this;
+
+        const opts = {
+            ...options,
+            depth: options.depth == null ? null : options.depth - 1,
+        };
+
+        return name + ' ' + ramuneUtil.load().inspect(data, opts);
+    }
+    function defineInspect(ctor, methods) {
+        Object.defineProperty(ctor.prototype, customInspectSymbol, {
+            value: methods[customInspectSymbol], writable: true, enumerable: false, configurable: true
+        });
+    }
+    defineInspect(ReadableStream, {
+        [customInspectSymbol](depth, options) {
+            return customInspect(depth, options, 'ReadableStream', {
+                locked: this.locked,
+                state: this._state,
+                supportsBYOB:
+                    this._readableStreamController instanceof ReadableByteStreamController,
+            });
+        }
+    });
+    defineInspect(ReadableStreamBYOBRequest, {
+        [customInspectSymbol](depth, options) {
+            return customInspect(depth, options, 'ReadableStreamBYOBRequest', {
+                view: this.view,
+                controller: this._associatedReadableByteStreamController,
+            });
+        }
+    });
+    defineInspect(ReadableStreamDefaultReader, {
+        [customInspectSymbol](depth, options) {
+            return customInspect(depth, options, 'ReadableStreamDefaultReader', {
+                stream: this._ownerReadableStream,
+                readRequests: this._readRequests.length,
+                close: this._closedPromise,
+            });
+        }
+    });
+    defineInspect(ReadableStreamBYOBReader, {
+        [customInspectSymbol](depth, options) {
+            return customInspect(depth, options, 'ReadableStreamBYOBReader', {
+                stream: this._ownerReadableStream,
+                readIntoRequests: this._readIntoRequests.length,
+                close: this._closedPromise,
+            });
+        }
+    });
+    defineInspect(ReadableStreamDefaultController, {
+        [customInspectSymbol](depth, options) {
+            return customInspect(depth, options, 'ReadableStreamDefaultController', { });
+        }
+    });
+    defineInspect(ReadableByteStreamController, {
+        [customInspectSymbol](depth, options) {
+            return customInspect(depth, options, 'ReadableByteStreamController', { });
+        }
+    });
+    defineInspect(WritableStream, {
+        [customInspectSymbol](depth, options) {
+            return customInspect(depth, options, 'WritableStream', {
+                locked: this.locked,
+                state: this._state,
+            });
+        }
+    });
+    defineInspect(WritableStreamDefaultWriter, {
+        [customInspectSymbol](depth, options) {
+            return customInspect(depth, options, 'WritableStreamDefaultWriter', {
+                stream: this._ownerWritableStream,
+                close: this._closedPromise,
+                ready: this._readyPromise,
+                desiredSize: this.desiredSize,
+            });
+        }
+    });
+    defineInspect(WritableStreamDefaultController, {
+        [customInspectSymbol](depth, options) {
+            return customInspect(depth, options, 'WritableStreamDefaultController', {
+                stream: this._controlledWritableStream,
+            });
+        }
+    });
+    defineInspect(TransformStream, {
+        [customInspectSymbol](depth, options) {
+            return customInspect(depth, options, 'TransformStream', {
+                readable: this.readable,
+                writable: this.writable,
+                backpressure: this._backpressure,
+            });
+        }
+    });
+    defineInspect(TransformStreamDefaultController, {
+        [customInspectSymbol](depth, options) {
+            return customInspect(depth, options, 'TransformStreamDefaultController', {
+                stream: this._controlledTransformStream,
+            });
+        }
+    });
+    defineInspect(ByteLengthQueuingStrategy, {
+        [customInspectSymbol](depth, options) {
+            return customInspect(depth, options, 'ByteLengthQueuingStrategy', {
+                highWaterMark: this.highWaterMark,
+            });
+        }
+    });
+    defineInspect(CountQueuingStrategy, {
+        [customInspectSymbol](depth, options) {
+            return customInspect(depth, options, 'CountQueuingStrategy', {
+                highWaterMark: this.highWaterMark,
+            });
+        }
+    });
     exports.internal = {
+        // Node's customInspect, for the classes made of streams
+        // (TextEncoderStream, CompressionStream, ...).
+        customInspect: customInspect,
         isReadableStream: IsReadableStream,
         // https://streams.spec.whatwg.org/#readablestream-get-a-reader
         acquireReader: (stream) => AcquireReadableStreamDefaultReader(stream),

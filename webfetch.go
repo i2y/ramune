@@ -44,6 +44,11 @@ var defineGlobal = internal.defineGlobal;
 var defineMethod = internal.defineMethod;
 var defineAccessor = internal.defineAccessor;
 var defineClass = internal.defineClass;
+var defineInspect = internal.defineInspect;
+var customInspectSymbol = internal.customInspectSymbol;
+// Node's util.inspect and formatWithOptions, which undici's inspect.custom
+// methods call (the inspect module loads on first use).
+var ramuneUtil = globalThis.__ramuneUtil;
 var utf8Encode = internal.utf8Encode;
 var utf8Decode = internal.utf8Decode;
 var copyBytes = internal.copyBytes;
@@ -256,6 +261,27 @@ function Headers(init) {
 Headers.prototype = Object.create(Object.prototype);
 defineClass('Headers', Headers, Headers.prototype, 0);
 
+// undici's (lib/web/fetch/headers.js): its header map's entries, one per
+// name at the place of the name's first header, the values combined as
+// undici's append combines them.
+defineInspect(Headers.prototype, {
+	[customInspectSymbol](depth, options) {
+		var list = headerStateOf(this, 'Headers inspect').list;
+		var entries = {};
+		for (var i = 0; i < list.length; i++) {
+			var name = list[i][0], value = list[i][1];
+			if (Object.prototype.hasOwnProperty.call(entries, name)) {
+				value = entries[name] + (name === 'cookie' ? '; ' : ', ') + value;
+			}
+			// undici's setHeader: a __proto__ header is an own property.
+			Object.defineProperty(entries, name, { value: value, enumerable: true, configurable: true, writable: true });
+		}
+
+		options.depth ??= depth;
+
+		return 'Headers ' + ramuneUtil.load().formatWithOptions(options, entries);
+	}
+});
 defineMethod(Headers.prototype, 'append', 2, function append(name, value) {
 	if (arguments.length < 2) throw new TypeError("Failed to execute 'append' on 'Headers': 2 arguments required");
 	var state = headerStateOf(this, 'Headers append');
@@ -1213,6 +1239,36 @@ function initializeRequest(object, input, init, trustedURL) {
 }
 Request.prototype = Object.create(Object.prototype);
 defineClass('Request', Request, Request.prototype, 1);
+// undici's (lib/web/fetch/request.js).
+defineInspect(Request.prototype, {
+	[customInspectSymbol](depth, options) {
+		if (options.depth === null) {
+			options.depth = 2;
+		}
+
+		options.colors ??= true;
+
+		var properties = {
+			method: this.method,
+			url: this.url,
+			headers: this.headers,
+			destination: this.destination,
+			referrer: this.referrer,
+			referrerPolicy: this.referrerPolicy,
+			mode: this.mode,
+			credentials: this.credentials,
+			cache: this.cache,
+			redirect: this.redirect,
+			integrity: this.integrity,
+			keepalive: this.keepalive,
+			isReloadNavigation: this.isReloadNavigation,
+			isHistoryNavigation: this.isHistoryNavigation,
+			signal: this.signal
+		};
+
+		return 'Request ' + ramuneUtil.load().formatWithOptions(options, properties);
+	}
+});
 // createRequest makes a Request for one the host received: url is its URL,
 // serialized by the URL parser (see incomingRequestHref in buncompat.go).
 // The MIME type parser, for FileReader's readAsText().
@@ -1349,6 +1405,30 @@ function Response(body, init) {
 }
 Response.prototype = Object.create(Object.prototype);
 defineClass('Response', Response, Response.prototype, 0);
+// undici's (lib/web/fetch/response.js).
+defineInspect(Response.prototype, {
+	[customInspectSymbol](depth, options) {
+		if (options.depth === null) {
+			options.depth = 2;
+		}
+
+		options.colors ??= true;
+
+		var properties = {
+			status: this.status,
+			statusText: this.statusText,
+			headers: this.headers,
+			body: this.body,
+			bodyUsed: this.bodyUsed,
+			ok: this.ok,
+			redirected: this.redirected,
+			type: this.type,
+			url: this.url
+		};
+
+		return 'Response ' + ramuneUtil.load().formatWithOptions(options, properties);
+	}
+});
 
 defineAccessor(Response.prototype, 'type', function type() { return responseStateOf(this, 'Response type getter').type; });
 defineAccessor(Response.prototype, 'url', function url() { return responseStateOf(this, 'Response url getter').url; });

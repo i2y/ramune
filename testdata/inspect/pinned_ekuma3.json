@@ -1,0 +1,38 @@
+{
+  "1": {
+    "result": "CryptoKey {\n  type: 'secret',\n  extractable: false,\n  algorithm: { name: 'HMAC', hash: [Object], length: 256 },\n  usages: [ 'sign' ]\n}",
+    "reason": "Web IDL converts an HmacKeyAlgorithm dictionary with each dictionary's members in lexicographic order (name, then hash and length); Node's lists length before hash"
+  },
+  "17": {
+    "result": "Object [Blob] {\n  size: [Getter],\n  type: [Getter],\n  slice: [Function: slice],\n  stream: [Function: stream],\n  text: [Function: text],\n  arrayBuffer: [Function: arrayBuffer],\n  textStream: [Function: textStream],\n  bytes: [Function: bytes]\n}",
+    "reason": "Ramune's Blob.prototype has the File API's IDL order (size, type, slice, stream, text, arrayBuffer) and then textStream and bytes; Node's class defines type before size and its methods in an order of its own"
+  },
+  "20": {
+    "result": "{ a: { b: Blob {} } }",
+    "reason": "Node's Blob keeps its handle, length and type in enumerable symbol-keyed own properties, so a Blob past the depth, whose inspect.custom returns it, prints as [Blob]; Ramune's keeps them internal, and an object without own keys prints Blob {}"
+  },
+  "23": {
+    "result": "Headers { a: '1', b: '2' }",
+    "reason": "undici's header list keeps the case of each name's first header, as the Fetch standard's does; Ramune's keeps the names lowercased, which no Headers method shows"
+  },
+  "35": {
+    "result": "Request {\n  method: 'GET',\n  url: 'https://a.b/',\n  headers: Headers {},\n  destination: '',\n  referrer: 'about:client',\n  referrerPolicy: '',\n  mode: 'cors',\n  credentials: 'same-origin',\n  cache: 'default',\n  redirect: 'follow',\n  integrity: '',\n  keepalive: false,\n  isReloadNavigation: false,\n  isHistoryNavigation: false,\n  signal: AbortSignal {}\n}",
+    "reason": "Node's EventTarget keeps its listeners in enumerable symbol-keyed own properties, so an AbortSignal past the depth, whose inspect.custom returns it, prints as [AbortSignal]; Ramune's keeps them internal, and an object without own keys prints AbortSignal {}"
+  },
+  "58": {
+    "result": "{ a: AbortController { signal: AbortSignal {} } }",
+    "reason": "Node's EventTarget keeps its listeners in enumerable symbol-keyed own properties, so an AbortSignal past the depth, whose inspect.custom returns it, prints as [AbortSignal]; Ramune's keeps them internal, and an object without own keys prints AbortSignal {}"
+  },
+  "99": {
+    "result": "PerformanceMark {\n  name: 'm1',\n  entryType: 'mark',\n  startTime: 5,\n  duration: 0,\n  navigationId: 0\n}",
+    "reason": "inspect shows the entry's toJSON() as Node's does; Ramune's is the standard's default toJSON (PerformanceEntry's attributes, navigationId included), where Node's adds detail for marks and measures"
+  },
+  "100": {
+    "result": "PerformanceMeasure {\n  name: 'm2',\n  entryType: 'measure',\n  startTime: 1,\n  duration: 2,\n  navigationId: 0\n}",
+    "reason": "inspect shows the entry's toJSON() as Node's does; Ramune's is the standard's default toJSON (PerformanceEntry's attributes, navigationId included), where Node's adds detail for marks and measures"
+  },
+  "102": {
+    "result": "\"PerformanceMark { name: 'm3', entryType: 'mark', startTime: T, duration: 0, navigationId: 0 }\"",
+    "reason": "inspect shows the entry's toJSON() as Node's does; Ramune's is the standard's default toJSON (PerformanceEntry's attributes, navigationId included), where Node's adds detail for marks and measures"
+  }
+}

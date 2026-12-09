@@ -291,6 +291,12 @@ function cloneDOMException(value) {
 
 // --- Event ---
 
+// Node's util.inspect, which the classes' inspect.custom methods call as
+// Node's do (lib/internal/event_target.js, abort_controller.js); the
+// inspect module loads on first use.
+var ramuneUtil = globalThis.__ramuneUtil;
+var customInspectSymbol = Symbol.for('nodejs.util.inspect.custom');
+
 var eventStates = new WeakMap();
 
 function eventStateOf(object, operation) {
@@ -339,6 +345,24 @@ class Event {
 		Object.defineProperty(this, 'isTrusted', {
 			get: eventIsTrustedGetter, enumerable: true, configurable: false
 		});
+	}
+	[customInspectSymbol](depth, options) {
+		var state = eventStateOf(this, 'Event inspect');
+		var name = this.constructor.name;
+		if (depth < 0)
+			return name;
+
+		var opts = {
+			...options,
+			depth: Number.isInteger(options.depth) ? options.depth - 1 : options.depth,
+		};
+
+		return name + ' ' + ramuneUtil.load().inspect({
+			type: state.type,
+			defaultPrevented: state.canceled,
+			cancelable: state.cancelable,
+			timeStamp: state.timeStamp,
+		}, opts);
 	}
 	get type() { return eventStateOf(this, 'type getter').type; }
 	get target() { return eventStateOf(this, 'target getter').target; }
@@ -787,6 +811,18 @@ class EventTarget {
 	dispatchEvent(event) {
 		return dispatchEventImpl(this, event, false);
 	}
+	[customInspectSymbol](depth, options) {
+		var name = this.constructor.name;
+		if (depth < 0)
+			return name;
+
+		var opts = {
+			...options,
+			depth: Number.isInteger(options.depth) ? options.depth - 1 : options.depth,
+		};
+
+		return name + ' ' + ramuneUtil.load().inspect({}, opts);
+	}
 }
 defineToStringTag(EventTarget.prototype, 'EventTarget');
 Object.defineProperty(EventTarget.prototype, 'constructor', {
@@ -975,6 +1011,18 @@ function createAbortSignal() {
 	return new AbortSignal(abortSignalToken);
 }
 
+// AbortSignal's and AbortController's.
+function abortInspect(self, obj, depth, options) {
+	if (depth < 0)
+		return self;
+
+	var opts = {
+		...options,
+		depth: options.depth === null ? null : options.depth - 1,
+	};
+
+	return self.constructor.name + ' ' + ramuneUtil.load().inspect(obj, opts);
+}
 class AbortSignal extends EventTarget {
 	constructor(token) {
 		super();
@@ -987,6 +1035,11 @@ class AbortSignal extends EventTarget {
 	throwIfAborted() {
 		var state = abortSignalStateOf(this);
 		if (state.aborted) throw state.reason;
+	}
+	[customInspectSymbol](depth, options) {
+		return abortInspect(this, {
+			aborted: this.aborted,
+		}, depth, options);
 	}
 	static abort(reason) {
 		if (arguments.length === 0 || reason === undefined) reason = makeAbortError();
@@ -1096,6 +1149,11 @@ class AbortController {
 		if (!state) throw new TypeError('AbortController abort called on an incompatible object');
 		if (arguments.length === 0 || reason === undefined) reason = makeAbortError();
 		abortSignalImpl(abortSignalStates.get(state.signal), reason);
+	}
+	[customInspectSymbol](depth, options) {
+		return abortInspect(this, {
+			signal: this.signal,
+		}, depth, options);
 	}
 }
 defineToStringTag(AbortController.prototype, 'AbortController');

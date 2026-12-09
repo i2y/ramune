@@ -418,6 +418,12 @@ func webEncodingJSSource(utf8InJS bool) string {
 		return { read: read, written: written };
 	}
 
+	// Node's util.inspect, which the classes' inspect.custom methods call as
+	// Node's do (lib/internal/encoding.js); the inspect module loads on
+	// first use.
+	var ramuneUtil = g.__ramuneUtil;
+	var customInspectSymbol = Symbol.for('nodejs.util.inspect.custom');
+
 	class TextDecoder {
 		#encoding;
 		#fatal;
@@ -479,6 +485,20 @@ func webEncodingJSSource(utf8InJS bool) string {
 			if (errored && this.#fatal) throw new TypeError('The encoded data was not valid');
 			return text;
 		}
+		// Node's. With showHidden, Node's also shows its decoder's internal
+		// flags and handle, which this decoder does not have.
+		[customInspectSymbol](depth, opts) {
+			if (!(#state in this)) incompatible('TextDecoder');
+			if (typeof depth === 'number' && depth < 0)
+				return this;
+			const constructor = ramuneUtil.requireNode('internal/util').getConstructorOf(this) || TextDecoder;
+			const obj = { __proto__: { constructor } };
+			obj.encoding = this.encoding;
+			obj.fatal = this.fatal;
+			obj.ignoreBOM = this.ignoreBOM;
+			const { inspect } = ramuneUtil.load();
+			return constructor.name + ' ' + inspect(obj);
+		}
 	}
 
 	class TextEncoder {
@@ -509,6 +529,18 @@ func webEncodingJSSource(utf8InJS bool) string {
 			var written = ((packed[4] << 24) | (packed[5] << 16) | (packed[6] << 8) | packed[7]) >>> 0;
 			if (written > 0) call(typedArraySet, destination, new NativeUint8Array(call(typedArrayBuffer, packed), 8, written));
 			return { read: read, written: written };
+		}
+		// Node's.
+		[customInspectSymbol](depth, opts) {
+			if (typeof depth === 'number' && depth < 0)
+				return this;
+			const ctor = ramuneUtil.requireNode('internal/util').getConstructorOf(this);
+			const obj = { __proto__: {
+				constructor: ctor === null ? TextEncoder : ctor,
+			} };
+			if (!(#brand in this)) incompatible('TextEncoder');
+			obj.encoding = 'utf-8';
+			return ramuneUtil.load().inspect(obj, opts);
 		}
 	}
 
@@ -631,6 +663,11 @@ func webEncodingStreamsJSSource() string {
 		Object.defineProperty(g, name, { value: cls, writable: true, enumerable: false, configurable: true });
 	}
 
+	// Node's util.inspect of the two classes (lib/internal/webstreams/
+	// encoding.js), through the Web Streams' customInspect.
+	var customInspectSymbol = Symbol.for('nodejs.util.inspect.custom');
+	var customInspect = g.__ramuneWebInternal.streams.customInspect;
+
 	class TextDecoderStream {
 		#decoder;
 		#transform;
@@ -670,6 +707,16 @@ func webEncodingStreamsJSSource() string {
 		get writable() {
 			if (!(#transform in this)) incompatible('TextDecoderStream');
 			return this.#transform.writable;
+		}
+		[customInspectSymbol](depth, options) {
+			if (!(#transform in this)) incompatible('TextDecoderStream');
+			return customInspect(depth, options, 'TextDecoderStream', {
+				encoding: this.#decoder.encoding,
+				fatal: this.#decoder.fatal,
+				ignoreBOM: this.#decoder.ignoreBOM,
+				readable: this.#transform.readable,
+				writable: this.#transform.writable,
+			});
 		}
 	}
 
@@ -714,6 +761,14 @@ func webEncodingStreamsJSSource() string {
 		get writable() {
 			if (!(#transform in this)) incompatible('TextEncoderStream');
 			return this.#transform.writable;
+		}
+		[customInspectSymbol](depth, options) {
+			if (!(#transform in this)) incompatible('TextEncoderStream');
+			return customInspect(depth, options, 'TextEncoderStream', {
+				encoding: 'utf-8',
+				readable: this.#transform.readable,
+				writable: this.#transform.writable,
+			});
 		}
 	}
 

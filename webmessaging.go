@@ -931,6 +931,12 @@ defineGlobal('MessageChannel', MessageChannel);
 var broadcastChannels = [];
 var broadcastChannelStates = new WeakMap();
 
+// Node's util.inspect, which BroadcastChannel's inspect.custom calls as
+// Node's does (lib/internal/worker/io.js); the inspect module loads on first
+// use.
+var ramuneUtil = globalThis.__ramuneUtil;
+var customInspectSymbol = Symbol.for('nodejs.util.inspect.custom');
+
 function broadcastChannelStateOf(object) {
 	var state = broadcastChannelStates.get(object);
 	if (!state) throw codedTypeError('ERR_INVALID_THIS', 'Value of "this" must be of type BroadcastChannel');
@@ -997,6 +1003,22 @@ class BroadcastChannel extends EventTarget {
 		state.closed = true;
 		var i = broadcastChannels.indexOf(this);
 		if (i >= 0) broadcastChannels.splice(i, 1);
+	}
+	// Node's: active until it is closed.
+	[customInspectSymbol](depth, options) {
+		var state = broadcastChannelStateOf(this);
+		if (depth < 0)
+			return 'BroadcastChannel';
+
+		const opts = {
+			...options,
+			depth: options.depth == null ? null : options.depth - 1,
+		};
+
+		return 'BroadcastChannel ' + ramuneUtil.load().inspect({
+			name: state.name,
+			active: !state.closed,
+		}, opts);
 	}
 }
 defineToStringTag(BroadcastChannel.prototype, 'BroadcastChannel');

@@ -23,7 +23,7 @@ fmt.Printf("%q\n", errOut.String()) // "oops\n"
 
 `console` は、Node.js 互換の有無にかかわらず、両方のエンジンで Console Standard を実装しています。19 の操作はすべてそろっています。`log`、`info`、`debug`、`error`、`warn`、`assert`、`clear`、`count`、`countReset`、`dir`、`dirxml`、`group`、`groupCollapsed`、`groupEnd`、`table`、`time`、`timeLog`、`timeEnd`、`trace` です。ブラウザや Node.js と同じく `profile`、`profileEnd`、`timeStamp` もあります。ただし、これらはプロファイラに報告するためのもので、Ramune にはプロファイラがないため何もしません。
 
-オブジェクトは、`util.inspect` と同じ Node.js 互換のインスペクタで表示されます。書式文字列は `util.format` ではなく Console Standard に従います。そのため `console.log('%d', 42.5)` は `42` を、`console.log('%s', { a: 1 })` は `[object Object]` を出力します。`util.format` なら `42.5` と `{ a: 1 }` になります。
+オブジェクトは、`util.inspect` と同じ Node.js 互換のインスペクタで表示されます。`URL`、`Headers`、`Request`、`Response`、`Blob`、Web Streams、`CryptoKey` など Web プラットフォームのクラスのオブジェクトは、Node と undici のものと同じ `util.inspect.custom` メソッドを通して、Node.js と同じように表示されます。書式文字列は `util.format` ではなく Console Standard に従います。そのため `console.log('%d', 42.5)` は `42` を、`console.log('%s', { a: 1 })` は `[object Object]` を出力します。`util.format` なら `42.5` と `{ a: 1 }` になります。
 
 インスペクタで表示する値には、Node.js と同じ条件で色が付きます。出力先（標準出力。`error`、`warn`、`trace`、`assert` では標準エラー出力）が 2 色より多く使えるターミナルのときか、`FORCE_COLOR` で色を指定したときです。出力先がターミナルになるのは、書き込み先が既定の `os.Stdout` や `os.Stderr` でそれがターミナルのときか、`WithStdout` や `WithStderr` に渡した `*os.File` がターミナルのときです。`bytes.Buffer` などそれ以外の `io.Writer` は、プロセス自身の出力がどうであれターミナルではありません。`NodeCompat()` を指定したときの `process.stdout.isTTY` と `process.stderr.isTTY` も、同じ規則に従います。`FORCE_COLOR` が空文字列、`1`、`true` なら 16 色、`2` なら 256 色、`3` なら 1600 万色で、出力先がターミナルでなくても色が付きます。それ以外の値なら色は付きません。`FORCE_COLOR` がなければ、空でない `NO_COLOR` か `NODE_DISABLE_COLORS`、または `TERM=dumb` で色が付かなくなり、それ以外の色数は Node.js が読むターミナルの変数（`TERM`、`COLORTERM`、`TERM_PROGRAM`、`TMUX`、CI サービスの変数）で決まります。console はこれらを Go のプロセスの環境変数から読みます。`NodeCompat()` を指定したときは `process.env` から読みます。
 
@@ -41,6 +41,10 @@ fmt.Printf("%q\n", errOut.String()) // "oops\n"
     - WeakMap と WeakSet のエントリは、`showHidden` を付けても `<items unknown>` と表示されます。
     - インスタンスのプロトタイプを `null` に置き換えると、元のクラス名が失われます。Node の `[A: null prototype]` は `[Object: null prototype]` になります。
     - エラーのスタックフレームの文字列はホストのエンジンが作るので、V8 の出力とバイト単位では一致しません。JavaScriptCore のフレームは、表示する前に V8 の形に変換します。
+    - `Headers` は名前を小文字で表示します。Node.js は、名前ごとに最初のヘッダの大文字小文字を保ちます。
+    - `PerformanceMark` と `PerformanceMeasure` は、標準の `toJSON()` の結果を表示します。`navigationId` があり、`detail` はありません。
+    - `depth` より深い位置の `AbortSignal` と `Blob` は、`[AbortSignal]` や `[Blob]` ではなく、`AbortSignal {}` や `Blob {}` と表示されます。
+    - HMAC の `CryptoKey` の `algorithm` は、Web IDL が辞書に定める順に `hash` を `length` より先に並べます。`Blob.prototype` は、File API の順に `size` を `type` より先に並べます。
 
 ## ガベージコレクタを調整する {#tune-the-garbage-collector}
 

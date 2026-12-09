@@ -46,7 +46,7 @@ func runInspectCorpus(t *testing.T, corpus, nodeJSON, pinnedJSON string) {
 	if err := json.Unmarshal(readInspectTestdata(t, nodeJSON), &want); err != nil {
 		t.Fatalf("node fixture: %v", err)
 	}
-	pinned := map[string]string{}
+	pinned := map[string]json.RawMessage{}
 	if err := json.Unmarshal(readInspectTestdata(t, pinnedJSON), &pinned); err != nil {
 		t.Fatalf("pinned fixture: %v", err)
 	}
@@ -57,7 +57,7 @@ func runInspectCorpus(t *testing.T, corpus, nodeJSON, pinnedJSON string) {
 	for i := range want {
 		expected := want[i]
 		if pin, ok := pinned[strconv.Itoa(i)]; ok {
-			expected = pin
+			expected = pinnedInspectResult(t, i, pin)
 		}
 		if got[i] != expected {
 			mismatches++
@@ -67,6 +67,24 @@ func runInspectCorpus(t *testing.T, corpus, nodeJSON, pinnedJSON string) {
 	if mismatches != 0 {
 		t.Fatalf("%d corpus mismatches", mismatches)
 	}
+}
+
+// pinnedInspectResult is a pinned case's result: a string, or the result
+// with the reason it differs from Node's, {"result": ..., "reason": ...}.
+func pinnedInspectResult(t *testing.T, i int, pin json.RawMessage) string {
+	t.Helper()
+	var result string
+	if json.Unmarshal(pin, &result) == nil {
+		return result
+	}
+	var withReason struct {
+		Result *string `json:"result"`
+		Reason string  `json:"reason"`
+	}
+	if err := json.Unmarshal(pin, &withReason); err != nil || withReason.Result == nil || withReason.Reason == "" {
+		t.Fatalf("pinned case %d is neither a string nor a result with its reason: %s", i, pin)
+	}
+	return *withReason.Result
 }
 
 func TestInspectNodeCorpus1(t *testing.T) {
@@ -82,6 +100,16 @@ func TestInspectNodeCorpus2(t *testing.T) {
 		runInspectCorpus(t, "cases2.js", "node2.json", "pinned_ekuma2.json")
 	} else {
 		runInspectCorpus(t, "cases2.js", "node2.json", "pinned_jsc2.json")
+	}
+}
+
+// The web platform's objects, which Node shows through each class's
+// inspect.custom.
+func TestInspectNodeCorpus3(t *testing.T) {
+	if testBackendEkuma {
+		runInspectCorpus(t, "cases3.js", "node3.json", "pinned_ekuma3.json")
+	} else {
+		runInspectCorpus(t, "cases3.js", "node3.json", "pinned_jsc3.json")
 	}
 }
 

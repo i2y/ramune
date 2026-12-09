@@ -486,6 +486,110 @@ hideMethod(URL, 'canParse', function(url, base) {
 	return parseURLArguments(url, base, false) !== null;
 }, 1, ['url']);
 
+// Node's util.inspect of URLs, search parameters and their iterators
+// (lib/internal/url.js); the inspect module loads on first use. Node's URL
+// also shows its URLContext with showHidden, which Ramune does not have.
+var ramuneUtil = globalThis.__ramuneUtil;
+var customInspectSymbol = Symbol.for('nodejs.util.inspect.custom');
+function nodeInspect(value, options) {
+	return ramuneUtil.load().inspect(value, options);
+}
+// The inspect.custom method of methods, as a class method of proto.
+function defineInspect(proto, methods) {
+	Object.defineProperty(proto, customInspectSymbol, {
+		value: methods[customInspectSymbol], writable: true, enumerable: false, configurable: true
+	});
+}
+defineInspect(spIteratorPrototype, {
+	[customInspectSymbol](recurseTimes, ctx) {
+		var state = spIteratorStates.get(Object(this));
+		if (state === undefined)
+			throw nodeErrorOr('ERR_INVALID_THIS', ['URLSearchParamsIterator'], typeError('Illegal invocation'));
+
+		if (typeof recurseTimes === 'number' && recurseTimes < 0)
+			return ctx.stylize('[Object]', 'special');
+
+		var innerOpts = { ...ctx };
+		if (recurseTimes !== null) {
+			innerOpts.depth = recurseTimes - 1;
+		}
+		// The pairs from the iterator's place on: Node's list is flat, with
+		// an index twice this one.
+		var list = spBrand(state.target)[LIST];
+		var output = [];
+		for (var i = state.index; i < list.length; i++) {
+			if (state.kind === 'keys') output.push(list[i][0]);
+			else output.push(state.kind === 'values' ? list[i][1] : [list[i][0], list[i][1]]);
+		}
+		var hasBreak = nodeInspect(output, innerOpts).includes('\n');
+		var outputStrs = output.map(function(p) { return nodeInspect(p, innerOpts); });
+		var outputStr;
+		if (hasBreak) {
+			outputStr = '\n  ' + outputStrs.join(',\n  ');
+		} else {
+			outputStr = ' ' + outputStrs.join(', ');
+		}
+		return this[Symbol.toStringTag] + ' {' + outputStr + ' }';
+	}
+});
+defineInspect(URLSearchParams.prototype, {
+	[customInspectSymbol](recurseTimes, ctx) {
+		var list = spBrand(this)[LIST];
+
+		if (typeof recurseTimes === 'number' && recurseTimes < 0)
+			return ctx.stylize('[Object]', 'special');
+
+		var separator = ', ';
+		var innerOpts = { ...ctx };
+		if (recurseTimes !== null) {
+			innerOpts.depth = recurseTimes - 1;
+		}
+		var innerInspect = function(v) { return nodeInspect(v, innerOpts); };
+
+		var output = [];
+		for (var i = 0; i < list.length; i++)
+			output.push(innerInspect(list[i][0]) + ' => ' + innerInspect(list[i][1]));
+
+		var removeColors = ramuneUtil.requireNode('internal/util').removeColors;
+		var length = -separator.length;
+		for (var j = 0; j < output.length; j++) {
+			length += removeColors(output[j]).length + separator.length;
+		}
+		if (length > ctx.breakLength) {
+			return this.constructor.name + ' {\n' +
+			'  ' + output.join(',\n  ') + ' }';
+		} else if (output.length) {
+			return this.constructor.name + ' { ' +
+			output.join(separator) + ' }';
+		}
+		return this.constructor.name + ' {}';
+	}
+});
+defineInspect(URL.prototype, {
+	[customInspectSymbol](depth, opts) {
+		if (typeof depth === 'number' && depth < 0)
+			return this;
+
+		var constructor = ramuneUtil.requireNode('internal/util').getConstructorOf(this) || URL;
+		var obj = { __proto__: { constructor: constructor } };
+
+		obj.href = this.href;
+		obj.origin = this.origin;
+		obj.protocol = this.protocol;
+		obj.username = this.username;
+		obj.password = this.password;
+		obj.host = this.host;
+		obj.hostname = this.hostname;
+		obj.port = this.port;
+		obj.pathname = this.pathname;
+		obj.search = this.search;
+		obj.searchParams = this.searchParams;
+		obj.hash = this.hash;
+
+		return constructor.name + ' ' + nodeInspect(obj, opts);
+	}
+});
+
 function finishConstructor(ctor, name, length) {
 	try { Object.defineProperty(ctor, 'name', { value: name, configurable: true }); } catch (e) {}
 	Object.defineProperty(ctor, 'length', { value: length, configurable: true });

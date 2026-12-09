@@ -97,6 +97,20 @@ function queueTask(task) {
 // https://w3c.github.io/performance-timeline/#the-performanceentry-interface
 
 var entryToken = {};
+// Node's util.inspect, which the classes' inspect.custom methods call as
+// Node's do (lib/internal/perf); the inspect module loads on first use.
+var ramuneUtil = globalThis.__ramuneUtil;
+var customInspectSymbol = Symbol.for('nodejs.util.inspect.custom');
+// Node's: the name, then the data one level deeper.
+function inspectAs(name, data, options) {
+	const opts = {
+		...options,
+		depth: options.depth == null ? null : options.depth - 1,
+	};
+
+	return name + ' ' + ramuneUtil.load().inspect(data, opts);
+}
+
 var entryStates = new WeakMap();
 
 function entryStateOf(value) {
@@ -126,6 +140,11 @@ class PerformanceEntry {
 			name: state.name, entryType: state.entryType, startTime: state.startTime,
 			duration: state.duration, navigationId: 0
 		};
+	}
+	// Node's: the entry's JSON.
+	[customInspectSymbol](depth, options) {
+		if (depth < 0) return this;
+		return inspectAs(this.constructor.name, this.toJSON(), options);
 	}
 }
 
@@ -855,6 +874,28 @@ class PerformanceObserver {
 		state.buffer = [];
 		return records;
 	}
+	// Node's: connected while it is registered, pending while its callback
+	// is due (it has entries), and the supported types it observes.
+	[customInspectSymbol](depth, options) {
+		if (depth < 0) return this;
+		var state = observerStateOf(this);
+		var registered = registrationOf(this);
+		var entryTypes = [];
+		if (registered !== null) {
+			for (var i = 0; i < registered.options.length; i++) {
+				var types = registered.options[i].type !== undefined ? [registered.options[i].type] : registered.options[i].entryTypes;
+				for (var j = 0; j < types.length; j++) {
+					if (tupleOf(types[j]) !== null && entryTypes.indexOf(types[j]) === -1) entryTypes.push(types[j]);
+				}
+			}
+		}
+		return inspectAs('PerformanceObserver', {
+			connected: registered !== null,
+			pending: state.buffer.length > 0,
+			entryTypes: entryTypes,
+			buffer: state.buffer,
+		}, options);
+	}
 	static get supportedEntryTypes() {
 		return supportedEntryTypes;
 	}
@@ -889,6 +930,11 @@ class PerformanceObserverEntryList {
 		requireArguments(arguments.length, 1, "Failed to execute 'getEntriesByName' on 'PerformanceObserverEntryList'");
 		name = webIDLString(name);
 		return filterBuffer(entries, name, type === undefined ? null : webIDLString(type));
+	}
+	// Node's: the entries, in the order of their start times.
+	[customInspectSymbol](depth, options) {
+		if (depth < 0) return this;
+		return inspectAs('PerformanceObserverEntryList', filterBuffer(entriesOf(this), null, null), options);
 	}
 }
 

@@ -925,6 +925,8 @@ The remaining engine-dependent inspection differences are:
 - Replacing an instance's prototype with null loses the original class constructor name, so Node's `[A: null prototype]` becomes `[Object: null prototype]`.
 - Error stack frame text comes from the host engine and is not byte-identical to V8, although JavaScriptCore's native frame shape is converted to V8's shape before inspection.
 
+The web platform's objects (`URL`, `URLSearchParams`, `Headers`, `Request`, `Response`, `FormData`, `Blob`, `File`, `AbortController`, `AbortSignal`, `Event`, `EventTarget`, `TextEncoder`, `TextDecoder`, the Web Streams, `TextEncoderStream`, `TextDecoderStream`, `CompressionStream`, `DecompressionStream`, `BroadcastChannel`, `CryptoKey`, and the performance entries and observers) print as in Node.js, through the same `util.inspect.custom` methods as Node's and undici's. Four differences remain: `Headers` show their names in lowercase, where Node.js keeps the case of each name's first header; a `PerformanceMark` or `PerformanceMeasure` shows the standard's `toJSON()` result, with `navigationId` and without `detail`; an `AbortSignal` or `Blob` nested deeper than `depth` prints as `AbortSignal {}` or `Blob {}` rather than `[AbortSignal]` or `[Blob]`; and an HMAC `CryptoKey`'s `algorithm` lists `hash` before `length`, and `Blob.prototype` lists `size` before `type`, in the standards' orders.
+
 ### GC Configuration
 
 Ramune provides tunable GC settings for high-throughput HTTP servers:

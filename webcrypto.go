@@ -874,6 +874,11 @@ function keyAlgorithmObject(algorithm) {
 	return out;
 }
 
+// Node's util.inspect, which CryptoKey's inspect.custom calls as Node's
+// does (the inspect module loads on first use).
+var ramuneUtil = globalThis.__ramuneUtil;
+var customInspectSymbol = Symbol.for('nodejs.util.inspect.custom');
+
 // https://w3c.github.io/webcrypto/#cryptokey-interface
 var keyToken = {};
 var keyInternals;
@@ -915,6 +920,24 @@ class CryptoKey {
 	get usages() {
 		if (this.#usagesObject === undefined) this.#usagesObject = this.#usages.slice();
 		return this.#usagesObject;
+	}
+
+	// Node's (lib/internal/crypto/keys.js): the key's attributes.
+	[customInspectSymbol](depth, options) {
+		if (depth < 0)
+			return this;
+
+		const opts = {
+			...options,
+			depth: options.depth == null ? null : options.depth - 1,
+		};
+
+		return 'CryptoKey ' + ramuneUtil.load().inspect({
+			type: this.type,
+			extractable: this.extractable,
+			algorithm: this.algorithm,
+			usages: this.usages,
+		}, opts);
 	}
 
 	static {
