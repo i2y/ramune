@@ -62,6 +62,7 @@ test:
 	go test -count=1 -timeout 120s ./internal/bigmod
 	go test -count=1 -timeout 120s ./tsgotranspile
 	go test -count=1 -timeout 120s ./workers
+	go test -count=1 -timeout 300s ./internal/gotranspiler/... ./jsrt
 
 # The tests on JavaScriptCore (-tags jsc). The toolchain tests build the
 # ramune binary with the same tags, so lint configs are evaluated on
@@ -76,6 +77,7 @@ test-jsc:
 	go test -tags jsc $(TESTEXEC) -count=1 -timeout 120s ./cmd/ramune
 	go test -tags jsc -count=1 -timeout 300s ./cmd/ramune-toolchain
 	go test -tags jsc $(TESTEXEC) -count=1 -timeout 120s ./workers
+	go test -tags jsc $(TESTEXEC) -count=1 -timeout 300s ./internal/gotranspiler/... ./jsrt
 
 # Simulates a downstream consumer resolving Ramune through go.mod.
 # Uses a local-path replace so the working tree is picked up, but the
