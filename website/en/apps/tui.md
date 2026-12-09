@@ -49,7 +49,7 @@ This is the Elm architecture that Bubbletea uses:
 - `update(model, msg)` gets the current model and one message (a key press, a resize, a tick) and returns the next model. Return `Ramune.tui.Cmd.quit(model)` to end the program.
 - `view(model)` turns the model into the string that fills the terminal.
 
-`Ramune.tui.run` runs a Bubbletea program in Go and calls your functions for each event. Its Promise resolves with the final model when the program ends. In `.tsx` files that you run with `ramune run`, JSX compiles to `Ramune.tui.h` calls automatically, so components are plain functions that return strings.
+`Ramune.tui.run` runs a Bubbletea program in Go and calls your functions for each event. Its Promise resolves with the final model when the program ends, and the last frame stays in the terminal, unless the program uses the alternate screen (`fullscreen: true`, below). In `.tsx` files that you run with `ramune run`, JSX compiles to `Ramune.tui.h` calls automatically, so components are plain functions that return strings.
 
 !!! note "Keep the model plain data"
     The model travels between `update` calls as JSON. Use objects, arrays, strings, numbers and booleans: a `Map`, a `Date` or a function in the model does not survive the trip.
@@ -58,7 +58,7 @@ Messages have a `type`:
 
 | `type` | Fields | When |
 |---|---|---|
-| `"key"` | `key` (such as `"a"`, `"up"`, `"enter"`, `"ctrl+c"`, `" "` for space), `runes`, `alt` | A key press |
+| `"key"` | `key` (such as `"a"`, `"up"`, `"enter"`, `"ctrl+c"`, `" "` for space), `runes` (the text typed or pasted), `runesKey` (`true` for text, not for a key pressed with Alt), `paste` (`true` for pasted text), `alt` | A key press, or text typed or pasted |
 | `"resize"` | `width`, `height` | The terminal changes size |
 | `"mouse"` | `x`, `y`, `button`, `alt`, `ctrl`, `shift` | Mouse events, with `run({ ..., mouse: true })` |
 | Your own | Anything | `Ramune.tui.dispatch(msg)` and the `Cmd` helpers below |
@@ -129,7 +129,7 @@ The widgets follow bubbles and huh. They are stateless renderers: your model hol
 | `Paginator` | Page dots or numbers | `Ramune.tui.paginator` |
 | `Stopwatch`, `Timer` | Elapsed and remaining time | `Ramune.tui.stopwatch`, `Ramune.tui.timer` |
 
-A helper's `handleKey(state, msg)` returns the new state for a key it handles (and `null` for any other key), so text editing stays a one-liner in `update`. Without JSX, call a component as a function: `Ramune.tui.Box({ border: "rounded" }, [child])`.
+A helper's `handleKey(state, msg)` returns the new state for a key it handles (and `null` for any other key), so text editing stays a one-liner in `update`. The input, textarea and form helpers insert all the text of a message, so pasted text arrives whole: a textarea keeps its line breaks, and an input turns tabs and line breaks into spaces. Without JSX, call a component as a function: `Ramune.tui.Box({ border: "rounded" }, [child])`.
 
 ## Run timers and async work
 
@@ -154,14 +154,16 @@ The `Cmd` helpers send messages to `update`:
 
 | Helper | Does |
 |---|---|
-| `Cmd.every(ms, msg)` | Sends `msg` every `ms` milliseconds (`msg` can be a function that returns one); stop it with `Cmd.cancelEvery(token)` |
-| `Cmd.delay(ms, msg)` | Sends `msg` once after `ms`; cancel with `Cmd.cancelDelay(token)` |
+| `Cmd.every(ms, msg)` | Sends `msg` every `ms` milliseconds (`msg` can be a function that returns one, called each time); stop it with `Cmd.cancelEvery(token)` |
+| `Cmd.delay(ms, msg)` | Sends `msg` (or what a function returns) once after `ms`; cancel with `Cmd.cancelDelay(token)` |
 | `Cmd.fromPromise(p, onResolve, onReject)` | Sends the message that `onResolve(value)` or `onReject(error)` returns when `p` settles |
 | `Cmd.quit(model)` | Returned from `update`: ends the program with this model |
 | `Ramune.tui.dispatch(msg)` | Sends `msg` now |
+| `Ramune.tui.quit()` | Ends the program after the messages sent before it (every program `run` started, if several run) |
 
-!!! note "Send messages once the program runs"
-    In this release, a message sent before `run` has started its program can hang it, for example from `Cmd.fromPromise` with a Promise that is already resolved. Messages from timers, from Promises that settle later and from `update` itself are fine.
+When the function given to a helper returns `null` or `undefined`, the helper sends nothing.
+
+The messages you send reach `update` one at a time, in the order you sent them, also when `update` itself sends one. A message sent after `run` has been called waits until the program has started. A message sent while no program runs is dropped, and so are the messages still waiting when the program quits.
 
 ## Bind keys and chords
 
@@ -184,7 +186,7 @@ function update(model: { selected: number }, msg: { type: string; key?: string }
 
 Show the bindings with `<Help keys={keys.helpEntries()} />`, which renders `↓/j down • gg top • q quit`.
 
-A key written with a space, such as `"g g"`, is a chord: press `g`, then `g` again within 800 ms (change it with `keymap(bindings, { staleMs })`). `keys.match(msg)` returns the name of the binding that fired, or `null`. `keys.matches(msg, name)` checks a single key press, and `keys.setDisabled(name, true)` turns a binding off.
+A key written with a space, such as `"g g"`, is a chord: press `g`, then `g` again within 800 ms (change it with `keymap(bindings, { staleMs })`). `" "` on its own is the space key. `keys.match(msg)` returns the name of the binding that fired, or `null`. `keys.matches(msg, name)` checks a single key press, and `keys.setDisabled(name, true)` turns a binding off.
 
 ## Render Markdown
 
@@ -216,10 +218,7 @@ In another terminal:
 $ ssh -p 2222 anyone@localhost
 ```
 
-Every connection runs its own program with its own model; `init`, `update` and `view` are shared. `hostKeyPath` keeps the server's host key in a file (created on first start), so clients see the same key after a restart; without it the server makes a new key each time it starts.
-
-!!! warning "Known issue in 0.24.3"
-    Without `hostKeyPath`, the server keeps its key in the files `id_ed25519` and `id_ed25519.pub` in the working directory (created on first start). Set `hostKeyPath` to choose where the key goes. `addr` defaults to `":2222"`. To stop the server from code, take its id from the `onStart(id)` option and call `Ramune.tui.stopSSH(id)`.
+Every connection runs its own program with its own model; `init`, `update` and `view` are shared. `hostKeyPath` keeps the server's host key in a file (created on first start), so clients see the same key after a restart; without it the server makes a new key each time it starts and keeps it in memory, writing no file. `addr` defaults to `":2222"`. To stop the server from code, take its id from the `onStart(id)` option and call `Ramune.tui.stopSSH(id)`.
 
 !!! warning "No authentication"
     The SSH server accepts every connection, whatever the user name. Listen on `127.0.0.1` unless you mean to open the app to everyone who can reach the port.

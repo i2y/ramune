@@ -161,16 +161,19 @@ ramune run shot.js
 | メソッド | 動作 |
 |---|---|
 | `navigate(url)` | ページを読み込む。ページの load イベントが発生したときに解決する（遅くとも 30 秒後には解決する） |
-| `evaluate(expression)` | ページの中で式を評価し、その値で解決する（値が Promise なら、その結果を待つ） |
+| `evaluate(expression)` | ページの中で式を評価し、その値で解決する（値が Promise なら、その結果を待つ）。例外が起きると、そのメッセージ（`TypeError: boom` など）で拒否する |
 | `screenshot({ format, quality, fullPage })` | 画像を `Buffer` として返して解決する。既定は PNG で、`format: "jpeg"` なら `quality` も指定できる |
 | `click(x, y, { button })` | ページの 1 点をクリックする |
 | `type(text)` | フォーカスのある要素に文字を入力する |
 | `press(key, { modifiers })` | キーを押す（押し下げてから離す） |
 | `scroll(dx, dy)`、`resize(width, height)` | スクロールする。ビューポートの大きさを変える |
-| `back()`、`forward()`、`reload()` | 履歴を戻る、進む。再読み込みする |
+| `back()`、`forward()` | 履歴を戻る、進む。移動先のページが読み込まれたときに解決する。バックフォワードキャッシュから戻したページでも同じ（遅くとも 30 秒後には解決し、移動先がなければすぐに解決する） |
+| `reload()` | ページを再読み込みする |
 | `cdp(method, params)` | 任意の DevTools Protocol のコマンドを送り、その結果で解決する |
 
-`close()` は Chrome を止めます。`using wv = new Bun.WebView()` と書けばブロックの終わりで閉じ（Ekuma の場合。JSC には `using` 宣言がないので、`wv[Symbol.dispose]()` か `close()` を呼びます）、`Bun.WebView.closeAll()` はすべてのビューを閉じます。ビューが今どのページにいて、読み込み中かどうかは、`wv.url` と `wv.loading` でわかります。ページのタイトルは、`document.title` を評価して取ります。ページの移動を追うには、`wv.onNavigated = (url) => ...` と `wv.onNavigationFailed = (err) => ...` を設定します。
+`close()` は Chrome を止めます。`using wv = new Bun.WebView()` と書けばブロックの終わりで閉じ（Ekuma の場合。JSC には `using` 宣言がないので、`wv[Symbol.dispose]()` か `close()` を呼びます）、`Bun.WebView.closeAll()` はすべてのビューを閉じます。Chrome は、プログラムがどのように終わっても、一緒に終わります。Chrome はそれぞれ専用の一時ディレクトリにプロファイルを置きます。macOS と Linux では、Chrome が終了するときにそのディレクトリを消します。
+
+ビューが今どのページにいて、読み込み中かどうかは、`wv.url`、`wv.title`、`wv.loading` でわかります。`wv.title` は、ページのタイトルが変わるとそれに合わせて変わります。ページの移動を追うには、`wv.onNavigated = (url, title) => ...` と `wv.onNavigationFailed = (err) => ...` を設定します。
 
 Ramune は、Chrome か Chromium をよくある場所から探します。macOS の `Google Chrome` と `Chromium` のアプリと、`PATH` にある `google-chrome`、`google-chrome-stable`、`chromium-browser`、`chromium` です。別のブラウザを使うには、`CHROME_PATH` にそのブラウザの実行ファイルを指定します。Windows では `chrome.exe` のパスを指定します。
 

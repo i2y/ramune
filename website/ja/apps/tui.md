@@ -49,7 +49,7 @@ ramune run counter.tsx
 - `update(model, msg)` は、現在のモデルとメッセージ 1 つ（キー入力、リサイズ、タイマーのティックなど）を受け取り、次のモデルを返します。プログラムを終えるには `Ramune.tui.Cmd.quit(model)` を返します。
 - `view(model)` は、モデルをターミナルに表示する文字列に変えます。
 
-`Ramune.tui.run` は Go の中で Bubbletea のプログラムを動かし、イベントのたびにこれらの関数を呼びます。プログラムが終わると、`run` の Promise が最後のモデルで解決されます。`ramune run` で動かす `.tsx` ファイルでは、JSX が自動で `Ramune.tui.h` の呼び出しにコンパイルされます。そのため、コンポーネントは文字列を返す普通の関数です。
+`Ramune.tui.run` は Go の中で Bubbletea のプログラムを動かし、イベントのたびにこれらの関数を呼びます。プログラムが終わると、`run` の Promise が最後のモデルで解決され、最後の画面はターミナルに残ります。ただし、代替スクリーン（後で説明する `fullscreen: true`）を使うプログラムでは残りません。`ramune run` で動かす `.tsx` ファイルでは、JSX が自動で `Ramune.tui.h` の呼び出しにコンパイルされます。そのため、コンポーネントは文字列を返す普通の関数です。
 
 !!! note "モデルはただのデータにする"
     モデルは、`update` の呼び出しから次の呼び出しへ JSON として渡ります。オブジェクト、配列、文字列、数値、真偽値を使ってください。モデルに入れた `Map`、`Date`、関数は、元のままでは残りません。
@@ -58,7 +58,7 @@ ramune run counter.tsx
 
 | `type` | フィールド | 届くとき |
 |---|---|---|
-| `"key"` | `key`（`"a"`、`"up"`、`"enter"`、`"ctrl+c"`、スペースなら `" "` など）、`runes`、`alt` | キーが押されたとき |
+| `"key"` | `key`（`"a"`、`"up"`、`"enter"`、`"ctrl+c"`、スペースなら `" "` など）、`runes`（入力または貼り付けた文字列）、`runesKey`（文字の入力なら `true`。Alt と一緒に押したキーでは `false`）、`paste`（貼り付けなら `true`）、`alt` | キーが押されたとき、文字を入力または貼り付けたとき |
 | `"resize"` | `width`、`height` | ターミナルの大きさが変わったとき |
 | `"mouse"` | `x`、`y`、`button`、`alt`、`ctrl`、`shift` | マウスのイベント。`run({ ..., mouse: true })` のとき |
 | 独自の型 | 何でもよい | `Ramune.tui.dispatch(msg)` や、後で説明する `Cmd` のヘルパーで送ったとき |
@@ -129,7 +129,7 @@ function view(model: { selected: number }): string {
 | `Paginator` | ページを表す点か番号 | `Ramune.tui.paginator` |
 | `Stopwatch`、`Timer` | 経過時間と残り時間 | `Ramune.tui.stopwatch`、`Ramune.tui.timer` |
 
-ヘルパーの `handleKey(state, msg)` は、扱うキーなら新しい状態を返し、それ以外のキーなら `null` を返します。そのため、テキストの編集は `update` の中の 1 行で済みます。JSX を使わないなら、コンポーネントを関数として呼びます（`Ramune.tui.Box({ border: "rounded" }, [child])`）。
+ヘルパーの `handleKey(state, msg)` は、扱うキーなら新しい状態を返し、それ以外のキーなら `null` を返します。そのため、テキストの編集は `update` の中の 1 行で済みます。input、textarea、form のヘルパーは、メッセージの文字列をまとめて挿入するので、貼り付けた文字列も欠けずに入ります。textarea は改行をそのまま保ち、input はタブと改行を空白に変えます。JSX を使わないなら、コンポーネントを関数として呼びます（`Ramune.tui.Box({ border: "rounded" }, [child])`）。
 
 ## タイマーと非同期の処理を動かす {#run-timers-and-async-work}
 
@@ -154,14 +154,16 @@ Ramune.tui.run({ init, update, view }).then(() => Ramune.tui.Cmd.cancelEvery(tic
 
 | ヘルパー | 動作 |
 |---|---|
-| `Cmd.every(ms, msg)` | `ms` ミリ秒ごとに `msg` を送る（`msg` はメッセージを返す関数でもよい）。止めるには `Cmd.cancelEvery(token)` |
-| `Cmd.delay(ms, msg)` | `ms` ミリ秒後に `msg` を 1 回送る。取り消すには `Cmd.cancelDelay(token)` |
+| `Cmd.every(ms, msg)` | `ms` ミリ秒ごとに `msg` を送る（`msg` はメッセージを返す関数でもよく、毎回呼ばれる）。止めるには `Cmd.cancelEvery(token)` |
+| `Cmd.delay(ms, msg)` | `ms` ミリ秒後に `msg`（または関数が返すもの）を 1 回送る。取り消すには `Cmd.cancelDelay(token)` |
 | `Cmd.fromPromise(p, onResolve, onReject)` | `p` が決着したら、`onResolve(value)` か `onReject(error)` が返すメッセージを送る |
 | `Cmd.quit(model)` | `update` から返す。このモデルでプログラムを終える |
 | `Ramune.tui.dispatch(msg)` | `msg` をすぐに送る |
+| `Ramune.tui.quit()` | それより前に送ったメッセージを処理してから、プログラムを終える（複数動いていれば、`run` で始めたすべてのプログラム） |
 
-!!! note "メッセージはプログラムが動き出してから送る"
-    現在のリリースでは、`run` がプログラムを始める前に送ったメッセージで、プログラムが固まることがあります。たとえば、すでに解決済みの Promise を `Cmd.fromPromise` に渡した場合です。タイマー、後から決着する Promise、`update` 自身から送るメッセージは問題ありません。
+ヘルパーに渡した関数が `null` か `undefined` を返したときは、何も送りません。
+
+送ったメッセージは、送った順に 1 つずつ `update` に届きます。`update` の中から送ったメッセージも同じです。`run` を呼んだ後、プログラムが動き出す前に送ったメッセージは、動き出すまで待ちます。プログラムが動いていないときに送ったメッセージは捨てられ、プログラムが終わる時点でまだ待っていたメッセージも捨てられます。
 
 ## キーと連続キーを割り当てる {#bind-keys-and-chords}
 
@@ -184,7 +186,7 @@ function update(model: { selected: number }, msg: { type: string; key?: string }
 
 キーバインドの一覧は `<Help keys={keys.helpEntries()} />` で表示でき、`↓/j down • gg top • q quit` のように描画されます。
 
-`"g g"` のように空白で区切って書いたキーは、連続キー（chord）です。`g` を押してから 800 ms 以内にもう一度 `g` を押すと一致します（この時間は `keymap(bindings, { staleMs })` で変えられます）。`keys.match(msg)` は、一致したバインドの名前か `null` を返します。`keys.matches(msg, name)` は、1 回のキー入力が `name` のバインドに当たるかを調べます。`keys.setDisabled(name, true)` はバインドを無効にします。
+`"g g"` のように空白で区切って書いたキーは、連続キー（chord）です。`g` を押してから 800 ms 以内にもう一度 `g` を押すと一致します（この時間は `keymap(bindings, { staleMs })` で変えられます）。`" "` だけを書くと、スペースキーになります。`keys.match(msg)` は、一致したバインドの名前か `null` を返します。`keys.matches(msg, name)` は、1 回のキー入力が `name` のバインドに当たるかを調べます。`keys.setDisabled(name, true)` はバインドを無効にします。
 
 ## Markdown を表示する {#render-markdown}
 
@@ -216,10 +218,7 @@ $ ramune run server.tsx
 $ ssh -p 2222 anyone@localhost
 ```
 
-接続ごとに別々のプログラムが、それぞれのモデルで動きます。`init`、`update`、`view` は共有されます。`hostKeyPath` を指定すると、サーバーのホスト鍵をファイルに保存するので（最初の起動で作られます）、再起動した後もクライアントには同じ鍵が見えます。指定しなければ、サーバーは起動するたびに新しい鍵を作ります。`addr` の既定は `":2222"` です。コードからサーバーを止めるには、`onStart(id)` オプションで ID を受け取り、`Ramune.tui.stopSSH(id)` を呼びます。
-
-!!! warning "0.24.3 の既知の問題"
-    `hostKeyPath` を指定しないと、サーバーは作業ディレクトリのファイル `id_ed25519` と `id_ed25519.pub` に鍵を保存します（最初の起動で作られます）。鍵の置き場所は `hostKeyPath` で指定してください。
+接続ごとに別々のプログラムが、それぞれのモデルで動きます。`init`、`update`、`view` は共有されます。`hostKeyPath` を指定すると、サーバーのホスト鍵をファイルに保存するので（最初の起動で作られます）、再起動した後もクライアントには同じ鍵が見えます。指定しなければ、サーバーは起動するたびに新しい鍵を作ってメモリに置き、ファイルには何も書きません。`addr` の既定は `":2222"` です。コードからサーバーを止めるには、`onStart(id)` オプションで ID を受け取り、`Ramune.tui.stopSSH(id)` を呼びます。
 
 !!! warning "認証はない"
     SSH サーバーは、ユーザー名に関係なく、すべての接続を受け入れます。ポートに届く人すべてにアプリを開くつもりでなければ、`127.0.0.1` で待ち受けてください。

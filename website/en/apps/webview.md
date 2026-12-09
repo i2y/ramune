@@ -161,16 +161,19 @@ Each `Bun.WebView` starts its own headless Chrome (the default size is 1280 × 7
 | Method | Does |
 |---|---|
 | `navigate(url)` | Loads a page; resolves when its load event fires, or after 30 seconds at most |
-| `evaluate(expression)` | Runs an expression in the page and resolves with its value (a Promise is awaited) |
+| `evaluate(expression)` | Runs an expression in the page and resolves with its value (a Promise is awaited); an exception rejects it with the exception's message, such as `TypeError: boom` |
 | `screenshot({ format, quality, fullPage })` | Resolves with the image as a `Buffer`: PNG by default, or `format: "jpeg"` with a `quality` |
 | `click(x, y, { button })` | Clicks at a point of the page |
 | `type(text)` | Types text into the focused element |
 | `press(key, { modifiers })` | Sends a key press (key down, then key up) |
 | `scroll(dx, dy)`, `resize(width, height)` | Scrolls; changes the viewport |
-| `back()`, `forward()`, `reload()` | Moves through history; reloads |
+| `back()`, `forward()` | Moves through history; resolves when the page has loaded, also one the back/forward cache restores (after 30 seconds at most, and at once when there is no page to go to) |
+| `reload()` | Reloads the page |
 | `cdp(method, params)` | Sends any DevTools Protocol command and resolves with its result |
 
-`close()` stops Chrome. With `using wv = new Bun.WebView()`, it closes at the end of the block (on Ekuma; JSC has no `using` declarations, so call `wv[Symbol.dispose]()` or `close()` there), and `Bun.WebView.closeAll()` closes every one. `wv.url` and `wv.loading` tell where the view is; for the page title, evaluate `document.title`. Set `wv.onNavigated = (url) => ...` and `wv.onNavigationFailed = (err) => ...` to follow navigations.
+`close()` stops Chrome. With `using wv = new Bun.WebView()`, it closes at the end of the block (on Ekuma; JSC has no `using` declarations, so call `wv[Symbol.dispose]()` or `close()` there), and `Bun.WebView.closeAll()` closes every one. Chrome also ends with your program, however the program ends. Each Chrome keeps its profile in a temporary directory of its own; on macOS and Linux, Chrome removes the directory when it shuts down.
+
+`wv.url`, `wv.title` and `wv.loading` tell where the view is; `wv.title` follows the page's title as it changes. Set `wv.onNavigated = (url, title) => ...` and `wv.onNavigationFailed = (err) => ...` to follow navigations.
 
 Ramune looks for Chrome or Chromium in the usual places: the `Google Chrome` and `Chromium` apps on macOS, and `google-chrome`, `google-chrome-stable`, `chromium-browser` or `chromium` on your `PATH`. Set `CHROME_PATH` to the browser's executable to choose another one; on Windows, set it to the path of `chrome.exe`.
 
