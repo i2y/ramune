@@ -82,7 +82,7 @@ var mapForEach = uncurryThis(mapForEachRaw);
 var setForEach = uncurryThis(setForEachRaw);
 var goStdoutRaw = globalThis.__go_stdout_raw;
 var goStderrRaw = globalThis.__go_stderr_raw;
-var goTTYIsatty = globalThis.__go_tty_isatty;
+var goStdioTTY = globalThis.__go_stdio_tty;
 var goConsoleShouldColor = globalThis.__go_console_should_color;
 var goConsoleNow = globalThis.__go_console_now;
 
@@ -460,7 +460,7 @@ var assertOp = (...args) => {
 var clearOp = () => {
 	// Console Standard clear. https://console.spec.whatwg.org/#clear
 	if (nodeClear !== null) nodeClear();
-	else if (typeof goTTYIsatty === 'function' && goTTYIsatty(1)) goStdoutRaw('\u001b[1;1H\u001b[0J');
+	else if (typeof goStdioTTY === 'function' && goStdioTTY(1) >= 0) goStdoutRaw('\u001b[1;1H\u001b[0J');
 	groupStack.length = 0;
 };
 var countOp = (...args) => {

@@ -2253,9 +2253,12 @@ func nodeCompatJSSource() string {
 		stream._isStdio = true;
 		stream.destroySoon = stream.destroy;
 		stream._destroy = stdioDestroy;
-		if (__go_tty_isatty(fd)) {
+		// A terminal only when the runtime's output goes to one: output
+		// that WithStdout or WithStderr captures, or a worker's, is not.
+		var ttyFd = __go_stdio_tty(fd);
+		if (ttyFd >= 0) {
 			var size;
-			try { size = JSON.parse(__go_tty_getsize(fd)); } catch (e) { size = { columns: 80, rows: 24 }; }
+			try { size = JSON.parse(__go_tty_getsize(ttyFd)); } catch (e) { size = { columns: 80, rows: 24 }; }
 			stream._type = 'tty';
 			stream.isTTY = true;
 			stream.columns = size.columns;
@@ -2346,7 +2349,7 @@ func nodeCompatJSSource() string {
 	function consoleClear() {
 		var stream = consoleStream('stdout');
 		if (stream === undefined && consoleStreams.stdout === stdioStreamBinding) {
-			if (!__go_tty_isatty(1)) return;
+			if (__go_stdio_tty(1) < 0) return;
 			stream = reflectApply(stdioGetters.stdout, p, []);
 		}
 		if (stream.isTTY && p.env.TERM !== 'dumb') {
@@ -2392,7 +2395,7 @@ func nodeCompatJSSource() string {
 	function stdioColorFacts(which) {
 		return {
 			__proto__: null,
-			isTTY: __go_tty_isatty(which === 'stderr' ? 2 : 1),
+			isTTY: __go_stdio_tty(which === 'stderr' ? 2 : 1) >= 0,
 			getColorDepth: function getColorDepth() {
 				var tty = ramuneUtilBridge.requireNode('internal/tty');
 				return reflectApply(tty.getColorDepth, null, arguments);
