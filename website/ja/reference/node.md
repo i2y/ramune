@@ -18,7 +18,7 @@ Ramune は Node.js のコアモジュールの大部分を備えているので�
 | `os` | 95% | Node 自身の `lib/os.js` を、Go に翻訳した libuv 1.52.1 のコードの上で動かす。macOS と Linux で、メモリ、CPU、ネットワークインターフェース、ロードアベレージ、ユーザーデータベース、優先度、並列度を扱える。Windows でも `userInfo()`、`networkInterfaces()`、優先度は Node と同じ。`os.constants` は Node と同じ |
 | `child_process` | 90% | `exec`、`execFile`、`spawnSync`、`execSync`、`execFileSync` は Node のもの。`options.stdio` も Node と同じで、pipe、ignore、inherit、ディスクリプタ番号、ディスクリプタを持つストリームを指定できる。ただし `'ipc'` はなく（fork もない）、`spawn` の stdio で最初の 3 つより後ろはパイプにできない。環境変数（`options.env` か `process.env`）と、その `PATH` からコマンドを探す方法は Node と同じ。`kill` はシグナルを送り、`exit` と `close` のイベントはプロセスを終わらせたシグナルを伝える |
 | `events` | 95% | Node 自身の `lib/events.js` |
-| `crypto` | 90% | Node 自身の `lib/crypto.js` と `internal/crypto` を Go の上で動かす。ハッシュ、HMAC、乱数、鍵導出関数、共通鍵暗号と AEAD、`KeyObject`、鍵の生成、署名、RSA 暗号、Diffie-Hellman と ECDH を扱い、非同期のジョブは libuv と同じ形のスレッドプールで動く。`crypto.subtle` は Ramune 自身の WebCrypto。X.509 証明書、`parsePKCS12`、KEM のカプセル化はなく、Go が実装していないアルゴリズム（Ed448、X448、ML-KEM-512、SLH-DSA、secp256k1、brainpool 曲線）もない |
+| `crypto` | 90% | Node 自身の `lib/crypto.js` と `internal/crypto` を Go の上で動かす。ハッシュ、HMAC、乱数、鍵導出関数、共通鍵暗号と AEAD、`KeyObject`、鍵の生成、署名、RSA 暗号、Diffie-Hellman と ECDH、KEM のカプセル化（`crypto.encapsulate`、`crypto.decapsulate`）を扱い、非同期のジョブは libuv と同じ形のスレッドプールで動く。`crypto.subtle` は Ramune 自身の WebCrypto。X.509 証明書、`parsePKCS12`、`keyObject.toCryptoKey()` はなく、Go が実装していないアルゴリズム（Ed448、X448、ML-KEM-512、SLH-DSA、secp256k1、brainpool 曲線）もない |
 | `url` | 95% | Node 自身の `lib/url.js` を、Ramune の WHATWG URL の上で動かす |
 | `stream` | 95% | Node 自身の `lib/stream.js` と内部のストリーム |
 | `Buffer` | 99% | Node 自身の `lib/buffer.js` と `string_decoder` |
