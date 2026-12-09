@@ -51,7 +51,7 @@ Stay on **Ekuma** when:
 Switch to **JavaScriptCore** when:
 
 - Your code is CPU-bound: parsing, rendering, crypto in JavaScript, number crunching.
-- You need `Intl` (`Intl.DateTimeFormat`, `Intl.NumberFormat`, collation) or fast WebAssembly.
+- You need fast WebAssembly.
 - You want the most requests per second from one worker.
 
 !!! tip "Speed up Ekuma without switching"
@@ -70,7 +70,7 @@ GOOS=windows GOARCH=arm64 go build ./...             # cross-compile, no C toolc
 The prebuilt binaries of every [release](install.md#install-a-prebuilt-binary) run on Ekuma too.
 
 !!! warning "Ship the Unicode notices"
-    Ekuma embeds Unicode data. A binary you distribute must include the Unicode license notice, and a Windows binary also the CLDR time zone notice (see the License section of [Ekuma's README](https://github.com/hajimehoshi/ekuma#license)). The release archives carry both as `THIRD_PARTY_NOTICES`; in a checkout of the repository, `scripts/ekuma-notices.sh <goos>` prints them.
+    Ekuma embeds Unicode data, and its `Intl` the data of every CLDR locale. A binary you distribute must include the Unicode license notice and the notices of the locale, collation, calendar and word break data, and a Windows binary also the CLDR time zone notice (see the License section of [Ekuma's README](https://github.com/hajimehoshi/ekuma#license)). The release archives carry them all as `THIRD_PARTY_NOTICES`; in a checkout of the repository, `scripts/ekuma-notices.sh <goos>` prints them.
 
 ## Switch to JavaScriptCore
 
@@ -132,7 +132,7 @@ Most code runs the same on both. These are the differences you can notice:
 
 | | Ekuma | JavaScriptCore |
 |---|---|---|
-| `Intl` | Missing. `toLocaleString()` and `localeCompare()` still work, without locale data | Present |
+| `Intl` | Ekuma's `intl` package, with the data of every CLDR locale; it adds about 9 MB to a binary | JavaScriptCore's own |
 | WebAssembly | Tens of times slower (an interpreter); no shared memories and no `Memory.prototype.toResizableBuffer()` | JavaScriptCore's own, with its JIT |
 | `ResourceLimits` | Enforces `MaxExecutionTime` only; memory, stack and GC limits are ignored | Ignored |
 | `EvalWithContext` | Stops a running script when the context ends | Checks the context only before the script starts |

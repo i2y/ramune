@@ -13,7 +13,7 @@ Each [release](https://github.com/i2y/ramune/releases) has an archive for macOS 
 :   The development tools that `ramune` hands work to: `check`, `fmt`, `lint`, `compile`, `transpile` and `typegen`. Keep it next to `ramune` or on your `PATH` (see [The toolchain binary](#the-toolchain-binary)).
 
 `THIRD_PARTY_NOTICES`
-:   License notices for the Unicode data that the engine embeds. Ship this file with the binaries if you redistribute them.
+:   License notices for the Unicode and locale data that the engine embeds. Ship this file with the binaries if you redistribute them.
 
 === "macOS"
 
@@ -57,10 +57,9 @@ The trade-offs:
 
 - No JIT, so CPU-bound code is slower than on JavaScriptCore (see [Performance](reference/performance.md)).
 - `WebAssembly` runs on wazero's interpreter, tens of times slower than on JavaScriptCore.
-- No `Intl`.
 - `ResourceLimits` caps execution time, but not memory.
 
-Ekuma embeds Unicode data. A binary you distribute must include the Unicode license notice, and a Windows binary also the CLDR time zone notice (see the License section of [Ekuma's README](https://github.com/hajimehoshi/ekuma#license)). The release archives carry both as `THIRD_PARTY_NOTICES`; in a checkout of the repository, `scripts/ekuma-notices.sh <goos>` prints them.
+Ekuma embeds Unicode data, and its `Intl` the data of every CLDR locale. A binary you distribute must include the Unicode license notice and the notices of the locale, collation, calendar and word break data, and a Windows binary also the CLDR time zone notice (see the License section of [Ekuma's README](https://github.com/hajimehoshi/ekuma#license)). The release archives carry them all as `THIRD_PARTY_NOTICES`; in a checkout of the repository, `scripts/ekuma-notices.sh <goos>` prints them.
 
 ### JavaScriptCore
 

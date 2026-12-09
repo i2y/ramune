@@ -44,13 +44,13 @@ Ramune には、次のプロジェクトのコードが含まれています。
 |--------------|------------|------|--------|
 | [microsoft/typescript-go](https://github.com/microsoft/typescript-go) | Apache-2.0 | 型検査器、フォーマッタ、TypeScript→JavaScript のトランスパイラ（TypeScript 7.0、`typescript/v7.0.2`） | ソースのコピー（`internal/tsgo/`） |
 | [web-infra-dev/rslint](https://github.com/web-infra-dev/rslint) | MIT | リンター | ソースのコピー（`internal/rslint/`） |
-| [hajimehoshi/ekuma](https://github.com/hajimehoshi/ekuma) | 0BSD。Unicode のデータは Unicode License v3 | Ekuma エンジン（既定） | Go モジュールの依存 |
+| [hajimehoshi/ekuma](https://github.com/hajimehoshi/ekuma) | 0BSD。Unicode とロケールのデータは Unicode License v3、暦のデータの一部は MIT License | Ekuma エンジン（既定）とその `Intl` | Go モジュールの依存 |
 | [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite) | BSD-3-Clause | `bun:sqlite` と、Workers 形式の `env.DB` の既定の実装に使う Pure Go の SQLite | Go モジュールの依存 |
-| [evanw/esbuild](https://github.com/evanw/esbuild) | MIT | バンドル（`ramune build`、`Ramune.build`、npm の依存のキャッシュ、ESM から CJS への変換のフォールバック）。TS→JS の出力は typescript-go に移った | Go モジュールの依存 |
+| [evanw/esbuild](https://github.com/evanw/esbuild) | MIT | バンドル（`ramune build`、`Ramune.build`、`ramune compile`、npm の依存のキャッシュ）。TS→JS の出力は typescript-go に移った | Go モジュールの依存 |
 
 ソースをコピーしたプロジェクトのライセンス文は、`internal/tsgo/LICENSE`、`internal/rslint/LICENSE`、`internal/rslint/tsgo_pinned/LICENSE` にあります。最後のものは、rslint の shim のバインディングのために、rslint に合わせたバージョンに固定した、別の tsgo のコピーです。
 
-既定のエンジンである Ekuma でビルドしたバイナリ（`-tags jsc` なし）は Unicode のデータを埋め込んでいるので、そのライセンスの表示を同梱しなければなりません。Windows のビルドには、CLDR のタイムゾーンの表示も必要です。`scripts/ekuma-notices.sh <goos>` は、使っている Ekuma のモジュールから両方を出力します。リリースのアーカイブには、これらが `THIRD_PARTY_NOTICES` として入っています。
+既定のエンジンである Ekuma でビルドしたバイナリ（`-tags jsc` なし）は Unicode のデータを埋め込んでいるので、そのライセンスの表示と、`Intl` のロケール、照合、暦、単語分割のデータの表示を同梱しなければなりません。Windows のビルドには、CLDR のタイムゾーンの表示も必要です。`scripts/ekuma-notices.sh <goos>` は、使っている Ekuma のモジュールからこれらを出力します。リリースのアーカイブには、これらが `THIRD_PARTY_NOTICES` として入っています。
 
 ## 次のステップ {#next-steps}
 

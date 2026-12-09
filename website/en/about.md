@@ -44,13 +44,13 @@ Ramune includes code from the following projects:
 |---------|---------|-------|-----------|
 | [microsoft/typescript-go](https://github.com/microsoft/typescript-go) | Apache-2.0 | Type checker, formatter, and TypeScript→JavaScript transpiler (TypeScript 7.0, `typescript/v7.0.2`) | Source copy (`internal/tsgo/`) |
 | [web-infra-dev/rslint](https://github.com/web-infra-dev/rslint) | MIT | Linter | Source copy (`internal/rslint/`) |
-| [hajimehoshi/ekuma](https://github.com/hajimehoshi/ekuma) | 0BSD; its Unicode data is under the Unicode License v3 | Ekuma backend (the default) | Go module dependency |
+| [hajimehoshi/ekuma](https://github.com/hajimehoshi/ekuma) | 0BSD; its Unicode and locale data are under the Unicode License v3, some of its calendar data under the MIT License | Ekuma backend (the default) and its `Intl` | Go module dependency |
 | [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite) | BSD-3-Clause | Pure-Go SQLite for `bun:sqlite` and the Workers-style `env.DB` default | Go module dependency |
-| [evanw/esbuild](https://github.com/evanw/esbuild) | MIT | Bundling (`ramune build`, `Ramune.build`, npm-dep cache, ESM-to-CJS fallback); TS→JS emit moved to typescript-go | Go module dependency |
+| [evanw/esbuild](https://github.com/evanw/esbuild) | MIT | Bundling (`ramune build`, `Ramune.build`, `ramune compile`, npm-dep cache); TS→JS emit moved to typescript-go | Go module dependency |
 
 License texts for source-copied projects are in `internal/tsgo/LICENSE`, `internal/rslint/LICENSE`, and `internal/rslint/tsgo_pinned/LICENSE` (a separate tsgo copy pinned to rslint's version for its shim bindings).
 
-Binaries built on Ekuma, the default backend (without `-tags jsc`), embed Unicode data and must ship its license notice; Windows builds also need the CLDR time zone notice. `scripts/ekuma-notices.sh <goos>` prints both from the Ekuma module in use, and the release archives carry them as `THIRD_PARTY_NOTICES`.
+Binaries built on Ekuma, the default backend (without `-tags jsc`), embed Unicode data and must ship its license notice, as well as the notices of the locale, collation, calendar and word break data of `Intl`; Windows builds also need the CLDR time zone notice. `scripts/ekuma-notices.sh <goos>` prints them from the Ekuma module in use, and the release archives carry them as `THIRD_PARTY_NOTICES`.
 
 ## Next steps
 

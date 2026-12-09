@@ -51,7 +51,7 @@ Ekuma は JavaScriptCore より、CPU 負荷の高いコードで約 13 倍、JS
 **JavaScriptCore** に切り替えるのは、次のような場合です。
 
 - コードが CPU を多く使うとき。パース、レンダリング、JavaScript で書いた暗号処理、数値計算などです。
-- `Intl`（`Intl.DateTimeFormat`、`Intl.NumberFormat`、照合）や、速い WebAssembly が必要なとき。
+- 速い WebAssembly が必要なとき。
 - 1 つのワーカーで、毎秒のリクエスト数をできるだけ増やしたいとき。
 
 !!! tip "切り替えずに Ekuma を速くする"
@@ -70,7 +70,7 @@ GOOS=windows GOARCH=arm64 go build ./...             # クロスコンパイル�
 どの[リリース](install.md#install-a-prebuilt-binary)のビルド済みバイナリも、Ekuma で動きます。
 
 !!! warning "Unicode のライセンス表示を同梱する"
-    Ekuma は Unicode のデータを埋め込んでいます。配布するバイナリには、Unicode のライセンス表示を含めなければなりません。Windows のバイナリには、さらに CLDR のタイムゾーンの表示も必要です（[Ekuma の README](https://github.com/hajimehoshi/ekuma#license)（英語）の License の節を参照）。リリースのアーカイブには、両方が `THIRD_PARTY_NOTICES` として入っています。リポジトリをチェックアウトしてあれば、`scripts/ekuma-notices.sh <goos>` で出力できます。
+    Ekuma は Unicode のデータを埋め込んでいて、その `Intl` は CLDR のすべてのロケールのデータを埋め込んでいます。配布するバイナリには、Unicode のライセンス表示と、ロケール、照合、暦、単語分割のデータの表示を含めなければなりません。Windows のバイナリには、さらに CLDR のタイムゾーンの表示も必要です（[Ekuma の README](https://github.com/hajimehoshi/ekuma#license)（英語）の License の節を参照）。リリースのアーカイブには、これらがすべて `THIRD_PARTY_NOTICES` として入っています。リポジトリをチェックアウトしてあれば、`scripts/ekuma-notices.sh <goos>` で出力できます。
 
 ## JavaScriptCore に切り替える {#switch-to-javascriptcore}
 
@@ -132,7 +132,7 @@ $ ramune version
 
 | | Ekuma | JavaScriptCore |
 |---|---|---|
-| `Intl` | ない。`toLocaleString()` と `localeCompare()` は、ロケールのデータなしで動く | ある |
+| `Intl` | Ekuma の `intl` パッケージ。CLDR のすべてのロケールのデータを持ち、バイナリが約 9 MB 増える | JavaScriptCore 自身のもの |
 | WebAssembly | 数十倍遅い（インタプリタ）。共有メモリも `Memory.prototype.toResizableBuffer()` もない | JavaScriptCore 自身のもの。JIT あり |
 | `ResourceLimits` | 効くのは `MaxExecutionTime` だけ。メモリ、スタック、GC の制限は無視される | 無視される |
 | `EvalWithContext` | コンテキストが終わると、実行中のスクリプトを止める | スクリプトの開始前にだけコンテキストを確かめる |

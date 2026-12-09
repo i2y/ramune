@@ -13,7 +13,7 @@
 :   `ramune` が仕事を引き渡す開発ツールで、`check`、`fmt`、`lint`、`compile`、`transpile`、`typegen` を受け持ちます。`ramune` と同じディレクトリか、`PATH` の通った場所に置いてください（「[ツールチェーンのバイナリ](#the-toolchain-binary)」を参照）。
 
 `THIRD_PARTY_NOTICES`
-:   エンジンが埋め込んでいる Unicode のデータのライセンス表示です。バイナリを再配布するときは、このファイルも一緒に配布してください。
+:   エンジンが埋め込んでいる Unicode とロケールのデータのライセンス表示です。バイナリを再配布するときは、このファイルも一緒に配布してください。
 
 === "macOS"
 
@@ -57,10 +57,9 @@ go install github.com/i2y/ramune/cmd/ramune-toolchain@latest  # check / fmt / li
 
 - JIT がないので、CPU 負荷の高いコードは JavaScriptCore より遅くなります（「[性能](reference/performance.md)」を参照）。
 - `WebAssembly` は wazero のインタプリタで動き、JavaScriptCore より数十倍遅くなります。
-- `Intl` がありません。
 - `ResourceLimits` で制限できるのは実行時間だけで、メモリは制限できません。
 
-Ekuma は Unicode のデータを埋め込んでいます。配布するバイナリには、Unicode のライセンス表示を含めなければなりません。Windows のバイナリには、さらに CLDR のタイムゾーンの表示も必要です（[Ekuma の README](https://github.com/hajimehoshi/ekuma#license)（英語）の License の節を参照）。リリースのアーカイブには、両方が `THIRD_PARTY_NOTICES` として入っています。リポジトリをチェックアウトしてあれば、`scripts/ekuma-notices.sh <goos>` で出力できます。
+Ekuma は Unicode のデータを埋め込んでいて、その `Intl` は CLDR のすべてのロケールのデータを埋め込んでいます。配布するバイナリには、Unicode のライセンス表示と、ロケール、照合、暦、単語分割のデータの表示を含めなければなりません。Windows のバイナリには、さらに CLDR のタイムゾーンの表示も必要です（[Ekuma の README](https://github.com/hajimehoshi/ekuma#license)（英語）の License の節を参照）。リリースのアーカイブには、これらがすべて `THIRD_PARTY_NOTICES` として入っています。リポジトリをチェックアウトしてあれば、`scripts/ekuma-notices.sh <goos>` で出力できます。
 
 ### JavaScriptCore {#javascriptcore}
 
