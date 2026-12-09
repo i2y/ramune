@@ -1137,6 +1137,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -1195,6 +1196,11 @@ func main() {
 	handler, err := workers.Register(rt, %s, moduleSrc, wkOpts...)
 	if err != nil {
 		log.Fatal(err)
+	}
+	// Runs before rt.Close: drains the requests' waitUntil work and
+	// stops the module's schedules.
+	if c, ok := handler.(io.Closer); ok {
+		defer c.Close()
 	}
 
 	srv := &http.Server{Addr: fmt.Sprintf(":%%d", port), Handler: handler}

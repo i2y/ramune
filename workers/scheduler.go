@@ -16,13 +16,17 @@ import (
 // manager only runs when the event loop turns, which on a server is while
 // a request waits on I/O — so an idle server's schedules never fired.
 //
-// The scheduler is a goroutine of its own per runtime. It dispatches each
-// due time once, on the runtime the requests use, through the same
-// RWMutex the fetch dispatcher uses: requests hold the read lock, a
-// dispatch the write lock, so they never run concurrently, and Go's
-// RWMutex blocks new readers once a writer waits, so a schedule waits at
-// most for the requests already in flight. scheduledTime is the due time,
-// not the time the dispatch happened to start.
+// A scheduler is a goroutine of its own, shared by every runtime one
+// Prepared module is attached to with the same cron expressions (ramune
+// serve --workers N attaches one Prepared to N runtimes): a Worker's
+// trigger fires once per due time, as it does on Cloudflare, not once per
+// runtime. Each due time is dispatched on one of the runtimes, in turn,
+// through the same RWMutex that runtime's fetch dispatcher uses: requests
+// hold the read lock, a dispatch the write lock, so they never run
+// concurrently, and Go's RWMutex blocks new readers once a writer waits,
+// so a schedule waits at most for the requests already in flight.
+// scheduledTime is the due time, not the time the dispatch happened to
+// start.
 
 // cronClock abstracts time so tests can drive the scheduler without
 // sleeping. The zero implementation is the system clock.
@@ -55,29 +59,41 @@ type cronTrigger struct {
 	next  time.Time
 }
 
-// workerScheduler is the per-runtime scheduler goroutine.
-type workerScheduler struct {
+// scheduleTarget is a runtime a module is attached to, on which a
+// scheduled dispatch can run.
+type scheduleTarget struct {
 	rt       *ramune.Runtime
 	cacheKey string
-	triggers []cronTrigger
 	gate     *sync.RWMutex
+
+	// Guarded by the scheduler's mu.
+	detached bool
+	running  chan struct{} // closed when the dispatch running on rt ends
+}
+
+// workerScheduler is the scheduler goroutine of a module's cron triggers
+// and the runtimes it dispatches them on.
+type workerScheduler struct {
+	mu       sync.Mutex // guards targets, next, stopped and the targets' state
+	targets  []*scheduleTarget
+	next     int
+	stopped  bool
+	triggers []cronTrigger
 	clock    cronClock
 	stopCh   chan struct{}
-	doneCh   chan struct{}
+	doneCh   chan struct{} // closed when the goroutine has returned
 	stopOnce sync.Once
 }
 
 // newWorkerScheduler parses the expressions and starts the scheduler
-// goroutine. An expression that does not parse is an error at attach
-// time, as it was at register time.
-func newWorkerScheduler(rt *ramune.Runtime, cacheKey string, exprs []string, gate *sync.RWMutex) (*workerScheduler, error) {
+// goroutine, with first as its only target. An expression that does not
+// parse is an error at attach time, as it was at register time.
+func newWorkerScheduler(exprs []string, first *scheduleTarget) (*workerScheduler, error) {
 	s := &workerScheduler{
-		rt:       rt,
-		cacheKey: cacheKey,
-		gate:     gate,
-		clock:    schedulerClockOf(),
-		stopCh:   make(chan struct{}),
-		doneCh:   make(chan struct{}),
+		targets: []*scheduleTarget{first},
+		clock:   schedulerClockOf(),
+		stopCh:  make(chan struct{}),
+		doneCh:  make(chan struct{}),
 	}
 	now := s.clock.Now()
 	for _, expr := range exprs {
@@ -95,12 +111,52 @@ func newWorkerScheduler(rt *ramune.Runtime, cacheKey string, exprs []string, gat
 	return s, nil
 }
 
-// stop ends the scheduler goroutine. Safe to call more than once.
+// attach adds a runtime to dispatch on, unless the scheduler has stopped
+// because every runtime it had left; then it reports false.
+func (s *workerScheduler) attach(t *scheduleTarget) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return false
+	}
+	s.targets = append(s.targets, t)
+	return true
+}
+
+// detach removes a runtime: no dispatch starts on it afterwards, and one
+// running on it ends before detach returns, so the caller can close the
+// runtime. A dispatch still waiting for the runtime's requests goes to
+// another runtime once it gets its turn; detach does not wait for
+// requests, which the handler's Close drains with its own budget. When
+// no runtime is left, the scheduler stops.
+func (s *workerScheduler) detach(t *scheduleTarget) {
+	s.mu.Lock()
+	for i, x := range s.targets {
+		if x == t {
+			s.targets = append(s.targets[:i:i], s.targets[i+1:]...)
+			break
+		}
+	}
+	t.detached = true
+	running := t.running
+	last := len(s.targets) == 0
+	if last {
+		s.stopped = true
+	}
+	s.mu.Unlock()
+	if running != nil {
+		<-running
+	}
+	if last {
+		s.stop()
+	}
+}
+
+// stop tells the scheduler goroutine to return, without waiting for it:
+// it may be waiting for the requests of a runtime that was detached, and
+// returns once it gets its turn there. Safe to call more than once.
 func (s *workerScheduler) stop() {
-	s.stopOnce.Do(func() {
-		close(s.stopCh)
-		<-s.doneCh
-	})
+	s.stopOnce.Do(func() { close(s.stopCh) })
 }
 
 // run waits for the earliest due time of the triggers, dispatches the
@@ -142,8 +198,9 @@ func (s *workerScheduler) run() {
 
 // dispatchDue dispatches one event per trigger whose due time has
 // arrived, with the due time as scheduledTime, then advances the
-// trigger past it. A due time long past dispatches once, not once per
-// missed minute: the dispatches of a suspended server do not pile up.
+// trigger past the present time. A due time long past dispatches once,
+// not once per missed minute: the dispatches of a suspended server, or
+// those a slow dispatch held up, do not pile up.
 func (s *workerScheduler) dispatchDue() {
 	now := s.clock.Now()
 	for i := range s.triggers {
@@ -152,33 +209,64 @@ func (s *workerScheduler) dispatchDue() {
 			continue
 		}
 		due := trig.next
-		trig.next = trig.sched.NextAfter(due)
+		trig.next = trig.sched.NextAfter(now)
 		s.dispatch(due, trig.expr)
 	}
 }
 
-// dispatch runs the module's scheduled handler once, gated against the
-// runtime's requests.
+// dispatch runs the module's scheduled handler once, on the next runtime
+// in turn, gated against that runtime's requests.
 func (s *workerScheduler) dispatch(due time.Time, expr string) {
-	s.gate.Lock()
-	defer s.gate.Unlock()
+	for {
+		s.mu.Lock()
+		if len(s.targets) == 0 {
+			s.mu.Unlock()
+			return
+		}
+		t := s.targets[s.next%len(s.targets)]
+		s.next++
+		s.mu.Unlock()
+		if s.dispatchOn(t, due, expr) {
+			return
+		}
+	}
+}
+
+// dispatchOn runs the dispatch on t, unless t was detached after it was
+// picked; then it reports false.
+func (s *workerScheduler) dispatchOn(t *scheduleTarget, due time.Time, expr string) bool {
+	t.gate.Lock()
+	defer t.gate.Unlock()
+	s.mu.Lock()
+	if t.detached {
+		s.mu.Unlock()
+		return false
+	}
+	running := make(chan struct{})
+	t.running = running
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		t.running = nil
+		s.mu.Unlock()
+		close(running)
+	}()
 	code := fmt.Sprintf(
 		"__wkScheduledDispatch(%s, %d, %s)",
-		jsString(s.cacheKey),
+		jsString(t.cacheKey),
 		due.UnixMilli(),
 		jsString(expr),
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	v, err := s.rt.EvalAsyncWithContext(ctx, code)
+	v, err := t.rt.EvalAsyncWithContext(ctx, code)
 	if v != nil {
 		v.Close()
 	}
-	if err != nil && err != context.Canceled {
-		// A failing dispatch is reported by the module machinery itself
-		// (console.error in the JS); the scheduler keeps running.
-		return
-	}
+	// A failing dispatch is reported by the module machinery itself
+	// (console.error in the JS); the scheduler keeps running.
+	_ = err
+	return true
 }
 
 // scheduledDispatchJS installs globalThis.__wkScheduledDispatch once per

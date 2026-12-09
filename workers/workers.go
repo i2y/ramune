@@ -153,6 +153,33 @@ type Prepared struct {
 	filename    string
 	cacheKey    string
 	transformed string
+
+	// The schedulers of the module's cron triggers, by the cron
+	// expressions joined with newlines: the runtimes the module is
+	// attached to with the same expressions share one, so each due time
+	// runs the scheduled handler once.
+	schedMu    sync.Mutex
+	schedulers map[string]*workerScheduler
+}
+
+// attachSchedule adds t to the scheduler of the module's triggers exprs,
+// starting one when there is none.
+func (p *Prepared) attachSchedule(exprs []string, t *scheduleTarget) (*workerScheduler, error) {
+	key := strings.Join(exprs, "\n")
+	p.schedMu.Lock()
+	defer p.schedMu.Unlock()
+	if s := p.schedulers[key]; s != nil && s.attach(t) {
+		return s, nil
+	}
+	s, err := newWorkerScheduler(exprs, t)
+	if err != nil {
+		return nil, err
+	}
+	if p.schedulers == nil {
+		p.schedulers = map[string]*workerScheduler{}
+	}
+	p.schedulers[key] = s
+	return s, nil
 }
 
 // Prepare runs esbuild on the source and returns a Prepared module
@@ -177,8 +204,9 @@ func Prepare(filename, code string) (*Prepared, error) {
 // Register is a convenience that wraps Prepare + AttachPrepared. It
 // returns an http.Handler that dispatches matching requests through
 // the module's fetch export. If the module declares a cron expression
-// and a scheduled() function, that handler is installed on the
-// runtime's cron manager (requires Ramune's cron support).
+// and a scheduled() function, the handler runs at each due time of the
+// expression, also while no request arrives. Each Register call prepares
+// a module of its own, whose schedules are its own.
 //
 // The returned handler uses Go's http.ServeMux to apply the module's
 // route pattern (Go 1.22+ syntax: /foo/{id}, /bar/{rest...}). If the
@@ -193,7 +221,10 @@ func Register(rt *ramune.Runtime, filename, code string, opts ...Option) (http.H
 
 // AttachPrepared binds a previously-prepared module to rt. Safe to call
 // with the same Prepared on multiple Runtimes; each gets its own copy
-// of the module globals.
+// of the module globals. The runtimes share the module's cron triggers
+// (those of the same expressions): each due time runs the scheduled
+// handler once, on one of the runtimes in turn, until the handlers of
+// all of them are closed.
 func AttachPrepared(rt *ramune.Runtime, p *Prepared, opts ...Option) (http.Handler, error) {
 	cfg := defaultConfig()
 	for _, o := range opts {
@@ -239,6 +270,7 @@ func AttachPrepared(rt *ramune.Runtime, p *Prepared, opts ...Option) (http.Handl
 	// only turns while a request waits on I/O, so an idle server's
 	// schedules never fired through it.
 	var scheduler *workerScheduler
+	var schedTarget *scheduleTarget
 	if mod.HasScheduled {
 		var exprs []string
 		if mod.Cron != "" {
@@ -249,7 +281,8 @@ func AttachPrepared(rt *ramune.Runtime, p *Prepared, opts ...Option) (http.Handl
 			if err := rt.Exec(scheduledDispatchJS); err != nil {
 				return nil, fmt.Errorf("workers: install scheduled dispatch: %w", err)
 			}
-			if scheduler, err = newWorkerScheduler(rt, p.cacheKey, exprs, gate); err != nil {
+			schedTarget = &scheduleTarget{rt: rt, cacheKey: p.cacheKey, gate: gate}
+			if scheduler, err = p.attachSchedule(exprs, schedTarget); err != nil {
 				return nil, fmt.Errorf("workers: register scheduled: %w", err)
 			}
 		}
@@ -263,11 +296,12 @@ func AttachPrepared(rt *ramune.Runtime, p *Prepared, opts ...Option) (http.Handl
 
 	if !mod.HasFetch {
 		return &workerHandler{
-			mux:       http.NewServeMux(),
-			dispatch:  nil,
-			cfg:       cfg,
-			scheduler: scheduler,
-			noFetch:   true,
+			mux:         http.NewServeMux(),
+			dispatch:    nil,
+			cfg:         cfg,
+			scheduler:   scheduler,
+			schedTarget: schedTarget,
+			noFetch:     true,
 		}, nil
 	}
 
@@ -279,7 +313,7 @@ func AttachPrepared(rt *ramune.Runtime, p *Prepared, opts ...Option) (http.Handl
 	dispatch := newFetchDispatcher(rt, p.cacheKey, cfg, gate)
 	mux := http.NewServeMux()
 	mux.Handle(route, dispatch)
-	return &workerHandler{mux: mux, dispatch: dispatch, cfg: cfg, scheduler: scheduler}, nil
+	return &workerHandler{mux: mux, dispatch: dispatch, cfg: cfg, scheduler: scheduler, schedTarget: schedTarget}, nil
 }
 
 // workerHandler is the http.Handler returned by AttachPrepared. It
@@ -292,12 +326,13 @@ func AttachPrepared(rt *ramune.Runtime, p *Prepared, opts ...Option) (http.Handl
 // success. It does NOT close the Ramune runtime itself — the caller
 // retains ownership of rt.Close().
 type workerHandler struct {
-	mux       *http.ServeMux
-	dispatch  *fetchDispatcher
-	cfg       Config
-	scheduler *workerScheduler
-	noFetch   bool
-	closed    atomic.Bool
+	mux         *http.ServeMux
+	dispatch    *fetchDispatcher
+	cfg         Config
+	scheduler   *workerScheduler
+	schedTarget *scheduleTarget
+	noFetch     bool
+	closed      atomic.Bool
 }
 
 // ServeHTTP implements http.Handler. Returns 503 once Close has been
@@ -325,7 +360,7 @@ func (h *workerHandler) Close() error {
 		return nil
 	}
 	if h.scheduler != nil {
-		h.scheduler.stop()
+		h.scheduler.detach(h.schedTarget)
 	}
 	if h.dispatch == nil {
 		return nil
