@@ -2,13 +2,7 @@
 
 package ramune
 
-import (
-	"context"
-	_ "embed"
-	"sync"
-
-	"github.com/hajimehoshi/ekuma"
-)
+import _ "embed"
 
 // stackTraceJS installs V8's stack trace API (Error.captureStackTrace,
 // Error.stackTraceLimit, Error.prepareStackTrace and the formatting of
@@ -19,38 +13,16 @@ import (
 var stackTraceJS string
 
 // stackTraceScriptName names the script in Ekuma's traces. The traces that
-// the script formats leave its calls out; the node: prefix makes the
-// runtime's walkers of raw traces (callerFrame and isInsideNodeModules in
-// inspect_lazy.js) pass them as they pass Node's modules.
+// the script formats leave out the calls of the scripts whose names begin
+// with this one's up to its last slash (node:internal/ramune/: this script
+// and objectAssignScriptName's), as V8's leave out its built-ins; the node:
+// prefix makes the runtime's walkers of raw traces (callerFrame and
+// isInsideNodeModules in inspect_lazy.js) pass them as they pass Node's
+// modules.
 const stackTraceScriptName = "node:internal/ramune/stack_trace"
 
-var (
-	stackTraceScriptOnce sync.Once
-	stackTraceUnbound    *ekuma.UnboundScript
-	stackTraceParseErr   error
-)
-
-// installStackTraceAPI installs the stack trace API in realm. With
-// exposeHooks (the realm of the Runtime), the runtime's own JavaScript gets
-// the hooks (globalThis.__ramuneStackTrace, which captureStartupGlobals
-// removes). Must be called on the engine goroutine.
-func (r *Runtime) installStackTraceAPI(realm *ekuma.Realm, exposeHooks bool) error {
-	stackTraceScriptOnce.Do(func() {
-		// Not under this Runtime's context: the result, or the error, is
-		// kept for every Runtime of the process.
-		stackTraceUnbound, stackTraceParseErr = ekuma.ParseUnboundScript(context.Background(), stackTraceScriptName, stackTraceJS)
-	})
-	if stackTraceParseErr != nil {
-		return r.jsError("Parse stack trace API", stackTraceParseErr)
-	}
-	ctx, leave := r.entry()
-	defer leave()
-	install, err := realm.BindScript(stackTraceUnbound).Evaluate(ctx)
-	if err != nil {
-		return r.jsError("Install stack trace API", err)
-	}
-	if _, err := install.Invoke(ctx, exposeHooks); err != nil {
-		return r.jsError("Install stack trace API", err)
-	}
-	return nil
-}
+// stackTraceScript installs the stack trace API in a realm (see
+// installRealmBuiltins). With true as its argument (the realm of the
+// Runtime), the runtime's own JavaScript gets the hooks
+// (globalThis.__ramuneStackTrace, which captureStartupGlobals removes).
+var stackTraceScript = &realmScript{name: stackTraceScriptName, source: stackTraceJS, what: "stack trace API"}
