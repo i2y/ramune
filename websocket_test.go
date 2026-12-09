@@ -148,6 +148,7 @@ func TestWebSocketEcho(t *testing.T) {
 		var wsLog = [];
 		var server = Bun.serve({
 			port: 0,
+			hostname: "127.0.0.1",
 			fetch: function(req, server) {
 				if (server.upgrade(req)) {
 					return;
@@ -257,6 +258,7 @@ func TestWebSocketNonUpgradeRequest(t *testing.T) {
 	v, err := rt.Eval(`
 		var server = Bun.serve({
 			port: 0,
+			hostname: "127.0.0.1",
 			fetch: function(req, server) {
 				if (server.upgrade(req)) {
 					return;

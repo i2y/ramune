@@ -289,6 +289,7 @@ func TestInspectLazyFirstUseContexts(t *testing.T) {
 		v, err := r.Eval(`(function(){
 			globalThis.lazyInspectServer = Bun.serve({
 				port: 0,
+				hostname: "127.0.0.1",
 				fetch: function() { return new Response(require('util').inspect({ a: 1 })); }
 			});
 			return lazyInspectServer.port;

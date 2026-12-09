@@ -129,29 +129,17 @@ func (r *Runtime) runPhaseLocked(phase int) error {
 	}
 }
 
-// pollHandlerEvents delivers the events of child processes and sockets: the
-// poll phase of the iterations an HTTP handler's Promise waits in.
+// pollHandlerEvents delivers the events of the async I/O managers, as
+// tickManagers does but for the HTTP server itself: the poll phase of the
+// iterations an HTTP handler's Promise waits in. The server's own requests
+// wait for the outer loop, or handling one request would start another.
 func (r *Runtime) pollHandlerEvents() {
-	if r.procMgr != nil {
-		r.procMgr.processEvents(r)
-	}
-	if r.sockMgr != nil {
-		r.sockMgr.processEvents(r)
-	}
-	if r.nodeNetMgr != nil {
-		r.nodeNetMgr.ProcessEvents(r)
-	}
+	r.pollIOEvents()
 }
 
-// tickManagers drains events from all async I/O managers.
-// Must be called on the dedicated JSC goroutine.
-func (r *Runtime) tickManagers() {
-	if r.bunSrv != nil {
-		r.bunSrv.processRequests(r)
-		if r.bunSrv.wsEnabled {
-			r.bunSrv.processWSEvents(r)
-		}
-	}
+// pollIOEvents drains events from every async I/O manager but the HTTP
+// server's.
+func (r *Runtime) pollIOEvents() {
 	if r.fsMgr != nil {
 		r.fsMgr.processEvents(r)
 	}
@@ -196,6 +184,18 @@ func (r *Runtime) tickManagers() {
 	for _, m := range r.customTickMgrs {
 		m.ProcessEvents(r)
 	}
+}
+
+// tickManagers drains events from all async I/O managers.
+// Must be called on the dedicated JSC goroutine.
+func (r *Runtime) tickManagers() {
+	if r.bunSrv != nil {
+		r.bunSrv.processRequests(r)
+		if r.bunSrv.wsEnabled {
+			r.bunSrv.processWSEvents(r)
+		}
+	}
+	r.pollIOEvents()
 }
 
 // RunEventLoop processes the event loop until no work is left: no timer,
@@ -292,6 +292,31 @@ func (r *Runtime) waitForEvents(ctx context.Context, deadline time.Time, delay t
 	case <-timer.C:
 	}
 	return nil
+}
+
+// waitHandlerEventsLocked waits as the event loop's wait phase does while
+// an HTTP handler's Promise is unsettled: for a manager's wake or the next
+// timer (pendingPollDefault when there is none), whichever comes first,
+// bounded by deadline. Must be called on the engine goroutine, where the
+// loops that await a handler's Promise run, so the wait does not spin a
+// core while the handler awaits I/O with no timer pending.
+func (r *Runtime) waitHandlerEventsLocked(deadline time.Time) {
+	delay := r.nextDelayLocked()
+	if delay < 0 {
+		delay = pendingPollDefault
+	}
+	if remaining := time.Until(deadline); remaining < delay {
+		delay = remaining
+	}
+	if delay <= 0 {
+		return
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-r.wakeCh:
+	case <-timer.C:
+	}
 }
 
 // EvalAsync evaluates JavaScript code that may return a Promise, runs the

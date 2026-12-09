@@ -773,6 +773,9 @@ func (r *Runtime) Close() error {
 		if r.tcpSrvMgr != nil {
 			r.tcpSrvMgr.closeAll()
 		}
+		if r.bunSrv != nil {
+			r.bunSrv.stop()
+		}
 		if r.udpMgr != nil {
 			r.udpMgr.closeAll()
 		}
