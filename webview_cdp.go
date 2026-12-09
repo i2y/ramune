@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -197,9 +198,20 @@ func (m *cdpManager) create(opts cdpCreateOpts) (int, error) {
 	m.instances[inst.id] = inst
 	m.mu.Unlock()
 
-	// Enable CDP domains.
-	inst.sendCDP("Page.enable", nil)
-	inst.sendCDP("Runtime.enable", nil)
+	// Enable the CDP domains, and wait until Chrome has: it reports a
+	// domain's events only from then on, and navigate() waits for the Page
+	// events of its navigation. Chrome runs Page.navigate in the browser
+	// process at once, so a navigation sent before the renderer has enabled
+	// the Page domain can commit and load with no event at all.
+	for _, method := range []string{"Page.enable", "Runtime.enable"} {
+		if err := m.setupCall(inst, method); err != nil {
+			m.mu.Lock()
+			delete(m.instances, inst.id)
+			m.mu.Unlock()
+			inst.close()
+			return 0, fmt.Errorf("cdp: %s: %w", method, err)
+		}
+	}
 
 	// Start background reader.
 	go m.readLoop(inst)
@@ -397,6 +409,63 @@ func (inst *cdpInstance) sendCDP(method string, params any) int {
 	return id
 }
 
+// setupCall sends a command before the read loop runs, and reads Chrome's
+// messages until the command's answer. The messages that come first are
+// queued as the read loop queues them.
+func (m *cdpManager) setupCall(inst *cdpInstance, method string) error {
+	id := inst.sendCDP(method, nil)
+	inst.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	defer inst.conn.SetReadDeadline(time.Time{})
+	for {
+		opcode, payload, err := readWSFrameClient(inst.bufr)
+		if err != nil {
+			return err
+		}
+		if opcode == 8 {
+			return errors.New("Chrome closed the DevTools connection")
+		}
+		var msg cdpMessage
+		if err := json.Unmarshal(payload, &msg); err != nil {
+			continue
+		}
+		if msg.ID == id {
+			if msg.Error != nil {
+				return errors.New(msg.Error.Message)
+			}
+			return nil
+		}
+		m.queueMessage(inst, &msg)
+	}
+}
+
+// queueMessage queues a message from Chrome for JavaScript: the answer to a
+// command, or an event.
+func (m *cdpManager) queueMessage(inst *cdpInstance, msg *cdpMessage) {
+	var ev cdpEvent
+	switch {
+	case msg.ID > 0:
+		ev = cdpEvent{InstanceID: inst.id, Kind: "response", CmdID: msg.ID}
+		if msg.Error != nil {
+			ev.Error = msg.Error.Message
+		} else if msg.Result != nil {
+			ev.Data = string(*msg.Result)
+		} else {
+			ev.Data = "{}"
+		}
+	case msg.Method != "":
+		params := "{}"
+		if msg.Params != nil {
+			params = string(*msg.Params)
+		}
+		ev = cdpEvent{InstanceID: inst.id, Kind: "event", Method: msg.Method, Params: params}
+	default:
+		return
+	}
+	m.mu.Lock()
+	m.events = append(m.events, ev)
+	m.mu.Unlock()
+}
+
 func (m *cdpManager) readLoop(inst *cdpInstance) {
 	defer func() {
 		m.mu.Lock()
@@ -433,35 +502,7 @@ func (m *cdpManager) readLoop(inst *cdpInstance) {
 		if err := json.Unmarshal(payload, &msg); err != nil {
 			continue
 		}
-
-		if msg.ID > 0 {
-			// Response to a command.
-			ev := cdpEvent{InstanceID: inst.id, Kind: "response", CmdID: msg.ID}
-			if msg.Error != nil {
-				ev.Error = msg.Error.Message
-			} else if msg.Result != nil {
-				ev.Data = string(*msg.Result)
-			} else {
-				ev.Data = "{}"
-			}
-			m.mu.Lock()
-			m.events = append(m.events, ev)
-			m.mu.Unlock()
-		} else if msg.Method != "" {
-			// CDP event.
-			params := "{}"
-			if msg.Params != nil {
-				params = string(*msg.Params)
-			}
-			m.mu.Lock()
-			m.events = append(m.events, cdpEvent{
-				InstanceID: inst.id,
-				Kind:       "event",
-				Method:     msg.Method,
-				Params:     params,
-			})
-			m.mu.Unlock()
-		}
+		m.queueMessage(inst, &msg)
 
 		if m.wakeFn != nil {
 			m.wakeFn()
@@ -601,6 +642,12 @@ func cdpJSSource() string {
 		this._title = '';
 		this._loading = false;
 		this._pending = {};
+		// Loaders (Chrome's ids of a frame's documents): the main frame's
+		// current one, as Page.frameNavigated reports it, the last one whose
+		// load event fired, and the navigations waiting for theirs to load.
+		this._committedLoader = null;
+		this._loadedLoader = null;
+		this._loadWaiters = [];
 		this.onNavigated = null;
 		this.onNavigationFailed = null;
 		__cdpInstances[String(this._id)] = this;
@@ -626,16 +673,24 @@ func cdpJSSource() string {
 				throw err;
 			}
 			self._url = url;
-			// Wait for load event
+			// A navigation within the document (to a fragment) has no loader
+			// of its own and fires no load event.
+			var loaderId = result && result.loaderId;
+			if (!loaderId) {
+				self._loading = false;
+				return;
+			}
+			// The document's events can come with this answer or before it.
+			if (self._loadedLoader === loaderId) return;
+			// Wait for the load event of this navigation's document.
 			return new Promise(function(resolve) {
-				self._onLoadResolve = resolve;
-				self._loadTimer = setTimeout(function() {
-					if (self._onLoadResolve) {
-						self._onLoadResolve();
-						self._onLoadResolve = null;
-						self._loadTimer = null;
-					}
+				var waiter = {loaderId: loaderId, resolve: resolve, timer: null};
+				waiter.timer = setTimeout(function() {
+					var i = self._loadWaiters.indexOf(waiter);
+					if (i >= 0) self._loadWaiters.splice(i, 1);
+					resolve();
 				}, 30000);
+				self._loadWaiters.push(waiter);
 			});
 		});
 	};
@@ -749,12 +804,19 @@ func cdpJSSource() string {
 				var params = ev.params ? JSON.parse(ev.params) : {};
 				if (ev.method === 'Page.loadEventFired') {
 					inst._loading = false;
-					if (inst._onLoadResolve) {
-						inst._onLoadResolve();
-						inst._onLoadResolve = null;
-						if (inst._loadTimer) { clearTimeout(inst._loadTimer); inst._loadTimer = null; }
+					inst._loadedLoader = inst._committedLoader;
+					var waiters = inst._loadWaiters;
+					inst._loadWaiters = [];
+					for (var k = 0; k < waiters.length; k++) {
+						if (waiters[k].loaderId === inst._loadedLoader) {
+							clearTimeout(waiters[k].timer);
+							waiters[k].resolve();
+						} else {
+							inst._loadWaiters.push(waiters[k]);
+						}
 					}
 				} else if (ev.method === 'Page.frameNavigated' && params.frame && !params.frame.parentId) {
+					inst._committedLoader = params.frame.loaderId || null;
 					inst._url = params.frame.url || inst._url;
 					inst._title = params.frame.name || inst._title;
 					if (inst.onNavigated) inst.onNavigated(inst._url, inst._title);
