@@ -610,6 +610,37 @@ func TestInstallReplacementPrunesWhatOnlyTheOldVersionNeeded(t *testing.T) {
 	}
 }
 
+// npm links each workspace into node_modules and installs its
+// dependencies; a project with workspaces is refused before anything is
+// written, where its workspaces were ignored.
+func TestInstallRefusesWorkspaces(t *testing.T) {
+	r := newFakeRegistry(t)
+	r.add("a", "1.0.0", nil)
+	for pkg, msg := range map[string]string{
+		`{"dependencies": {"a": "1"}, "workspaces": ["packages/*"]}`:             "package.json declares workspaces (packages/*), which ramune install does not support",
+		`{"dependencies": {"a": "1"}, "workspaces": {"packages": ["x", "y/*"]}}`: "package.json declares workspaces (x, y/*), which ramune install does not support",
+		`{"dependencies": {"a": "1"}, "workspaces": "packages/*"}`:               "package.json: workspaces config expects an Array",
+		`{"dependencies": {"a": "1"}, "workspaces": {"nohoist": ["x"]}}`:         "package.json: workspaces config expects an Array",
+	} {
+		dir := writeProject(t, pkg)
+		if _, err := Install(context.Background(), Options{Dir: dir, Add: []string{"a"}}); err == nil || err.Error() != msg {
+			t.Errorf("%s: err = %v, want %s", pkg, err, msg)
+		}
+		if data, _ := os.ReadFile(filepath.Join(dir, "package.json")); string(data) != pkg {
+			t.Errorf("%s: package.json changed: %s", pkg, data)
+		}
+		for _, f := range []string{"node_modules", LockfileName} {
+			if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
+				t.Errorf("%s: %s written", pkg, f)
+			}
+		}
+	}
+	// No patterns are no workspaces, as for npm.
+	dir := writeProject(t, `{"dependencies": {"a": "1"}, "workspaces": []}`)
+	install(t, Options{Dir: dir})
+	wantLayout(t, dir, map[string]string{"node_modules/a": "a@1.0.0"})
+}
+
 func TestInstallKeepsVersion1LockfilePins(t *testing.T) {
 	r := newFakeRegistry(t)
 	r.add("a", "1.0.0", nil)

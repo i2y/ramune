@@ -67,7 +67,7 @@ added 4 packages in 529ms
     - Each `node_modules` gets a `.bin` with links to the executables of its packages (not on Windows).
     - Package scripts (`preinstall`, `postinstall` and the like) never run; the install names the packages that have them. Packages that need a native addon (`.node` files), such as `bcrypt`, `sharp` or `better-sqlite3`, do not work in Ramune anyway; use pure JavaScript alternatives.
     - `overrides` in `package.json` apply as npm applies them: a rule for every dependency on a package (`"ms": "2.1.3"`), for those whose range meets some versions (`"ms@2.0.0": "2.1.1"`), or nested under the package whose dependencies it changes (`"send": {"ms": "2.1.1"}`, with `"."` for the package's own version); `"$name"` is the spec of the project's own dependency of that name. As with npm, a rule may not change the spec of a direct dependency.
-    - Dependencies on git repositories, tarball URLs or local paths (`file:`) are not supported, nor are workspaces. Aliases (`npm:name@range`) are.
+    - Dependencies on git repositories, tarball URLs or local paths (`file:`) are not supported; aliases (`npm:name@range`) are. Workspaces are not supported either: `ramune install` stops with an error in a project that declares them.
 
 ## Remove packages
 

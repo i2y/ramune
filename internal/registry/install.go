@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // Options configure Install.
@@ -180,6 +181,9 @@ func Install(ctx context.Context, opts Options) (*Result, error) {
 // rootNode is the project's node: its package.json, with the dependency
 // objects as add and remove left them.
 func rootNode(pj *packageJSON, deps depMaps) (*node, error) {
+	if err := refuseWorkspaces(pj); err != nil {
+		return nil, err
+	}
 	m, err := decodeManifest([]byte(stringifyJSON(pj.content, "")))
 	if err != nil {
 		return nil, err
@@ -204,6 +208,37 @@ func rootNode(pj *packageJSON, deps depMaps) (*node, error) {
 		return nil, err
 	}
 	return root, nil
+}
+
+// refuseWorkspaces fails for a project that declares workspaces, which the
+// installer does not support: npm links each workspace into node_modules
+// and installs its dependencies too, so a tree without them would be
+// wrong. The declaration is @npmcli/map-workspaces's: an array of
+// patterns, or one under "packages"; another value is npm's error.
+func refuseWorkspaces(pj *packageJSON) error {
+	v, ok := pj.content.get("workspaces")
+	if !ok || v == nil {
+		return nil
+	}
+	if o, ok := v.(*jsonObject); ok {
+		if p, ok := o.get("packages"); ok {
+			if _, ok := p.([]any); ok {
+				v = p
+			}
+		}
+	}
+	patterns, ok := v.([]any)
+	if !ok {
+		return errors.New("package.json: workspaces config expects an Array")
+	}
+	if len(patterns) == 0 {
+		return nil
+	}
+	list := make([]string, len(patterns))
+	for i, p := range patterns {
+		list[i] = fmt.Sprint(p)
+	}
+	return fmt.Errorf("package.json declares workspaces (%s), which ramune install does not support", strings.Join(list, ", "))
 }
 
 // savedSpec is the spec npm saves for a package it added: the version
