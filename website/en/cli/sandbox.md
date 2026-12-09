@@ -152,6 +152,7 @@ run = "denied"
 ## Know what the sandbox covers
 
 - **Every way out goes through Go.** Ekuma, the default engine, has no file, network or process APIs of its own. Scripts reach the system only through the Go functions Ramune registers, and those check the permissions before they act. WebAssembly modules run on wazero's interpreter and get only what the script passes them.
+- **Paths are checked, then opened.** Ramune checks that a path is inside the allowed directories, and then the system call resolves the path again. A script that swaps a symbolic link between the two, from a worker thread or with asynchronous fs calls, can reach a file outside them. Run code that may be hostile with `--docker`.
 - **No limits on time or memory from the CLI.** A script can loop forever or allocate until the process runs out of memory. From Go, `WithResourceLimits` stops a script after a time limit on Ekuma: see [Run untrusted code safely](../go/security.md).
 - **One process.** The script shares the process with Ramune. For a second boundary, run it in a container with `--docker`.
 - **JavaScriptCore** (`-tags jsc`) checks the same permissions, but its JIT makes a larger attack surface, and it ignores time limits even from Go. Prefer Ekuma for code you don't trust.

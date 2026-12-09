@@ -131,6 +131,7 @@ Treat every Go function you register as an entry point for hostile input. Ramune
 
 - **No memory cap.** `MaxMemoryBytes`, `MaxStackBytes` and `GCThresholdBytes` are ignored, so a script can allocate until the process runs out of memory. Run hostile code in its own process under OS limits (cgroups, the Docker sandbox) when that matters.
 - **No memory boundary.** Ekuma runs in your process and shares its Go heap. There is no boundary between the engine and your program, unlike a WebAssembly sandbox.
+- **Paths are checked, then opened.** The permissions check a path, and then the system call resolves it again, so a script that swaps a symbolic link between the two (from a worker thread or with asynchronous fs calls) can reach a file outside the allowed paths. Run hostile code in the Docker sandbox, whose container is the boundary.
 - **Best-effort fairness in a pool.** In a `RuntimePool`, workers are not preempted, so one tenant that burns CPU can starve others.
 
 ### Compare with JavaScriptCore
