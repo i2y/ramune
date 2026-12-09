@@ -43,6 +43,8 @@ $ echo 'console.log("2 + 2 =", 2 + 2);' | ramune run -
 
 プログラムは、Node.js のプログラムと同じように終了します。`process.on("exit")` のハンドラが実行され、`process.exitCode` の値が終了ステータスになります。どこでも捕捉されない例外があれば、そのスタックを表示して、ステータス 1 で終了します。
 
+どこでも処理されなかった Promise の拒否も、同じようにプログラムを終わらせます。ただし、`process.on("unhandledRejection")` か `process.on("uncaughtException")` のリスナーがあれば、そちらが受け取ります。Node.js と同じく、こうした拒否は、それを残したコールバックとそのマイクロタスクが終わった直後、次のコールバックより前に処理されます。すでに時間になったタイマーよりも前です。そのため、後から `.catch()` を付けても間に合いません。
+
 ```js title="exit.js"
 process.on("exit", (code) => console.log("exiting with", code));
 process.exitCode = 3;
@@ -212,7 +214,7 @@ version 2
 Completed running 'run hello.ts'. Waiting for file changes before restarting...
 ```
 
-短縮形は `-w` です。Node の `--watch` と同じく、プログラムは子プロセスで動きます。エントリのディレクトリとその下のディレクトリ（`node_modules` と、名前が `.` で始まるディレクトリを除きます）で `.js`、`.ts`、`.tsx`、`.mjs`、`.json` のファイルが変わると、Ramune はプログラムを起動し直します。サーバーのようにまだ動いているプログラムは、先に止めます。端末では、起動し直すたびに画面を消去します。止めるには ++ctrl+c++ を押します。
+短縮形は `-w` です。Node の `--watch` と同じく、プログラムは子プロセスで動きます。エントリのディレクトリとその下のディレクトリ（`node_modules` と、名前が `.` で始まるディレクトリを除きます）で `.js`、`.ts`、`.tsx`、`.mjs`、`.json` のファイルが変わると、Ramune はプログラムを起動し直します。サーバーのようにまだ動いているプログラムは、先に止めます。端末では、起動し直すたびに画面を消去します。止めるには ++ctrl+c++ を押します。Windows では、監視しているプロセスがどのように終わっても、プログラムも一緒に終わります。
 
 ## `--check` で実行の前に型検査する {#type-check-before-running-with---check}
 

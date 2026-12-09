@@ -143,6 +143,36 @@ type TickManager interface {
 
 イベントを届ける側の goroutine は、イベントをキューに入れてから `rt.Wake()` を呼びます。キューにたまったイベントは、`ProcessEvents` が JavaScript に渡します。
 
+## ファイルをプログラムとして実行する {#run-a-file-as-a-program}
+
+`RunFile` と `RunProgram` は、JavaScript や TypeScript のファイルを `ramune run` と同じように実行します。ファイルはメインモジュールになり（ES モジュールは ES モジュールのまま動き、トップレベルの `await` も使えます）、イベントループは仕事がなくなるまで回ります。`process` の `beforeExit` と `exit` のイベントも発行されます。どちらも、`NodeCompat()` を指定して作ったランタイムが必要です。
+
+```go
+func RunFile(rt *Runtime, path string, opts RunFileOptions) error
+func RunProgram(rt *Runtime, path string, opts RunFileOptions) (exitCode int, err error)
+
+type RunFileOptions struct {
+    Argv   []string
+    Source []byte
+}
+```
+
+`RunFile` は、仕事がなくなると戻ります。サーバーを動かしていれば、サーバーが止まるまで戻りません。どこでも処理されなかった例外は、コンソールに表示されて実行を終わらせ、`RunFile` はそれを `*JSError` として返します。プログラムが設定した終了コードは、戻った後に `process.exitCode` を読んで調べます。
+
+`RunProgram` は、`ramune` コマンドと同じように、ファイルをプロセスのプログラムとして実行し、その終了コードを返します。終了コードは、`process.exitCode`、トップレベルの `await` が決着しなかったときは 13、どこでも処理されなかった例外があったときはその例外のコードです（例外はコンソールに表示されます）。`err` は、コンソールに表示されなかったエラーです。たとえば、ファイルを読めなかったときやコンパイルできなかったときで、終了コードは 1 になります。プログラムが動いている間、どのスクリプトも待ち受けていないシグナルを受け取ると、Node.js と同じようにプロセスが終わります。`process.exit()` は、その場でプロセスを終わらせます。プログラムが終わると、ターミナルと標準入力のモードは元に戻ります。
+
+```go
+code, err := ramune.RunProgram(rt, "app.ts", ramune.RunFileOptions{Argv: os.Args[1:]})
+if err != nil {
+    fmt.Fprintln(os.Stderr, err)
+}
+rt.Close()
+os.Exit(code)
+```
+
+- `Argv` はプログラムの引数です。`process.argv` は `["ramune", <ファイルの絶対パス>, ...Argv]` になります。`Argv` が `"ramune"` で始まっていれば、そのまま `process.argv` になります。
+- `Source` を指定すると、それがエントリのソースになり、ファイルは読みません（ファイルがなくてもかまいません）。それでも `path` はエントリを表します。`path` はモジュールのファイル（`__filename`、`import.meta.url`、import の解決の起点になるディレクトリ）になり、ソースが ES モジュールかどうかも、まず `path` の拡張子とパッケージのスコープで、次にソースの構文で決まります。[`ramune compile`](../cli/compile.md) で作ったバイナリは、この方法でプログラムを実行します。
+
 ## 複数の goroutine から使う {#goroutine-safety}
 
 ランタイムはそれぞれ専用の goroutine を 1 つ持ち、エンジンはその goroutine の上でだけ動きます。`Runtime`、`Value`、`JSFunc` のメソッドはどれも処理をその goroutine に送るので、どの goroutine から呼んでもかまいません。
@@ -184,7 +214,7 @@ JavaScript から呼ばれる Go の関数（コールバック）は、エン�
 | `WithLibraryPath(path)` | JavaScriptCore エンジン専用。JavaScriptCore のライブラリのパスを指定する。既定のエンジンは無視する |
 | `DockerModule()` | Docker Engine のクライアントである `require('dockerode')` を追加する。「[信頼できないコードを安全に動かす](security.md#drive-docker-from-javascript)」を参照 |
 
-ほかに補助関数が 2 つあります。`ramune.RunFile(rt, path, opts)` は、JavaScript や TypeScript のファイルを `ramune run` と同じように実行します（メインモジュールとして読み込み、イベントループを最後まで回し、`process` のイベントも発行します）。`ramune.ClearCache()` は npm のバンドルのキャッシュを消します。
+ほかにも補助関数があります。`ramune.RunFile` と `ramune.RunProgram` は、ファイルを `ramune run` と同じように実行します（「[ファイルをプログラムとして実行する](#run-a-file-as-a-program)」を参照）。`ramune.ClearCache()` は npm のバンドルのキャッシュを消します。
 
 ## ビルド時にエンジンを選ぶ {#choose-a-backend-at-build-time}
 

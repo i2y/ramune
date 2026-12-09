@@ -25,6 +25,8 @@ fmt.Printf("%q\n", errOut.String()) // "oops\n"
 
 オブジェクトは、`util.inspect` と同じ Node.js 互換のインスペクタで表示されます。書式文字列は `util.format` ではなく Console Standard に従います。そのため `console.log('%d', 42.5)` は `42` を、`console.log('%s', { a: 1 })` は `[object Object]` を出力します。`util.format` なら `42.5` と `{ a: 1 }` になります。
 
+インスペクタで表示する値には、Node.js と同じ条件で色が付きます。プロセスの標準出力（`error`、`warn`、`trace`、`assert` では標準エラー出力）が 2 色より多く使えるターミナルのときか、`FORCE_COLOR` で色を指定したときです。`FORCE_COLOR` が空文字列、`1`、`true` なら 16 色、`2` なら 256 色、`3` なら 1600 万色で、出力先がターミナルでなくても色が付きます。それ以外の値なら色は付きません。`FORCE_COLOR` がなければ、空でない `NO_COLOR` か `NODE_DISABLE_COLORS`、または `TERM=dumb` で色が付かなくなり、それ以外の色数は Node.js が読むターミナルの変数（`TERM`、`COLORTERM`、`TERM_PROGRAM`、`TMUX`、CI サービスの変数）で決まります。console はこれらを Go のプロセスの環境変数から読みます。`NodeCompat()` を指定したときは `process.env` から読みます。
+
 `NodeCompat()` を使うと、`console` にさらに次のものが加わります。
 
 - Node の `Console` クラス（`new console.Console({ stdout, stderr })`）

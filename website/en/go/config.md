@@ -25,6 +25,8 @@ Both options take any `io.Writer`, so you can send output to a logger, a file or
 
 Objects are printed with the same Node.js-compatible inspector as `util.inspect`. A format string follows the Console Standard, not `util.format`, so `console.log('%d', 42.5)` prints `42`, and `console.log('%s', { a: 1 })` prints `[object Object]`. `util.format` gives `42.5` and `{ a: 1 }`.
 
+Inspected values are colored as Node.js colors them: when the process's standard output (standard error for `error`, `warn`, `trace` and `assert`) is a terminal with more than two colors, or when `FORCE_COLOR` asks for colors. `FORCE_COLOR` set to an empty string, `1` or `true` gives 16 colors, `2` gives 256 and `3` 16 million, also when the output is not a terminal; any other value turns colors off. Without `FORCE_COLOR`, a non-empty `NO_COLOR` or `NODE_DISABLE_COLORS`, or `TERM=dumb`, turns colors off, and the rest of the color depth comes from the terminal variables Node.js reads (`TERM`, `COLORTERM`, `TERM_PROGRAM`, `TMUX` and those of CI services). The console reads them from the Go process's environment, or from `process.env` with `NodeCompat()`.
+
 With `NodeCompat()` the console also gets:
 
 - Node's `Console` class (`new console.Console({ stdout, stderr })`).

@@ -16,7 +16,7 @@ Hello, Ramune!
 - `-o` でバイナリの名前を決めます。付けなければ、エントリファイルの名前になります（`main.ts` なら `main`）。
 - Ramune は、エントリと、そこから import するすべてのもの（`node_modules` のパッケージも含む）を esbuild でバンドルします。そのバンドルを、ランタイム、Node.js の API、`fetch`、[ターミナル UI](../apps/tui.md) のコンポーネントと一緒に、Go のプログラムに埋め込みます。
 - バイナリの大きさは約 100 MB です。型検査器、フォーマッタ、リンターは入りません。
-- バイナリは起動するとコードを実行し、タイマー、サーバー、そのほかの仕事がなくなるまで動き続けます。
+- バイナリは起動すると、`ramune run` と同じようにプログラムを実行します。ES モジュールのエントリは ES モジュールとして動き、トップレベルの `await` も使えます。`process.argv` にはバイナリの引数が入ります。バイナリは、タイマー、サーバー、そのほかの仕事がなくなるまで動き続け、プログラムの終了コードで終了します。プログラムは、バイナリと同じディレクトリにある、エントリの名前を付けたファイルのモジュールとして動きます（`main.ts` が ES モジュールなら `main.mjs`、そうでなければ `main.cjs`）。このファイルが実際にある必要はありません。
 
 !!! note "`compile` に必要なもの"
     `ramune compile` は `ramune-toolchain` の中で動き（どのリリースアーカイブにも入っています。「[ツールチェーンのバイナリ](../install.md#the-toolchain-binary)」を参照）、`go build` でプログラムをビルドします。そのため、`PATH` に Go 1.27.1 以降が必要です。最初のコンパイルでは、ツールチェーンと同じバージョンの Ramune の Go モジュールを、Go のモジュールキャッシュにダウンロードします。2 回目からは、そのモジュールと Go のビルドキャッシュを使い回します。
@@ -53,7 +53,7 @@ Workers 形式のモジュール（`export default { fetch }`）は、[`ramune s
 
 ## 制限と注意点 {#know-the-limits}
 
-- **トップレベルの `await`** は使えません。バンドルが CommonJS だからです。esbuild が `Top-level await is currently not supported with the "cjs" output format` と表示し、バイナリは起動時に失敗します。そのコードは `async` 関数で包んでください。
+- Workers 形式のモジュールでは、**トップレベルの `await`** があるとコンパイルが止まります。このモジュールは CommonJS としてバンドルされるからです。esbuild が `Top-level await is currently not supported with the "cjs" output format` と表示します。そのコードは `async` 関数で包んでください。
 - **`.env` ファイル**は、バイナリは読みません。環境変数は、バイナリを動かす場所で設定してください。
 
 ## ほかのプラットフォーム向けにクロスコンパイルする {#cross-compile-for-another-platform}

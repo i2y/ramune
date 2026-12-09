@@ -51,7 +51,7 @@ Separate several values with commas: `--allow-net=api.example.com,cdn.example.co
 ### Paths
 
 - A path allows itself and everything under it. Relative paths start from the current directory.
-- Ramune compares paths after resolving symbolic links, so a link inside an allowed directory does not open a file outside it.
+- Ramune compares paths after resolving symbolic links, so a link inside an allowed directory does not open a file outside it. It follows a link to a file that does not exist yet to the file that writing through the link would create, and checks the relative target of a new link from the link's directory, where the file system resolves it.
 - The sandbox also checks the files your program imports or requires. A program of several files needs read access to them: `ramune run --sandbox --allow-read=. app.ts`.
 
 !!! warning "Use 0.24.2 or later"

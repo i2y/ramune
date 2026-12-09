@@ -78,6 +78,8 @@ ramune test cart.test.ts     # one file
 
 `ramune test` exits with status 1 when a test fails, when a file fails to load, or when it finds no test files; otherwise with 0. That is all a CI job needs.
 
+The report goes to standard error. Its marks and totals are colored as Node.js decides colors: when standard error is a terminal with more than two colors, or when `FORCE_COLOR` asks for colors. Without `FORCE_COLOR`, a non-empty `NO_COLOR` turns them off (see [Environment variables](../reference/cli.md#environment-variables-and-env-files)).
+
 ## Read a failure
 
 ```ts title="math.test.ts"

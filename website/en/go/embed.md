@@ -143,6 +143,36 @@ type TickManager interface {
 
 A goroutine queues its event, then calls `rt.Wake()`. `ProcessEvents` hands the queued events to JavaScript.
 
+## Run a file as a program
+
+`RunFile` and `RunProgram` run a JavaScript or TypeScript file as `ramune run` runs one. The file is the main module (an ES module stays an ES module, with top-level `await`), and the event loop runs until no work is left, with `process`'s `beforeExit` and `exit` events. Both need a runtime made with `NodeCompat()`.
+
+```go
+func RunFile(rt *Runtime, path string, opts RunFileOptions) error
+func RunProgram(rt *Runtime, path string, opts RunFileOptions) (exitCode int, err error)
+
+type RunFileOptions struct {
+    Argv   []string
+    Source []byte
+}
+```
+
+`RunFile` returns once no work is left, which a server never reaches until it stops. An exception that nothing handles is printed on the console and ends the run, and `RunFile` returns it as a `*JSError`. Read `process.exitCode` afterwards for the code the program set.
+
+`RunProgram` runs the file as the program of your process, as the `ramune` command does, and returns its exit code: `process.exitCode`, 13 when a top-level `await` never settles, or the code of an exception that nothing handled, which is printed on the console. `err` is an error that was not printed, such as a file that cannot be read or compiled; the code is then 1. While the program runs, a signal that no script listens for ends the process as it ends Node.js, and `process.exit()` ends the process at once. When the program ends, the terminal and standard input get back the modes they had.
+
+```go
+code, err := ramune.RunProgram(rt, "app.ts", ramune.RunFileOptions{Argv: os.Args[1:]})
+if err != nil {
+    fmt.Fprintln(os.Stderr, err)
+}
+rt.Close()
+os.Exit(code)
+```
+
+- `Argv` holds the program's arguments: `process.argv` is `["ramune", <the file's absolute path>, ...Argv]`. An `Argv` that starts with `"ramune"` becomes `process.argv` as it is.
+- `Source`, when set, is the entry's source: the file is not read and need not exist. `path` still names the entry: it is the module's file (`__filename`, `import.meta.url` and the directory its imports resolve from), and decides whether the source is an ES module, by its extension and package scope first and then by the source's syntax. Binaries from [`ramune compile`](../cli/compile.md) run their program this way.
+
 ## Goroutine safety
 
 Each runtime owns one dedicated goroutine, and the engine runs only there. Every method of `Runtime`, `Value` and `JSFunc` sends its work to that goroutine, so you can call them from any goroutine:
@@ -184,7 +214,7 @@ Go functions that JavaScript calls (callbacks) run on the engine goroutine itsel
 | `WithLibraryPath(path)` | JavaScriptCore backend only: the path of the JavaScriptCore library. The default backend ignores it. |
 | `DockerModule()` | Adds `require('dockerode')`, a Docker Engine client. See [Run untrusted code safely](security.md#drive-docker-from-javascript). |
 
-Other helpers: `ramune.RunFile(rt, path, opts)` runs a JavaScript or TypeScript file the way `ramune run` does (main module, event loop to completion, `process` events), and `ramune.ClearCache()` removes the npm bundle cache.
+Other helpers: `ramune.RunFile` and `ramune.RunProgram` run a file the way `ramune run` does (see [Run a file as a program](#run-a-file-as-a-program)), and `ramune.ClearCache()` removes the npm bundle cache.
 
 ## Choose a backend at build time
 

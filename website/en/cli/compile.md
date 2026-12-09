@@ -16,7 +16,7 @@ Hello, Ramune!
 - `-o` names the binary. Without it, the binary is named after the entry file (`main.ts` gives `main`).
 - Ramune bundles the entry and everything it imports, packages from `node_modules` included, with esbuild, and embeds the bundle in a Go program with the runtime, the Node.js APIs, `fetch` and the [terminal UI](../apps/tui.md) components.
 - The binary is about 100 MB. The type checker, formatter and linter stay out.
-- When it starts, the binary runs your code, then keeps running until no timers, servers or other work are left.
+- When it starts, the binary runs your program as `ramune run` runs it: an ES module entry runs as an ES module, top-level `await` works, `process.argv` holds the binary's arguments, and the binary keeps running until no timers, servers or other work are left, then exits with the program's exit code. The program is the module of a file named after the entry in the binary's directory (`main.mjs` when `main.ts` is an ES module, `main.cjs` otherwise); that file need not exist.
 
 !!! note "What `compile` needs"
     `ramune compile` runs in `ramune-toolchain` (part of every release archive; see [The toolchain binary](../install.md#the-toolchain-binary)) and builds the program with `go build`, so it needs Go 1.27.1 or later on your `PATH`. The first compile downloads the Ramune Go module of your toolchain's version into Go's module cache; later compiles reuse it and Go's build cache.
@@ -53,7 +53,7 @@ A Workers-style module (`export default { fetch }`) compiles to a server that se
 
 ## Know the limits
 
-- **Top-level `await`** is not supported: the bundle is CommonJS. esbuild prints `Top-level await is currently not supported with the "cjs" output format`, and the binary fails when it starts. Wrap that code in an `async` function.
+- **Top-level `await`** stops the compile of a Workers-style module, which bundles as CommonJS: esbuild prints `Top-level await is currently not supported with the "cjs" output format`. Wrap that code in an `async` function.
 - **`.env` files** are not read by the binary. Set environment variables where it runs.
 
 ## Cross-compile for another platform

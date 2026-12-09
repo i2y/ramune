@@ -43,6 +43,8 @@ $ echo 'console.log("2 + 2 =", 2 + 2);' | ramune run -
 
 A program ends as a Node.js program does: `process.on("exit")` handlers run, `process.exitCode` sets the exit status, and an exception nothing catches prints its stack and exits with status 1.
 
+A rejected promise that nothing handles ends the program the same way, unless a `process.on("unhandledRejection")` or `process.on("uncaughtException")` listener takes it. As in Node.js, such rejections are handled as soon as the callback that left them and its microtasks have run, before the next callback, even a timer that is already due: a `.catch()` added later comes too late.
+
 ```js title="exit.js"
 process.on("exit", (code) => console.log("exiting with", code));
 process.exitCode = 3;
@@ -212,7 +214,7 @@ version 2
 Completed running 'run hello.ts'. Waiting for file changes before restarting...
 ```
 
-`-w` is the short form. As with Node's `--watch`, the program runs in a child process, and Ramune starts it again when a `.js`, `.ts`, `.tsx`, `.mjs` or `.json` file changes in the entry's directory or a directory under it (except `node_modules` and directories whose names start with `.`). A program that is still running, such as a server, is stopped first. In a terminal, the screen is cleared before each restart. Press ++ctrl+c++ to stop.
+`-w` is the short form. As with Node's `--watch`, the program runs in a child process, and Ramune starts it again when a `.js`, `.ts`, `.tsx`, `.mjs` or `.json` file changes in the entry's directory or a directory under it (except `node_modules` and directories whose names start with `.`). A program that is still running, such as a server, is stopped first. In a terminal, the screen is cleared before each restart. Press ++ctrl+c++ to stop. On Windows, the program ends with the watcher, however the watcher ends.
 
 ## Type-check before running with --check
 

@@ -78,6 +78,8 @@ ramune test cart.test.ts     # 1 つのファイルだけ
 
 `ramune test` は、失敗したテストがあるとき、読み込めないファイルがあるとき、テストファイルが 1 つも見つからないときに、ステータス 1 で終了します。それ以外は 0 で終了します。CI のジョブに必要なのは、これだけです。
 
+結果は標準エラー出力に書き出されます。印と集計に色を付けるかどうかは、Node.js と同じ方法で決まります。色が付くのは、標準エラー出力が 2 色より多く使えるターミナルのときか、`FORCE_COLOR` で色を指定したときです。`FORCE_COLOR` がなければ、空でない `NO_COLOR` で色が付かなくなります（「[環境変数](../reference/cli.md#environment-variables-and-env-files)」を参照）。
+
 ## 失敗を読み解く {#read-a-failure}
 
 ```ts title="math.test.ts"
