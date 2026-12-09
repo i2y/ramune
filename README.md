@@ -420,6 +420,8 @@ ramune run --sandbox --allow-read=/tmp app.ts  # selective access
 
 Flags: `--allow-read`, `--allow-write`, `--allow-net`, `--allow-env`, `--allow-run`.
 
+Ramune checks a path against the allowed ones and then the system call resolves it again, so a script that swaps a symbolic link in between (from a worker thread or with asynchronous fs calls) can reach a file outside them. Run code that may be hostile with `--docker`.
+
 ### Docker Sandbox
 
 Run scripts in isolated Docker containers:
@@ -975,6 +977,7 @@ For comparison:
 Known gaps:
 - No memory cap. `MaxMemoryBytes`, `MaxStackBytes` and `GCThresholdBytes` are ignored, so a script can allocate until the process runs out of memory. Run hostile code in its own process under OS limits (cgroups, the Docker Sandbox) when that matters.
 - Ekuma runs in your process and shares its Go heap: there is no memory boundary between the engine and your program, unlike a WebAssembly sandbox.
+- Paths are checked, then opened: a script that swaps a symbolic link between Ramune's check and the system call that follows (from a worker thread or with asynchronous fs calls) can reach a file outside the allowed paths. Run hostile code in the Docker Sandbox, whose container is the boundary.
 - Multi-tenant fairness across workers in a `RuntimePool` is best-effort — one tenant can starve others if they burn CPU, since workers aren't preempted.
 
 ### Docker Sandbox (Library API)
