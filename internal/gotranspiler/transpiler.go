@@ -321,9 +321,58 @@ func (t *Transpiler) exprProducesConcreteGoType(node *ast.Node) bool {
 			return true
 		}
 	}
+	// An element of a slice or map whose element type is not any has that
+	// type, which no type assertion applies to (a type parameter included).
+	if node.Kind == ast.KindElementAccessExpression && t.elementHasStaticType(node.AsElementAccessExpression()) {
+		return true
+	}
 	// Check captured code
 	code := t.captureExpr(node)
 	return codeProducesConcreteType(code)
+}
+
+// elementHasStaticType reports whether emitElementAccess indexes ea's
+// object as a Go slice or map whose elements are not any, so that the
+// element has its static type.
+func (t *Transpiler) elementHasStaticType(ea *ast.ElementAccessExpression) bool {
+	if ea.QuestionDotToken != nil {
+		return false
+	}
+	if t.getGoType(ea.Expression).IsAny() || goCodeProducesAny(t.captureExpr(ea.Expression)) {
+		return false
+	}
+	objType := t.getDeclaredGoType(ea.Expression)
+	if ea.Expression.Kind == ast.KindIdentifier {
+		if emitted := t.getEmittedGoType(ea.Expression); emitted.GoStr != "" {
+			objType = emitted
+		}
+	}
+	elem := objType.ElemType
+	if objType.IsMap() && elem == "" {
+		elem = mapValueType(objType.GoStr)
+	}
+	return (objType.IsSlice() || objType.IsMap()) && elem != "" && elem != "any"
+}
+
+// mapValueType returns the value type of the Go map type goType
+// (map[K]V), or "" when goType is not one.
+func mapValueType(goType string) string {
+	if !strings.HasPrefix(goType, "map[") {
+		return ""
+	}
+	depth := 0
+	for i := len("map"); i < len(goType); i++ {
+		switch goType[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				return goType[i+1:]
+			}
+		}
+	}
+	return ""
 }
 
 // writeTypeAssertion writes .(targetType) to the buffer, but only if the last-written code

@@ -2101,10 +2101,19 @@ func (t *Transpiler) emitElementAccess(node *ast.Node) {
 		t.emitExpr(ea.Expression)
 	}
 	t.w.write("[")
-	// Indexes into Go slices must be int-typed. The picker's proof gate
-	// guarantees the index is an in-range integer, so the conversion is
-	// exact.
-	t.emitIntConversion(ea.ArgumentExpression)
+	switch {
+	case t.getGoType(ea.Expression).IsMap():
+		// A map's key is its own type.
+		t.emitExpr(ea.ArgumentExpression)
+	case isIntegerLiteral(ea.ArgumentExpression):
+		// A constant index needs no conversion.
+		t.w.write(ea.ArgumentExpression.AsNumericLiteral().Text)
+	default:
+		// Indexes into Go slices must be int-typed. The picker's proof
+		// gate guarantees the index is an in-range integer, so the
+		// conversion is exact.
+		t.emitIntConversion(ea.ArgumentExpression)
+	}
 	t.w.write("]")
 	if isStringIndex {
 		t.w.write(")")
@@ -5431,8 +5440,10 @@ func isMapAnyAccess(code string) bool {
 	if strings.Contains(prefix, ".") || strings.Contains(prefix, "(") || strings.Contains(prefix, "jsrt") {
 		return false
 	}
-	// Key must not be a numeric literal (that would be slice access, not map access)
-	if len(key) > 0 && key[0] >= '0' && key[0] <= '9' {
+	// Key must not be a numeric literal or an int conversion, which
+	// emitElementAccess writes for every other slice index: that is slice
+	// access, not map access.
+	if len(key) > 0 && key[0] >= '0' && key[0] <= '9' || strings.HasPrefix(key, "int(") {
 		return false
 	}
 	return true
