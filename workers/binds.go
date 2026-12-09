@@ -119,10 +119,12 @@ func registerRequestBinds(rt *ramune.Runtime) error {
 		return err
 	}
 
+	// null once the request is gone (its client went away while the
+	// request waited for the runtime): the dispatch then skips it.
 	return regFunc(rt, "__getGoRequestHeaders", func(args []any) (any, error) {
 		state, err := stateFromArgs(args, "__getGoRequestHeaders")
 		if err != nil {
-			return map[string]any{}, nil
+			return nil, nil
 		}
 		headers := make(map[string]any, len(state.r.Header)+1)
 		for k, v := range state.r.Header {
@@ -165,44 +167,72 @@ func registerResponseBinds(rt *ramune.Runtime) error {
 	}
 
 	if err := regFunc(rt, "__writeWorkerResponse", func(args []any) (any, error) {
-		state, err := stateFromArgs(args, "__writeWorkerResponse")
-		if err != nil {
-			return nil, err
+		state, err := responseState(args, "__writeWorkerResponse")
+		if err != nil || state == nil {
+			return false, err
 		}
 		applyHeaders(state, stringArg(args, 2))
 		state.writeHeader(intArg(args, 1, 200))
 		if body := decodeWorkerBody(argAt(args, 3)); body != "" {
 			state.writeBody(body)
 		}
-		return nil, nil
+		return true, nil
+	}); err != nil {
+		return err
+	}
+
+	if err := regFunc(rt, "__failWorkerResponse", func(args []any) (any, error) {
+		state, err := responseState(args, "__failWorkerResponse")
+		if err != nil || state == nil {
+			return false, err
+		}
+		state.fail(stringArg(args, 1))
+		return true, nil
 	}); err != nil {
 		return err
 	}
 
 	if err := regFunc(rt, "__writeWorkerResponseStart", func(args []any) (any, error) {
-		state, err := stateFromArgs(args, "__writeWorkerResponseStart")
-		if err != nil {
-			return nil, err
+		state, err := responseState(args, "__writeWorkerResponseStart")
+		if err != nil || state == nil {
+			return false, err
 		}
 		applyHeaders(state, stringArg(args, 2))
 		state.writeHeader(intArg(args, 1, 200))
 		state.flush()
-		return nil, nil
+		return true, nil
 	}); err != nil {
 		return err
 	}
 
 	return regFunc(rt, "__writeWorkerResponseChunk", func(args []any) (any, error) {
-		state, err := stateFromArgs(args, "__writeWorkerResponseChunk")
-		if err != nil {
-			return nil, err
+		state, err := responseState(args, "__writeWorkerResponseChunk")
+		if err != nil || state == nil {
+			return false, err
 		}
 		if text := decodeWorkerBody(argAt(args, 1)); text != "" {
 			state.writeBody(text)
 			state.flush()
 		}
-		return nil, nil
+		return true, nil
 	})
+}
+
+// responseState resolves args[0] to the state of the request a write is
+// for, or to nil once the request is gone: its client went away, and
+// ServeHTTP returned. A write then returns false instead of throwing, so
+// the dispatch stops writing (and cancels a streamed body, as Workers do)
+// without an exception that it would report as the handler's.
+func responseState(args []any, fn string) (*requestState, error) {
+	reqID, ok := toInt64(argAt(args, 0))
+	if !ok {
+		return nil, fmt.Errorf("%s: missing or invalid reqID", fn)
+	}
+	v, loaded := requestRegistry.Load(reqID)
+	if !loaded {
+		return nil, nil
+	}
+	return v.(*requestState), nil
 }
 
 // decodeWorkerBody returns the bytes of a body argument from JS: a string is

@@ -38,6 +38,7 @@ func serveCmd(args []string) {
 		secretsPrefix                                       string
 		waitUntilTimeout                                    time.Duration
 		envFile                                             string
+		errorStacks                                         bool
 		sandbox                                             bool
 		allowRead, allowWrite, allowNet, allowEnv, allowRun string
 	)
@@ -51,6 +52,7 @@ func serveCmd(args []string) {
 	fs.StringVar(&secretsPrefix, "secrets-prefix", "", "env.SECRETS variable prefix (default RAMUNE_SECRET_)")
 	fs.DurationVar(&waitUntilTimeout, "wait-until-timeout", 30*time.Second, "ctx.waitUntil promise timeout (0 = wait indefinitely)")
 	fs.StringVar(&envFile, "env-file", "", "load environment variables from file (default: .env, .env.local)")
+	fs.BoolVar(&errorStacks, "error-stacks", false, "answer a fetch handler's uncaught exception with its stack, for development (default: Internal Server Error)")
 	fs.BoolVar(&sandbox, "sandbox", false, "deny all permissions by default")
 	fs.StringVar(&allowRead, "allow-read", "", "allow file read (comma-separated paths, or true for all)")
 	fs.StringVar(&allowWrite, "allow-write", "", "allow file write (comma-separated paths, or true for all)")
@@ -92,6 +94,9 @@ func serveCmd(args []string) {
 	wkOpts = append(wkOpts, workers.WithWaitUntilTimeout(waitUntilTimeout))
 	if secretsPrefix != "" {
 		wkOpts = append(wkOpts, workers.WithSecretsPrefix(secretsPrefix))
+	}
+	if errorStacks {
+		wkOpts = append(wkOpts, workers.WithErrorStacks())
 	}
 	if !noSQLite {
 		resolved := sqlitePath

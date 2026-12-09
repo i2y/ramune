@@ -39,6 +39,15 @@ type Config struct {
 	// promises to settle. Non-positive disables the timeout.
 	WaitUntilTimeout time.Duration
 
+	// ErrorStacks, when true, answers a request whose fetch handler
+	// throws with a 500 whose body is "workers: " and the error's stack,
+	// for development: the stack shows file paths and code to whoever
+	// sent the request. By default the body is "Internal Server Error".
+	// Either way the error goes to the runtime's console.error, and a
+	// response whose status was already sent (a streamed body that
+	// fails) is aborted, so the client cannot take it for complete.
+	ErrorStacks bool
+
 	// SecretsPrefix is the environment-variable prefix consulted when
 	// building env.SECRETS. A variable named "<prefix>API_KEY=abc"
 	// appears as env.SECRETS.API_KEY. Empty string uses the default
@@ -99,6 +108,13 @@ type Option func(*Config)
 // Non-positive disables the timeout (wait indefinitely).
 func WithWaitUntilTimeout(d time.Duration) Option {
 	return func(c *Config) { c.WaitUntilTimeout = d }
+}
+
+// WithErrorStacks answers a fetch handler's uncaught exception with the
+// error's stack in the body of the 500 response, for development (see
+// [Config.ErrorStacks]).
+func WithErrorStacks() Option {
+	return func(c *Config) { c.ErrorStacks = true }
 }
 
 // WithSecretsPrefix overrides the env.SECRETS variable prefix.

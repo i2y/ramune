@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -147,9 +148,14 @@ type requestState struct {
 	statusMu sync.Mutex
 	started  bool // headers written via WriteHeader
 	written  bool // at least one byte of body written
+	aborted  bool // failed after started: ServeHTTP aborts the response
+
+	errorStacks bool // Config.ErrorStacks of the request's dispatcher
 }
 
 // signal closes signalCh at most once. Safe to call from any goroutine.
+// The script calls it (__detachResponse) when it is done with the
+// response: the response is complete, or failed and answered.
 func (s *requestState) signal() {
 	s.signalMu.Lock()
 	defer s.signalMu.Unlock()
@@ -157,6 +163,43 @@ func (s *requestState) signal() {
 		s.signalOnce = true
 		close(s.signalCh)
 	}
+}
+
+// detached reports whether the script is done with the response.
+func (s *requestState) detached() bool {
+	s.signalMu.Lock()
+	defer s.signalMu.Unlock()
+	return s.signalOnce
+}
+
+// fail answers a request that failed before its response was complete.
+// Before the status is sent it answers 500, whose body is detail under
+// Config.ErrorStacks and "Internal Server Error" otherwise. After it, the
+// response can no longer say that it failed, so it is marked aborted and
+// ServeHTTP panics with http.ErrAbortHandler, as httputil.ReverseProxy
+// does when a body fails: the client sees the response end before its
+// end.
+func (s *requestState) fail(detail string) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	if s.started {
+		s.aborted = true
+		return
+	}
+	s.started = true
+	body := http.StatusText(http.StatusInternalServerError)
+	if s.errorStacks {
+		body = detail
+	}
+	http.Error(s.w, body, http.StatusInternalServerError)
+	s.written = true
+}
+
+// isAborted reports whether fail aborted the response.
+func (s *requestState) isAborted() bool {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	return s.aborted
 }
 
 // writeHeader emits status+headers once. Subsequent calls are no-ops —
@@ -224,10 +267,11 @@ func (d *fetchDispatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reqID := nextRequestID.Add(1)
 	flusher, _ := w.(http.Flusher)
 	state := &requestState{
-		w:        w,
-		r:        r,
-		flusher:  flusher,
-		signalCh: make(chan struct{}),
+		w:           w,
+		r:           r,
+		flusher:     flusher,
+		signalCh:    make(chan struct{}),
+		errorStacks: d.cfg.ErrorStacks,
 	}
 	requestRegistry.Store(reqID, state)
 	defer requestRegistry.Delete(reqID)
@@ -243,10 +287,13 @@ func (d *fetchDispatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer d.executors.Done()
 		defer cancel()
+		// errCh, not signalCh, tells the handler that the script ended
+		// or panicked: signalCh closes only when the script is done with
+		// the response, so a closed signalCh never hides a failure that
+		// the handler still has to answer.
 		defer func() {
 			if rec := recover(); rec != nil {
 				errCh <- fmt.Errorf("workers fetch panic: %v", rec)
-				state.signal() // release the HTTP handler even on panic
 			}
 		}()
 		code := buildFetchCode(reqID, r, d.cacheKey, d.waitUntilMs)
@@ -256,32 +303,29 @@ func (d *fetchDispatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, err := d.rt.EvalAsyncWithContext(ctx, code)
 		d.gate.RUnlock()
 		errCh <- err
-		// Ensure the HTTP handler always returns, even if the JS
-		// side forgot to detach (shouldn't happen, but be safe).
-		state.signal()
 	}()
 
 	select {
 	case <-state.signalCh:
-		// Response has been written — the JS executor may still be
-		// draining ctx.waitUntil promises. Return control to Go
-		// so the HTTP handler can unblock the net/http pool.
-		return
+		// The script is done with the response, which is complete or
+		// failed and answered; it may still be draining ctx.waitUntil
+		// promises. Return control to Go so the HTTP handler can
+		// unblock the net/http pool.
 	case <-r.Context().Done():
 		// The client went away before the response was complete.
 		cancel()
 		return
 	case err := <-errCh:
-		if err == nil {
-			return
+		// The script ended, or failed where it could not answer the
+		// request itself (a closed runtime, a panic). A complete
+		// response, or a client gone, leaves nothing to answer.
+		if err != nil && !state.detached() && r.Context().Err() == nil {
+			log.Printf("workers: %v", err)
+			state.fail("workers: " + err.Error())
 		}
-		state.statusMu.Lock()
-		started := state.started
-		state.statusMu.Unlock()
-		if !started {
-			http.Error(w, "workers: "+err.Error(), http.StatusInternalServerError)
-		}
-		return
+	}
+	if state.isAborted() {
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -307,6 +351,23 @@ func (d *fetchDispatcher) wait(timeout time.Duration) error {
 // re-assigns the global.
 const fetchDispatchJS = `
 (function() {
+	// A request that failed before its response was complete: the Go
+	// side answers 500, with the stack only under Config.ErrorStacks, or
+	// aborts a response whose status is already sent, and the error goes
+	// to the console, as a scheduled handler's does.
+	function __wkFail(rid, e) {
+		__failWorkerResponse(rid, "workers: " + __wkErrorText(e));
+		try { console.error("workers: fetch handler threw:", e); } catch (_) {}
+	}
+	// The error's name and message, then its stack: V8's and Ekuma's
+	// stack starts with them, JavaScriptCore's has only the frames.
+	function __wkErrorText(e) {
+		var head, stack;
+		try { head = String(e); } catch (_) { head = "uncaught exception"; }
+		try { stack = e != null ? e.stack : undefined; } catch (_) {}
+		if (typeof stack !== "string" || stack === "") return head;
+		return stack.indexOf(head) === 0 ? stack : head + "\n" + stack;
+	}
 	globalThis.__wkDispatch = async function(__rid, __method, __url, __cacheKey, __waitMs) {
 		var __wk = globalThis[__cacheKey];
 		if (!__wk || typeof __wk.fetch !== "function") {
@@ -314,21 +375,24 @@ const fetchDispatchJS = `
 			__detachResponse(__rid);
 			return;
 		}
-		var __headers = __getGoRequestHeaders(__rid);
-		var __body = (__method !== "GET" && __method !== "HEAD")
-			? __readGoRequestBody(__rid) : undefined;
-		var __request = new Request(__url, {
-			method: __method, headers: __headers, body: __body
-		});
-		var __env = __buildEnv();
 		var __pending = [];
-		var __ctx = {
-			waitUntil: function(p) {
-				if (p && typeof p.then === "function") __pending.push(p);
-			},
-			passThroughOnException: function() {}
-		};
 		try {
+			var __headers = __getGoRequestHeaders(__rid);
+			// The request is gone: its client went away while it waited
+			// for the runtime, and nobody is left to answer.
+			if (__headers == null) return;
+			var __body = (__method !== "GET" && __method !== "HEAD")
+				? __readGoRequestBody(__rid) : undefined;
+			var __request = new Request(__url, {
+				method: __method, headers: __headers, body: __body
+			});
+			var __env = __buildEnv();
+			var __ctx = {
+				waitUntil: function(p) {
+					if (p && typeof p.then === "function") __pending.push(p);
+				},
+				passThroughOnException: function() {}
+			};
 			var __response = await __wk.fetch(__request, __env, __ctx);
 			if (!__response || typeof __response !== "object") {
 				__writeWorkerResponse(__rid, 204, "[]", "");
@@ -358,18 +422,21 @@ const fetchDispatchJS = `
 				} else {
 					var __respBody = __kind === "stream" ? __snapshot.stream : __response.body;
 					if (__respBody && typeof __respBody.getReader === "function") {
-						__writeWorkerResponseStart(__rid, __status, __hj);
 						var __reader = __respBody.getReader();
-						while (true) {
+						// A write returns false once the client is gone;
+						// then the body is cancelled, as Workers cancel it.
+						var __sent = __writeWorkerResponseStart(__rid, __status, __hj);
+						while (__sent) {
 							var __read = await __reader.read();
 							if (__read.done) break;
 							var __chunk = __read.value;
 							if (typeof __chunk === "string") {
-								if (__chunk) __writeWorkerResponseChunk(__rid, __chunk);
+								if (__chunk) __sent = __writeWorkerResponseChunk(__rid, __chunk);
 							} else if (__chunk && (ArrayBuffer.isView(__chunk) || __chunk instanceof ArrayBuffer)) {
-								__writeWorkerResponseChunk(__rid, __chunk);
+								__sent = __writeWorkerResponseChunk(__rid, __chunk);
 							}
 						}
+						if (!__sent) await __reader.cancel();
 					} else {
 						// A plain object standing in for a Response.
 						var __rb = "";
@@ -383,7 +450,7 @@ const fetchDispatchJS = `
 				}
 			}
 		} catch (__e) {
-			__writeWorkerResponse(__rid, 500, "[]", "workers: " + (__e && __e.stack ? __e.stack : String(__e)));
+			__wkFail(__rid, __e);
 		} finally {
 			__detachResponse(__rid);
 		}

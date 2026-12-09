@@ -478,7 +478,14 @@ ramune serve worker.ts                    # listens on :3000
 ramune serve --port 8080 worker.ts        # custom port
 ramune serve --workers 4 worker.ts        # N runtimes, round-robined
 ramune serve --sqlite :memory:  worker.ts # non-persistent env.DB/env.KV
+ramune serve --error-stacks worker.ts     # 500 bodies show the error's stack (development)
 ```
+
+An exception in `fetch` answers `500 Internal Server Error` and goes to
+standard error with its stack; `--error-stacks` (`workers.WithErrorStacks()`
+from Go) puts the stack in the response's body instead, for development.
+A streamed body that fails after its status went out ends the response
+before its end.
 
 `ctx.waitUntil(promise)` keeps the executor alive after the response
 goes out. `env.SECRETS` reads `RAMUNE_SECRET_*` env vars. `env.DB`
