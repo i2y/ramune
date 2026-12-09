@@ -782,6 +782,9 @@ func replCmd(args []string) {
 			FileName: "repl.ts",
 			Target:   tsgoTarget(),
 			Module:   core.ModuleKindPreserve,
+			// The input stays sloppy code, as in Node's REPL, and a
+			// declaration's value is undefined, not the directive's.
+			NoImplicitUseStrict: true,
 		}); err == nil && r.JS != "" && tsgotranspile.FirstError(r.Diagnostics) == nil {
 			evalCode = r.JS
 		}
@@ -1042,11 +1045,20 @@ func transformTypeScript(filename string, code []byte) ([]byte, error) {
 	case ".mts", ".cts":
 		feedName = strings.TrimSuffix(feedName, filepath.Ext(feedName)) + ".ts"
 	}
+	// A CommonJS file stays as strict as its source, as Node runs it, and
+	// an ES module is strict code, also one without import or export.
+	var esm bool
+	if isTypeScript(filename) {
+		esm = modformat.IsTypeScriptModule(filename, code)
+	} else {
+		esm = modformat.IsESM(filename, code)
+	}
 	opts := tsgotranspile.Options{
 		FileName:               feedName,
 		Target:                 tsgoTarget(),
 		Module:                 core.ModuleKindCommonJS,
 		ExperimentalDecorators: true,
+		NoImplicitUseStrict:    !esm,
 	}
 	if filepath.Ext(filename) == ".tsx" {
 		// .tsx defaults to the Ramune.tui JSX runtime so users can
@@ -1530,6 +1542,8 @@ func evalCmd(args []string) {
 		FileName: "eval.ts",
 		Target:   tsgoTarget(),
 		Module:   core.ModuleKindPreserve,
+		// The code stays sloppy, as node --eval runs it.
+		NoImplicitUseStrict: true,
 	}); err == nil && r.JS != "" && tsgotranspile.FirstError(r.Diagnostics) == nil {
 		jsCode := strings.TrimRight(r.JS, "\n\r\t ")
 		// If the result contains multiple statements, wrap in an IIFE

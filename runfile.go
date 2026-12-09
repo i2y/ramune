@@ -329,6 +329,8 @@ func transpileTypeScriptForRun(filename, code string, sourceMap bool) (js, jsSou
 		Module:                 core.ModuleKindCommonJS,
 		ExperimentalDecorators: true,
 		SourceMap:              sourceMap,
+		// A script stays as strict as its source, as Node runs it.
+		NoImplicitUseStrict: true,
 	}
 	if filepath.Ext(filename) == ".tsx" {
 		// .tsx defaults to the Ramune.tui JSX runtime: <Box>foo</Box>

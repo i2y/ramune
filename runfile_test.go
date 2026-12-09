@@ -364,3 +364,31 @@ func TestRunFileResolvesPackagesAsNodeDoes(t *testing.T) {
 		t.Run(entry, func(t *testing.T) { runFileExpectGlobal(t, entry, files, nodePackageResolution) })
 	}
 }
+
+// TestRunFileTypeScriptStrictness runs TypeScript as strict as Node runs it
+// once the types are stripped: a CommonJS file, the entry or a required
+// one, is sloppy code unless its source has a "use strict" directive, also
+// one that only type declarations precede, and an ES module is strict code,
+// also one without import or export (a .mts file, a .ts file of a "module"
+// package). TypeScript 7's emit makes every file strict.
+func TestRunFileTypeScriptStrictness(t *testing.T) {
+	isStrict := "function isStrict(this: unknown): boolean { return this === undefined; }\n"
+	runFileExpectGlobal(t, "main.ts", map[string]string{
+		"main.ts": `interface Result { strict: boolean }
+` + isStrict + `const lib: Result = require("./lib.ts");
+const own: Result = require("./own.ts");
+Promise.all([import("./esm.mts"), import("./pkg/mod.ts")]).then(() => {
+	globalThis.__result = [isStrict(), lib.strict, own.strict, globalThis.__esmStrict, globalThis.__modStrict].join(" ");
+});
+`,
+		"lib.ts": isStrict + "module.exports = { strict: isStrict() };\n",
+		"own.ts": `type Flag = boolean;
+"use strict";
+function isStrict(this: unknown): Flag { return this === undefined; }
+module.exports = { strict: isStrict() };
+`,
+		"esm.mts":          isStrict + "globalThis.__esmStrict = isStrict();\n",
+		"pkg/package.json": `{"type": "module"}`,
+		"pkg/mod.ts":       isStrict + "globalThis.__modStrict = isStrict();\n",
+	}, "false false true true true")
+}

@@ -100,6 +100,8 @@ func transpileSource(filename, source string, commonJS, sourceMap bool) (tsgotra
 		Module:                 module,
 		ExperimentalDecorators: true,
 		SourceMap:              sourceMap,
+		// A CommonJS script stays as strict as its source, as in Node.
+		NoImplicitUseStrict: true,
 	})
 }
 

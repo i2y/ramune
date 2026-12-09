@@ -19,6 +19,8 @@ import (
 	"github.com/i2y/ramune/internal/tsgo/compiler"
 	"github.com/i2y/ramune/internal/tsgo/core"
 	"github.com/i2y/ramune/internal/tsgo/diagnostics"
+	"github.com/i2y/ramune/internal/tsgo/parser"
+	"github.com/i2y/ramune/internal/tsgo/scanner"
 	"github.com/i2y/ramune/internal/tsgo/tsoptions"
 	"github.com/i2y/ramune/internal/tsgo/tspath"
 	"github.com/i2y/ramune/internal/tsgo/vfs"
@@ -41,6 +43,15 @@ type Options struct {
 	SourceMap              bool
 	ExperimentalDecorators bool
 	EmitDecoratorMetadata  bool
+	// NoImplicitUseStrict is for code that runs as a script or as a
+	// CommonJS module. It keeps a file that is not a module (one without
+	// import or export) as strict as its source is once its types are taken
+	// out, as Node runs it: TypeScript 7 makes every file it emits strict
+	// code, adding a "use strict" directive unless the first statement
+	// left is one. The directive it adds to such a file is blanked out, so
+	// that no position of the output moves. A module keeps it: an ES
+	// module is strict code.
+	NoImplicitUseStrict bool
 }
 
 // Result is the output of a Transpile call. Diagnostics covers parse
@@ -222,7 +233,51 @@ func (t *Transpiler) Transpile(source string, opts Options) (Result, error) {
 		}
 	}
 
+	if opts.NoImplicitUseStrict && !ast.IsExternalModule(target) {
+		js = removeImplicitUseStrict(js, target)
+	}
+
 	return Result{JS: js, SourceMap: sourceMap, Diagnostics: diags, SourceFile: target}, nil
+}
+
+// removeImplicitUseStrict blanks out the "use strict" directive that the
+// emit added to js, the output of the script file: TypeScript 7 adds one
+// before the first statement left once the types are erased, unless that
+// statement is one (EnsureUseStrict in tsgo's printer), so it is the first
+// statement of the output, after the hashbang and the comments the printer
+// keeps before it.
+func removeImplicitUseStrict(js string, file *ast.SourceFile) string {
+	const directive = `"use strict";`
+	start := scanner.SkipTrivia(js, 0)
+	if !strings.HasPrefix(js[start:], directive) {
+		return js
+	}
+	// A statement that is the string "use strict" stays in the output
+	// wherever it is in the source, and the emit adds no other: the output
+	// has one more than the source when the emit added the directive. A
+	// source without the text has none to compare.
+	if strings.Contains(file.Text(), "use strict") {
+		output := parser.ParseSourceFile(ast.SourceFileParseOptions{
+			FileName: "/output.js",
+			Path:     tspath.Path("/output.js"),
+		}, js, core.ScriptKindJS)
+		if useStrictStatements(output) <= useStrictStatements(file) {
+			return js
+		}
+	}
+	return js[:start] + strings.Repeat(" ", len(directive)) + js[start+len(directive):]
+}
+
+// useStrictStatements counts the statements of file that are the string
+// "use strict", directives or not.
+func useStrictStatements(file *ast.SourceFile) int {
+	n := 0
+	for _, statement := range file.Statements.Nodes {
+		if ast.IsPrologueDirective(statement) && statement.Expression().Text() == "use strict" {
+			n++
+		}
+	}
+	return n
 }
 
 // defaultTranspiler is the singleton used by the package-level Transpile
