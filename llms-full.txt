@@ -489,7 +489,7 @@ Enabled via `ramune.NodeCompat()`:
 | path | 100% | Node's own lib/path.js: join, resolve, relative, normalize, isAbsolute, parse, format, toNamespacedPath, matchesGlob; path.posix and path.win32 |
 | fs | 95% | Node's own lib/fs.js and fs/promises over a Go translation of libuv's file system (macOS and Linux): sync, callback and promise APIs, FileHandle, streams, Dir, glob, cp, rm, statfs, watch (kqueue or inotify), watchFile; openAsBlob reads the file at once; Windows has a smaller implementation |
 | child_process | 90% | exec, execFile, spawnSync, execSync and execFileSync are Node's; spawn (async goroutine I/O); options.stdio is Node's: pipe, ignore, inherit, descriptor numbers and streams with a descriptor, but no 'ipc' (no fork), and spawn has no pipe past the first three; the environment (options.env or process.env) and the lookup of a command in its PATH are Node's; kill sends a signal, and exit and close report the one that ended the process |
-| crypto | 85% | randomBytes, randomUUID, createHash, createHmac, scryptSync, pbkdf2Sync, createCipheriv, createDecipheriv, randomInt, timingSafeEqual, createSign/Verify, generateKeyPairSync, crypto.subtle |
+| crypto | 90% | Node's own `lib/crypto.js` and `internal/crypto` over Go: hashes, HMAC, randomness, KDFs, symmetric ciphers and AEAD, `KeyObject`s, key generation, signatures, RSA encryption, Diffie-Hellman and ECDH, and KEM encapsulation (`crypto.encapsulate`, `crypto.decapsulate`), with asynchronous jobs on a libuv-style thread pool; `crypto.subtle` is Ramune's own WebCrypto, which also makes the keys of `keyObject.toCryptoKey()`. No X.509 certificates or `parsePKCS12`, and none of the algorithms Go does not implement: Ed448, X448, SLH-DSA, secp256k1, brainpool curves. |
 | stream | 95% | Node's own lib/stream.js and internal streams: Readable, Writable, Duplex, Transform, PassThrough (class extends supported), pipe, async iterators, backpressure, cork/uncork, objectMode, pipeline, finished, compose, Readable.from |
 | zlib | 90% | Node's own lib/zlib.js over a Go translation of zlib 1.4 (the same bytes as zlib 1.4): streams, callbacks and *Sync for gzip, deflate, deflateRaw and unzip, Brotli (no custom dictionaries), crc32; no zstd, no ZIP API |
 | os | 95% | Node's own lib/os.js over translations of libuv 1.52.1 (macOS and Linux): platform, arch, hostname, type, release, cpus, totalmem, freemem, loadavg, networkInterfaces, userInfo, getPriority/setPriority, availableParallelism, tmpdir, EOL, devNull; os.constants as Node's (errno, signals, priority and dlopen of the platform, generated from Node's and libuv's sources) and the constants module |
@@ -530,9 +530,9 @@ Also: TextEncoder/TextDecoder, AbortController/AbortSignal, Symbol.dispose/async
 | `CompressionStream` / `DecompressionStream` | Supported (gzip, deflate, deflate-raw, brotli) |
 | `TextEncoder` / `TextDecoder` | Supported (UTF-8 encoding; decoding in every Encoding Standard encoding) |
 | `TextEncoderStream` / `TextDecoderStream` | Supported |
-| `crypto.subtle` | Supported (digest, sign/verify, encrypt/decrypt, importKey/exportKey, deriveBits/deriveKey) |
+| `crypto.subtle` | Supported (digest, sign/verify, encrypt/decrypt, importKey/exportKey, deriveBits/deriveKey, wrapKey/unwrapKey), with the [Modern Algorithms](https://wicg.github.io/webcrypto-modern-algos/) draft's encapsulate/decapsulate, getPublicKey and algorithms: ML-KEM-512, ML-KEM-768 and ML-KEM-1024, ML-DSA, the hybrid KEMs, AES-OCB, ChaCha20-Poly1305, SHA-3, cSHAKE, TurboSHAKE, KangarooTwelve, KMAC and Argon2. Not Ed448 or X448, which Go does not implement, nor `SubtleCrypto.supports()` |
 | `crypto.getRandomValues` / `randomUUID` | Supported |
-| `Blob` / `File` / `FormData` | Supported (stream, bytes, slice, MIME normalization) |
+| `Blob` / `File` / `FormData` | Supported (stream, textStream, bytes, slice, MIME normalization) |
 | `URL.createObjectURL` / `revokeObjectURL` | Supported (`blob:` URLs, fetched with `Range` support) |
 | `FileReader` / `ProgressEvent` | Supported |
 | `AbortController` / `AbortSignal` | Supported (timeout, abort, any) |
