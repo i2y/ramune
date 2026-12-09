@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/i2y/ramune"
+	"github.com/i2y/ramune/internal/namedscript"
 )
 
 // Config controls how Register wires up a Workers-style module.
@@ -162,13 +163,22 @@ func WithSQLite(path string) Option {
 }
 
 // Prepared is a transpiled Workers module ready to attach to one or
-// more Runtimes. Transpile runs esbuild once; each Runtime reuses the
-// same output via AttachPrepared. Callers with a single Runtime can
+// more Runtimes. Prepare transpiles the module once; each Runtime reuses
+// the same output via AttachPrepared. Callers with a single Runtime can
 // use the Register shortcut which bundles Prepare + AttachPrepared.
 type Prepared struct {
 	filename    string
 	cacheKey    string
 	transformed string
+	// source is the module's source, and code the part of transformed
+	// that tsgo made of it: the module's stack frames show the source's
+	// positions.
+	source, code string
+
+	// The code made again with its source map, once for all the runtimes
+	// whose stack traces come to show a frame of the module.
+	mapOnce          sync.Once
+	mapCode, mapJSON string
 
 	// The schedulers of the module's cron triggers, by the cron
 	// expressions joined with newlines: the runtimes the module is
@@ -198,23 +208,38 @@ func (p *Prepared) attachSchedule(exprs []string, t *scheduleTarget) (*workerSch
 	return s, nil
 }
 
-// Prepare runs esbuild on the source and returns a Prepared module
-// that can be attached to one or more Runtimes via AttachPrepared.
+// Prepare transpiles the source (TranspileModule) and returns a Prepared
+// module that can be attached to one or more Runtimes via AttachPrepared.
 // Use this when serving a single entry across N independent VMs
-// (ramune serve --workers N) to avoid running esbuild per VM.
+// (ramune serve --workers N) to transpile it once. The module runs as a
+// script named filename, which its stack frames show.
 func Prepare(filename, code string) (*Prepared, error) {
 	if !IsWorkersStyle(code) {
 		return nil, fmt.Errorf("workers: %s is not a Workers-style module (no \"export default\")", filename)
 	}
-	transformed, err := TranspileModule(filename, code)
+	js, _, err := transpileModuleCode(filename, code, false)
 	if err != nil {
 		return nil, err
 	}
+	transformed := modulePrefix + js + moduleSuffix
 	return &Prepared{
 		filename:    filename,
 		cacheKey:    moduleCacheKey(filename),
 		transformed: transformed,
+		source:      code,
+		code:        transformed[len(modulePrefix) : len(transformed)-len(moduleSuffix)],
 	}, nil
+}
+
+// sourceMap returns the module's code made again with its source map,
+// made once for all the runtimes the module is attached to.
+func (p *Prepared) sourceMap() (code, sourceMap string) {
+	p.mapOnce.Do(func() {
+		if js, m, err := transpileModuleCode(p.filename, p.source, true); err == nil {
+			p.mapCode, p.mapJSON = js, m
+		}
+	})
+	return p.mapCode, p.mapJSON
 }
 
 // Register is a convenience that wraps Prepare + AttachPrepared. It
@@ -257,7 +282,11 @@ func AttachPrepared(rt *ramune.Runtime, p *Prepared, opts ...Option) (http.Handl
 		return nil, fmt.Errorf("workers: install bindings: %w", err)
 	}
 
-	if err := rt.Exec(p.transformed); err != nil {
+	// The module runs as a script named after its file, with how its
+	// code was made from its source, so that its stack frames show the
+	// positions of the source where the engine's frames are mapped.
+	source := &namedscript.Source{Text: p.source, Code: p.code, Column: len(modulePrefix), Transform: p.sourceMap}
+	if err := namedscript.Exec(rt, p.filename, p.transformed, source); err != nil {
 		return nil, fmt.Errorf("workers: evaluate %s: %w", p.filename, err)
 	}
 

@@ -32,34 +32,54 @@ func IsWorkersStyle(code string) bool {
 //
 // becomes
 //
-//	var __workers_export = (function(){ var module={exports:{}};
-//	                                    var exports=module.exports;
-//	                                    <tsgo CJS output>
-//	                                    return module.exports; })();
+//	var __workers_export = (function () { var module = { exports: {} }; return (function (exports, module) { "use strict"; <tsgo CJS output>
+//	return module.exports; })(module.exports, module); })();
+//
+// The wrapper's text before the module's code is all on the code's first
+// line, so the code's line numbers are the script's. The code is the body
+// of a strict function, as an ES module is strict code, and runs with
+// this undefined, as a module's top level does. A hashbang line becomes
+// a line comment.
 //
 // Returned code may be evaluated with Runtime.Exec in any context; it
 // does not rely on ESM host support.
 func TranspileModule(filename string, code string) (string, error) {
+	js, _, err := transpileModuleCode(filename, code, false)
+	if err != nil {
+		return "", err
+	}
+	return modulePrefix + js + moduleSuffix, nil
+}
+
+// modulePrefix and moduleSuffix are the text of TranspileModule's script
+// before and after the module's code.
+const (
+	modulePrefix = `var __workers_export = (function () { var module = { exports: {} }; return (function (exports, module) { "use strict"; `
+	moduleSuffix = "\nreturn module.exports; })(module.exports, module); })();\n"
+)
+
+// transpileModuleCode returns tsgo's CommonJS code of a Workers-style
+// source, and the code's source map when sourceMap is true.
+func transpileModuleCode(filename, code string, sourceMap bool) (js, jsSourceMap string, err error) {
 	r, err := tsgotranspile.Transpile(code, tsgotranspile.Options{
-		FileName: filename,
-		Target:   core.ScriptTargetESNext,
-		Module:   core.ModuleKindCommonJS,
+		FileName:  filename,
+		Target:    core.ScriptTargetESNext,
+		Module:    core.ModuleKindCommonJS,
+		SourceMap: sourceMap,
 	})
 	if err != nil {
-		return "", fmt.Errorf("workers: tsgo %s: %w", filename, err)
+		return "", "", fmt.Errorf("workers: tsgo %s: %w", filename, err)
 	}
 	if e := tsgotranspile.FirstError(r.Diagnostics); e != nil {
-		return "", fmt.Errorf("workers: tsgo %s: %w", filename, e)
+		return "", "", fmt.Errorf("workers: tsgo %s: %w", filename, e)
 	}
-	var b strings.Builder
-	b.Grow(len(r.JS) + 128)
-	b.WriteString("var __workers_export = (function(){\n")
-	b.WriteString("var module = { exports: {} };\n")
-	b.WriteString("var exports = module.exports;\n")
-	b.WriteString(r.JS)
-	b.WriteString("\nreturn module.exports;\n")
-	b.WriteString("})();\n")
-	return b.String(), nil
+	js = r.JS
+	// The code follows the wrapper's text, where a hashbang would not be
+	// the script's first token: it becomes a comment of the same length.
+	if strings.HasPrefix(js, "#!") {
+		js = "//" + js[2:]
+	}
+	return js, r.SourceMap, nil
 }
 
 // ModuleConfig is the subset of a Workers-style module's default export

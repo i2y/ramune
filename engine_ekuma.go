@@ -828,17 +828,33 @@ func (r *Runtime) evalLocked(code string) (*Value, error) {
 // evalNamedLocked evaluates code as a script named name, which stack traces
 // show as its location, and returns its value.
 func (r *Runtime) evalNamedLocked(code, name string) (*Value, error) {
+	result, err := r.evalNamedScriptLocked(code, name, "Eval")
+	if err != nil {
+		return nil, err
+	}
+	return r.wrapValue(result), nil
+}
+
+// execNamedLocked is execLocked for a script named name.
+func (r *Runtime) execNamedLocked(code, name string) error {
+	_, err := r.evalNamedScriptLocked(code, name, "Exec")
+	return err
+}
+
+// evalNamedScriptLocked evaluates code as a script named name and returns
+// the raw value; context names the operation in its errors.
+func (r *Runtime) evalNamedScriptLocked(code, name, context string) (ekuma.Value, error) {
 	ctx, leave := r.entry()
 	defer leave()
 	s, err := r.vm.ParseScript(ctx, name, code)
 	if err != nil {
-		return nil, r.jsError("Eval", err)
+		return ekuma.Undefined, r.jsError(context, err)
 	}
 	result, err := s.Evaluate(ctx)
 	if err != nil {
-		return nil, r.jsError("Eval", err)
+		return ekuma.Undefined, r.jsError(context, err)
 	}
-	return r.wrapValue(result), nil
+	return result, nil
 }
 
 // evalScriptLocked evaluates JS on the engine goroutine and returns the raw

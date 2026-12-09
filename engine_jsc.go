@@ -934,6 +934,12 @@ func (r *Runtime) evalNamedLocked(code, name string) (*Value, error) {
 	return r.newValue(result), nil
 }
 
+// execNamedLocked is execLocked for a script named name.
+func (r *Runtime) execNamedLocked(code, name string) error {
+	_, err := r.evalScriptURLLocked(code, name, "Exec")
+	return err
+}
+
 // evalLocked evaluates JS code with the mutex already held.
 func (r *Runtime) evalLocked(code string) (*Value, error) {
 	result, err := r.evalScriptLocked(code, "Eval")

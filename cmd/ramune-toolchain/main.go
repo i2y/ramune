@@ -850,7 +850,9 @@ func prependScript(code, text string) string {
 // esbuild has resolved every import at compile time, run inside the
 // module's default export, which is the bundle's exports.default.
 // workers.Prepare takes it as it takes the source of a module, and the
-// binary needs none of the module's files at run time.
+// binary needs none of the module's files at run time. The module is
+// strict code, as every Workers-style module is, and so is the bundle
+// inside it, as is the ES module bundle that a Workers deployment runs.
 func workersModuleSource(bundle string) string {
 	return "export default (function () {\nvar module = { exports: {} };\nvar exports = module.exports;\n" +
 		bundle + "\nreturn module.exports.default;\n})();\n"
