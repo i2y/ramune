@@ -184,6 +184,18 @@ add(() => [2, 5, 3].map((generator) => {
 }));
 add(() => [{ primeLength: 1 }, { primeLength: 511 }, { primeLength: 10001 }, { primeLength: 10000, generator: 1 }, { primeLength: 256, generator: 1 }, { primeLength: 512, generator: 0 }]
   .map((o) => err(() => crypto.generateKeyPairSync('dh', o))));
+// An ML-KEM seed is 64 bytes of any value, whatever its first byte; a
+// PKCS#8 export of a key whose seed starts with 0x80 imports again.
+add(() => [0x80, 0x04, 0x30].map((first) => {
+  const seed = Buffer.alloc(64, 7);
+  seed[0] = first;
+  seed[1] = 0x3e;
+  const key = crypto.createPrivateKey({ key: seed, format: 'raw-seed', asymmetricKeyType: 'ml-kem-768' });
+  const der = key.export({ format: 'der', type: 'pkcs8' });
+  const again = crypto.createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
+  return [key.export({ format: 'raw-seed' }).equals(seed), der.length, again.export({ format: 'raw-seed' }).equals(seed),
+    crypto.createPublicKey(again).export({ format: 'der', type: 'spki' }).equals(crypto.createPublicKey(key).export({ format: 'der', type: 'spki' }))];
+}));
 // These two stay last: Node's DiffieHellman constructor leaves the errors
 // of the failed parameter generation on OpenSSL's queue, and a later
 // OpenSSL error of the constructor would report the first of them.

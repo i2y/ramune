@@ -331,7 +331,7 @@ func parsePKCS8NodeKey(der []byte) (*nodeAsymKey, error) {
 	case oid.Equal(oidDH):
 		return parseDHPKCS8(p8)
 	case oid.Equal(oidMLKEM768), oid.Equal(oidMLKEM1024):
-		return makeMLKEMPrivate(oid, p8.PrivateKey)
+		return makeMLKEMPrivate(oid, mlkemPKCS8Seed(p8.PrivateKey))
 	}
 	return nil, keyErr("unsupported private key algorithm")
 }
@@ -648,17 +648,23 @@ func makeMLKEMPublic(oid asn1.ObjectIdentifier, raw []byte) (*nodeAsymKey, error
 	der, e := marshalSPKI(oid, nil, raw)
 	return &nodeAsymKey{typ: typ, pub: pub, publicDER: der}, e
 }
+
+// mlkemPKCS8Seed is the seed in the privateKey of an ML-KEM
+// PrivateKeyInfo. Its forms are told apart by length and prefix, as
+// OpenSSL's decoder tells them: the seed form, [0] IMPLICIT OCTET STRING
+// of 64 bytes (80 40 and the seed, what Node writes), and a bare 64-byte
+// seed. The forms that carry the expanded key are returned whole, and fail
+// as a seed: Go's crypto/mlkem takes seeds only.
+func mlkemPKCS8Seed(content []byte) []byte {
+	if len(content) == 66 && content[0] == 0x80 && content[1] == 0x40 {
+		return content[2:]
+	}
+	return content
+}
+
+// makeMLKEMPrivate makes the ML-KEM private key of a 64-byte seed.
 func makeMLKEMPrivate(oid asn1.ObjectIdentifier, seed []byte) (*nodeAsymKey, error) {
 	typ := simpleTypeOID(oid)
-	if len(seed) > 0 && seed[0] == 0x04 {
-		var z []byte
-		if _, e := asn1.Unmarshal(seed, &z); e == nil {
-			seed = z
-		}
-	}
-	if len(seed) > 0 && seed[0] == 0x80 && len(seed) >= 2 {
-		seed = seed[2:]
-	}
 	var pubraw []byte
 	var priv any
 	var err error
