@@ -6,10 +6,10 @@ import (
 	"github.com/i2y/ramune"
 )
 
-// Object.assign as ECMA-262 has it, on both engines. On Ekuma v0.5.0 the
-// engine's Object.assign crashed the process when an empty object whose
-// prototype is null took the properties of another such object; the
-// runtime replaces it (objectassign_ekuma.js).
+// Object.assign as ECMA-262 has it, on both engines. Ekuma v0.5.0's
+// Object.assign crashed the process when an empty object whose prototype is
+// null took the properties of another such object (ekuma#28, fixed in
+// v0.5.1); Node's http client does that for each request made from a URL.
 func TestObjectAssignNullPrototype(t *testing.T) {
 	r, err := ramune.New(ramune.NodeCompat())
 	if err != nil {
@@ -65,11 +65,6 @@ func TestObjectAssignNullPrototype(t *testing.T) {
 				Function.prototype.toString.call(Object.assign).includes('[native code]'),
 				d.writable, d.enumerable, d.configurable, constructed]);
 		})()`, `["assign",2,["length","name"],true,true,false,true,false]`},
-		{"traces leave the runtime's script out", `(() => {
-			let stack;
-			Object.assign(Object.create(null), { get x() { stack = new Error('in getter').stack; return 1; } });
-			return JSON.stringify([stack.includes('object_assign'), stack.includes('internal/ramune')]);
-		})()`, `[false,false]`},
 		{"in a vm context", `require('vm').runInNewContext(
 			"const o = Object.assign(Object.create(null), { __proto__: null, x: 1 }); Object.keys(o).join() + ':' + o.x")`, `x:1`},
 	} {

@@ -84,10 +84,10 @@ function rawStack(error) {
 
 // The beginning of the script names of the runtime's stand-ins for native
 // code (this script's name up to its last slash, node:internal/ramune/: this
-// one, Object.assign's, the lazy graph of Node's internals and the Workers
-// dispatcher), whose frames traces leave out as V8's leave out its
-// built-ins. The first frame of the trace
-// is this anonymous function's, `    at <script>:<line>:<column>`.
+// one, the lazy graph of Node's internals and the Workers dispatcher), whose
+// frames traces leave out as V8's leave out its built-ins. The first frame
+// of the trace is this anonymous function's,
+// `    at <script>:<line>:<column>`.
 var ownLocation = (function () {
 	var lines = reflectApply(stringSplit, rawStack(new ErrorCtor()), ['\n']);
 	var location = lines.length > 1 ? reflectApply(stringSlice, lines[1], [7]) : '';

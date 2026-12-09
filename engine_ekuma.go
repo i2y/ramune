@@ -295,8 +295,8 @@ func (r *Runtime) ekumaLoop(cfg config, initErr chan<- error) {
 		return
 	}
 
-	// V8's stack trace API and Object.assign, before the console's shims
-	// take the built-ins they use (Error.captureStackTrace among them).
+	// V8's stack trace API, before the console's shims take the built-ins
+	// they use (Error.captureStackTrace among them).
 	if err := r.installRealmBuiltins(r.vm.InitialRealm(), true); err != nil {
 		initErr <- fmt.Errorf("ramune: failed to install the built-ins: %w", err)
 		return

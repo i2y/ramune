@@ -45,13 +45,9 @@ func (s *realmScript) install(r *Runtime, realm *ekuma.Realm, args ...any) error
 }
 
 // installRealmBuiltins installs the runtime's changes to the built-ins of
-// realm: V8's stack trace API, then Object.assign. With exposeHooks (the
-// realm of the Runtime), the runtime's own JavaScript gets the stack trace
-// hooks. Must be called on the engine goroutine, before any other script
-// runs in realm.
+// realm: V8's stack trace API. With exposeHooks (the realm of the Runtime),
+// the runtime's own JavaScript gets the stack trace hooks. Must be called on
+// the engine goroutine, before any other script runs in realm.
 func (r *Runtime) installRealmBuiltins(realm *ekuma.Realm, exposeHooks bool) error {
-	if err := stackTraceScript.install(r, realm, exposeHooks); err != nil {
-		return err
-	}
-	return objectAssignScript.install(r, realm)
+	return stackTraceScript.install(r, realm, exposeHooks)
 }
