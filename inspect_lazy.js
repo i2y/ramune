@@ -1168,10 +1168,12 @@ function buildModuleSupport() {
 		// The Go natives of nodebinding/zlib.js, and the task queue where the
 		// completions of its asynchronous writes run.
 		zlib: state.zlibNatives,
-		// The Go native of nodebinding/crypto.js, cryptoNode(op, ...), and the
-		// slots of Ramune's existing WebCrypto CryptoKeys.
+		// The Go native of nodebinding/crypto.js, cryptoNode(op, ...), the
+		// slots of Ramune's existing WebCrypto CryptoKeys, and its import of a
+		// KeyObject's key as a CryptoKey.
 		cryptoNode: state.cryptoNodeNative,
 		cryptoKeySlots: state.cryptoKeySlots,
+		keyObjectToCryptoKey: state.keyObjectToCryptoKey,
 		// The Go native of nodebinding/fs.js and fs_dir.js, fs(op, ...), and
 		// the event loop's internal timers (StatWatcher's).
 		fs: state.fsNative,

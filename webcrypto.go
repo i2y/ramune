@@ -807,6 +807,19 @@ webInternal.cryptoKeySlots = function(value) {
 	return isCryptoKey(value) ? keySlots(value) : undefined;
 };
 
+// keyObject.toCryptoKey in Node: the importKey steps over a KeyObject's key,
+// after the conversions of the method's arguments in Node's order, which
+// normalizes the algorithm before it converts the others. keyData() then
+// gives the key's format and bytes: its raw secret, SubjectPublicKeyInfo or
+// PKCS #8 encoding.
+webInternal.keyObjectToCryptoKey = function(keyData, algorithm, extractable, usages) {
+	var normalized = normalizeAlgorithm('importKey', algorithmIdentifier(algorithm));
+	extractable = !!extractable;
+	usages = keyUsages(usages);
+	var key = keyData();
+	return importKey(key.format, copyBytes(key.bytes), normalized, extractable, usages);
+};
+
 web.registerPlatformObjectSerializer(function(value, memory) {
 	if (!isCryptoKey(value)) return undefined;
 	var clone = keyInternals.clone(value);

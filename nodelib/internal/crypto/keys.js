@@ -61,6 +61,8 @@ const {
   kKeyEncodingSPKI,
   kKeyEncodingSEC1,
   parsePKCS12: _parsePKCS12,
+  // Ramune: keyObject.toCryptoKey goes through Ramune's own WebCrypto.
+  keyObjectToCryptoKey,
 } = internalBinding('crypto');
 
 const {
@@ -210,29 +212,12 @@ const {
     }
 
     toCryptoKey(algorithm, extractable, keyUsages) {
-      webidl ??= require('internal/crypto/webidl');
-      algorithm = normalizeAlgorithm(webidl.converters.AlgorithmIdentifier(algorithm), 'importKey');
-      extractable = webidl.converters.boolean(extractable);
-      keyUsages = webidl.converters['sequence<KeyUsage>'](keyUsages);
-
-      const type = getKeyObjectType(this);
-      const handle = getKeyObjectHandle(this);
-      switch (type) {
-        case 'secret':
-          return toCryptoKeySecret(
-            handle,
-            algorithm,
-            extractable,
-            keyUsages);
-        case 'public':
-          // Fall through
-        case 'private':
-          return toCryptoKey(
-            handle,
-            algorithm,
-            extractable,
-            keyUsages);
-      }
+      // Ramune: CryptoKeys are those of Ramune's own WebCrypto (webcrypto.go),
+      // which converts the arguments and imports the key as importKey does,
+      // in place of Node's conversions and toCryptoKey/toCryptoKeySecret.
+      return keyObjectToCryptoKey(
+        () => [getKeyObjectType(this), getKeyObjectHandle(this)],
+        algorithm, extractable, keyUsages);
     }
 
     static from(key) {

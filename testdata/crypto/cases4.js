@@ -265,4 +265,91 @@ add(() => new Promise((resolve) => {
     (error, key) => resolve([error, error ? null : hex(key)]));
 }));
 
+// 38-40: keyObject.toCryptoKey makes the CryptoKey importKey makes from the
+// key, which KeyObject.from turns back into the same key. Errors compare by
+// name and DOMException code: Ramune's WebCrypto has messages of its own.
+function cryptoKeyShape(k) {
+  const a = k.algorithm;
+  return [k.type, k.extractable, a.name, a.hash ? a.hash.name : null, a.namedCurve || null,
+    a.length === undefined ? null : a.length, a.modulusLength === undefined ? null : a.modulusLength,
+    a.publicExponent ? hex(a.publicExponent) : null, k.usages.join(',')];
+}
+function failure(fn) {
+  try { return ['ok', cryptoKeyShape(fn())]; } catch (e) { return [e.name, typeof e.code === 'number' ? e.code : null]; }
+}
+add(async () => {
+  const secret = crypto.createSecretKey(Buffer.alloc(16, 7));
+  const secret32 = crypto.createSecretKey(Buffer.alloc(32, 9));
+  const rsa = crypto.createPrivateKey(keyfix.rsaPriv);
+  const rsaPub = crypto.createPublicKey(keyfix.rsaPub);
+  const ec = crypto.createPrivateKey(keyfix.ecPriv);
+  const ecPub = crypto.createPublicKey(keyfix.ecPub);
+  const ed = crypto.createPrivateKey(keyfix.edPriv);
+  const edPub = crypto.createPublicKey(keyfix.edPub);
+  const x = crypto.createPrivateKey(keyfix.xPriv);
+  const p384 = crypto.createPrivateKey(kemfix.p384.priv);
+  const conversions = [
+    [secret, { name: 'HMAC', hash: 'SHA-256' }, true, ['sign', 'verify']],
+    [secret, { name: 'HMAC', hash: 'SHA-384', length: 128 }, false, ['verify']],
+    [secret, 'AES-GCM', true, ['decrypt', 'encrypt']],
+    [secret32, { name: 'AES-CBC' }, true, ['encrypt']],
+    [secret, 'AES-KW', true, ['wrapKey', 'unwrapKey']],
+    [secret, 'HKDF', false, ['deriveBits', 'deriveKey']],
+    [secret, 'PBKDF2', false, ['deriveKey']],
+    [rsa, { name: 'RSA-PSS', hash: 'SHA-256' }, true, ['sign']],
+    [rsa, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-512' }, false, ['sign']],
+    [rsa, { name: 'RSA-OAEP', hash: 'SHA-1' }, true, ['decrypt', 'unwrapKey']],
+    [rsaPub, { name: 'RSA-OAEP', hash: 'SHA-256' }, true, ['encrypt']],
+    [rsaPub, { name: 'RSA-PSS', hash: 'SHA-256' }, true, []],
+    [ec, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign']],
+    [ecPub, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']],
+    [ec, { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']],
+    [p384, { name: 'ECDH', namedCurve: 'P-384' }, false, ['deriveKey']],
+    [ed, 'Ed25519', true, ['sign']],
+    [edPub, { name: 'Ed25519' }, true, ['verify']],
+    [x, 'X25519', true, ['deriveBits']],
+  ];
+  const out = conversions.map(([key, algorithm, extractable, usages]) => {
+    const k = key.toCryptoKey(algorithm, extractable, usages);
+    return [cryptoKeyShape(k), require('util').types.isCryptoKey(k), crypto.KeyObject.from(k).equals(key)];
+  });
+  const signature = await crypto.subtle.sign('Ed25519', ed.toCryptoKey('Ed25519', false, ['sign']), Buffer.from('message'));
+  out.push(crypto.verify(null, Buffer.from('message'), edPub, Buffer.from(signature)));
+  const mac = await crypto.subtle.sign('HMAC', secret.toCryptoKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']), Buffer.from('data'));
+  out.push(hex(mac) === crypto.createHmac('sha256', secret).update('data').digest('hex'));
+  return out;
+});
+add(() => {
+  const secret = crypto.createSecretKey(Buffer.alloc(16, 7));
+  const rsa = crypto.createPrivateKey(keyfix.rsaPriv);
+  const pss = crypto.createPrivateKey(keyfix.pssPriv);
+  const ec = crypto.createPrivateKey(keyfix.ecPriv);
+  const ed = crypto.createPrivateKey(keyfix.edPriv);
+  const dsa = crypto.createPrivateKey(keyfix.dsaPriv);
+  return [
+    failure(() => secret.toCryptoKey('RSA-PSS', true, ['sign'])),
+    failure(() => secret.toCryptoKey('FOO', true, ['sign'])),
+    failure(() => secret.toCryptoKey({ name: 'HMAC', hash: 'SHA-256' }, true, [])),
+    failure(() => secret.toCryptoKey({ name: 'HMAC', hash: 'SHA-256' }, true, ['encrypt'])),
+    failure(() => secret.toCryptoKey('HKDF', true, ['deriveBits'])),
+    failure(() => crypto.createSecretKey(Buffer.alloc(15)).toCryptoKey('AES-GCM', true, ['encrypt'])),
+    failure(() => rsa.toCryptoKey({ name: 'RSA-PSS', hash: 'SHA-256' }, true, [])),
+    failure(() => rsa.toCryptoKey({ name: 'RSA-PSS', hash: 'SHA-256' }, true, ['verify'])),
+    failure(() => rsa.toCryptoKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign'])),
+    failure(() => pss.toCryptoKey({ name: 'RSA-PSS', hash: 'SHA-256' }, true, ['sign'])),
+    failure(() => ec.toCryptoKey({ name: 'ECDSA', namedCurve: 'P-384' }, true, ['sign'])),
+    failure(() => ed.toCryptoKey('X25519', true, ['deriveBits'])),
+    failure(() => ed.toCryptoKey('Ed25519', true, ['verify'])),
+    failure(() => dsa.toCryptoKey('Ed25519', true, ['sign'])),
+    failure(() => ed.toCryptoKey()),
+    failure(() => ed.toCryptoKey('Ed25519', true, ['sign', 'bogus'])),
+    failure(() => ed.toCryptoKey('Ed25519', true, 'sign')),
+    // The arguments are converted before the key is read.
+    failure(() => crypto.KeyObject.prototype.toCryptoKey.call({}, 'AES-GCM', true, 'encrypt')),
+    failure(() => crypto.KeyObject.prototype.toCryptoKey.call({}, 'AES-GCM', true, ['encrypt'])),
+  ];
+});
+// ML-KEM keys, which Ramune's WebCrypto does not have yet.
+add(() => failure(() => crypto.createPrivateKey(kemfix.mlkem768.priv).toCryptoKey('ML-KEM-768', true, ['decapsulateBits'])));
+
 module.exports = cases;

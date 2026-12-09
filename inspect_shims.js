@@ -627,6 +627,7 @@ function ensureNodeLoader() {
 			reportException: startupReportException,
 			markPromiseAsHandled: startupMarkPromiseAsHandled,
 			cryptoKeySlots: startupCryptoKeySlots,
+			keyObjectToCryptoKey: startupKeyObjectToCryptoKey,
 			cryptoNodeNative: startupCryptoNodeNative,
 			isAbortSignal: startupIsAbortSignal,
 			intlDateTimeFormat: startupIntlDateTimeFormat,
@@ -778,6 +779,8 @@ var startupReportException;
 var startupMarkPromiseAsHandled;
 // The internal slots of a CryptoKey (webcrypto.go), for internal/crypto/keys.
 var startupCryptoKeySlots;
+// keyObject.toCryptoKey's import steps (webcrypto.go), for nodebinding/crypto.js.
+var startupKeyObjectToCryptoKey;
 var startupCryptoNodeNative;
 // The brand check of AbortSignal (webevents.go), for internal/abort_controller.
 var startupIsAbortSignal;
@@ -893,6 +896,7 @@ function captureStartupGlobals() {
 	if (webInternal && typeof webInternal.createBlob === 'function') startupCreateBlob = webInternal.createBlob;
 	if (webInternal && webInternal.streams && typeof webInternal.streams.cancel === 'function') startupReadableStreamCancel = webInternal.streams.cancel;
 	if (webInternal && typeof webInternal.cryptoKeySlots === 'function') startupCryptoKeySlots = webInternal.cryptoKeySlots;
+	if (webInternal && typeof webInternal.keyObjectToCryptoKey === 'function') startupKeyObjectToCryptoKey = webInternal.keyObjectToCryptoKey;
 	if (webInternal && typeof webInternal.markAsUntransferable === 'function') {
 		startupTransferMarks = objectCreate(null);
 		startupTransferMarks.mark = webInternal.markAsUntransferable;

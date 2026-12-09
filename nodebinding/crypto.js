@@ -428,6 +428,26 @@ function isCryptoKeyBrand(value) {
   return cryptoKeySlots(value) !== undefined;
 }
 
+// keyObject.toCryptoKey: CryptoKeys are those of Ramune's own WebCrypto, which
+// converts the arguments, then imports the raw secret, SubjectPublicKeyInfo or
+// PKCS #8 encoding of the key as importKey does. key() gives the KeyObject's
+// type and handle once the arguments are converted, as Node reads them.
+const webKeyObjectToCryptoKey = typeof ramune.keyObjectToCryptoKey === 'function' ?
+  ramune.keyObjectToCryptoKey : undefined;
+function keyObjectToCryptoKey(key, algorithm, extractable, usages) {
+  if (webKeyObjectToCryptoKey === undefined)
+    throw new ERR_FEATURE_UNAVAILABLE_ON_PLATFORM('keyObject.toCryptoKey');
+  const keyData = () => {
+    const { 0: type, 1: handle } = key();
+    if (type === 'secret')
+      return { __proto__: null, format: 'raw', bytes: handle.export() };
+    if (type === 'public')
+      return { __proto__: null, format: 'spki', bytes: handle.export(kKeyFormatDER, kKeyEncodingSPKI) };
+    return { __proto__: null, format: 'pkcs8', bytes: handle.export(kKeyFormatDER, kKeyEncodingPKCS8) };
+  };
+  return webKeyObjectToCryptoKey(keyData, algorithm, extractable, usages);
+}
+
 function cryptoKeySlots(value) {
   let slots = nativeCryptoKeySlots.get(value);
   if (slots === undefined) {
@@ -1556,6 +1576,7 @@ module.exports = {
   isKeyObject: (value) => value != null && typeof value === 'object' && isNativeKeyObjectBrand(value),
   createCryptoKeyClass,
   getCryptoKeySlots: cryptoKeySlots,
+  keyObjectToCryptoKey,
   isCryptoKey: (value) => value != null && typeof value === 'object' && isCryptoKeyBrand(value),
 
   Hash,

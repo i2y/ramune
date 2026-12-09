@@ -6,5 +6,9 @@
   "35": {
     "result": {"object":"[object Object]","props":{"code":"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM","message":"The feature crypto.parsePKCS12 is unavailable on the current platform, which is being used to run Node.js","name":"TypeError"}},
     "reason": "Ramune does not implement parsePKCS12: it throws Node's error for a feature that is unavailable on the platform."
+  },
+  "40": {
+    "result": ["NotSupportedError", 9],
+    "reason": "Ramune's WebCrypto does not have ML-KEM yet, so keyObject.toCryptoKey cannot make an ML-KEM CryptoKey."
   }
 }
