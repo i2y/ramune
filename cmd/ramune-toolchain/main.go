@@ -837,6 +837,48 @@ func printBuildMessages(result api.BuildResult) {
 	}
 }
 
+// compileBuildTags is the tag list of a compiled program's go build:
+// nowebview unless webview is asked for, the tags the user names, and for a
+// Linux target that links nothing through libc (no webview, no jsc) the
+// pure-Go DNS and user database, netgo and osusergo, so the binary is
+// static. Other systems keep their system resolver and user database.
+func compileBuildTags(buildTags, goos string) []string {
+	tagSet := map[string]bool{}
+	for _, t := range strings.Split(buildTags, ",") {
+		if t = strings.TrimSpace(t); t != "" {
+			tagSet[t] = true
+		}
+	}
+	if !tagSet["webview"] {
+		tagSet["nowebview"] = true
+		if goos == "linux" && !tagSet["jsc"] {
+			tagSet["netgo"] = true
+			tagSet["osusergo"] = true
+		}
+	}
+	out := make([]string, 0, len(tagSet))
+	for t := range tagSet {
+		out = append(out, t)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// goTargetOS is the GOOS that go build in dir builds for: the GOOS
+// variable, else go env's setting, else the host's.
+func goTargetOS(dir string) string {
+	cmd := exec.Command("go", "env", "GOOS")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return goruntime.GOOS
+	}
+	if goos := strings.TrimSpace(string(out)); goos != "" {
+		return goos
+	}
+	return goruntime.GOOS
+}
+
 func compileCmd(args []string) {
 	fs := flag.NewFlagSet("compile", flag.ExitOnError)
 	var output, buildTags, hybridBackend, target string
@@ -1084,24 +1126,12 @@ func main() {
 
 	absOutput, _ := filepath.Abs(output)
 	goBuildArgs := []string{"build", "-o", absOutput}
-	// Default to nowebview so the embedded JS runtime doesn't pull
-	// glaze → purego → libdl/libpthread/libc into ELF NEEDED. Apps that
-	// genuinely need the WebView surface can opt back in by passing
-	// `--tags webview` (which we honour by dropping nowebview).
-	tagSet := map[string]bool{"nowebview": true}
-	for _, t := range strings.Split(buildTags, ",") {
-		if t = strings.TrimSpace(t); t != "" {
-			tagSet[t] = true
-		}
+	targetOS := goTargetOS(tmpDir)
+	mergedTags := compileBuildTags(buildTags, targetOS)
+	tagSet := make(map[string]bool, len(mergedTags))
+	for _, t := range mergedTags {
+		tagSet[t] = true
 	}
-	if tagSet["webview"] {
-		delete(tagSet, "nowebview")
-	}
-	mergedTags := make([]string, 0, len(tagSet))
-	for t := range tagSet {
-		mergedTags = append(mergedTags, t)
-	}
-	sort.Strings(mergedTags)
 	if len(mergedTags) > 0 {
 		goBuildArgs = append(goBuildArgs, "-tags", strings.Join(mergedTags, ","))
 	}
@@ -1117,7 +1147,7 @@ func main() {
 
 	// JavaScriptCore's JIT needs the JIT entitlement on macOS; Ekuma, the
 	// default backend, has no JIT.
-	if goruntime.GOOS == "darwin" && tagSet["jsc"] {
+	if goruntime.GOOS == "darwin" && targetOS == "darwin" && tagSet["jsc"] {
 		entPlist := `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>

@@ -1,4 +1,4 @@
-//go:build darwin || linux
+//go:build darwin || (linux && !netgo) || (linux && !osusergo)
 
 package nodeos
 
@@ -10,8 +10,8 @@ import (
 )
 
 var libcDB struct {
-	once                                                                        sync.Once
-	getpwuid, getpwnam, getgrnam, initgroups, strerror, getifaddrs, freeifaddrs uintptr
+	once                                                              sync.Once
+	getpwuid, getpwnam, getgrnam, initgroups, getifaddrs, freeifaddrs uintptr
 }
 
 func loadLibcDB() {
@@ -29,7 +29,6 @@ func loadLibcDB() {
 			libcDB.getpwnam, _ = purego.Dlsym(lib, "getpwnam_r")
 			libcDB.getgrnam, _ = purego.Dlsym(lib, "getgrnam_r")
 			libcDB.initgroups, _ = purego.Dlsym(lib, "initgroups")
-			libcDB.strerror, _ = purego.Dlsym(lib, "strerror")
 			libcDB.getifaddrs, _ = purego.Dlsym(lib, "getifaddrs")
 			libcDB.freeifaddrs, _ = purego.Dlsym(lib, "freeifaddrs")
 			return

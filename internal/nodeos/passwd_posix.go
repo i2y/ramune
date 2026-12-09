@@ -1,4 +1,4 @@
-//go:build darwin || linux
+//go:build darwin || (linux && !osusergo)
 
 package nodeos
 
@@ -9,17 +9,6 @@ import (
 
 	"github.com/ebitengine/purego"
 )
-
-func cStringAt(ptr uintptr) string {
-	if ptr == 0 {
-		return ""
-	}
-	n := 0
-	for *(*byte)(unsafe.Pointer(ptr + uintptr(n))) != 0 {
-		n++
-	}
-	return string(unsafe.Slice((*byte)(unsafe.Pointer(ptr)), n))
-}
 
 func passwdFromMemory(pwd []byte) Passwd {
 	ptr := func(off int) uintptr { return *(*uintptr)(unsafe.Pointer(&pwd[off])) }
