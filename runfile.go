@@ -315,13 +315,9 @@ func isTypeScriptFile(name string) bool {
 	return ext == ".ts" || ext == ".tsx" || ext == ".mts" || ext == ".cts"
 }
 
-func transformTypeScriptForRun(filename string, code []byte) ([]byte, error) {
-	js, _, err := transpileTypeScriptForRun(filename, string(code), false)
-	return []byte(js), err
-}
-
-// transpileTypeScriptForRun is transformTypeScriptForRun, and returns the
-// source map of the JavaScript when sourceMap is true.
+// transpileTypeScriptForRun turns the TypeScript of a CommonJS program's
+// entry into JavaScript, and returns the source map of the JavaScript when
+// sourceMap is true.
 func transpileTypeScriptForRun(filename, code string, sourceMap bool) (js, jsSourceMap string, err error) {
 	opts := tsgotranspile.Options{
 		FileName:               filepath.Base(filename),
