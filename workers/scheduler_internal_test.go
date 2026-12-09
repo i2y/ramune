@@ -1,7 +1,9 @@
 package workers
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"sync"
@@ -121,19 +123,7 @@ func TestSchedulerFiresOnIdleServer(t *testing.T) {
 	}
 	defer rt.Close()
 
-	handler, err := Register(rt, "cronworker.ts", `
-export default {
-	cron: "* * * * *",
-	async fetch(req: Request): Promise<Response> {
-		return new Response("ok");
-	},
-	async scheduled(event: any, env: any, ctx: any) {
-		var fired = (globalThis as any).__fired || [];
-		fired.push(event.scheduledTime + ":" + event.cron);
-		(globalThis as any).__fired = fired;
-	}
-};
-`)
+	handler, err := Register(rt, "cronworker.ts", cronWorkerSource)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,6 +138,241 @@ export default {
 	clock.waitPending(t)
 	clock.Advance(first.Add(30 * time.Second))
 	assertFiredTimes(t, rt, clock, second, []int64{first.UnixMilli(), second.UnixMilli()})
+}
+
+// cronWorkerSource is a module whose scheduled handler records each
+// event's scheduledTime and cron in globalThis.__fired.
+const cronWorkerSource = `
+export default {
+	cron: "* * * * *",
+	async fetch(req: Request): Promise<Response> {
+		return new Response("ok");
+	},
+	async scheduled(event: any, env: any, ctx: any) {
+		var fired = (globalThis as any).__fired || [];
+		fired.push(event.scheduledTime + ":" + event.cron);
+		(globalThis as any).__fired = fired;
+	}
+};
+`
+
+// useManualClock makes the schedulers the test starts run on a manual
+// clock at start.
+func useManualClock(t *testing.T, start time.Time) *manualClock {
+	t.Helper()
+	clock := newManualClock(start)
+	restore := schedulerClockOf
+	schedulerClockOf = func() cronClock { return clock }
+	t.Cleanup(func() { schedulerClockOf = restore })
+	return clock
+}
+
+// newCronRuntime returns a runtime for a workers module, closed when the
+// test ends.
+func newCronRuntime(t *testing.T) *ramune.Runtime {
+	t.Helper()
+	rt, err := ramune.New(ramune.NodeCompat(), ramune.WithFetch())
+	if err != nil {
+		t.Skipf("engine not available: %v", err)
+	}
+	t.Cleanup(func() { rt.Close() })
+	return rt
+}
+
+// attachCron attaches p to rt and returns the handler.
+func attachCron(t *testing.T, rt *ramune.Runtime, p *Prepared) *workerHandler {
+	t.Helper()
+	h, err := AttachPrepared(rt, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h.(*workerHandler)
+}
+
+// firedOf returns the scheduledTime of each event rt's scheduled handler
+// ran, in order.
+func firedOf(t *testing.T, rt *ramune.Runtime) []int64 {
+	t.Helper()
+	v, err := rt.Eval(`JSON.stringify((globalThis.__fired || []).map(function (s) { return Number(s.split(":")[0]); }))`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	got, _ := v.GoString()
+	out := []int64{}
+	if err := json.Unmarshal([]byte(got), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// waitFired waits, bounded, until the scheduled handlers of rts together
+// ran want events, and returns each runtime's.
+func waitFired(t *testing.T, want int, rts ...*ramune.Runtime) [][]int64 {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := make([][]int64, len(rts))
+		n := 0
+		for i, rt := range rts {
+			got[i] = firedOf(t, rt)
+			n += len(got[i])
+		}
+		if n >= want || time.Now().After(deadline) {
+			return got
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func millis(ts ...time.Time) []int64 {
+	out := []int64{}
+	for _, tm := range ts {
+		out = append(out, tm.UnixMilli())
+	}
+	return out
+}
+
+func sameMillis(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// The runtimes one Prepared module is attached to share its schedule, as
+// a Worker's cron trigger fires once per due time however many isolates
+// serve it: each due time runs the scheduled handler on one runtime, in
+// turn. A closed handler's runtime gets no more events, and closing the
+// last one stops the scheduler.
+func TestSchedulerFiresOnceAcrossRuntimes(t *testing.T) {
+	clock := useManualClock(t, time.Date(2024, 6, 1, 10, 30, 25, 0, time.UTC))
+	p, err := Prepare("cronworker.ts", cronWorkerSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtA, rtB := newCronRuntime(t), newCronRuntime(t)
+	hA := attachCron(t, rtA, p)
+	hB := attachCron(t, rtB, p)
+	if hA.scheduler == nil || hA.scheduler != hB.scheduler {
+		t.Fatal("the runtimes of one module have schedulers of their own")
+	}
+
+	first := time.Date(2024, 6, 1, 10, 31, 0, 0, time.UTC)
+	due := func(i int) time.Time { return first.Add(time.Duration(i) * time.Minute) }
+	for i := 0; i < 4; i++ {
+		clock.waitPending(t)
+		clock.Advance(due(i))
+		waitFired(t, i+1, rtA, rtB)
+	}
+	got := waitFired(t, 4, rtA, rtB)
+	if !sameMillis(got[0], millis(due(0), due(2))) || !sameMillis(got[1], millis(due(1), due(3))) {
+		t.Fatalf("fired A=%v B=%v, want A=%v B=%v", got[0], got[1], millis(due(0), due(2)), millis(due(1), due(3)))
+	}
+
+	if err := hA.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 4; i < 6; i++ {
+		clock.waitPending(t)
+		clock.Advance(due(i))
+		waitFired(t, i+1, rtA, rtB)
+	}
+	got = waitFired(t, 6, rtA, rtB)
+	if !sameMillis(got[0], millis(due(0), due(2))) || !sameMillis(got[1], millis(due(1), due(3), due(4), due(5))) {
+		t.Fatalf("after closing A: fired A=%v B=%v, want A=%v B=%v", got[0], got[1], millis(due(0), due(2)), millis(due(1), due(3), due(4), due(5)))
+	}
+
+	s := hB.scheduler
+	if err := hB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the scheduler kept running after every handler closed")
+	}
+
+	// Attaching the module again starts a new scheduler.
+	rtC := newCronRuntime(t)
+	hC := attachCron(t, rtC, p)
+	defer hC.Close()
+	if hC.scheduler == nil || hC.scheduler == s {
+		t.Fatal("attaching after every handler closed reused the stopped scheduler")
+	}
+}
+
+// A schedule whose due times passed while the server could not dispatch
+// (suspended, or held up by a slow dispatch) runs once for them, then
+// keeps its times: the missed minutes do not run one after another.
+func TestSchedulerRunsMissedDueTimesOnce(t *testing.T) {
+	clock := useManualClock(t, time.Date(2024, 6, 1, 10, 30, 25, 0, time.UTC))
+	rt := newCronRuntime(t)
+	handler, err := Register(rt, "cronworker.ts", cronWorkerSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.(io.Closer).Close()
+
+	first := time.Date(2024, 6, 1, 10, 31, 0, 0, time.UTC)
+	clock.waitPending(t)
+	clock.Advance(time.Date(2024, 6, 1, 10, 45, 10, 0, time.UTC))
+	if got := waitFired(t, 1, rt)[0]; !sameMillis(got, millis(first)) {
+		t.Fatalf("after 15 missed minutes: fired %v, want %v", got, millis(first))
+	}
+	clock.waitPending(t)
+	clock.Advance(time.Date(2024, 6, 1, 10, 45, 20, 0, time.UTC))
+	next := time.Date(2024, 6, 1, 10, 46, 0, 0, time.UTC)
+	clock.waitPending(t)
+	clock.Advance(next)
+	if got := waitFired(t, 2, rt)[0]; !sameMillis(got, millis(first, next)) {
+		t.Fatalf("fired %v, want %v", got, millis(first, next))
+	}
+}
+
+// Closing a handler does not wait for the requests in flight on its
+// runtime, even while a dispatch waits for them: that dispatch runs on
+// another runtime once it gets its turn.
+func TestSchedulerDetachSkipsWaitingDispatch(t *testing.T) {
+	clock := useManualClock(t, time.Date(2024, 6, 1, 10, 30, 25, 0, time.UTC))
+	p, err := Prepare("cronworker.ts", cronWorkerSource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtA, rtB := newCronRuntime(t), newCronRuntime(t)
+	hA := attachCron(t, rtA, p)
+	hB := attachCron(t, rtB, p)
+	defer hB.Close()
+
+	gateA := hA.schedTarget.gate
+	gateA.RLock() // a request in flight on A
+	due := time.Date(2024, 6, 1, 10, 31, 0, 0, time.UTC)
+	clock.waitPending(t)
+	clock.Advance(due)
+	waitWriterPending(t, gateA) // the dispatch picked A and waits
+
+	closed := make(chan error, 1)
+	go func() { closed <- hA.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		gateA.RUnlock()
+		t.Fatal("Close waited for the request in flight")
+	}
+
+	gateA.RUnlock()
+	got := waitFired(t, 1, rtA, rtB)
+	if len(got[0]) != 0 || !sameMillis(got[1], millis(due)) {
+		t.Fatalf("fired A=%v B=%v, want A=[] B=%v", got[0], got[1], millis(due))
+	}
 }
 
 func assertFiredTimes(t *testing.T, rt *ramune.Runtime, clock *manualClock, advanceTo time.Time, want []int64) {

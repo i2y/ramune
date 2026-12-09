@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/signal"
@@ -202,7 +203,15 @@ func spawnServeWorkers(n int, entryAbs, src string, deps []string, perms *ramune
 				results[i] = result{i: i, err: fmt.Errorf("workers.AttachPrepared worker %d: %w", i, err)}
 				return
 			}
-			results[i] = result{i: i, handler: h, closer: rt.Close}
+			// Closing the handler first drains the requests' waitUntil
+			// work and detaches the runtime from the module's schedules.
+			closer := func() error {
+				if c, ok := h.(io.Closer); ok {
+					_ = c.Close()
+				}
+				return rt.Close()
+			}
+			results[i] = result{i: i, handler: h, closer: closer}
 		}(i)
 	}
 	wg.Wait()
