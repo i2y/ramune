@@ -1,9 +1,9 @@
 package ramune_test
 
 import (
-	"os"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -35,7 +35,9 @@ func TestURLFilePaths(t *testing.T) {
 	}
 	return out.join('\n');
 })()`)
-	cwd, err := os.Getwd()
+	// process.cwd() is the directory getcwd(3) names (processdir.go):
+	// os.Getwd would give $PWD, which may name it through a symbolic link.
+	cwd, err := syscall.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
