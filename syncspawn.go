@@ -16,13 +16,14 @@ import (
 // spawnSync hands the Go port of SyncProcessRunner. MaxBuffer is -1 for
 // Infinity, which JSON does not carry.
 type syncChildOptions struct {
-	Cwd         string           `json:"cwd"`
-	EnvPairs    []string         `json:"envPairs"`
-	ArgsAreArgv bool             `json:"argsAreArgv"`
-	Stdio       []childStdioSpec `json:"stdio"`
-	Timeout     int64            `json:"timeout"`
-	MaxBuffer   float64          `json:"maxBuffer"`
-	KillSignal  int              `json:"killSignal"`
+	Cwd                      string           `json:"cwd"`
+	EnvPairs                 []string         `json:"envPairs"`
+	ArgsAreArgv              bool             `json:"argsAreArgv"`
+	Stdio                    []childStdioSpec `json:"stdio"`
+	Timeout                  int64            `json:"timeout"`
+	MaxBuffer                float64          `json:"maxBuffer"`
+	KillSignal               int              `json:"killSignal"`
+	WindowsVerbatimArguments bool             `json:"windowsVerbatimArguments"`
 }
 
 // runSyncChild is src_spawn_sync.cc's SyncProcessRunner: spawn, write the
@@ -35,6 +36,7 @@ func runSyncChild(payloads *bytePayloadStore, command string, args []string, opt
 	if opts.ArgsAreArgv && len(args) != 0 {
 		cmd.Args = append([]string(nil), args...)
 	}
+	setChildCommandLine(cmd, opts.WindowsVerbatimArguments)
 
 	// The payloads belong to the runner once JavaScript hands them over;
 	// take them even when the process never starts, so they cannot leak.
