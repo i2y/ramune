@@ -1151,13 +1151,15 @@ function initializeRequest(object, input, init, trustedURL) {
 
 	var extractedInitBody = null;
 	if (hasInitBody) extractedInitBody = extractBody(convertBodyInit(initBodyValue));
+	// "If initBody is null and inputBody is non-null": only a body the new
+	// request takes over is checked and proxied, so an init body leaves the
+	// input request as it was.
 	var inheritedBody = null;
-	if (inputBodyState && inputBodyState.present) {
+	if (!hasInitBody && inputBodyState && inputBodyState.present) {
 		if (inputBodyState.disturbed || streamIsLockedOrDisturbed(inputBodyState.stream)) {
-			if (!hasInitBody) throw new TypeError('Input request body is disturbed or locked');
-		} else {
-			inheritedBody = proxyInputBody(inputBodyState);
+			throw new TypeError('Input request body is disturbed or locked');
 		}
+		inheritedBody = proxyInputBody(inputBodyState);
 	}
 	var finalBody = extractedInitBody ? extractedInitBody.body : (inheritedBody || noBody());
 	var bodyContentType = extractedInitBody ? extractedInitBody.contentType : null;

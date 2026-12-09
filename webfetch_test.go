@@ -1016,3 +1016,33 @@ func TestWebBlobDetachedBufferParts(t *testing.T) {
 		checkEq(await mixed.text(), 'ab', 'the detached part adds nothing');
 	`)
 }
+
+// TestWebRequestFromRequestWithInitBody checks the Request constructor's
+// body steps: an init body replaces the input request's body without
+// creating a proxy for it, so the input stays unused and keeps its body,
+// even an input already used; without an init body the input body is
+// proxied, which uses it, and a used input throws.
+func TestWebRequestFromRequestWithInitBody(t *testing.T) {
+	r := newWebFetchRuntime(t)
+	defer r.Close()
+	runWebFetchScript(t, r, `
+		var original = new Request('http://example.com/', { method: 'POST', body: 'original' });
+		var originalBody = original.body;
+		var replaced = new Request(original, { body: 'init body' });
+		checkEq(original.bodyUsed, false, 'an init body leaves the input unused');
+		checkEq(original.body === originalBody, true, 'the input keeps its body');
+		checkEq(replaced.body === originalBody, false, 'the new request has a body of its own');
+		checkEq(await replaced.text(), 'init body', 'the new request reads the init body');
+		checkEq(await original.text(), 'original', 'the input still reads its body');
+		var used = new Request('http://example.com/', { method: 'POST', body: 'x' });
+		await used.text();
+		checkEq(await new Request(used, { body: 'y' }).text(), 'y', 'a used input with an init body');
+		var inherited = new Request('http://example.com/', { method: 'POST', body: 'z' });
+		var copy = new Request(inherited);
+		checkEq(inherited.bodyUsed, true, 'without an init body the input body is proxied');
+		checkEq(await copy.text(), 'z', 'the copy reads the input body');
+		var threw = false;
+		try { new Request(inherited); } catch (e) { threw = e instanceof TypeError; }
+		checkEq(threw, true, 'a used input without an init body throws');
+	`)
+}

@@ -69,7 +69,7 @@ Ramune の Web API の実装は、[Web Platform Tests](https://github.com/web-pl
 make test-wpt   # WPT の準拠テストを実行する
 ```
 
-ランナーは、下の表のカテゴリにある `.any.js` のテスト（`.https` と idlharness のテストを含む）を 1 つずつ、WinterTC と Node.js の API を備えたランタイムに読み込みます。サブテストはすべて数え、読み込めなかったテストや、最後まで終わらなかったテストは失敗として扱います。**表の数値は、既定のエンジンである Ekuma のものです。** JavaScriptCore では、62736 のサブテストのうち 59099 が通ります（94.2%）。JavaScriptCore が通り、Ekuma が落とすのは次のテストです。
+ランナーは、下の表のカテゴリにある `.any.js` のテスト（`.https` と idlharness のテストを含む）を 1 つずつ、WinterTC と Node.js の API を備えたランタイムに読み込みます。サブテストはすべて数え、読み込めなかったテストや、最後まで終わらなかったテストは失敗として扱います。**表の数値は、既定のエンジンである Ekuma のものです。** JavaScriptCore では、62736 のサブテストのうち 59100 が通ります（94.2%）。JavaScriptCore が通り、Ekuma が落とすのは次のテストです。
 
 - WebAssembly の共有メモリを必要とする compression、scripting、WebAssembly のテスト
 - そのほかの WebAssembly のテスト（JS String Builtins、JS Promise Integration、例外処理の `Tag` と `Exception`、リサイズできるバッファ、wazero が拒否する空のモジュール名からの import）
@@ -113,7 +113,7 @@ make test-wpt   # WPT の準拠テストを実行する
 | html/webappapis/system-state-and-capabilities | 7 | 12 | 58.3% |
 | html/infrastructure/safe-passing-of-structured-data | 133 | 136 | 97.8% |
 | fetch/api/headers | 182 | 293 | 62.1% |
-| fetch/api/request | 296 | 429 | 69.0% |
+| fetch/api/request | 297 | 429 | 69.2% |
 | fetch/api/response | 229 | 231 | 99.1% |
 | fetch/api/body | 37 | 37 | 100% |
 | fetch/api (idlharness) | 153 | 154 | 99.4% |
@@ -127,7 +127,7 @@ make test-wpt   # WPT の準拠テストを実行する
 | wasm/webapi | 282 | 288 | 97.9% |
 | WebCryptoAPI | 33135 | 35327 | 93.8% |
 | websockets | 233 | 308 | 75.6% |
-| **合計** | **58972** | **62694** | **94.1%** |
+| **合計** | **58973** | **62694** | **94.1%** |
 
 実行には WPT のチェックアウト（`test/wpt/`）が必要です。準備の手順は `make test-wpt` の出力に表示されます。
 
