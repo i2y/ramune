@@ -1,9 +1,6 @@
 package ramune
 
-import (
-	"crypto/rand"
-	"fmt"
-)
+import "uuid"
 
 // installWebFile installs the byte-exact Blob, File, and FormData Web API
 // implementations, and the blob URLs of URL.createObjectURL(). The JavaScript
@@ -20,11 +17,7 @@ func (r *Runtime) installWebFile() error {
 // randomUUID returns a version 4 UUID in its string form, as RFC 9562 gives
 // it: https://www.rfc-editor.org/rfc/rfc9562#section-5.4.
 func randomUUID() string {
-	var b [16]byte
-	rand.Read(b[:]) // crypto/rand.Read never returns an error
-	b[6] = b[6]&0x0f | 0x40
-	b[8] = b[8]&0x3f | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	return uuid.NewV4().String()
 }
 
 func webFileJSSource() string {

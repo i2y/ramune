@@ -52,6 +52,9 @@ func (r *Runtime) installBunCompat() error {
 	if err := r.registerFuncLocked("__go_bun_jsonc_parse", goBunJSONCParse); err != nil {
 		return err
 	}
+	if err := r.registerFuncLocked("__go_bun_uuid_v7", goBunUUIDv7); err != nil {
+		return err
+	}
 
 	// Bun.serve() start: JS passes handler code, Go manages HTTP.
 	// Requests are queued and processed inside the event loop tick
@@ -1168,6 +1171,143 @@ func bunCompatJSSource() string {
 	// names pointed at the same slot. Own-property writes on Bun now stay
 	// local, so divergence works.
 	globalThis.Bun = Object.create(globalThis.Ramune);
+
+	// --- Bun.randomUUIDv7 ---
+	// randomUUIDv7(encoding, timestamp) as Bun has it: a version 7 UUID for
+	// the timestamp (Date.now() by default, or a Date's time), whose counter
+	// orders the UUIDs of one millisecond (__go_bun_uuid_v7), in the
+	// encoding: the dashed hex form, base64, base64url, a Buffer, or a
+	// Buffer's string in another encoding Bun takes. A first argument that
+	// is not a string is the timestamp. The errors are Bun's: the encoding is
+	// checked first, and an error's code and toString come from a prototype
+	// of its own. Both namespaces have the function as an own property.
+	(function() {
+		var reflectApply = Reflect.apply;
+		var objectCreate = Object.create;
+		var objectDefineProperty = Object.defineProperty;
+		var objectSetPrototypeOf = Object.setPrototypeOf;
+		var errorConstructor = Error;
+		var typeErrorConstructor = TypeError;
+		var rangeErrorConstructor = RangeError;
+		var dateConstructor = Date;
+		var dateNow = Date.now;
+		var dateGetTime = Date.prototype.getTime;
+		var stringValueOf = String.prototype.valueOf;
+		var stringCharCodeAt = String.prototype.charCodeAt;
+		var stringFromCharCode = String.fromCharCode;
+		var stringConstructor = String;
+		var mathFloor = Math.floor;
+		var uint8ArrayConstructor = Uint8Array;
+		var goUUIDv7 = __go_bun_uuid_v7;
+		var encodings = {
+			__proto__: null,
+			hex: 'hex', base64: 'base64', base64url: 'base64url', buffer: 'buffer',
+			utf8: 'utf8', 'utf-8': 'utf8', ucs2: 'utf16le', 'ucs-2': 'utf16le', utf16le: 'utf16le',
+			latin1: 'latin1', binary: 'latin1', ascii: 'ascii'
+		};
+		var base64Digits = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+		var base64urlDigits = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+		var errorPrototypes = { __proto__: null };
+		function bunError(constructor, name, code, message) {
+			var prototype = errorPrototypes[code];
+			if (prototype === undefined) {
+				prototype = objectCreate(constructor.prototype, {
+					name: { __proto__: null, value: name, writable: true, enumerable: true, configurable: true },
+					code: { __proto__: null, value: code, writable: true, enumerable: true, configurable: true },
+					toString: {
+						__proto__: null,
+						value: function toString() { return this.name + ' [' + this.code + ']: ' + this.message; },
+						writable: true, enumerable: true, configurable: true
+					}
+				});
+				errorPrototypes[code] = prototype;
+			}
+			var error = new constructor(message);
+			var capture = errorConstructor.captureStackTrace;
+			if (typeof capture === 'function') reflectApply(capture, errorConstructor, [error, bunError]);
+			objectSetPrototypeOf(error, prototype);
+			return error;
+		}
+		function hasBrand(value, method) {
+			if (typeof value !== 'object' || value === null) return false;
+			try {
+				reflectApply(method, value, []);
+				return true;
+			} catch (e) {
+				return false;
+			}
+		}
+		function asciiLowerCase(text) {
+			var out = '';
+			for (var i = 0; i < text.length; i++) {
+				var c = reflectApply(stringCharCodeAt, text, [i]);
+				out += stringFromCharCode(c >= 65 && c <= 90 ? c + 32 : c);
+			}
+			return out;
+		}
+		function uuidBytes(text) {
+			var bytes = new uint8ArrayConstructor(16);
+			for (var i = 0, j = 0; j < 16; i += 2) {
+				if (text[i] === '-') i++;
+				bytes[j++] = parseInt(text[i] + text[i + 1], 16);
+			}
+			return bytes;
+		}
+		function base64(bytes, digits, pad) {
+			var out = '';
+			for (var i = 0; i < bytes.length; i += 3) {
+				var n = bytes[i] << 16 | (i + 1 < bytes.length ? bytes[i + 1] << 8 : 0) | (i + 2 < bytes.length ? bytes[i + 2] : 0);
+				out += digits[n >> 18 & 63] + digits[n >> 12 & 63];
+				out += i + 1 < bytes.length ? digits[n >> 6 & 63] : (pad ? '=' : '');
+				out += i + 2 < bytes.length ? digits[n & 63] : (pad ? '=' : '');
+			}
+			return out;
+		}
+		function decode(bytes, encoding) {
+			var bufferConstructor = globalThis.Buffer;
+			if (typeof bufferConstructor === 'function') {
+				var buffer = bufferConstructor.from(bytes);
+				return encoding === 'buffer' ? buffer : buffer.toString(encoding);
+			}
+			if (encoding === 'buffer') return bytes;
+			if (encoding === 'utf8') return new TextDecoder().decode(bytes);
+			var out = '';
+			if (encoding === 'utf16le') {
+				for (var i = 0; i < bytes.length; i += 2) out += stringFromCharCode(bytes[i] | bytes[i + 1] << 8);
+				return out;
+			}
+			for (var k = 0; k < bytes.length; k++) out += stringFromCharCode(encoding === 'ascii' ? bytes[k] & 0x7f : bytes[k]);
+			return out;
+		}
+		var randomUUIDv7 = {
+			randomUUIDv7(encoding, timestamp) {
+				var named = typeof encoding === 'string' || hasBrand(encoding, stringValueOf);
+				var format = 'hex';
+				if (named) {
+					format = encodings[asciiLowerCase(typeof encoding === 'string' ? encoding : reflectApply(stringValueOf, encoding, []))];
+					if (format === undefined) throw bunError(typeErrorConstructor, 'TypeError', 'ERR_UNKNOWN_ENCODING', 'Encoding must be one of base64, base64url, hex, or buffer');
+				}
+				var value = timestamp !== undefined ? timestamp : named ? undefined : encoding;
+				if (value === undefined) {
+					value = reflectApply(dateNow, dateConstructor, []);
+				} else {
+					if (hasBrand(value, dateGetTime)) value = reflectApply(dateGetTime, value, []);
+					else if (typeof value !== 'number') throw bunError(typeErrorConstructor, 'TypeError', 'ERR_INVALID_ARG_TYPE', 'The "timestamp" property must be of type number. Received ' + typeof value);
+					if (!(value >= 0 && value <= 281474976710655)) throw bunError(rangeErrorConstructor, 'RangeError', 'ERR_OUT_OF_RANGE', 'The value of "timestamp" is out of range. It must be >= 0 and <= 281474976710655. Received ' + stringConstructor(value));
+					if (mathFloor(value) !== value) throw bunError(typeErrorConstructor, 'TypeError', 'ERR_INVALID_ARG_TYPE', 'The "timestamp" property must be of type integer. Received number');
+				}
+				var text = goUUIDv7(value);
+				if (format === 'hex') return text;
+				var bytes = uuidBytes(text);
+				if (format === 'base64') return base64(bytes, base64Digits, true);
+				if (format === 'base64url') return base64(bytes, base64urlDigits, false);
+				return decode(bytes, format);
+			}
+		}.randomUUIDv7;
+		var descriptor = { __proto__: null, value: randomUUIDv7, writable: true, enumerable: true, configurable: false };
+		objectDefineProperty(globalThis.Ramune, 'randomUUIDv7', descriptor);
+		objectDefineProperty(globalThis.Bun, 'randomUUIDv7', descriptor);
+	})();
 
 })();
 `)
