@@ -67,7 +67,7 @@ added 4 packages in 529ms
     - Each `node_modules` gets a `.bin` with links to the executables of its packages (not on Windows).
     - Package scripts (`preinstall`, `postinstall` and the like) never run; the install names the packages that have them. Packages that need a native addon (`.node` files), such as `bcrypt`, `sharp` or `better-sqlite3`, do not work in Ramune anyway; use pure JavaScript alternatives.
     - `overrides` in `package.json` apply as npm applies them: a rule for every dependency on a package (`"ms": "2.1.3"`), for those whose range meets some versions (`"ms@2.0.0": "2.1.1"`), or nested under the package whose dependencies it changes (`"send": {"ms": "2.1.1"}`, with `"."` for the package's own version); `"$name"` is the spec of the project's own dependency of that name. As with npm, a rule may not change the spec of a direct dependency.
-    - Dependencies on git repositories, tarball URLs or local paths (`file:`) are not supported; aliases (`npm:name@range`) are. Workspaces are not supported either: `ramune install` stops with an error in a project that declares them.
+    - Dependencies on git repositories, tarball URLs or local paths (`file:`) are not supported; aliases (`npm:name@range`) are. Workspaces are not supported either: `ramune install` stops with an error in a project that declares them, and in one of its workspaces.
 
 ## Remove packages
 
@@ -101,7 +101,7 @@ removed 1 package in 36ms
 
 Commit it, so every machine and CI run installs the same tree. When `package.json` changes, `ramune install` keeps the recorded versions that still meet it and resolves the rest. A `ramune.lock` of Ramune's earlier format (`"version": 1`) is read as version pins and written again in this one.
 
-Packages come from the registries npm's configuration names, read as npm 11 reads it: the `.npmrc` of the project (the nearest directory above with a `package.json` or a `node_modules`), the user's `~/.npmrc` (or the file `userconfig` names), the global `etc/npmrc` of npm's prefix (or the file `globalconfig` names), npm's own `npmrc`, and the `npm_config_*` environment variables, which come first. `${VAR}` in a value is the environment variable's. `ramune x` reads the configuration of the directory it runs in, as `npx` does. These settings apply:
+Packages come from the registries npm's configuration names, read as npm 11 reads it: the `.npmrc` of the project (the nearest directory above with a `package.json` or a `node_modules`, or, when that directory is one of the `workspaces` of a `package.json` further up, that package's directory: npm ignores a workspace's own `.npmrc`), the user's `~/.npmrc` (or the file `userconfig` names), the global `etc/npmrc` of npm's prefix (or the file `globalconfig` names), npm's own `npmrc`, and the `npm_config_*` environment variables, which come first. `${VAR}` in a value is the environment variable's. `ramune x` reads the configuration of the directory it runs in, as `npx` does. These settings apply:
 
 - `registry`, and `@scope:registry` for the packages of a scope.
 - The credentials of a registry URL: `//host/path/:_authToken`, `:_auth`, `:username` with `:_password`, and `:certfile` with `:keyfile` for a client certificate. A request gets those of the longest registry URL that its URL starts with, and a tarball on its registry's host those of its registry. Others get none, and a redirect to another host name drops them.
@@ -109,7 +109,7 @@ Packages come from the registries npm's configuration names, read as npm 11 read
 - `https-proxy`, `proxy` and `noproxy`, or else the `https_proxy`, `http_proxy`, `proxy` and `no_proxy` environment variables as npm reads them. A proxy is http, https or socks5.
 - `replace-registry-host`, which moves tarball URLs to the configured registry as npm does: by default, those of `registry.npmjs.org`.
 
-As npm does, Ramune refuses credentials that name no registry (`_authToken`, `_auth`, `username` and `_password` on their own). Where npm warns about a file it cannot read or a value it does not accept and goes on without it, Ramune stops with an error.
+As npm does, Ramune refuses credentials that name no registry (`_authToken`, `_auth`, `username` and `_password` on their own). Where npm warns about a file it cannot read or a value it does not accept and goes on without it, Ramune stops with an error. It also stops at a `workspaces` pattern that uses glob syntax other than names, `*`, `?`, `**` and character classes (braces or extglobs, for example), as it cannot tell which directories npm would match.
 
 ## Run a package's command with ramune x
 

@@ -10,6 +10,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -50,11 +52,46 @@ type npmrcFixture struct {
 		Ramune string // "error" where Ramune fails and npm goes on
 		Result map[string]any
 	}
+	// Minimatch has, for each pattern, a string of 0s and 1s over the
+	// paths of cases.json for each (dot, partial, nocase), false before
+	// true, the last option varying fastest.
+	Minimatch []struct {
+		Pattern string
+		Results []string
+	}
+	// Canon is Canonicalize's unit and result, where they differ, for a
+	// regular expression with the i flag and without the u flag.
+	Canon []uint16
+	// Classes are the units (outside the surrogates, and not /) that a
+	// pattern of one part matches with dot and nocase, as ranges.
+	Classes []struct {
+		Pattern string
+		Ranges  [][2]uint16
+	}
+	// Workspaces are mapWorkspaces's directories of trees whose every
+	// directory but the bare ones has a package.json.
+	Workspaces []struct {
+		Tree, Bare []string
+		Workspaces any
+		Platforms  []string // the platforms whose result this is, when not all
+		Ramune     string   // "error" where npm lists workspaces
+		Result     any      // the directories, or {"error": code}
+	}
 }
 
 func readNPMRCFixture(t *testing.T) (fx npmrcFixture, authConfig map[string]any) {
+	fx, authConfig, _ = readNPMRCCases(t)
+	return fx, authConfig
+}
+
+func readNPMRCCases(t *testing.T) (fx npmrcFixture, authConfig map[string]any, paths []string) {
 	t.Helper()
-	for file, v := range map[string]any{"npmrc.json": &fx, "cases.json": &struct{ AuthConfig *map[string]any }{&authConfig}} {
+	cases := &struct {
+		AuthConfig *map[string]any
+		Minimatch  struct{ Paths *[]string }
+	}{AuthConfig: &authConfig}
+	cases.Minimatch.Paths = &paths
+	for file, v := range map[string]any{"npmrc.json": &fx, "cases.json": cases} {
 		b, err := os.ReadFile(filepath.Join("testdata", "npmrc", file))
 		if err != nil {
 			t.Fatal(err)
@@ -63,7 +100,7 @@ func readNPMRCFixture(t *testing.T) (fx npmrcFixture, authConfig map[string]any)
 			t.Fatal(err)
 		}
 	}
-	return fx, authConfig
+	return fx, authConfig, paths
 }
 
 // TestNPMRCAsNpm checks the ports of ini's decode, @npmcli/config's
@@ -178,7 +215,16 @@ func TestNPMConfigAsNpm(t *testing.T) {
 				}
 				return s
 			}
+			// npm's paths, with the root as {root}.
+			npmPath := func(p string) any {
+				if p == "" {
+					return nil
+				}
+				return strings.Replace(filepath.ToSlash(p), filepath.ToSlash(root), "{root}", 1)
+			}
 			got := map[string]any{
+				"localPrefix":         npmPath(cfg.localPrefix),
+				"member":              npmPath(cfg.workspace),
 				"registry":            cfg.registry(),
 				"rejectUnauthorized":  cfg.strictSSL(),
 				"ca":                  nil,
@@ -219,6 +265,130 @@ func TestNPMConfigAsNpm(t *testing.T) {
 }
 
 func noLookPath(string) (string, error) { return "", exec.ErrNotFound }
+
+// TestMinimatchAsNpm checks the port of minimatch's matching against
+// minimatch's results.
+func TestMinimatchAsNpm(t *testing.T) {
+	fx, _, paths := readNPMRCCases(t)
+	for _, c := range fx.Minimatch {
+		for i := range 8 {
+			dot, partial, nocase := i&4 != 0, i&2 != 0, i&1 != 0
+			m, err := compileGlob(c.Pattern, dot, nocase)
+			if err != nil {
+				t.Fatalf("%q: %v", c.Pattern, err)
+			}
+			for j, p := range paths {
+				if got, want := m.match(p, partial), c.Results[i][j] == '1'; got != want {
+					t.Errorf("minimatch(%q, %q, {dot: %v, partial: %v, nocase: %v}) = %v, want %v", p, c.Pattern, dot, partial, nocase, got, want)
+				}
+			}
+		}
+	}
+	if len(fx.Canon) < 2000 {
+		t.Fatalf("%d Canonicalize entries", len(fx.Canon)/2)
+	}
+	canon := map[uint16]uint16{}
+	for i := 0; i+1 < len(fx.Canon); i += 2 {
+		canon[fx.Canon[i]] = fx.Canon[i+1]
+	}
+	stale := false
+	for u := range 0x10000 {
+		want, ok := canon[uint16(u)]
+		if !ok {
+			want = uint16(u)
+		}
+		if got := jsCanonicalize(uint16(u)); got != want {
+			stale = true
+			t.Errorf("Canonicalize(U+%04X) = U+%04X, want U+%04X", u, got, want)
+		}
+	}
+	if stale {
+		t.Logf("zcanon.go for npmrc.json's canon:\n%s", canonRangesSource(canon))
+	}
+	for _, c := range fx.Classes {
+		m, err := compileGlob(c.Pattern, true, true)
+		if err != nil {
+			t.Fatalf("%q: %v", c.Pattern, err)
+		}
+		in := func(u uint16) bool {
+			for _, r := range c.Ranges {
+				if r[0] <= u && u <= r[1] {
+					return true
+				}
+			}
+			return false
+		}
+		bad := 0
+		for u := range 0x10000 {
+			if (u >= 0xd800 && u < 0xe000) || u == '/' {
+				continue
+			}
+			if got, want := m.match(string(rune(u)), false), in(uint16(u)); got != want && bad < 5 {
+				bad++
+				t.Errorf("minimatch(U+%04X, %q, {dot: true, nocase: true}) = %v, want %v", u, c.Pattern, got, want)
+			}
+		}
+	}
+}
+
+// TestMapWorkspacesAsNpm checks, for each directory of a tree, whether
+// isWorkspace finds it among the workspaces mapWorkspaces lists.
+func TestMapWorkspacesAsNpm(t *testing.T) {
+	fx, _ := readNPMRCFixture(t)
+	for _, c := range fx.Workspaces {
+		name, _ := json.Marshal(c.Workspaces)
+		t.Run(string(name), func(t *testing.T) {
+			if platform := strings.Replace(runtime.GOOS, "windows", "win32", 1); c.Platforms != nil && !slices.Contains(c.Platforms, platform) {
+				t.Skipf("npm's result on %v", c.Platforms)
+			}
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dirs := map[string]bool{}
+			for _, d := range c.Tree {
+				writeNpmrc(t, filepath.Join(root, filepath.FromSlash(d), "package.json"), `{"name":"`+strings.ReplaceAll(d, "/", "-")+`"}`)
+			}
+			for _, d := range append(append([]string{}, c.Tree...), c.Bare...) {
+				if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(d)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				for p := d; p != "."; p = filepath.Dir(p) {
+					dirs[filepath.ToSlash(p)] = true
+				}
+			}
+			var got []string
+			var gotErr error
+			for _, d := range slices.Sorted(maps.Keys(dirs)) {
+				in, err := isWorkspace(root, c.Workspaces, filepath.Join(root, filepath.FromSlash(d)))
+				if err != nil {
+					gotErr = err
+					break
+				}
+				if in {
+					got = append(got, d)
+				}
+			}
+			_, npmFailed := c.Result.(map[string]any)
+			switch {
+			case npmFailed || c.Ramune == "error":
+				if gotErr == nil {
+					t.Errorf("listed %q; npm: %v", got, c.Result)
+				}
+			case gotErr != nil:
+				t.Errorf("%v; npm lists %v", gotErr, c.Result)
+			default:
+				var want []string
+				for _, d := range c.Result.([]any) {
+					want = append(want, d.(string))
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("listed %q, npm %q", got, want)
+				}
+			}
+		})
+	}
+}
 
 // TestNPMConfigRealDirectory checks that the project is looked for from
 // the directory's real path, as npm looks from process.cwd(): from a link
@@ -670,5 +840,76 @@ func TestInstallNpmrcAsNpm(t *testing.T) {
 			}
 			t.Logf("requests: %q", ramune)
 		})
+	}
+}
+
+// canonRangesSource is the jsCanonRanges of zcanon.go for canon: runs of
+// units with one delta and a stride of 1 or 2.
+func canonRangesSource(canon map[uint16]uint16) string {
+	var ranges []canonRange
+	for _, u := range slices.Sorted(maps.Keys(canon)) {
+		delta := int32(canon[u]) - int32(u)
+		if n := len(ranges); n > 0 {
+			r := &ranges[n-1]
+			if r.delta == delta && ((r.lo == r.hi && (u-r.hi == 1 || u-r.hi == 2)) || (r.lo != r.hi && u-r.hi == r.stride)) {
+				if r.lo == r.hi {
+					r.stride = u - r.hi
+				}
+				r.hi = u
+				continue
+			}
+		}
+		ranges = append(ranges, canonRange{lo: u, hi: u, stride: 1, delta: delta})
+	}
+	var b strings.Builder
+	for _, r := range ranges {
+		fmt.Fprintf(&b, "\t{0x%04x, 0x%04x, %d, %d},\n", r.lo, r.hi, r.stride, r.delta)
+	}
+	return b.String()
+}
+
+// TestCanonRangesSource checks that canonRangesSource writes zcanon.go's
+// table for the table zcanon.go has.
+func TestCanonRangesSource(t *testing.T) {
+	canon := map[uint16]uint16{}
+	for u := range 0x10000 {
+		if c := jsCanonicalize(uint16(u)); c != uint16(u) {
+			canon[uint16(u)] = c
+		}
+	}
+	src, err := os.ReadFile("zcanon.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(src), canonRangesSource(canon)) {
+		t.Error("canonRangesSource does not write zcanon.go's ranges")
+	}
+}
+
+// TestInstallRefusesWorkspace checks that ramune install stops in a
+// workspace of a project that declares workspaces, as it does in the
+// project, before it fetches anything.
+func TestInstallRefusesWorkspace(t *testing.T) {
+	isolateNPMConfig(t)
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeNpmrc(t, filepath.Join(root, "package.json"), `{"workspaces":["packages/*"]}`)
+	writeNpmrc(t, filepath.Join(root, ".npmrc"), "registry=http://127.0.0.1:1/\n")
+	member := filepath.Join(root, "packages", "a")
+	writeNpmrc(t, filepath.Join(member, "package.json"), `{"name":"a","dependencies":{"ms":"^2.1.0"}}`)
+	for _, dir := range []string{root, member} {
+		_, err := Install(context.Background(), Options{Dir: dir})
+		if err == nil || !strings.Contains(err.Error(), "workspaces") {
+			t.Errorf("Install in %s: %v, want the workspaces error", dir, err)
+		}
+	}
+	cfg, err := loadNPMConfig(member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.localPrefix != root || cfg.workspace != member || cfg.registry() != "http://127.0.0.1:1/" {
+		t.Errorf("configuration of the workspace: prefix %s, workspace %s, registry %s", cfg.localPrefix, cfg.workspace, cfg.registry())
 	}
 }

@@ -116,6 +116,10 @@ func Install(ctx context.Context, opts Options) (*Result, error) {
 		if cfg, err = loadNPMConfig(dir); err != nil {
 			return nil, err
 		}
+		// npm installs a workspace's dependencies with the project's.
+		if cfg.workspace != "" {
+			return nil, fmt.Errorf("%s is a workspace of the project in %s, whose workspaces ramune install does not support", cfg.workspace, cfg.localPrefix)
+		}
 	}
 	c, err := newClient(ctx, cfg)
 	if err != nil {

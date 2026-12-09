@@ -814,6 +814,2125 @@
      "name": "p"
     }
    ]
+  },
+  {
+   "name": "ws-member",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-member-subdir",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a/src/deep",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-globstar",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/apps/web",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-negated",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/apps/legacy",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-dot",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/.dot",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-not-listed",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/examples/demo",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-node-modules-only",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/nm",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-root",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-object",
+   "files": {
+    "project/package.json": "{\"workspaces\":{\"packages\":[\"packages/*\"]}}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-bad-json",
+   "files": {
+    "project/package.json": "{\"workspaces\":",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-string",
+   "files": {
+    "project/package.json": "{\"workspaces\":\"packages/*\"}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-null",
+   "files": {
+    "project/package.json": "{\"workspaces\":null}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-false",
+   "files": {
+    "project/package.json": "{\"workspaces\":false}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-zero",
+   "files": {
+    "project/package.json": "{\"workspaces\":0}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-underflow",
+   "files": {
+    "project/package.json": "{\"workspaces\":1e-400}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-overflow",
+   "files": {
+    "project/package.json": "{\"workspaces\":1e400}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-number-pattern",
+   "files": {
+    "project/package.json": "{\"workspaces\":[1]}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-empty",
+   "files": {
+    "project/package.json": "{\"workspaces\":[]}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-none",
+   "files": {
+    "project/package.json": "{\"name\":\"root\"}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-root-array",
+   "files": {
+    "project/package.json": "[{\"workspaces\":[\"packages/*\"]}]",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-root-bindir",
+   "files": {
+    "project/package.json": "{\"workspaces\":[\"packages/*\"],\"directories\":{\"bin\":1}}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-root-bindir-string",
+   "files": {
+    "project/package.json": "{\"workspaces\":[\"packages/*\"],\"directories\":{\"bin\":\"bin\"}}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-root-bindir-with-bin",
+   "files": {
+    "project/package.json": "{\"workspaces\":[\"packages/*\"],\"directories\":{\"bin\":1},\"bin\":\"x.js\"}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-root-bin-array",
+   "files": {
+    "project/package.json": "{\"workspaces\":[\"packages/*\"],\"bin\":[\"x.js\",1]}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-root-name-tostring",
+   "files": {
+    "project/package.json": "{\"workspaces\":[\"packages/*\"],\"name\":{\"toString\":\"x\"}}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-root-version-array",
+   "files": {
+    "project/package.json": "{\"workspaces\":[\"packages/*\"],\"version\":[[{\"toString\":1}]]}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-root-name-object",
+   "files": {
+    "project/package.json": "{\"workspaces\":[\"packages/*\"],\"name\":{\"valueOf\":1}}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-member-broken",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-member-null",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "null",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-member-array",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "[]",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-member-bindir",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"directories\":{\"bin\":true}}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-member-package-dir",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": "",
+    "project/packages/a/package.json/x": "",
+    "project/packages/a/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-empty-pattern",
+   "files": {
+    "project/package.json": "{\"workspaces\":[\"./\",\"packages/*\"]}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-negate-all-then-empty",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"!**\",\"./\"]}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-negate-all",
+   "files": {
+    "project/package.json": "{\"workspaces\":[\"packages/*\",\"!**\"]}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-comment-pattern",
+   "files": {
+    "project/package.json": "{\"workspaces\":[\"#x\",\"packages/*\"]}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ],
+   "ramune": "error"
+  },
+  {
+   "name": "ws-bom",
+   "files": {
+    "project/package.json": "﻿{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-trailing-data",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-nested-root",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\",\"workspaces\":[\"sub/*\"]}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": "",
+    "project/packages/a/sub/b/package.json": "{\"name\":\"b\"}"
+   },
+   "env": {},
+   "cwd": "project/packages/a/sub/b",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-outer-root",
+   "files": {
+    "outer/project/package.json": "{\"workspaces\":[\"apps/*\"]}",
+    "outer/project/.npmrc": "@w:registry=https://root.example/\n",
+    "outer/project/packages/a/package.json": "{\"name\":\"a\"}",
+    "outer/project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "outer/project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "outer/project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "outer/project/apps/web/package.json": "{\"name\":\"web\"}",
+    "outer/project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "outer/project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "outer/project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "outer/project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "outer/project/packages/nm/node_modules/.keep": "",
+    "outer/package.json": "{\"workspaces\":[\"project/packages/*\"]}",
+    "outer/.npmrc": "@w:registry=https://outer.example/\n"
+   },
+   "env": {},
+   "cwd": "outer/project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-two-roots",
+   "files": {
+    "outer/project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "outer/project/.npmrc": "@w:registry=https://root.example/\n",
+    "outer/project/packages/a/package.json": "{\"name\":\"a\"}",
+    "outer/project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "outer/project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "outer/project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "outer/project/apps/web/package.json": "{\"name\":\"web\"}",
+    "outer/project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "outer/project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "outer/project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "outer/project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "outer/project/packages/nm/node_modules/.keep": "",
+    "outer/package.json": "{\"workspaces\":[\"project/packages/*\"]}",
+    "outer/.npmrc": "@w:registry=https://outer.example/\n"
+   },
+   "env": {},
+   "cwd": "outer/project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-global",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {
+    "npm_config_global": "true"
+   },
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-global-one",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {
+    "npm_config_global": "1"
+   },
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-location-global",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {
+    "npm_config_location": "global"
+   },
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-location-user",
+   "files": {
+    "project/package.json": "{\"name\":\"root\",\"workspaces\":[\"packages/*\",\"apps/**\",\"!apps/legacy\"]}\n",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {
+    "npm_config_location": "user"
+   },
+   "cwd": "project/packages/a",
+   "names": [
+    "@w/x"
+   ]
+  },
+  {
+   "name": "ws-braces",
+   "files": {
+    "project/package.json": "{\"workspaces\":[\"packages/{a,b}\"]}",
+    "project/.npmrc": "@w:registry=https://root.example/\n",
+    "project/packages/a/package.json": "{\"name\":\"a\"}",
+    "project/packages/a/.npmrc": "@w:registry=https://member.example/\n",
+    "project/packages/.dot/package.json": "{\"name\":\"dot\"}",
+    "project/packages/.dot/.npmrc": "@w:registry=https://dot.example/\n",
+    "project/apps/web/package.json": "{\"name\":\"web\"}",
+    "project/apps/legacy/package.json": "{\"name\":\"legacy\"}",
+    "project/apps/legacy/.npmrc": "@w:registry=https://legacy.example/\n",
+    "project/examples/demo/package.json": "{\"name\":\"demo\"}",
+    "project/examples/demo/.npmrc": "@w:registry=https://demo.example/\n",
+    "project/packages/nm/node_modules/.keep": ""
+   },
+   "env": {},
+   "cwd": "project/examples/demo",
+   "names": [
+    "@w/x"
+   ],
+   "ramune": "error"
   }
+ ],
+ "minimatch": {
+  "patterns": [
+   "*",
+   "**",
+   "a",
+   "a/*",
+   "a/**",
+   "**/a",
+   "a/**/b",
+   "**/b/**",
+   "*.js",
+   ".*",
+   "a/.b",
+   "[abc]",
+   "[!a]*",
+   "[^a]",
+   "[a-c]x",
+   "[z-a]",
+   "[]]",
+   "[a",
+   "a]",
+   "?",
+   "??",
+   "*a*",
+   "a*b*c",
+   "**/node_modules/**",
+   "packages/*/",
+   "packages/**/",
+   "a/**/**/b",
+   "*/",
+   "x/*/y",
+   ".a*",
+   "..*",
+   "[.]a",
+   "a[-]b",
+   "a[b-]",
+   "[a-]",
+   "*.*",
+   "a?c",
+   "**/.*",
+   "**/*",
+   "*/**",
+   "a/**/b/**/c",
+   "**/b/*",
+   "x/**",
+   "**/x",
+   "a//b",
+   "a/b/",
+   "*b",
+   "[b]",
+   "[ab]*",
+   "**/a/**/b",
+   "é*",
+   "?é",
+   "[à-ÿ]",
+   "A*",
+   "[A-C]",
+   "É*",
+   "[À-Þ]",
+   "ᾀ",
+   "K",
+   "k",
+   "ſ*",
+   "Σ",
+   "ς",
+   "ß",
+   "SS",
+   "[]a]",
+   "[!]a]",
+   "[^]]",
+   "[-a]",
+   "[!-]",
+   "[]-a]",
+   "[--a]",
+   "[a-c-e]",
+   "[!]",
+   "[]",
+   "x[]",
+   "[[]",
+   "[[]]",
+   "***",
+   "a/***",
+   "***/b",
+   "*?",
+   "?*",
+   "**a",
+   "a**",
+   "[!a-c]x",
+   "[ab]c[de]",
+   "Node_Modules",
+   "**/NODE_MODULES/**",
+   "packages/Legacy",
+   "İ",
+   "ı",
+   "I",
+   "i"
+  ],
+  "paths": [
+   "",
+   "a",
+   "b",
+   ".a",
+   "a/b",
+   "a/.b",
+   "a/b/c",
+   "a/b/b",
+   "x.js",
+   ".js",
+   "a.js",
+   "b/a",
+   "c/b/a",
+   "abc",
+   "z",
+   "]",
+   "[a",
+   "a]",
+   "-",
+   "a-b",
+   "packages",
+   "packages/a",
+   "packages/a/b",
+   "packages/.x",
+   "node_modules",
+   "x/node_modules/y",
+   "a/",
+   "a/b/",
+   ".",
+   "..",
+   "a/x/b",
+   "a/x/y/b",
+   "a/.x/b",
+   "x/y",
+   "x/a/y",
+   "ab",
+   "ac",
+   "a.b",
+   "b.",
+   "..a",
+   "a/b/c/d",
+   "x",
+   "x/",
+   "x/y/z",
+   "a/x/b/y/c",
+   "é",
+   "été",
+   "😀",
+   "a😀",
+   "😀é",
+   "b/a/b",
+   "A",
+   "Ab",
+   "aB",
+   "É",
+   "éa",
+   "Éa",
+   "ᾈ",
+   "ᾀ",
+   "ἀι",
+   "K",
+   "K",
+   "k",
+   "ſ",
+   "S",
+   "s",
+   "Σ",
+   "σ",
+   "ς",
+   "ß",
+   "SS",
+   "ss",
+   "ẞ",
+   "İ",
+   "ı",
+   "I",
+   "i",
+   "a-",
+   "--",
+   "]a",
+   "!",
+   "^",
+   "[",
+   "[]",
+   "x[]",
+   "*",
+   "?",
+   "Node_Modules",
+   "x/NODE_MODULES/y",
+   "packages/legacy",
+   "packages/Legacy",
+   "dc",
+   "ad",
+   "ace",
+   "bcd",
+   "x/node_modules"
+  ]
+ },
+ "workspaces": [
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/*"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/**"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "**"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "*/*"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/*",
+    "!packages/b"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/**",
+    "!packages/group/**"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/**",
+    "!packages/group/**",
+    "packages/group/c"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/[a-c]",
+    "apps/?eb"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "**/c"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/*/"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "./packages/*",
+    "/apps/*"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/**/d"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "**/node_modules/*"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/.hidden",
+    "apps/.*"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "x/**/z"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "!packages/a",
+    "packages/*"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/*",
+    "!packages/*"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/*",
+    "!packages/a",
+    "!packages/b",
+    "packages/c*"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "!packages/a",
+    "!packages/b",
+    "packages/*",
+    "packages/a"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/group",
+    "packages/group/*"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "*"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "tools",
+    "lone",
+    "missing"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/*/node_modules/*"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "!!packages/a",
+    "!!!packages/b"
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": {
+    "packages": [
+     "apps/*"
+    ]
+   }
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": {
+    "packages": "apps/*"
+   }
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "apps/*",
+    "packages/{a,b}"
+   ],
+   "ramune": "error"
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/+(a|b)"
+   ],
+   "ramune": "error"
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/a/../b"
+   ],
+   "ramune": "error"
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": 7
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    7
+   ]
+  },
+  {
+   "tree": [
+    "packages/a",
+    "packages/b",
+    "packages/.hidden",
+    "packages/node_modules/x",
+    "packages/a/node_modules/y",
+    "packages/group/c",
+    "packages/group/d",
+    "packages/group",
+    "apps/web",
+    "apps/.cache",
+    "tools",
+    "x/y/z",
+    "node_modules/q",
+    "lone"
+   ],
+   "bare": [
+    "packages/empty",
+    "x/y"
+   ],
+   "workspaces": [
+    "packages/[[:alpha:]]"
+   ],
+   "ramune": "error"
+  },
+  {
+   "tree": [
+    "packages/Legacy",
+    "packages/b",
+    "packages/Node_Modules/x",
+    "packages/nm/Node_Modules/y"
+   ],
+   "workspaces": [
+    "packages/*",
+    "packages/*/*",
+    "!packages/legacy"
+   ],
+   "platforms": [
+    "darwin",
+    "win32"
+   ]
+  }
+ ],
+ "classes": [
+  "[a-z]",
+  "[A-Z]",
+  "[^a-z]",
+  "[!A-Z]",
+  "[à-ÿ]",
+  "[À-Þ]",
+  "[α-ω]",
+  "[Α-Ω]",
+  "[а-я]",
+  "[ǅ]",
+  "[ǆ-ǌ]",
+  "[ſ]",
+  "[k]",
+  "[K]",
+  "[K]",
+  "[ß]",
+  "[ẞ]",
+  "[µ]",
+  "[ς]",
+  "[σ]",
+  "[ϴ]",
+  "[θ]",
+  "[ι]",
+  "[ͅ]",
+  "[ᾀ]",
+  "[ᾈ]",
+  "[ᾳ]",
+  "[ǰ]",
+  "[ꭰ-ꮿ]",
+  "[Ꭰ-Ᏽ]",
+  "[ა-ჿ]",
+  "[Ა-Ჿ]",
+  "[Ā-ɏ]",
+  "[!Ā-ɏ]",
+  "[Ḁ-῿]",
+  "[Ⰰ-Ɀ]",
+  "[Ꙁ-ꟿ]",
+  "[Ａ-ｚ]",
+  "[İı]",
+  "[i]",
+  "[I]",
+  "a",
+  "é",
+  "Σ",
+  "ǅ",
+  "ﬀ",
+  "ᾀ",
+  "[\u0000-]",
+  "?",
+  "*"
  ]
 }

@@ -13,6 +13,8 @@ const nerfDart = mod('@npmcli/config/lib/nerf-dart.js');
 const Config = mod('@npmcli/config');
 const { definitions, flatten, nerfDarts, shorthands } = mod('@npmcli/config/lib/definitions');
 const regFetch = mod('npm-registry-fetch');
+const { minimatch, Minimatch } = mod('minimatch');
+const mapWorkspaces = mod('@npmcli/map-workspaces');
 const cases = require('./cases.json');
 
 const header = (a) => (a.token ? 'Bearer ' + a.token : a.auth ? 'Basic ' + a.auth : '');
@@ -25,7 +27,7 @@ const authHeader = (uri, opts) => {
 };
 
 const main = async () => {
-  const out = { ini: [], envReplace: [], nerfDart: [], auth: [], config: [] };
+  const out = { ini: [], envReplace: [], nerfDart: [], auth: [], config: [], minimatch: [], canon: [], classes: [], workspaces: [] };
   for (const src of cases.ini) {
     let top = null;
     try {
@@ -83,6 +85,8 @@ const main = async () => {
         proxy: flat.httpsProxy || flat.proxy || null,
         noProxy: flat.noProxy || null,
         replaceRegistryHost: flat.replaceRegistryHost,
+        localPrefix: config.localPrefix,
+        member: (config.get('workspace', 'default') || [])[0] ?? null,
         registries: (c.names || []).map((n) => regFetch.pickRegistry(n, flat)),
         auth: (c.auth || []).map(({ uri, spec }) => authHeader(uri, { ...flat, spec })),
       };
@@ -91,6 +95,58 @@ const main = async () => {
     }
     fs.rmSync(root, { recursive: true, force: true });
     out.config.push({ ...c, result: JSON.parse(JSON.stringify(result).replaceAll(root, '{root}')) });
+  }
+  // minimatch(path, pattern, {dot, partial, nocase}) for each pattern and
+  // path: one string of 0s and 1s over the paths per (dot, partial, nocase).
+  for (const pattern of cases.minimatch.patterns) {
+    const results = [];
+    for (const dot of [false, true]) {
+      for (const partial of [false, true]) {
+        for (const nocase of [false, true]) {
+          results.push(cases.minimatch.paths.map((p) => (minimatch(p, pattern, { dot, partial, nocase }) ? '1' : '0')).join(''));
+        }
+      }
+    }
+    out.minimatch.push({ pattern, results });
+  }
+  // Canonicalize of each code unit for a regular expression with the i
+  // flag and without the u flag, where it is not the unit itself.
+  for (let u = 0; u < 0x10000; u++) {
+    const up = String.fromCharCode(u).toUpperCase();
+    const cu = up.length === 1 ? up.charCodeAt(0) : u;
+    if (cu !== u && !(u >= 128 && cu < 128)) out.canon.push(u, cu);
+  }
+  // The code units (outside the surrogates, and not /) that a one-part
+  // pattern matches as glob's Ignore matches, with dot and nocase: ranges.
+  for (const pattern of cases.classes) {
+    const mm = new Minimatch(pattern, { dot: true, nocase: true });
+    const ranges = [];
+    for (let u = 0; u < 0x10000; u++) {
+      if ((u >= 0xd800 && u < 0xe000) || u === 0x2f || !mm.match(String.fromCharCode(u))) continue;
+      const last = ranges[ranges.length - 1];
+      if (last && last[1] === u - 1) last[1] = u;
+      else ranges.push([u, u]);
+    }
+    out.classes.push({ pattern, ranges });
+  }
+  // mapWorkspaces over trees whose every directory has a package.json
+  // named after its path: the directories it lists.
+  for (const c of cases.workspaces) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ws-')));
+    for (const d of c.tree) {
+      fs.mkdirSync(path.join(root, d), { recursive: true });
+      fs.writeFileSync(path.join(root, d, 'package.json'), JSON.stringify({ name: d.replaceAll('/', '-') }));
+    }
+    for (const d of c.bare || []) fs.mkdirSync(path.join(root, d), { recursive: true });
+    let result;
+    try {
+      const ws = await mapWorkspaces({ cwd: root, pkg: { workspaces: c.workspaces } });
+      result = [...ws.values()].map((p) => path.relative(root, p)).sort();
+    } catch (e) {
+      result = { error: e.code || 'error' };
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+    out.workspaces.push({ ...c, result });
   }
   console.log(JSON.stringify(out, null, 1));
 };

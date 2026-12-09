@@ -67,7 +67,7 @@ added 4 packages in 529ms
     - 各 `node_modules` には、そこにあるパッケージの実行ファイルへのリンクを集めた `.bin` を作ります（Windows を除く）。
     - パッケージのスクリプト（`preinstall`、`postinstall` など）は一切実行しません。スクリプトを持つパッケージがあれば、その名前を表示します。`bcrypt`、`sharp`、`better-sqlite3` のようにネイティブアドオン（`.node` ファイル）が必要なパッケージは、そもそも Ramune では動きません。純粋な JavaScript で書かれた代わりのパッケージを使ってください。
     - `package.json` の `overrides` は npm と同じように適用します。パッケージへのすべての依存に効くルール（`"ms": "2.1.3"`）、範囲が特定のバージョンに重なる依存だけに効くルール（`"ms@2.0.0": "2.1.1"`）、あるパッケージの依存だけを変える入れ子のルール（`"send": {"ms": "2.1.1"}`。そのパッケージ自身のバージョンは `"."` で指定）が書けます。`"$name"` は、プロジェクト自身が持つその名前の依存の指定を表します。npm と同じく、直接の依存の指定を変えるルールはエラーになります。
-    - git リポジトリ、tarball の URL、ローカルのパス（`file:`）への依存には対応していません。エイリアス（`npm:name@range`）には対応しています。ワークスペースにも対応しておらず、ワークスペースを宣言したプロジェクトでは `ramune install` がエラーで止まります。
+    - git リポジトリ、tarball の URL、ローカルのパス（`file:`）への依存には対応していません。エイリアス（`npm:name@range`）には対応しています。ワークスペースにも対応しておらず、ワークスペースを宣言したプロジェクトとそのワークスペースの中では `ramune install` がエラーで止まります。
 
 ## パッケージを削除する {#remove-packages}
 
@@ -101,7 +101,7 @@ removed 1 package in 36ms
 
 このファイルをコミットしておけば、どのマシンでも、どの CI の実行でも、同じツリーがインストールされます。`package.json` を変えたときは、記録したバージョンのうち、まだ `package.json` を満たすものはそのまま使い、残りを解決します。Ramune の以前の形式（`"version": 1`）の `ramune.lock` は、バージョンの固定として読み込み、この形式で書き直します。
 
-パッケージは、npm の設定が指定するレジストリから取得します。設定は npm 11 と同じように読みます。読むのは、プロジェクトの `.npmrc`（`package.json` か `node_modules` がある、上方向でいちばん近いディレクトリのもの）、ユーザーの `~/.npmrc`（`userconfig` で別のファイルを指定できます）、npm のプレフィックスの `etc/npmrc`（`globalconfig` で指定できます）、npm 自身の `npmrc`、そして `npm_config_*` 環境変数です。環境変数がいちばん優先されます。値の中の `${VAR}` は環境変数の値に置き換えます。`ramune x` は、`npx` と同じく、実行したディレクトリの設定を読みます。使う設定は次のとおりです。
+パッケージは、npm の設定が指定するレジストリから取得します。設定は npm 11 と同じように読みます。読むのは、プロジェクトの `.npmrc`（`package.json` か `node_modules` がある、上方向でいちばん近いディレクトリのもの。そのディレクトリがさらに上の `package.json` の `workspaces` に含まれるときは、その `package.json` があるディレクトリのもの。ワークスペース自身の `.npmrc` は npm が無視します）、ユーザーの `~/.npmrc`（`userconfig` で別のファイルを指定できます）、npm のプレフィックスの `etc/npmrc`（`globalconfig` で指定できます）、npm 自身の `npmrc`、そして `npm_config_*` 環境変数です。環境変数がいちばん優先されます。値の中の `${VAR}` は環境変数の値に置き換えます。`ramune x` は、`npx` と同じく、実行したディレクトリの設定を読みます。使う設定は次のとおりです。
 
 - `registry`。スコープのパッケージには `@scope:registry`。
 - レジストリの URL ごとの認証情報。`//host/path/:_authToken`、`:_auth`、`:username` と `:_password`、クライアント証明書の `:certfile` と `:keyfile` です。リクエストには、その URL が前方一致するレジストリの URL のうち最も長いものの認証情報を付けます。レジストリと同じホストにある tarball には、そのレジストリの認証情報を付けます。それ以外のリクエストには付けず、別のホスト名へリダイレクトしたときも外します。
@@ -109,7 +109,7 @@ removed 1 package in 36ms
 - `https-proxy`、`proxy`、`noproxy`。設定がなければ、環境変数 `https_proxy`、`http_proxy`、`proxy`、`no_proxy` を npm と同じように読みます。使えるプロキシは http、https、socks5 です。
 - `replace-registry-host`。tarball の URL を、npm と同じように、設定したレジストリへ移します。既定で移すのは `registry.npmjs.org` の URL です。
 
-レジストリを指定しない認証情報（単独の `_authToken`、`_auth`、`username`、`_password`）は、npm と同じく拒否します。読めないファイルや受け付けない値について npm は警告を出して無視しますが、Ramune はエラーで止まります。
+レジストリを指定しない認証情報（単独の `_authToken`、`_auth`、`username`、`_password`）は、npm と同じく拒否します。読めないファイルや受け付けない値について npm は警告を出して無視しますが、Ramune はエラーで止まります。`workspaces` のパターンが、名前、`*`、`?`、`**`、文字クラス以外の glob の構文（波括弧や extglob など）を使っているときもエラーで止まります。npm がどのディレクトリに一致させるかを判断できないためです。
 
 ## ramune x でパッケージのコマンドを実行する {#run-a-packages-command-with-ramune-x}
 

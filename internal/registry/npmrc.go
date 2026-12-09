@@ -64,6 +64,11 @@ type npmConfig struct {
 	env      map[string]string // process.env (names folded on Windows)
 	proxyEnv map[string]string // @npmcli/agent's PROXY_ENV
 	home     string
+
+	// localPrefix is the project's directory, whose .npmrc is read;
+	// workspace is the directory of the workspace npm runs in, when the
+	// project holds it among its workspaces.
+	localPrefix, workspace string
 }
 
 // npmLookPath finds node and npm on PATH; tests replace it.
@@ -138,8 +143,15 @@ func loadNPMConfigFrom(dir string, environ []string, lookPath func(string) (stri
 	if err != nil {
 		return nil, err
 	}
+	// In global mode npm looks for no workspace root and reads no project
+	// configuration (loadLocalPrefix, loadProjectConfig).
+	location := c.get("location")
+	if c.localPrefix, c.workspace, err = localPrefix(dir, !jsTruthy(c.get("global")) && location != "global"); err != nil {
+		return nil, err
+	}
+	globalMode := c.get("global") == true || location == "global"
 	project := npmrcLayer{where: "project", data: map[string]any{}}
-	if projectFile := filepath.Join(localPrefix(dir), ".npmrc"); projectFile != userconfig {
+	if projectFile := filepath.Join(c.localPrefix, ".npmrc"); !globalMode && projectFile != userconfig {
 		if project, err = c.loadFile(projectFile, "project", sources); err != nil {
 			return nil, err
 		}
@@ -257,31 +269,18 @@ func (c *npmConfig) builtinFile(lookPath func(string) (string, error)) string {
 	return filepath.Join(filepath.Dir(filepath.Dir(cli)), "npmrc")
 }
 
-// localPrefix is @npmcli/config's loadLocalPrefix: the nearest directory
-// from dir up that has a package.json file or a node_modules directory,
-// else dir. npm walks up from process.cwd(), a path without symbolic
-// links, so the walk starts from dir's real path.
-func localPrefix(dir string) string {
+// localPrefix is @npmcli/config's loadLocalPrefix from dir (see
+// findLocalPrefix). npm walks up from process.cwd(), a path without
+// symbolic links, so the walk starts from dir's real path.
+func localPrefix(dir string, workspaces bool) (prefix, workspace string, err error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return dir
+		return dir, "", nil
 	}
 	if real, err := filepath.EvalSymlinks(abs); err == nil {
 		abs = real
 	}
-	for p := abs; ; {
-		if fi, err := os.Stat(filepath.Join(p, "package.json")); err == nil && !fi.IsDir() {
-			return p
-		}
-		if fi, err := os.Stat(filepath.Join(p, "node_modules")); err == nil && fi.IsDir() {
-			return p
-		}
-		parent := filepath.Dir(p)
-		if parent == p {
-			return abs
-		}
-		p = parent
-	}
+	return findLocalPrefix(abs, workspaces)
 }
 
 // filePath is the value of key, a path npm reads a file from or resolves
@@ -348,6 +347,7 @@ var npmTypes = map[string]noptType{
 	"ca":                    {null: true, str: true, array: true},
 	"cafile":                {null: true, path: true},
 	"cert":                  {null: true, str: true},
+	"global":                {boolean: true},
 	"globalconfig":          {path: true},
 	"https-proxy":           {null: true, url: true},
 	"key":                   {null: true, str: true},
@@ -1098,6 +1098,10 @@ func jsTruthy(v any) bool {
 		return v != ""
 	case float64:
 		return v != 0 && !math.IsNaN(v)
+	case json.Number:
+		// JSON numbers out of range are infinities and zeros.
+		f, _ := strconv.ParseFloat(string(v), 64)
+		return f != 0
 	}
 	return true
 }
