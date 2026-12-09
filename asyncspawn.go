@@ -15,10 +15,11 @@ import (
 // asyncChildOptions are childOptions with the asynchronous spawn protocol's
 // whole argv: args[0] is argv0, as Node's normalizeSpawnArguments makes it.
 type asyncChildOptions struct {
-	Cwd         string           `json:"cwd"`
-	EnvPairs    []string         `json:"envPairs"`
-	ArgsAreArgv bool             `json:"argsAreArgv"`
-	Stdio       []childStdioSpec `json:"stdio"`
+	Cwd                      string           `json:"cwd"`
+	EnvPairs                 []string         `json:"envPairs"`
+	ArgsAreArgv              bool             `json:"argsAreArgv"`
+	Stdio                    []childStdioSpec `json:"stdio"`
+	WindowsVerbatimArguments bool             `json:"windowsVerbatimArguments"`
 }
 
 // asyncProcess represents a running subprocess managed by the Runtime.
@@ -75,6 +76,7 @@ func (pm *processManager) spawnProcess(command string, args []string, opts async
 	if opts.ArgsAreArgv && len(args) != 0 {
 		cmd.Args = append([]string(nil), args...)
 	}
+	setChildCommandLine(cmd, opts.WindowsVerbatimArguments)
 
 	setup, err := setupChildStdio(cmd, opts.Stdio)
 	if err != nil {
@@ -659,6 +661,7 @@ func asyncSpawnJSSource() string {
 				envPairs: options.envPairs,
 				argsAreArgv: true,
 				stdio: nativeStdio,
+				windowsVerbatimArguments: !!options.windowsVerbatimArguments,
 				timeout: options.timeout || 0,
 				maxBuffer: options.maxBuffer === Infinity ? -1 : (options.maxBuffer == null ? 1024 * 1024 : options.maxBuffer),
 				killSignal: options.killSignal || internalUtil().convertToValidSignal('SIGTERM')
@@ -1031,7 +1034,8 @@ func asyncSpawnJSSource() string {
 			cwd: normalized.cwd || '',
 			envPairs: normalized.envPairs,
 			argsAreArgv: true,
-			stdio: validStdio
+			stdio: validStdio,
+			windowsVerbatimArguments: normalized.windowsVerbatimArguments
 		});
 
 		// The process's number in the runtime, and its process id. The first
