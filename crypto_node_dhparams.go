@@ -1,6 +1,10 @@
 package ramune
 
-import "encoding/base64"
+import (
+	"encoding/base64"
+	"math/big"
+	"sync"
+)
 
 // modp group primes copied from Node v26.14.0.
 var nodeDHGroupPrimeB64 = map[string]string{
@@ -17,4 +21,32 @@ var nodeDHGroupPrimeB64 = map[string]string{
 func nodeDHGroupPrime(name string) []byte {
 	b, _ := base64.StdEncoding.DecodeString(nodeDHGroupPrimeB64[name])
 	return b
+}
+
+// openSSLNamedDHGroups are the primes of the groups above that OpenSSL 3 names
+// (dh_named_groups in crypto/ffc/ffc_dh.c: those of RFC 3526, all with
+// generator 2; RFC 2409's modp1 and modp2 are not among them).
+var openSSLNamedDHGroups = sync.OnceValue(func() []*big.Int {
+	var primes []*big.Int
+	for _, name := range []string{"modp5", "modp14", "modp15", "modp16", "modp17", "modp18"} {
+		primes = append(primes, new(big.Int).SetBytes(nodeDHGroupPrime(name)))
+	}
+	return primes
+})
+
+// isOpenSSLNamedDHGroup reports whether p and g are the parameters of a group
+// OpenSSL names. OpenSSL also names the RFC 7919 and RFC 5114 groups, which
+// Node does not offer: their parameters given as numbers are checked in full
+// here, which gives the same result for RFC 7919's safe primes, and reports
+// RFC 5114's primes as not safe where OpenSSL reports nothing.
+func isOpenSSLNamedDHGroup(p, g *big.Int) bool {
+	if g.Cmp(big.NewInt(2)) != 0 {
+		return false
+	}
+	for _, prime := range openSSLNamedDHGroups() {
+		if p.Cmp(prime) == 0 {
+			return true
+		}
+	}
+	return false
 }

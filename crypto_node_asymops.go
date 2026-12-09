@@ -385,20 +385,16 @@ func generateNodeDH(group string, prime []byte, generator, primeLength int) (*no
 	} else if len(prime) != 0 {
 		p = new(big.Int).SetBytes(prime)
 	} else {
-		if primeLength < 8 {
-			return nil, cryptoErr("Invalid prime length", "ERR_CRYPTO_INVALID_KEYLEN", "", "")
-		}
+		// New parameters for the generator. Given a prime, OpenSSL takes
+		// any generator.
 		var err error
-		p, err = crand.Prime(crand.Reader, primeLength)
+		p, err = generateDHPrime(primeLength, generator)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if p.BitLen() < 512 {
 		return nil, cryptoErr("error:0280007E:Diffie-Hellman routines::modulus too small", "ERR_OSSL_DH_MODULUS_TOO_SMALL", "Diffie-Hellman routines", "modulus too small")
-	}
-	if generator < 2 {
-		generator = 2
 	}
 	g := big.NewInt(int64(generator))
 	x, y, err := generateDHValues(p, g)
@@ -1223,6 +1219,12 @@ func cryptoDHCheckNative(a []any) (any, error) {
 	g := new(big.Int).SetBytes(cryptoBytes(a, 1))
 	if g.Cmp(big.NewInt(2)) < 0 {
 		return cryptoBad(cryptoErr("error:02800065:Diffie-Hellman routines::bad generator", "ERR_OSSL_DH_BAD_GENERATOR", "Diffie-Hellman routines", "bad generator")), nil
+	}
+	// OpenSSL's DH_check returns at once for the parameters of a group it
+	// names, which it recognizes by their numbers; testing an 8192-bit
+	// prime takes seconds.
+	if isOpenSSLNamedDHGroup(p, g) {
+		return cryptoOK(float64(0)), nil
 	}
 	bits := 0
 	if !p.ProbablyPrime(16) {

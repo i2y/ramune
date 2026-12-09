@@ -114,4 +114,80 @@ add(() => crypto.sign(null, data, crypto.generateKeyPairSync('ed25519').privateK
 add(() => crypto.randomBytes(0).length);
 add(() => { const k = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }); return [k.publicKey.asymmetricKeyType, k.privateKey.type]; });
 
+// 60-: prime generation as OpenSSL's BN_generate_prime_ex2 and DH parameter
+// generation make primes, with the checks of Node's binding.
+function bigOf(bytes) { let n = 0n; for (const b of Buffer.from(bytes)) n = (n << 8n) | BigInt(b); return n; }
+// The prime and generator of a DH SubjectPublicKeyInfo.
+function dhParams(spki) {
+  let i = 0;
+  function len() { let l = spki[i++]; if (l & 0x80) { const n = l & 0x7f; l = 0; for (let k = 0; k < n; k++) l = l * 256 + spki[i++]; } return l; }
+  function enter(tag) { if (spki[i++] !== tag) throw new Error('unexpected tag'); return len(); }
+  enter(0x30); enter(0x30);
+  const ol = enter(0x06); i += ol;
+  enter(0x30);
+  const pl = enter(0x02); const p = spki.subarray(i, i + pl); i += pl;
+  const gl = enter(0x02); const g = spki.subarray(i, i + gl);
+  return [bigOf(p), bigOf(g)];
+}
+// The residue class OpenSSL makes the safe prime of new DH parameters lie in
+// for the generator g.
+function dhClass(p, g) {
+  if (g === 2) return p % 24n === 23n;
+  if (g === 5) return p % 60n === 59n;
+  return p % 12n === 11n;
+}
+add(() => err(() => crypto.generatePrimeSync(1)));
+add(() => crypto.generatePrimeSync(2, { bigint: true }).toString());
+add(() => crypto.generatePrimeSync(3, { safe: true, bigint: true }).toString());
+add(() => [4, 5].map((n) => err(() => crypto.generatePrimeSync(n, { safe: true }))));
+add(() => { const p = crypto.generatePrimeSync(6, { safe: true, bigint: true }); return p === 59n; });
+add(() => err(() => crypto.generatePrimeSync(8, { add: Buffer.from([1, 0, 0]) })));
+add(() => err(() => crypto.generatePrimeSync(8, { add: Buffer.from([1, 0]) })));
+add(() => err(() => crypto.generatePrimeSync(8, { add: Buffer.from([24]), rem: Buffer.from([30]) })));
+add(() => err(() => crypto.generatePrimeSync(8, { add: Buffer.from([24]), rem: Buffer.from([24]) })));
+add(() => err(() => crypto.generatePrimeSync(8, { add: Buffer.alloc(0) })));
+add(() => err(() => crypto.generatePrimeSync(8, { add: Buffer.from([0]) })));
+add(() => err(() => crypto.generatePrimeSync(8, { add: Buffer.from([0]), rem: Buffer.from([1]) })));
+add(() => { try { crypto.generatePrime(8, { add: Buffer.from([1, 0, 0]) }, () => {}); return 'no throw'; } catch (e) { return e.code; } });
+add(() => {
+  const p = crypto.generatePrimeSync(8, { add: Buffer.from([0x80]), rem: Buffer.from([0x7f]), bigint: true });
+  return [p % 128n, p >= 128n, crypto.checkPrimeSync(p)];
+});
+add(() => {
+  const p = crypto.generatePrimeSync(64, { add: 24n, rem: 23n, bigint: true });
+  return [p % 24n, p >= 1n << 63n, crypto.checkPrimeSync(p)];
+});
+add(() => {
+  const p = crypto.generatePrimeSync(64, { safe: true, add: 60n, rem: 59n, bigint: true });
+  return [p % 60n, p >= 1n << 63n, crypto.checkPrimeSync(p), crypto.checkPrimeSync((p - 1n) / 2n)];
+});
+add(() => {
+  const p = crypto.generatePrimeSync(64, { add: 12n, bigint: true });
+  return [p % 12n, crypto.checkPrimeSync(p)];
+});
+add(() => {
+  const p = crypto.generatePrimeSync(64, { safe: true, bigint: true });
+  return [p % 4n, p >= 3n << 62n, crypto.checkPrimeSync((p - 1n) / 2n)];
+});
+add(() => err(() => crypto.createDiffieHellman(1)));
+add(() => err(() => crypto.createDiffieHellman(512, 1)));
+add(() => err(() => crypto.createDiffieHellman(512, Buffer.from([2]))));
+add(() => [2, 3, 5, 7].map((g) => {
+  const dh = crypto.createDiffieHellman(512, g);
+  const p = bigOf(dh.getPrime());
+  return [dh.getPrime().length, dhClass(p, g), bigOf(dh.getGenerator()) === BigInt(g), dh.verifyError];
+}));
+add(() => [2, 5, 3].map((generator) => {
+  const { publicKey } = crypto.generateKeyPairSync('dh', { primeLength: 512, generator });
+  const [p, g] = dhParams(publicKey.export({ type: 'spki', format: 'der' }));
+  return [p.toString(2).length, dhClass(p, generator), g === BigInt(generator)];
+}));
+add(() => [{ primeLength: 1 }, { primeLength: 511 }, { primeLength: 10001 }, { primeLength: 10000, generator: 1 }, { primeLength: 256, generator: 1 }, { primeLength: 512, generator: 0 }]
+  .map((o) => err(() => crypto.generateKeyPairSync('dh', o))));
+// These two stay last: Node's DiffieHellman constructor leaves the errors
+// of the failed parameter generation on OpenSSL's queue, and a later
+// OpenSSL error of the constructor would report the first of them.
+add(() => err(() => crypto.createDiffieHellman(511)));
+add(() => err(() => crypto.createDiffieHellman(10001)));
+
 module.exports = cases;

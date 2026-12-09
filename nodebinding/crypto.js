@@ -12,6 +12,7 @@ const {
   ArrayPrototypePush,
   Error,
   FinalizationRegistry,
+  MathClz32,
   MathMin,
   NumberIsSafeInteger,
   ObjectDefineProperty,
@@ -716,18 +717,62 @@ class RandomBytesJob extends CryptoJobBase {
   }
 }
 
+// The number of significant bits of a big-endian unsigned integer.
+function bitCount(bytes) {
+  let i = 0;
+  while (i < bytes.length && bytes[i] === 0) i++;
+  if (i === bytes.length) return 0;
+  return (bytes.length - i - 1) * 8 + (32 - MathClz32(bytes[i]));
+}
+
+// Compares two big-endian unsigned integers: negative, zero or positive.
+function compareUnsigned(a, b) {
+  const la = (bitCount(a) + 7) >> 3;
+  const lb = (bitCount(b) + 7) >> 3;
+  if (la !== lb) return la - lb;
+  for (let i = 0; i < la; i++) {
+    const d = a[a.length - la + i] - b[b.length - lb + i];
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+// The C++ binding's own errors (THROW_ERR_* in src/node_errors.h): the
+// message as given, and the code.
+function bindingError(Ctor, code, message) {
+  const e = new Ctor(message);
+  e.code = code;
+  return e;
+}
+
 class RandomPrimeJob extends CryptoJobBase {
+  // RandomPrimeTraits::AdditionalConfig (src/crypto/crypto_random.cc)
+  // checks add and rem when the job is made, so generatePrime throws them.
   constructor(mode, size, safe, add, rem) {
     super(mode);
     this.size = size;
     this.safe = safe;
-    this.add = add;
-    this.rem = rem;
+    this.add = add === undefined ? undefined : copyBytes(add);
+    this.rem = rem === undefined ? undefined : copyBytes(rem);
+    if (this.add !== undefined) {
+      if (bitCount(this.add) > size)
+        throw bindingError(RangeError, 'ERR_OUT_OF_RANGE', 'invalid options.add');
+      if (this.rem !== undefined && compareUnsigned(this.add, this.rem) <= 0)
+        throw bindingError(RangeError, 'ERR_OUT_OF_RANGE', 'invalid options.rem');
+      // Ramune: OpenSSL searches a class without primes (without safe
+      // primes, with safe) for ever, and Node hangs with it. Such a rem, or
+      // the default rem for this add, is refused as one not below add is.
+      if (!unwrap(natives('primeClassHasPrimes', !!safe, true, this.add,
+                          this.rem !== undefined, this.rem === undefined ? new Uint8Array(0) : this.rem))) {
+        throw bindingError(RangeError, 'ERR_OUT_OF_RANGE',
+                           this.rem !== undefined ? 'invalid options.rem' : 'invalid options.add');
+      }
+    }
   }
   run() {
     return this.submit('primeJob', [this.size, !!this.safe,
-      this.add === undefined ? new Uint8Array(0) : copyBytes(this.add),
-      this.rem === undefined ? new Uint8Array(0) : copyBytes(this.rem)]);
+      this.add !== undefined, this.add === undefined ? new Uint8Array(0) : this.add,
+      this.rem !== undefined, this.rem === undefined ? new Uint8Array(0) : this.rem]);
   }
   convertResult(result) { return arrayBufferOf(result); }
   complete(error, result) {
@@ -1298,13 +1343,24 @@ class DiffieHellmanState {
 
 class DiffieHellman extends DiffieHellmanState {
   constructor(sizeOrKey, generator) {
-    if (typeof sizeOrKey === 'number') {
-      if (sizeOrKey < 512) {
-        const e = new TypeError('Invalid DH parameters');
-        e.code = 'ERR_INVALID_ARG_VALUE';
-        throw e;
+    // New in src/crypto/crypto_dh.cc: a size makes new parameters for an
+    // int32 generator.
+    if (typeof sizeOrKey === 'number' && (sizeOrKey | 0) === sizeOrKey) {
+      if (sizeOrKey < 2) {
+        throw makeNativeError(['error:0280007E:Diffie-Hellman routines::modulus too small',
+          'ERR_OSSL_DH_MODULUS_TOO_SMALL', 'Diffie-Hellman routines', 'modulus too small']);
       }
-      super(unwrap(natives('dhNewPrime', sizeOrKey)), generator === undefined ? 2 : generator);
+      if (typeof generator !== 'number' || (generator | 0) !== generator)
+        throw bindingError(TypeError, 'ERR_INVALID_ARG_TYPE', 'Second argument must be an int32');
+      if (generator < 2) {
+        throw makeNativeError(['error:02800065:Diffie-Hellman routines::bad generator',
+          'ERR_OSSL_DH_BAD_GENERATOR', 'Diffie-Hellman routines', 'bad generator']);
+      }
+      // DHPointer::New(bits, generator) fails for a size OpenSSL refuses.
+      const result = natives('dhNewPrime', sizeOrKey, generator);
+      if (!result || result[0] !== true)
+        throw bindingError(TypeError, 'ERR_INVALID_ARG_VALUE', 'Invalid DH parameters');
+      super(result[1], generator);
     } else {
       super(sizeOrKey, generator === undefined ? 2 : generator);
     }

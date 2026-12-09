@@ -438,9 +438,16 @@ func (m *cryptoNodeManager) call(op string, a []any) (any, error) {
 			return out, err
 		})
 	case "primeJob":
-		bits, safe, add, rem := cryptoInt(a, 1), cryptoBool(a, 2), cryptoBytes(a, 3), cryptoBytes(a, 4)
+		// (id, bits, safe, hasAdd, add, hasRem, rem): an empty add is
+		// zero, which OpenSSL refuses, unlike no add.
+		bits, safe := cryptoInt(a, 1), cryptoBool(a, 2)
+		add, rem := primeAddRem(a, 3)
 		return m.runJob(cryptoInt(a, 0), func() (any, error) {
-			return cryptoGeneratePrime(bits, safe, add, rem)
+			p, err := generateNodePrime(bits, safe, add, rem)
+			if err != nil {
+				return nil, err
+			}
+			return p.Bytes(), nil
 		})
 	case "checkPrimeJob":
 		candidate := new(big.Int).SetBytes(cryptoBytes(a, 1))
@@ -573,12 +580,16 @@ func (m *cryptoNodeManager) call(op string, a []any) (any, error) {
 			return cryptoBad(cryptoErr("Unknown DH group", "ERR_CRYPTO_UNKNOWN_DH_GROUP", "", "")), nil
 		}
 		return cryptoOK(p), nil
+	case "primeClassHasPrimes":
+		// (safe, hasAdd, add, hasRem, rem)
+		add, rem := primeAddRem(a, 1)
+		return cryptoOK(primeClassHasPrimes(cryptoBool(a, 0), add, rem)), nil
 	case "dhNewPrime":
-		out, err := cryptoGeneratePrime(cryptoInt(a, 0), true, nil, nil)
+		p, err := generateDHPrime(cryptoInt(a, 0), cryptoInt(a, 1))
 		if err != nil {
 			return cryptoBad(err), nil
 		}
-		return cryptoOK(out), nil
+		return cryptoOK(p.Bytes()), nil
 	case "dhPublicKey":
 		return cryptoDHPublicNative(a)
 	case "dhGenerateKeys":
@@ -605,42 +616,6 @@ func (m *cryptoNodeManager) call(op string, a []any) (any, error) {
 		return cryptoOK(float64(m.stateCount())), nil
 	}
 	return nil, fmt.Errorf("unknown crypto operation %q", op)
-}
-
-func cryptoGeneratePrime(bits int, safe bool, add, rem []byte) ([]byte, error) {
-	if bits < 1 {
-		return nil, fmt.Errorf("invalid prime size")
-	}
-	var mod, residue *big.Int
-	if len(add) != 0 {
-		mod = new(big.Int).SetBytes(add)
-		residue = new(big.Int).SetBytes(rem)
-		if mod.Sign() == 0 {
-			return nil, fmt.Errorf("invalid prime addition")
-		}
-	}
-	size := (bits + 7) / 8
-	for attempts := 0; attempts < 100000; attempts++ {
-		p, err := crand.Prime(crand.Reader, bits)
-		if err != nil {
-			return nil, err
-		}
-		if p.BitLen() != bits {
-			continue
-		}
-		if safe && !new(big.Int).Rsh(new(big.Int).Sub(p, big.NewInt(1)), 1).ProbablyPrime(32) {
-			continue
-		}
-		if mod != nil && new(big.Int).Mod(p, mod).Cmp(residue) != 0 {
-			continue
-		}
-		out := p.Bytes()
-		if len(out) < size {
-			out = append(make([]byte, size-len(out)), out...)
-		}
-		return out, nil
-	}
-	return nil, fmt.Errorf("prime generation failed")
 }
 
 func cryptoScrypt(password, salt []byte, n, r, p, maxmem, keylen int) ([]byte, error) {
