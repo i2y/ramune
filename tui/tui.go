@@ -8,9 +8,13 @@ package tui
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -21,6 +25,7 @@ import (
 	"github.com/charmbracelet/wish"
 	bm "github.com/charmbracelet/wish/bubbletea"
 	"github.com/muesli/termenv"
+	gossh "golang.org/x/crypto/ssh"
 
 	"github.com/i2y/ramune"
 )
@@ -51,6 +56,24 @@ type tuiSession struct {
 	closeInput func()
 	outBuf     *bytes.Buffer
 
+	// Dispatched messages and quit requests are queued here and handed to
+	// Bubbletea by one goroutine per session. prog.Send blocks while
+	// Bubbletea is inside update or view, and those functions are
+	// themselves waiting for the JavaScript thread, so the JavaScript
+	// thread must never call it (prog.Quit is a Send too).
+	queueMu     sync.Mutex
+	queueCond   *sync.Cond
+	queue       []tea.Msg
+	queueClosed bool
+
+	// quitting is set once update has asked to quit. The frame rendered
+	// then is the last one, and it ends with a newline: Bubbletea erases
+	// the row the cursor is on when it stops, which would otherwise be
+	// the frame's last row. Earlier frames are left as they are, since
+	// one more row would push the first row of a frame as tall as the
+	// terminal off the screen.
+	quitting atomic.Bool
+
 	mu     sync.Mutex
 	exited bool
 }
@@ -69,6 +92,65 @@ type tuiManager struct {
 	// JSC tick so the JS-side resolve runs strictly before HasActive
 	// flips false.
 	pending []tuiDoneEvent
+}
+
+func newTUISession(rt *ramune.Runtime, update, view, done *ramune.JSFunc) *tuiSession {
+	sess := &tuiSession{rt: rt, update: update, view: view, done: done}
+	sess.queueCond = sync.NewCond(&sess.queueMu)
+	go sess.dispatchLoop()
+	return sess
+}
+
+func (s *tuiSession) setProgram(prog *tea.Program) {
+	s.queueMu.Lock()
+	s.prog = prog
+	s.queueCond.Broadcast()
+	s.queueMu.Unlock()
+}
+
+func (s *tuiSession) program() *tea.Program {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	return s.prog
+}
+
+func (s *tuiSession) enqueue(msg tea.Msg) {
+	s.queueMu.Lock()
+	if !s.queueClosed {
+		s.queue = append(s.queue, msg)
+		s.queueCond.Signal()
+	}
+	s.queueMu.Unlock()
+}
+
+func (s *tuiSession) closeDispatchQueue() {
+	s.queueMu.Lock()
+	s.queueClosed = true
+	s.queueCond.Broadcast()
+	s.queueMu.Unlock()
+}
+
+// dispatchLoop is the only goroutine that calls prog.Send for a session.
+// Messages therefore keep their FIFO order even while Send waits for
+// Bubbletea's update loop, and a quit request comes after the messages
+// dispatched before it. Once the program is over the queue closes and
+// anything still in it is dropped, matching Bubbletea's own behavior.
+func (s *tuiSession) dispatchLoop() {
+	for {
+		s.queueMu.Lock()
+		for !s.queueClosed && (len(s.queue) == 0 || s.prog == nil) {
+			s.queueCond.Wait()
+		}
+		if s.queueClosed {
+			s.queueMu.Unlock()
+			return
+		}
+		msg := s.queue[0]
+		s.queue = s.queue[1:]
+		prog := s.prog
+		s.queueMu.Unlock()
+		prog.Send(msg)
+	}
 }
 
 type tuiSSHServer struct {
@@ -181,13 +263,19 @@ func goTUIServeSSH(rt *ramune.Runtime, mgr *tuiManager) func([]any) (any, error)
 			if initStr == "" {
 				initStr = "null"
 			}
-			sess := &tuiSession{rt: rt, update: updateFn, view: viewFn, done: doneFn}
+			sess := newTUISession(rt, updateFn, viewFn, doneFn)
 			sess.stateRaw.Store(initStr)
 			progOpts := append(bm.MakeOptions(s),
 				tea.WithoutSignalHandler(),
 				tea.WithoutCatchPanics(),
 			)
-			return tea.NewProgram(tuiModel{sess: sess}, progOpts...)
+			prog := tea.NewProgram(tuiModel{sess: sess}, progOpts...)
+			sess.setProgram(prog)
+			go func() {
+				<-s.Context().Done()
+				sess.closeDispatchQueue()
+			}()
+			return prog
 		}
 
 		srvOpts := []ssh.Option{
@@ -198,6 +286,12 @@ func goTUIServeSSH(rt *ramune.Runtime, mgr *tuiManager) func([]any) (any, error)
 		}
 		if hostKeyPath != "" {
 			srvOpts = append(srvOpts, wish.WithHostKeyPath(hostKeyPath))
+		} else {
+			pemBytes, keyErr := ephemeralHostKeyPEM()
+			if keyErr != nil {
+				return nil, fmt.Errorf("tui.serveSSH: host key: %w", keyErr)
+			}
+			srvOpts = append(srvOpts, wish.WithHostKeyPEM(pemBytes))
 		}
 		srv, err := wish.NewServer(srvOpts...)
 		if err != nil {
@@ -228,6 +322,21 @@ func goTUIServeSSH(rt *ramune.Runtime, mgr *tuiManager) func([]any) (any, error)
 	}
 }
 
+// ephemeralHostKeyPEM makes the host key wish would otherwise write to
+// id_ed25519 in the working directory. Keeping it in memory also means a
+// sandboxed program does not need write permission it never asked for.
+func ephemeralHostKeyPEM() ([]byte, error) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	block, err := gossh.MarshalPrivateKey(key, "")
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(block), nil
+}
+
 // goTUIStopSSH closes a running SSH server by id. The server's
 // ListenAndServe goroutine then queues the done event normally.
 func goTUIStopSSH(mgr *tuiManager) func([]any) (any, error) {
@@ -250,9 +359,10 @@ func (m *tuiManager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, s := range m.sessions {
-		if s.prog != nil {
-			s.prog.Kill()
+		if prog := s.program(); prog != nil {
+			prog.Kill()
 		}
+		s.closeDispatchQueue()
 	}
 	for _, sv := range m.servers {
 		_ = sv.srv.Close()
@@ -271,6 +381,17 @@ type tuiModel struct {
 func (m tuiModel) Init() tea.Cmd { return nil }
 
 func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	// Once the program is quitting nothing reaches update, so the final
+	// state is the one the program quit with; Bubbletea would deliver
+	// whatever arrives before its own QuitMsg.
+	if m.sess.quitting.Load() {
+		return m, nil
+	}
+	// Ramune.tui.quit() asks through the session's queue, after the
+	// messages dispatched before it.
+	if _, ok := msg.(tuiQuitMsg); ok {
+		return m.quit()
+	}
 	// Translate the BubbleTea msg into a JS-shaped object so userland
 	// can pattern-match on `msg.type`. Only key + window-resize + quit
 	// are wired today; expanding the surface is a one-liner per case.
@@ -281,16 +402,31 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	curr, _ := m.sess.stateRaw.Load().(string)
 	res, err := m.sess.update.Call(curr, jsMsg)
 	if err != nil {
-		return m, tea.Quit
+		return m.quit()
 	}
 	// JS update returns either a state value or { state, cmd }. Treat
 	// the return as state when it's not a tagged envelope.
-	newState, cmd := decomposeUpdateResult(res)
+	newState, quit := decomposeUpdateResult(res)
 	if newState != "" {
 		m.sess.stateRaw.Store(newState)
 	}
-	return m, cmd
+	if quit {
+		return m.quit()
+	}
+	return m, nil
 }
+
+// quit makes the next frame the last one and stops the program:
+// Bubbletea renders the view once more after this update, then stops.
+// Messages still queued are dropped.
+func (m tuiModel) quit() (tea.Model, tea.Cmd) {
+	m.sess.quitting.Store(true)
+	m.sess.closeDispatchQueue()
+	return m, tea.Quit
+}
+
+// tuiQuitMsg is Ramune.tui.quit()'s request to stop a program.
+type tuiQuitMsg struct{}
 
 func (m tuiModel) View() string {
 	curr, _ := m.sess.stateRaw.Load().(string)
@@ -298,20 +434,28 @@ func (m tuiModel) View() string {
 	if err != nil {
 		return fmt.Sprintf("ramune.tui: view error: %v", err)
 	}
-	if s, ok := res.(string); ok {
-		return s
+	s, ok := res.(string)
+	if !ok {
+		s = fmt.Sprintf("%v", res)
 	}
-	return fmt.Sprintf("%v", res)
+	if m.sess.quitting.Load() && !strings.HasSuffix(s, "\n") {
+		// The last frame ends on a row boundary, so the row Bubbletea
+		// erases when it stops is the empty one after it.
+		s += "\n"
+	}
+	return s
 }
 
 func tuiMsgToJS(msg tea.Msg) any {
 	switch m := msg.(type) {
 	case tea.KeyMsg:
 		return map[string]any{
-			"type":  "key",
-			"key":   m.String(),
-			"alt":   m.Alt,
-			"runes": string(m.Runes),
+			"type":     "key",
+			"key":      m.String(),
+			"alt":      m.Alt,
+			"runes":    string(m.Runes),
+			"runesKey": (m.Type == tea.KeyRunes || m.Type == tea.KeySpace) && !m.Alt,
+			"paste":    m.Paste,
 		}
 	case tea.WindowSizeMsg:
 		return map[string]any{
@@ -342,34 +486,34 @@ func tuiMsgToJS(msg tea.Msg) any {
 }
 
 // decomposeUpdateResult takes whatever JS returned from update() and
-// teases out (newStateJSON, cmd). Three accepted shapes:
+// teases out (newStateJSON, quit). Three accepted shapes:
 //
 //	"…json…"                 → state-only, no cmd
 //	{ state: …, cmd: "quit" } → tagged envelope, only "quit" cmd today
 //	any other                → re-encode as state
-func decomposeUpdateResult(res any) (string, tea.Cmd) {
+func decomposeUpdateResult(res any) (string, bool) {
 	switch r := res.(type) {
 	case string:
-		return r, nil
+		return r, false
 	case map[string]any:
 		if cmd, ok := r["cmd"].(string); ok && cmd == "quit" {
 			if state, ok := r["state"]; ok {
 				if b, err := json.Marshal(state); err == nil {
-					return string(b), tea.Quit
+					return string(b), true
 				}
 			}
-			return "", tea.Quit
+			return "", true
 		}
 		// Untagged map → treat the whole map as state.
 		if b, err := json.Marshal(r); err == nil {
-			return string(b), nil
+			return string(b), false
 		}
 	default:
 		if b, err := json.Marshal(res); err == nil {
-			return string(b), nil
+			return string(b), false
 		}
 	}
-	return "", nil
+	return "", false
 }
 
 // Install registers the Ramune.tui.* JavaScript surface on the given
@@ -466,10 +610,14 @@ func Install(r *ramune.Runtime) error {
 		Cmd: {
 			quit: function(state) { return { _state: state, _cmd: 'quit' }; },
 			// delay(ms, msg) → schedules a single dispatch after ms.
-			// Returns a token usable with cancel().
+			// A function is called when the timer fires and its result is
+			// dispatched. Undefined and null results send nothing, matching
+			// Bubbletea, which drops nil commands. Returns a token usable
+			// with cancel().
 			delay: function(ms, msg) {
 				return setTimeout(function() {
-					globalThis.Ramune.tui.dispatch(msg);
+					var out = typeof msg === 'function' ? msg() : msg;
+					if (out !== undefined && out !== null) globalThis.Ramune.tui.dispatch(out);
 				}, ms);
 			},
 			cancelDelay: function(token) { clearTimeout(token); },
@@ -478,7 +626,8 @@ func Install(r *ramune.Runtime) error {
 			// token; pass to cancelEvery to stop.
 			every: function(ms, msg) {
 				return setInterval(function() {
-					globalThis.Ramune.tui.dispatch(typeof msg === 'function' ? msg() : msg);
+					var out = typeof msg === 'function' ? msg() : msg;
+					if (out !== undefined && out !== null) globalThis.Ramune.tui.dispatch(out);
 				}, ms);
 			},
 			cancelEvery: function(token) { clearInterval(token); },
@@ -489,11 +638,13 @@ func Install(r *ramune.Runtime) error {
 			fromPromise: function(p, onResolve, onReject) {
 				p.then(function(v) {
 					if (typeof onResolve === 'function') {
-						globalThis.Ramune.tui.dispatch(onResolve(v));
+						var out = onResolve(v);
+						if (out !== undefined && out !== null) globalThis.Ramune.tui.dispatch(out);
 					}
 				}, function(err) {
 					if (typeof onReject === 'function') {
-						globalThis.Ramune.tui.dispatch(onReject(err));
+						var out = onReject(err);
+						if (out !== undefined && out !== null) globalThis.Ramune.tui.dispatch(out);
 					}
 				});
 			},
@@ -907,9 +1058,17 @@ func Install(r *ramune.Runtime) error {
 			visibleStart = Math.max(0, Math.min(lines.length - rows, cursor.row - half));
 			visibleLines = lines.slice(visibleStart, visibleStart + rows);
 		}
-		// Pad to fixed rows so the box doesn't shrink as content grows.
+		// Pad to fixed rows and columns so the box's content area is the
+		// size the caller asked for. Padding belongs inside the border and
+		// must not be left to lipgloss Width(), which would count the border
+		// columns as part of the requested width.
 		if (rows > 0) {
 			while (visibleLines.length < rows) visibleLines.push('');
+		}
+		if (cols > 0) {
+			visibleLines = visibleLines.map(function(row) {
+				return row.length < cols ? row + ' '.repeat(cols - row.length) : row;
+			});
 		}
 		// Place the caret. When focused and the cursor row is in the
 		// visible window, replace the char at col with an inverse
@@ -1003,9 +1162,8 @@ func Install(r *ramune.Runtime) error {
 				}
 				return s;
 			}
-			if (msg.runes && msg.runes.length > 0 && key.length === 1) {
-				lines[r] = lines[r].slice(0, c) + msg.runes + lines[r].slice(c);
-				return rebuild(lines, r, c + msg.runes.length);
+			if (isRunesMessage(msg) && msg.runes.length > 0) {
+				return insertTextareaRunes(lines, r, c, msg.runes, rebuild);
 			}
 			return null;
 		},
@@ -1640,7 +1798,10 @@ func Install(r *ramune.Runtime) error {
 		for (var i = 0; i < names.length; i++) {
 			var b = bindings[names[i]];
 			b._sequences = (b.keys || []).map(function(k) {
-				return k.indexOf(' ') >= 0 ? k.split(/\s+/) : [k];
+				// A spec that is exactly one space is the space key itself;
+				// splitting it on whitespace would make the impossible chord
+				// ['', '']. Longer specs split into chords as before.
+				return k !== ' ' && k.indexOf(' ') >= 0 ? k.split(/\s+/) : [k];
 			});
 		}
 		var pending = [];
@@ -1719,6 +1880,33 @@ func Install(r *ramune.Runtime) error {
 		};
 	};
 
+	// A real Bubbletea runes message is marked by Go. Older tests and
+	// direct JS callers omit the marker; treat a one-character key as a
+	// runes message there so the documented state helpers stay source
+	// compatible.
+	function isRunesMessage(msg) {
+		if (!msg || typeof msg.runes !== 'string' || msg.runes.length === 0) return false;
+		if (typeof msg.runesKey === 'boolean') return msg.runesKey;
+		return typeof msg.key === 'string' && msg.key.length === 1;
+	}
+
+	// insertTextareaRunes inserts a batch of runes, preserving newlines as
+	// line breaks the way Bubbles' textarea does. CRLF and CR normalize to
+	// LF before splitting.
+	function insertTextareaRunes(lines, r, c, text, rebuild) {
+		var normalized = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+		var parts = normalized.split('\n');
+		if (parts.length === 1) {
+			lines[r] = lines[r].slice(0, c) + parts[0] + lines[r].slice(c);
+			return rebuild(lines, r, c + parts[0].length);
+		}
+		var head = lines[r].slice(0, c);
+		var tail = lines[r].slice(c);
+		var inserted = [head + parts[0]].concat(parts.slice(1, parts.length - 1), [parts[parts.length - 1] + tail]);
+		var rows = lines.slice(0, r).concat(inserted).concat(lines.slice(r + 1));
+		return rebuild(rows, r + parts.length - 1, parts[parts.length - 1].length);
+	}
+
 	// Reducer-style helpers for the Input state shape. Userland calls
 	// these from update() so the keystroke handling stays one-liner.
 	// State shape: { value: string, cursor: number }
@@ -1752,12 +1940,16 @@ func Install(r *ramune.Runtime) error {
 					cursor: s.cursor,
 				};
 			}
-			// Plain printable input arrives as msg.runes (single rune
-			// in most cases). Skip non-printable keys.
-			if (msg.runes && msg.runes.length > 0 && key.length === 1) {
+			// Printable input arrives as msg.runes. Terminals batch fast
+			// typing and bracketed paste into multi-rune messages, so length
+			// is not part of the test. As in Bubbles' textinput, tabs and
+			// newlines are not meaningful in a single-line field and become
+			// spaces.
+			if (isRunesMessage(msg) && msg.runes.length > 0) {
+				var inserted = msg.runes.replace(/[\t\r\n]/g, ' ');
 				return {
-					value: s.value.slice(0, s.cursor) + msg.runes + s.value.slice(s.cursor),
-					cursor: s.cursor + msg.runes.length,
+					value: s.value.slice(0, s.cursor) + inserted + s.value.slice(s.cursor),
+					cursor: s.cursor + inserted.length,
 				};
 			}
 			return null;
@@ -1803,7 +1995,8 @@ func goTUIStart(rt *ramune.Runtime, mgr *tuiManager) func([]any) (any, error) {
 		mgr.mu.Lock()
 		mgr.next++
 		id := mgr.next
-		sess := &tuiSession{rt: rt, id: id, update: updateFn, view: viewFn, done: doneFn}
+		sess := newTUISession(rt, updateFn, viewFn, doneFn)
+		sess.id = id
 		sess.stateRaw.Store(initialJSON)
 		mgr.sessions[id] = sess
 		mgr.mu.Unlock()
@@ -1836,8 +2029,9 @@ func goTUIStart(rt *ramune.Runtime, mgr *tuiManager) func([]any) (any, error) {
 				)
 			}
 			prog := tea.NewProgram(tuiModel{sess: sess}, progOpts...)
-			sess.prog = prog
+			sess.setProgram(prog)
 			_, runErr := prog.Run()
+			sess.closeDispatchQueue()
 			if sess.closeInput != nil {
 				sess.closeInput()
 			}
@@ -1908,10 +2102,10 @@ func goTUIDispatch(mgr *tuiManager) func([]any) (any, error) {
 			}
 		}
 		mgr.mu.Unlock()
-		if sess == nil || sess.prog == nil {
+		if sess == nil {
 			return nil, nil // no active program — silently drop
 		}
-		sess.prog.Send(tuiDispatchMsg{payload: msg})
+		sess.enqueue(tuiDispatchMsg{payload: msg})
 		return nil, nil
 	}
 }
@@ -1920,19 +2114,21 @@ func goTUIQuit(mgr *tuiManager) func([]any) (any, error) {
 	return func(args []any) (any, error) {
 		mgr.mu.Lock()
 		defer mgr.mu.Unlock()
+		// The request goes through the session's queue: prog.Quit would
+		// block this, the JavaScript thread, while Bubbletea waits for it
+		// inside update or view. A program that has not started yet quits
+		// once it starts.
 		if len(args) >= 1 {
 			if id, ok := args[0].(float64); ok && id > 0 {
-				if s, ok := mgr.sessions[uint64(id)]; ok && s.prog != nil {
-					s.prog.Quit()
+				if s, ok := mgr.sessions[uint64(id)]; ok {
+					s.enqueue(tuiQuitMsg{})
 				}
 				return nil, nil
 			}
 		}
 		// No id → quit all (used by Ramune.tui.quit() without args).
 		for _, s := range mgr.sessions {
-			if s.prog != nil {
-				s.prog.Quit()
-			}
+			s.enqueue(tuiQuitMsg{})
 		}
 		return nil, nil
 	}

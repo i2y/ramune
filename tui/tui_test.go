@@ -1,7 +1,11 @@
 package tui_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -9,6 +13,7 @@ import (
 
 	"github.com/i2y/ramune"
 	"github.com/i2y/ramune/tui"
+	gossh "golang.org/x/crypto/ssh"
 )
 
 // sharedNodeCompat returns a process-wide *ramune.Runtime with NodeCompat,
@@ -573,5 +578,429 @@ func TestTUI_Style_RoundTrip(t *testing.T) {
 	// only assert on the padded payload.
 	if !strings.Contains(s, " hi ") {
 		t.Fatalf("expected padded content in %q", s)
+	}
+}
+
+func TestTUI_RunesInput_MultiRuneAndPaste(t *testing.T) {
+	r := sharedNodeCompat(t)
+	v, err := r.Eval(`(function() {
+		var s = Ramune.tui.input.init('');
+		s = Ramune.tui.input.handleKey(s, {type:'key', key:'ab', runes:'ab', runesKey:true}) || s;
+		s = Ramune.tui.input.handleKey(s, {type:'key', key:'[x\ny]', runes:'x\ny', runesKey:true, paste:true}) || s;
+		return JSON.stringify(s);
+	})()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := v.String(); !strings.Contains(got, `"value":"abx y"`) || !strings.Contains(got, `"cursor":5`) {
+		t.Fatalf("multi-rune and paste insertion: %s", got)
+	}
+}
+
+func TestTUI_RunesTextarea_MultiRuneAndPaste(t *testing.T) {
+	r := sharedNodeCompat(t)
+	v, err := r.Eval(`(function() {
+		var s = Ramune.tui.textarea.init('');
+		s = Ramune.tui.textarea.handleKey(s, {type:'key', key:'ab', runes:'ab', runesKey:true}) || s;
+		s = Ramune.tui.textarea.handleKey(s, {type:'key', key:'[x\ny]', runes:'x\ny', runesKey:true, paste:true}) || s;
+		return JSON.stringify(s);
+	})()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := v.String(); !strings.Contains(got, `"value":"abx\ny"`) || !strings.Contains(got, `"row":1`) || !strings.Contains(got, `"col":1`) {
+		t.Fatalf("multi-rune and paste insertion: %s", got)
+	}
+}
+
+func TestTUI_RunesForm_MultiRuneAndPaste(t *testing.T) {
+	r := sharedNodeCompat(t)
+	v, err := r.Eval(`(function() {
+		var s = Ramune.tui.form.init([
+			{name:'name', type:'text'},
+			{name:'bio', type:'textarea'},
+		]);
+		s = Ramune.tui.form.handleKey(s, {type:'key', key:'ab', runes:'ab', runesKey:true}) || s;
+		s = Ramune.tui.form.handleKey(s, {type:'key', key:'tab'}) || s;
+		s = Ramune.tui.form.handleKey(s, {type:'key', key:'[x\ny]', runes:'x\ny', runesKey:true, paste:true}) || s;
+		return JSON.stringify(Ramune.tui.form.values(s));
+	})()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := v.String(); !strings.Contains(got, `"name":"ab"`) || !strings.Contains(got, `"bio":"x\ny"`) {
+		t.Fatalf("form rune insertion: %s", got)
+	}
+}
+
+func TestTUI_Keymap_SpaceBinding(t *testing.T) {
+	r := sharedNodeCompat(t)
+	v, err := r.Eval(`(function() {
+		var km = Ramune.tui.keymap({
+			pause: { keys: [' '] },
+			top: { keys: ['g g'] },
+		});
+		var space = km.match({type:'key', key:' '});
+		var chord1 = km.match({type:'key', key:'g'});
+		var chord2 = km.match({type:'key', key:'g'});
+		return JSON.stringify({space:space, chord1:chord1, chord2:chord2});
+	})()`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := v.String()
+	for _, want := range []string{`"space":"pause"`, `"chord1":null`, `"chord2":"top"`} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %s in %s", want, got)
+		}
+	}
+}
+
+func runTUITimerScript(t *testing.T, script string) string {
+	t.Helper()
+	r, err := ramune.New(ramune.NodeCompat())
+	if err != nil {
+		t.Skipf("runtime: %v", err)
+	}
+	defer r.Close()
+	if err := tui.Install(r); err != nil {
+		t.Fatal(err)
+	}
+	type result struct{ text string }
+	ch := make(chan string, 1)
+	if err := r.RegisterFunc("__timerDone", func(args []any) (any, error) {
+		if len(args) > 0 {
+			ch <- fmt.Sprint(args[0])
+		} else {
+			ch <- ""
+		}
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Exec(script); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RunEventLoopFor(2 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case out := <-ch:
+		return out
+	default:
+		t.Fatal("timer script did not finish")
+		return ""
+	}
+}
+
+func TestTUI_CmdFactorySemantics(t *testing.T) {
+	out := runTUITimerScript(t, `
+		var sent = [];
+		Ramune.tui.dispatch = function(msg) { sent.push(msg); };
+		Ramune.tui.Cmd.delay(5, function() { return {type:'delay'}; });
+		Ramune.tui.Cmd.delay(6, function() { return null; });
+		var n = 0;
+		var everyToken = Ramune.tui.Cmd.every(5, function() {
+			n++;
+			return n === 1 ? {type:'every'} : undefined;
+		});
+		Ramune.tui.Cmd.fromPromise(Promise.resolve(3), function(v) { return {type:'resolve', value:v}; });
+		Ramune.tui.Cmd.fromPromise(Promise.reject('x'), null, function(v) { return {type:'reject', value:v}; });
+		setTimeout(function() {
+			Ramune.tui.Cmd.cancelEvery(everyToken);
+			__timerDone(JSON.stringify(sent));
+		}, 40);
+	`)
+	for _, want := range []string{`{"type":"delay"}`, `{"type":"every"}`, `{"type":"resolve","value":3}`, `{"type":"reject","value":"x"}`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s in %s", want, out)
+		}
+	}
+	if strings.Contains(out, "null") || strings.Count(out, `"type":"every"`) != 1 {
+		t.Errorf("undefined/null factory results must not dispatch: %s", out)
+	}
+}
+
+func runTUIHeadless(t *testing.T, script string) (string, string) {
+	t.Helper()
+	r, err := ramune.New(ramune.NodeCompat())
+	if err != nil {
+		t.Skipf("runtime: %v", err)
+	}
+	defer r.Close()
+	if err := tui.Install(r); err != nil {
+		t.Fatal(err)
+	}
+	ch := make(chan string, 1)
+	if err := r.RegisterFunc("__headlessDone", func(args []any) (any, error) {
+		if len(args) > 0 {
+			ch <- fmt.Sprint(args[0])
+		} else {
+			ch <- ""
+		}
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Exec(script); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RunEventLoopFor(3 * time.Second); err != nil {
+		t.Fatalf("event loop: %v", err)
+	}
+	select {
+	case out := <-ch:
+		var env struct {
+			State  json.RawMessage `json:"state"`
+			Output string          `json:"output"`
+		}
+		if err := json.Unmarshal([]byte(out), &env); err != nil {
+			t.Fatalf("envelope %q: %v", out, err)
+		}
+		return string(env.State), env.Output
+	default:
+		t.Fatal("program promise did not settle")
+		return "", ""
+	}
+}
+
+func TestTUI_Headless_DispatchDoesNotDeadlock(t *testing.T) {
+	state, _ := runTUIHeadless(t, `
+		var p = Ramune.tui.run({
+			init: function() { return {seen: []}; },
+			update: function(s, m) {
+				if (m.type === 'key') return s;
+				s = {seen: s.seen.concat([m.type])};
+				if (m.type === 'one') Ramune.tui.dispatch({type:'from-update'});
+				if (m.type === 'from-update') return Ramune.tui.Cmd.quit(s);
+				return s;
+			},
+			view: function() { return 'x'; },
+			headless: true,
+		});
+		p.then(function(env) { __headlessDone(JSON.stringify(env)); });
+		setTimeout(function() {
+			Ramune.tui.dispatch({type:'one'});
+			Ramune.tui.dispatch({type:'two'});
+		}, 20);
+	`)
+	one := strings.Index(state, `"one"`)
+	fromUpdate := strings.Index(state, `"from-update"`)
+	two := strings.Index(state, `"two"`)
+	if one < 0 || fromUpdate < 0 || two < 0 || !(one < two && two < fromUpdate) {
+		t.Fatalf("dispatches out of order or missing in state %s", state)
+	}
+}
+
+// Ramune.tui.quit() called from update, while Bubbletea waits for update to
+// return, stops the program after the messages dispatched before it.
+func TestTUI_Headless_QuitFromUpdateDoesNotDeadlock(t *testing.T) {
+	state, _ := runTUIHeadless(t, `
+		var p = Ramune.tui.run({
+			init: function() { return {seen: []}; },
+			update: function(s, m) {
+				if (m.type === 'key') return s;
+				if (m.type === 'go') {
+					Ramune.tui.dispatch({type:'before-quit'});
+					Ramune.tui.quit();
+					Ramune.tui.dispatch({type:'after-quit'});
+				}
+				return {seen: s.seen.concat([m.type])};
+			},
+			view: function() { return 'x'; },
+			headless: true,
+		});
+		p.then(function(env) { __headlessDone(JSON.stringify(env)); });
+		setTimeout(function() { Ramune.tui.dispatch({type:'go'}); }, 20);
+	`)
+	if state != `{"seen":["go","before-quit"]}` {
+		t.Fatalf("state = %s", state)
+	}
+}
+
+func TestTUI_Headless_EveryWhileKeysProcessed(t *testing.T) {
+	state, _ := runTUIHeadless(t, `
+		var p = Ramune.tui.run({
+			init: function() { return {ticks: 0, keys: 0}; },
+			update: function(s, m) {
+				if (m.type === 'tick') s = {ticks: s.ticks + 1, keys: s.keys};
+				if (m.type === 'key') s = {ticks: s.ticks, keys: s.keys + 1};
+				if (m.type === 'q') return Ramune.tui.Cmd.quit(s);
+				return s;
+			},
+			view: function() { return 'x'; },
+			headless: true,
+		});
+		p.then(function(env) { __headlessDone(JSON.stringify(env)); });
+		var token = Ramune.tui.Cmd.every(1, function() { return {type:'tick'}; });
+		setTimeout(function() {
+			for (var i = 0; i < 100; i++) Ramune.tui.dispatch({type:'key'});
+		}, 20);
+		setTimeout(function() {
+			Ramune.tui.Cmd.cancelEvery(token);
+			Ramune.tui.dispatch({type:'q'});
+		}, 220);
+	`)
+	if !strings.Contains(state, `"keys":100`) {
+		t.Fatalf("keys missing in %s", state)
+	}
+	if !strings.Contains(state, `"ticks":`) || strings.Contains(state, `"ticks":0`) {
+		t.Fatalf("timer ticks missing in %s", state)
+	}
+}
+
+func TestTUI_Headless_FinalFrameSurvivesExit(t *testing.T) {
+	_, output := runTUIHeadless(t, `
+		var p = Ramune.tui.run({
+			init: function() { return {}; },
+			update: function(s, m) { return m.type === 'q' ? Ramune.tui.Cmd.quit(s) : s; },
+			view: function() { return 'FINAL'; },
+			headless: true,
+		});
+		p.then(function(env) { __headlessDone(JSON.stringify(env)); });
+		setTimeout(function() { Ramune.tui.dispatch({type:'q'}); }, 20);
+	`)
+	if !strings.Contains(output, "FINAL\r\n") {
+		t.Fatalf("final frame is not newline-terminated; shutdown erase can wipe it: %q", output)
+	}
+	if strings.Contains(output, "FINAL\x1b[2K") || strings.Contains(output, "FINAL\r\x1b[2K") {
+		t.Fatalf("final frame is erased on exit: %q", output)
+	}
+}
+
+func TestTUI_Textarea_ExactColumnWidth(t *testing.T) {
+	r := sharedNodeCompat(t)
+	v, err := r.Eval(`Ramune.tui.Textarea({value:'x', rows:2, cols:6, focused:false})`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(v.String(), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("got %d lines in %q", len(lines), v.String())
+	}
+	for i, line := range lines {
+		if len(line) != 6 {
+			t.Errorf("line %d length %d, want 6: %q", i, len(line), line)
+		}
+	}
+}
+
+func TestTUI_ServeSSH_EphemeralHostKeyWritesNothing(t *testing.T) {
+	if _, err := os.Stat("id_ed25519"); err == nil {
+		t.Skip("id_ed25519 already exists in the working directory")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	r, err := ramune.New(ramune.NodeCompat())
+	if err != nil {
+		t.Skipf("runtime: %v", err)
+	}
+	defer r.Close()
+	if err := tui.Install(r); err != nil {
+		t.Fatal(err)
+	}
+	doneCh := make(chan struct{})
+	if err := r.RegisterFunc("__sshEphemeralDone", func(args []any) (any, error) {
+		select {
+		case <-doneCh:
+		default:
+			close(doneCh)
+		}
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	script := `
+		var serverId = 0;
+		var phase = 1;
+		function startServer() {
+			Ramune.tui.serveSSH({
+				addr: '` + addr + `',
+				init: function() { return {}; },
+				update: function(s) { return s; },
+				view: function() { return ''; },
+				onStart: function(id) { serverId = id; },
+			}).then(function() {
+				if (phase === 1) { phase = 2; startServer(); }
+				else __sshEphemeralDone();
+			}, function() { __sshEphemeralDone(); });
+		}
+		startServer();
+	`
+	if err := r.Exec(script); err != nil {
+		t.Fatal(err)
+	}
+	loopErr := make(chan error, 1)
+	go func() { loopErr <- r.RunEventLoopFor(8 * time.Second) }()
+
+	hostKey := func() []byte {
+		var key []byte
+		cfg := &gossh.ClientConfig{
+			User: "u",
+			Auth: []gossh.AuthMethod{gossh.Password("x")},
+			HostKeyCallback: func(_ string, _ net.Addr, remote gossh.PublicKey) error {
+				key = append([]byte(nil), remote.Marshal()...)
+				return nil
+			},
+			Timeout: 300 * time.Millisecond,
+		}
+		conn, err := gossh.Dial("tcp", addr, cfg)
+		if conn != nil {
+			conn.Close()
+		}
+		_ = err // authentication is expected to fail after the host key callback
+		return key
+	}
+
+	var first []byte
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && len(first) == 0 {
+		first = hostKey()
+		if len(first) == 0 {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if len(first) == 0 {
+		t.Fatal("first SSH host key was not presented")
+	}
+	if _, err := r.Eval(`Ramune.tui.stopSSH(serverId)`); err != nil {
+		t.Fatal(err)
+	}
+
+	var second []byte
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		candidate := hostKey()
+		if len(candidate) != 0 && !bytes.Equal(candidate, first) {
+			second = candidate
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if len(second) == 0 {
+		t.Fatal("second server start did not present a different host key")
+	}
+	if _, err := r.Eval(`Ramune.tui.stopSSH(serverId)`); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("server promise chain did not finish")
+	}
+	if err := <-loopErr; err != nil {
+		t.Fatalf("event loop: %v", err)
+	}
+	for _, name := range []string{"id_ed25519", "id_ed25519.pub"} {
+		if _, err := os.Stat(name); err == nil {
+			t.Fatalf("%s appeared in the working directory", name)
+		}
 	}
 }
