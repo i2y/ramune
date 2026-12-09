@@ -6831,12 +6831,13 @@ func nodeCompatJSSource() string {
 			// name. Kind 'main' makes the file name the main module; 'eval'
 			// gives the script name ('[stdin]', '[worker eval]') a module
 			// object but no main module, as Node's evalScript does; 'esm' is
-			// an ES module bundled into a script, which changes no module
-			// object. Each sets __filename and __dirname. options.end(error, fromPromise, code) ends the program
-			// after an exception nothing handled (by default, the program
-			// ends on the main thread); options.stopped() reports whether
-			// the program is stopping, and options.worker that it is a
-			// worker's. options.memory says that the 'esm' entry's source
+			// an ES module that the module loader evaluates as the entry,
+			// which changes no module object. Each sets __filename and
+			// __dirname. options.end(error, fromPromise, code) ends the
+			// program after an exception nothing handled (by default, the
+			// program ends on the main thread); options.stopped() reports
+			// whether the program is stopping, and options.worker that it is
+			// a worker's. options.memory says that the 'esm' entry's source
 			// is not its file's: runEntry is given it (entryFromMemory).
 			start: function(kind, name, options) {
 				entryModule = undefined;

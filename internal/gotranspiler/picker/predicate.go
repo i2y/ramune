@@ -1396,12 +1396,8 @@ var stringSafeMethods = map[string]bool{
 	"replaceAll": true,
 	"slice":      true, "substring": true,
 	"padStart": true, "padEnd": true,
-	// charAt/charCodeAt lower to byte indexing in expr.go — sound for ASCII
-	// inputs (byte-equal to JS UTF-16 code units in the 0–127 range). For
-	// multi-byte UTF-8, both sides emit consistent rune-encoded strings, so
-	// equality comparisons still work; only the per-call return value
-	// diverges from JS UTF-16 semantics. Document via reject text only,
-	// not a runtime check, to keep the hot path branch-free.
+	// charAt/charCodeAt lower to jsrt.CharAt and jsrt.CharCodeAt, which
+	// index the string's UTF-16 code units as JavaScript does.
 	"charAt": true, "charCodeAt": true,
 }
 

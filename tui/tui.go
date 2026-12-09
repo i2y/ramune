@@ -392,9 +392,10 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if _, ok := msg.(tuiQuitMsg); ok {
 		return m.quit()
 	}
-	// Translate the BubbleTea msg into a JS-shaped object so userland
-	// can pattern-match on `msg.type`. Only key + window-resize + quit
-	// are wired today; expanding the surface is a one-liner per case.
+	// Translate the Bubbletea message into a JS-shaped object so
+	// userland can pattern-match on `msg.type`: keys (pasted text too),
+	// window sizes, the mouse, quit, and what Ramune.tui.dispatch sends.
+	// Other messages do not reach update.
 	jsMsg := tuiMsgToJS(msg)
 	if jsMsg == nil {
 		return m, nil
@@ -656,8 +657,8 @@ func Install(r *ramune.Runtime) error {
 		// fresh Bubbletea program backed by per-connection state but
 		// shared init/update/view callbacks. Resolves when the
 		// server stops (Close, ListenAndServe error). hostKeyPath is
-		// recommended for stable host fingerprints; omit during dev
-		// and wish auto-generates an ephemeral key in CWD.
+		// recommended for stable host fingerprints; without it the
+		// server makes a key in memory, new each time it starts.
 		serveSSH: function(opts) {
 			opts = opts || {};
 			var initFn = opts.init || function() { return {}; };

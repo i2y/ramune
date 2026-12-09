@@ -44,9 +44,9 @@ type RunFileOptions struct {
 // tsgo TS transpile (with experimental decorators) for CommonJS
 // TypeScript, the module loader for ES modules, IIFE wrap.
 //
-// path must be a real on-disk file (relative or absolute); RunFile reads
-// it directly so the module loader can resolve sibling imports the same
-// way the CLI does.
+// path names the entry's file (relative or absolute), which RunFile reads
+// unless opts.Source gives the source; either way the module loader
+// resolves the entry's imports from the file's directory, as the CLI does.
 //
 // rt is expected to have been built with NodeCompat() — RunFile relies on
 // the Node-compat layer for require()/process/__filename/__dirname. Without
