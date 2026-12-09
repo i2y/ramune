@@ -173,7 +173,7 @@ ramune run shot.js
 !!! warning "最初の navigate は 30 秒待つことがある"
     現在のリリースでは、新しいビューで最初に呼んだ `navigate()` が、ページの load イベントを取りこぼすことがあります。そのときは 30 秒たってから解決し、`wv.loading` は `true` のままです。最初の `navigate()` の前に `evaluate()` を 1 回 await しておくと（`await wv.evaluate("1")` など）、これを避けられます。
 
-`close()` は Chrome を止めます。`using wv = new Bun.WebView()` と書けばブロックの終わりで閉じ、`Bun.WebView.closeAll()` はすべてのビューを閉じます。ビューが今どのページにいて、読み込み中かどうかは、`wv.url` と `wv.loading` でわかります。ページのタイトルは、`document.title` を評価して取ります。ページの移動を追うには、`wv.onNavigated = (url) => ...` と `wv.onNavigationFailed = (err) => ...` を設定します。
+`close()` は Chrome を止めます。`using wv = new Bun.WebView()` と書けばブロックの終わりで閉じ（Ekuma の場合。JSC には `using` 宣言がないので、`wv[Symbol.dispose]()` か `close()` を呼びます）、`Bun.WebView.closeAll()` はすべてのビューを閉じます。ビューが今どのページにいて、読み込み中かどうかは、`wv.url` と `wv.loading` でわかります。ページのタイトルは、`document.title` を評価して取ります。ページの移動を追うには、`wv.onNavigated = (url) => ...` と `wv.onNavigationFailed = (err) => ...` を設定します。
 
 Ramune は、Chrome か Chromium をよくある場所から探します。macOS の `Google Chrome` と `Chromium` のアプリと、`PATH` にある `google-chrome`、`google-chrome-stable`、`chromium-browser`、`chromium` です。別のブラウザを使うには、`CHROME_PATH` にそのブラウザの実行ファイルを指定します。Windows では `chrome.exe` のパスを指定します。
 
@@ -187,8 +187,8 @@ Ramune は、Chrome か Chromium をよくある場所から探します。macOS
 # デスクトップのウィンドウは自分でファイルとネットワークを読むので、両方を全面的に許可する。
 ramune run --sandbox --allow-read=true --allow-net=true window.js
 
-# ヘッドレスのビューは Chrome を起動するので、その実行を許可する。
-ramune run --sandbox --allow-run=true shot.js
+# ヘッドレスのビューは Chrome を起動するので、その実行と、スクリーンショットの書き込みを許可する。
+ramune run --sandbox --allow-run=true --allow-write=page.png shot.js
 ```
 
 権限がないと、ビューを作るときに `PermissionDenied` エラーが投げられます。エラーには、必要なフラグの名前が入っています。

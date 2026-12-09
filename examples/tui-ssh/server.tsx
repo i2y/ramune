@@ -5,7 +5,9 @@
 //   # then in another terminal:
 //   ssh -p 2222 anything@localhost   (any user, no auth)
 
+export {};
 declare const Ramune: any;
+declare const process: { argv: string[] };
 declare namespace JSX {
   interface IntrinsicElements { [k: string]: any }
   type Element = string;

@@ -3,6 +3,7 @@
 //
 // Run with: ../../ramune run counter.tsx
 
+export {};
 declare const Ramune: any;
 declare namespace JSX {
   interface IntrinsicElements { [k: string]: any }

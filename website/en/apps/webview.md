@@ -173,7 +173,7 @@ Each `Bun.WebView` starts its own headless Chrome (the default size is 1280 × 7
 !!! warning "The first navigate can wait 30 seconds"
     In this release, the first `navigate()` of a new view sometimes misses the page's load event. It then resolves only when the 30 seconds are up, and `wv.loading` stays `true`. Awaiting an `evaluate()` call before the first `navigate()`, such as `await wv.evaluate("1")`, avoids it.
 
-`close()` stops Chrome. With `using wv = new Bun.WebView()`, it closes at the end of the block, and `Bun.WebView.closeAll()` closes every one. `wv.url` and `wv.loading` tell where the view is; for the page title, evaluate `document.title`. Set `wv.onNavigated = (url) => ...` and `wv.onNavigationFailed = (err) => ...` to follow navigations.
+`close()` stops Chrome. With `using wv = new Bun.WebView()`, it closes at the end of the block (on Ekuma; JSC has no `using` declarations, so call `wv[Symbol.dispose]()` or `close()` there), and `Bun.WebView.closeAll()` closes every one. `wv.url` and `wv.loading` tell where the view is; for the page title, evaluate `document.title`. Set `wv.onNavigated = (url) => ...` and `wv.onNavigationFailed = (err) => ...` to follow navigations.
 
 Ramune looks for Chrome or Chromium in the usual places: the `Google Chrome` and `Chromium` apps on macOS, and `google-chrome`, `google-chrome-stable`, `chromium-browser` or `chromium` on your `PATH`. Set `CHROME_PATH` to the browser's executable to choose another one; on Windows, set it to the path of `chrome.exe`.
 
@@ -187,8 +187,8 @@ Both views reach outside the script on their own, so with [`--sandbox`](../cli/s
 # A desktop window reads files and the network itself: grant both in full.
 ramune run --sandbox --allow-read=true --allow-net=true window.js
 
-# A headless view starts Chrome: allow running it.
-ramune run --sandbox --allow-run=true shot.js
+# A headless view starts Chrome: allow running it, and writing the screenshot.
+ramune run --sandbox --allow-run=true --allow-write=page.png shot.js
 ```
 
 Without them, creating the view throws a `PermissionDenied` error that names the flags.

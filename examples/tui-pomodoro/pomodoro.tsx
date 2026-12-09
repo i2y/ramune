@@ -3,6 +3,7 @@
 //
 //   ../../ramune run pomodoro.tsx
 
+export {};
 declare const Ramune: any;
 declare namespace JSX {
   interface IntrinsicElements { [k: string]: any }

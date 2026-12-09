@@ -216,7 +216,10 @@ In another terminal:
 $ ssh -p 2222 anyone@localhost
 ```
 
-Every connection runs its own program with its own model; `init`, `update` and `view` are shared. `hostKeyPath` keeps the server's host key in a file (created on first start), so clients see the same key after a restart; without it the server makes a new key each time it starts. `addr` defaults to `":2222"`. To stop the server from code, take its id from the `onStart(id)` option and call `Ramune.tui.stopSSH(id)`.
+Every connection runs its own program with its own model; `init`, `update` and `view` are shared. `hostKeyPath` keeps the server's host key in a file (created on first start), so clients see the same key after a restart; without it the server makes a new key each time it starts.
+
+!!! warning "Known issue in 0.24.1"
+    Without `hostKeyPath`, the server keeps its key in the files `id_ed25519` and `id_ed25519.pub` in the working directory (created on first start). Set `hostKeyPath` to choose where the key goes. `addr` defaults to `":2222"`. To stop the server from code, take its id from the `onStart(id)` option and call `Ramune.tui.stopSSH(id)`.
 
 !!! warning "No authentication"
     The SSH server accepts every connection, whatever the user name. Listen on `127.0.0.1` unless you mean to open the app to everyone who can reach the port.
@@ -295,9 +298,10 @@ ramune compile -o counter counter.tsx
 ```
 
 ??? info "Type-check a TUI file"
-    `ramune check` needs declarations for the `Ramune` global and for JSX. The examples declare them at the top of each file:
+    `ramune check` needs declarations for the `Ramune` global and for JSX. Put them at the top of the file. The `export {}` makes the file a module, so its own names, such as `Text`, do not collide with the browser globals TypeScript also declares:
 
     ```tsx
+    export {};
     declare const Ramune: any;
     declare namespace JSX {
       interface IntrinsicElements { [k: string]: any }

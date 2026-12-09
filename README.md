@@ -847,20 +847,24 @@ Ramune provides its own API namespace. `Bun.*` is available as an alias for back
 Open native desktop webview windows from JavaScript (macOS, Linux and Windows, via [glaze](https://github.com/crgimenes/glaze) + purego):
 
 ```go
-// Go setup — must run on main thread (macOS requirement)
-ramune.InitWebViewMain()
-rt, _ := ramune.New(ramune.NodeCompat())
-done := make(chan struct{})
-go func() {
-    rt.Exec(`
-        var wv = new Ramune.WebView({ title: "My App", width: 800, height: 600 });
-        wv.navigate("https://example.com");
-        // or: wv.setHtml("<h1>Hello</h1>");
-    `)
-    rt.RunEventLoop()
-    close(done)
-}()
-ramune.DrainWebViewMain(done)
+// Windows must run on the main thread, so keep main on it.
+func init() { runtime.LockOSThread() }
+
+func main() {
+    ramune.InitWebViewMain()
+    rt, _ := ramune.New(ramune.NodeCompat())
+    done := make(chan struct{})
+    go func() {
+        defer close(done)
+        rt.Exec(`
+            var wv = new Ramune.WebView({ title: "My App", width: 800, height: 600 });
+            wv.navigate("https://example.com");
+            // or: wv.setHtml("<h1>Hello</h1>");
+        `)
+        rt.RunEventLoop()
+    }()
+    ramune.DrainWebViewMain(done) // runs the window until done closes
+}
 ```
 
 API: `navigate(url)`, `setHtml(html)`, `eval(js)`, `setTitle(title)`, `setSize(w, h)`, `init(js)`, `destroy()`, `onclose(fn)`.
@@ -870,7 +874,7 @@ API: `navigate(url)`, `setHtml(html)`, `eval(js)`, `setTitle(title)`, `setSize(w
 Headless browser automation via Chrome DevTools Protocol, compatible with [Bun.WebView](https://bun.sh/docs/api/webview):
 
 ```js
-const wv = new Bun.WebView({ headless: true });
+const wv = new Bun.WebView();
 await wv.navigate("https://example.com");
 console.log(await wv.evaluate("document.title")); // "Example Domain"
 const screenshot = await wv.screenshot(); // PNG buffer
@@ -882,7 +886,7 @@ wv.close();
 Requires Chrome or Chromium installed (set `CHROME_PATH` to override detection).
 
 API: `navigate(url)`, `evaluate(expr)`, `screenshot(opts)`, `click(x, y)`, `type(text)`, `press(key)`, `scroll(dx, dy)`, `resize(w, h)`, `back()`, `forward()`, `reload()`, `cdp(method, params)`, `close()`.
-Properties: `url`, `title`, `loading`.
+Properties: `url`, `loading` (for the page title, evaluate `document.title`).
 
 ### Console Output
 

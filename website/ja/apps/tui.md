@@ -218,6 +218,9 @@ $ ssh -p 2222 anyone@localhost
 
 接続ごとに別々のプログラムが、それぞれのモデルで動きます。`init`、`update`、`view` は共有されます。`hostKeyPath` を指定すると、サーバーのホスト鍵をファイルに保存するので（最初の起動で作られます）、再起動した後もクライアントには同じ鍵が見えます。指定しなければ、サーバーは起動するたびに新しい鍵を作ります。`addr` の既定は `":2222"` です。コードからサーバーを止めるには、`onStart(id)` オプションで ID を受け取り、`Ramune.tui.stopSSH(id)` を呼びます。
 
+!!! warning "0.24.1 の既知の問題"
+    `hostKeyPath` を指定しないと、サーバーは作業ディレクトリのファイル `id_ed25519` と `id_ed25519.pub` に鍵を保存します（最初の起動で作られます）。鍵の置き場所は `hostKeyPath` で指定してください。
+
 !!! warning "認証はない"
     SSH サーバーは、ユーザー名に関係なく、すべての接続を受け入れます。ポートに届く人すべてにアプリを開くつもりでなければ、`127.0.0.1` で待ち受けてください。
 
@@ -295,9 +298,10 @@ ramune compile -o counter counter.tsx
 ```
 
 ??? info "TUI のファイルを型検査する"
-    `ramune check` には、グローバルの `Ramune` と JSX の型宣言が必要です。サンプルでは、それぞれのファイルの先頭で宣言しています。
+    `ramune check` には、グローバルの `Ramune` と JSX の型宣言が必要です。ファイルの先頭に書きます。`export {}` でファイルがモジュールになるので、`Text` などファイル内の名前が、TypeScript が宣言するブラウザーのグローバルとぶつかりません。
 
     ```tsx
+    export {};
     declare const Ramune: any;
     declare namespace JSX {
       interface IntrinsicElements { [k: string]: any }
