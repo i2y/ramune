@@ -111,15 +111,17 @@ module.exports = {
   abort() { native('abort'); },
   execve(execPath, argv, envp) { direct('execve', execPath, argv, envp); },
   loadEnvFile(path) {
-    const fs = require('fs');
     const dotenv = internalBinding('dotenv');
     const name = path === undefined ? '.env' : `${path}`;
-    let content;
-    try {
-      content = fs.readFileSync(name);
-    } catch (e) {
+    // LoadEnvFile's permission check, then Dotenv::ParsePath's read, any
+    // error of which is UV_ENOENT. The bytes are UTF-8.
+    const bytes = native('readEnvFile', name);
+    if (bytes == null) {
       throw new errors.UVException({ errno: UV_ENOENT, syscall: 'open', path: name });
     }
+    if (Array.isArray(bytes)) throw accessDenied(bytes[1], 'FileSystemRead', bytes[2]);
+    const { Buffer } = require('buffer');
+    const content = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString();
     const parsed = dotenv.parseEnv(content);
     if (parsed === undefined) {
       throw new errors.codes.ERR_INVALID_ARG_TYPE(`Contents of '${name}' should be a valid string.`);

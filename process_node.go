@@ -89,6 +89,19 @@ func (r *Runtime) processNativeCall(op string, args []any) (any, error) {
 			return nil, nil
 		}
 		return v, nil
+	case "readEnvFile":
+		// LoadEnvFile's permission check and Dotenv::ParsePath's read: the
+		// file's bytes, ['denied', message, path], or null when it cannot
+		// be read.
+		path := goFuncStringArg(args, 0)
+		if err := r.perms.CheckRead(path); err != nil {
+			return []any{"denied", err.Error(), path}, nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, nil
+		}
+		return data, nil
 	case "argv0":
 		if len(os.Args) != 0 {
 			return os.Args[0], nil

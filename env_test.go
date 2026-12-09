@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/user"
+	"path/filepath"
 	"runtime"
 	"testing"
 
@@ -117,6 +118,54 @@ func TestProcessEnvPermissions(t *testing.T) {
 	}
 	if v := os.Getenv("RMN_ENV_SECRET"); v != "no" {
 		t.Errorf("RMN_ENV_SECRET became %q", v)
+	}
+}
+
+// TestProcessLoadEnvFilePermission checks process.loadEnvFile as Node's
+// LoadEnvFile runs it: the permission check first, so a file it may not
+// read throws ERR_ACCESS_DENIED for FileSystemRead (not the ENOENT of a
+// file that cannot be read), and a file it may read loads, an empty one
+// too.
+func TestProcessLoadEnvFilePermission(t *testing.T) {
+	allowed, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	denied, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"allowed": filepath.Join(allowed, ".env"),
+		"empty":   filepath.Join(allowed, "empty.env"),
+		"denied":  filepath.Join(denied, ".env"),
+	}
+	for name, content := range map[string]string{"allowed": "RMN_LOADENV_ALLOWED=yes\n", "empty": "", "denied": "RMN_LOADENV_DENIED=yes\n"} {
+		if err := os.WriteFile(files[name], []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	filesJSON, _ := json.Marshal(files)
+	r := newEnvRuntime(t, &ramune.Permissions{Read: ramune.PermDenied, ReadPaths: []string{allowed}})
+	got := evalString(t, r, `(function(files) {
+		function load(file) {
+			try {
+				process.loadEnvFile(file);
+				return 'loaded';
+			} catch (e) {
+				// Node gives the path it checked as the resource, namespaced
+				// (\\?\C:\...) on win32.
+				return [e.code, e.permission, process.platform === 'win32' || e.resource === file].join(' ');
+			}
+		}
+		return JSON.stringify([
+			load(files.denied), process.env.RMN_LOADENV_DENIED === undefined,
+			load(files.allowed), process.env.RMN_LOADENV_ALLOWED,
+			load(files.empty),
+		]);
+	})(`+string(filesJSON)+`)`)
+	if want := `["ERR_ACCESS_DENIED FileSystemRead true",true,"loaded","yes","loaded"]`; got != want {
+		t.Fatalf("got %s, want %s", got, want)
 	}
 }
 
