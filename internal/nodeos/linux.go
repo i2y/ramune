@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/ebitengine/purego"
 	"golang.org/x/sys/unix"
 )
 
@@ -236,28 +235,17 @@ func CPUInfos() ([]CPUInfo, error) {
 	return out, nil
 }
 
-var linuxLibc = struct {
-	sync.Once
-	sysconff uintptr
-}{}
-
-func loadLinuxLibc() {
-	linuxLibc.Do(func() {
-		for _, name := range []string{"libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1"} {
-			if lib, err := purego.Dlopen(name, purego.RTLD_NOW|purego.RTLD_GLOBAL); err == nil {
-				linuxLibc.sysconff, _ = purego.Dlsym(lib, "sysconf")
-				return
-			}
-		}
-	})
-}
-
 func onlineProcessors() int {
-	const scNprocessorsOnline = 84 // glibc and musl's _SC_NPROCESSORS_ONLN.
-	loadLinuxLibc()
-	if linuxLibc.sysconff != 0 {
-		if n, _, _ := purego.SyscallN(linuxLibc.sysconff, scNprocessorsOnline); n > 0 {
-			return int(n)
+	// glibc's sysconf(_SC_NPROCESSORS_ONLN) reads the sysfs online CPU
+	// list and falls back to counting the cpuN rows of /proc/stat.
+	if b, err := os.ReadFile("/sys/devices/system/cpu/online"); err == nil {
+		if n, ok := parseCPUOnline(string(b)); ok && n > 0 {
+			return n
+		}
+	}
+	if b, err := os.ReadFile("/proc/stat"); err == nil {
+		if n := parseProcStatCPUCount(string(b)); n > 0 {
+			return n
 		}
 	}
 	return 1
