@@ -11,19 +11,15 @@ import (
 	"github.com/i2y/ramune/internal/nodefs"
 )
 
-// NodeCompat installs a minimal Node.js compatibility layer into the JSC
-// context. This enables npm packages that depend on Node.js built-ins to
-// run in JSC with Go providing the native functionality.
-//
-// Supported polyfills:
-//   - require() — returns polyfilled modules
-//   - process.env, process.cwd(), process.platform, process.arch
-//   - child_process.spawnSync / execSync (synchronous only)
-//   - fs.readFileSync, fs.existsSync, fs.writeFileSync, fs.mkdirSync
-//   - path.join, path.resolve, path.dirname, path.basename, path.sep
-//   - Buffer.from (basic)
-//   - console.log, console.error, console.warn
-//   - setTimeout (immediate execution, no real delay)
+// NodeCompat installs the Node.js compatibility layer: require() and the
+// module loader, which loads CommonJS and ES modules and resolves them as
+// Node.js does; process, Buffer and Node's other globals; the node: built-in
+// modules, many of them Node's own lib/ files over Go ports of their native
+// parts (the README's Node.js Compatibility table lists each module's
+// coverage); Ramune.* and its Bun.* alias; and the Web APIs that
+// WithWinterTC installs, fetch() included. Scripts reach files, the
+// network, the environment and subprocesses only as the Runtime's
+// Permissions allow.
 func NodeCompat() Option {
 	return func(c *config) {
 		c.nodeCompat = true
