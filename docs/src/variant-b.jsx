@@ -606,7 +606,7 @@ function BackendTable() {
 function QuickstartSection() {
   const cliCode = `${sy.c("# easiest: a prebuilt binary, no Go toolchain needed")}
 ${sy.c("#   github.com/i2y/ramune/releases: macOS · Linux · Windows")}
-$ ${sy.f("tar")} -xzf ramune-0.29.1-darwin-arm64.tar.gz
+$ ${sy.f("tar")} -xzf ramune-0.29.2-darwin-arm64.tar.gz
 $ ${sy.f("sudo mv")} ramune ramune-toolchain /usr/local/bin/
 
 ${sy.c("# or via Go: pure Go on any OS, Windows included")}
