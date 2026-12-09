@@ -337,7 +337,7 @@ See the install guide for the installation flow.
 ramune init
 ```
 
-Creates `package.json` in the current directory. The generated package uses the directory name, version `1.0.0`, `main` set to `index.ts`, `type` set to `module`, and an empty `dependencies` object. The command fails if `package.json` already exists.
+Creates `package.json` in the current directory: the directory's name as `npm init` makes a package name of it, version `1.0.0`, `main` set to `index.ts`, `type` set to `module`, and an empty `dependencies` object. The command fails if `package.json` already exists.
 
 ```bash
 ramune init
@@ -346,18 +346,23 @@ ramune init
 ### ramune add
 
 ```text
-ramune add [-d] <package> [package...]
+ramune add [-D|-O|-P] [-E] <package> [package...]
 ```
 
-Adds npm packages to `package.json` and installs them. Each package can include a version or range, such as `lodash@4`. Ramune resolves the exact current version from the npm registry and writes it with a caret range. Without a `package.json`, it creates a minimal one in memory before writing it.
+Adds npm packages to `package.json` and installs them, as `npm install <package>` does. A package can name a version, a range, a tag or an alias, such as `lodash@4`, `react@next` or `string-width-cjs@npm:string-width@4`. Ramune picks the version npm would pick and saves `^version`, or the range given when `^version` is not inside it. Without a `package.json`, it creates one.
 
-| Flag | Argument | Default | Meaning |
-|------|----------|---------|---------|
-| `-d` | boolean | `false` | Add to `devDependencies` instead of `dependencies`. This flag is parsed manually by the command. |
+| Flag | Meaning |
+|------|---------|
+| `-D`, `-d`, `--dev`, `--save-dev` | Save to `devDependencies`. |
+| `-O`, `--optional`, `--save-optional` | Save to `optionalDependencies`. |
+| `-P`, `--save-prod` | Save to `dependencies`. |
+| `-E`, `--exact`, `--save-exact` | Save the version without `^`. |
+
+Without a save flag, a package already in `devDependencies` or `optionalDependencies` stays there; any other goes to `dependencies`.
 
 ```bash
 ramune add lodash dayjs
-ramune add -d typescript
+ramune add -D typescript
 ```
 
 ### ramune remove
@@ -366,7 +371,7 @@ ramune add -d typescript
 ramune remove <package> [package...]
 ```
 
-Removes packages from both `dependencies` and `devDependencies`, deletes their `node_modules` directories, updates `package.json`, and removes matching entries from `ramune.lock` when a lockfile exists.
+Removes packages from every dependency object of `package.json`, then installs, which removes them from `node_modules` with the packages only they needed and updates `ramune.lock`.
 
 This command defines no flags.
 
@@ -377,12 +382,10 @@ ramune remove lodash
 ### ramune install
 
 ```text
-ramune install
+ramune install [-D|-O|-P] [-E] [package...]
 ```
 
-Installs all dependencies and devDependencies from `package.json` into `node_modules`. If `ramune.lock` exists and contains packages, installation uses the lockfile; otherwise Ramune resolves packages from the npm registry and writes a new lockfile.
-
-This command defines no flags.
+Installs the dependencies of `package.json` into `node_modules` in npm's layout, keeping the versions `ramune.lock` records while they still meet `package.json`, resolving the rest against the npm registry (or the one `npm_config_registry` names), removing packages the tree no longer has, and writing `ramune.lock` in the form of the `packages` of npm's `package-lock.json`. Package scripts never run. With packages, it is `ramune add`. `ramune i` is the same command.
 
 ```bash
 ramune install
@@ -391,15 +394,16 @@ ramune install
 ### ramune x
 
 ```text
-ramune x <package> [args...]
+ramune x <command|package[@version]> [args...]
 ```
 
-Runs an npm package executable, like `npx`. The package is installed into a temporary directory with `bun` when `bun` is on `PATH`, otherwise with `npm install --no-fund --no-audit`. Ramune finds the package's `bin` entry, sets `process.argv`, and executes that script in the Ramune runtime. Scoped packages and version specs are supported.
+Runs a package's executable, as `npx` does. A bare name is first a bin of `./package.json` or a command of `node_modules/.bin` in the current directory or above it; then an installed package that meets the version asked for; otherwise the package is installed into `~/.cache/ramune/x` (`$XDG_CACHE_HOME/ramune/x`), where a version or range keeps its first install and a bare name or tag is looked up again on each run. The executable is the package's only bin, or the one named after the package. JavaScript runs in Ramune with `process.argv` set as for `ramune run`; another file runs as a process. Install scripts do not run.
 
 This command defines no flags.
 
 ```bash
 ramune x cowsay hello
+ramune x tsc --noEmit
 ```
 
 ## Other commands

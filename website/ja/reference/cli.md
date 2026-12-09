@@ -337,7 +337,7 @@ ramune setup-jit
 ramune init
 ```
 
-カレントディレクトリに `package.json` を作ります。生成するパッケージは、名前がディレクトリ名、バージョンが `1.0.0`、`main` が `index.ts`、`type` が `module` で、`dependencies` は空のオブジェクトです。`package.json` がすでにあると、コマンドは失敗します。
+カレントディレクトリに `package.json` を作ります。生成するパッケージは、名前がディレクトリ名（`npm init` と同じく、小文字にして空白をハイフンに変えたもの）、バージョンが `1.0.0`、`main` が `index.ts`、`type` が `module` で、`dependencies` は空のオブジェクトです。`package.json` がすでにあると、コマンドは失敗します。
 
 ```bash
 ramune init
@@ -346,18 +346,23 @@ ramune init
 ### ramune add {#ramune-add}
 
 ```text
-ramune add [-d] <package> [package...]
+ramune add [-D|-O|-P] [-E] <package> [package...]
 ```
 
-npm パッケージを `package.json` に加えてインストールします。パッケージには、`lodash@4` のようにバージョンや範囲を付けられます。Ramune は npm レジストリから現在の正確なバージョンを解決し、キャレット（^）の範囲で書き込みます。`package.json` がなければ、最小限の内容をメモリ上に作ってから書き出します。
+`npm install <package>` と同じように、npm パッケージを `package.json` に加えてインストールします。パッケージには、`lodash@4`、`react@next`、`string-width-cjs@npm:string-width@4` のように、バージョン、範囲、タグ、エイリアスを指定できます。Ramune は npm が選ぶのと同じバージョンを選び、`^version` を保存します。指定した範囲に `^version` が収まらないときは、指定した範囲をそのまま保存します。`package.json` がなければ作ります。
 
-| フラグ | 引数 | 既定値 | 意味 |
-|--------|------|--------|------|
-| `-d` | boolean | `false` | `dependencies` ではなく `devDependencies` に加える。このフラグは、コマンドが自前で解析する |
+| フラグ | 意味 |
+|--------|------|
+| `-D`、`-d`、`--dev`、`--save-dev` | `devDependencies` に保存する |
+| `-O`、`--optional`、`--save-optional` | `optionalDependencies` に保存する |
+| `-P`、`--save-prod` | `dependencies` に保存する |
+| `-E`、`--exact`、`--save-exact` | `^` を付けずにバージョンを保存する |
+
+保存先のフラグがなければ、すでに `devDependencies` か `optionalDependencies` にあるパッケージはそこに残り、それ以外は `dependencies` に入ります。
 
 ```bash
 ramune add lodash dayjs
-ramune add -d typescript
+ramune add -D typescript
 ```
 
 ### ramune remove {#ramune-remove}
@@ -366,7 +371,7 @@ ramune add -d typescript
 ramune remove <package> [package...]
 ```
 
-パッケージを `dependencies` と `devDependencies` の両方から外し、`node_modules` にあるそのディレクトリを削除して、`package.json` を更新します。ロックファイルがあれば、`ramune.lock` からも該当するエントリを取り除きます。
+パッケージを `package.json` のすべての依存オブジェクトから外し、インストールし直します。これで、そのパッケージと、それだけが必要としていたパッケージが `node_modules` から消え、`ramune.lock` も更新されます。
 
 このコマンドにフラグはありません。
 
@@ -377,12 +382,10 @@ ramune remove lodash
 ### ramune install {#ramune-install}
 
 ```text
-ramune install
+ramune install [-D|-O|-P] [-E] [package...]
 ```
 
-`package.json` の dependencies と devDependencies を、すべて `node_modules` にインストールします。`ramune.lock` があり、パッケージが記録されていれば、ロックファイルのとおりにインストールします。そうでなければ、npm レジストリからパッケージを解決し、新しいロックファイルを書き出します。
-
-このコマンドにフラグはありません。
+`package.json` の依存パッケージを、npm と同じ配置で `node_modules` にインストールします。`ramune.lock` に記録したバージョンは、`package.json` を満たすかぎりそのまま使い、残りを npm レジストリ（環境変数 `npm_config_registry` があればそのレジストリ）で解決します。ツリーにないパッケージは削除し、`ramune.lock` を npm の `package-lock.json` の `packages` と同じ形で書き出します。パッケージのスクリプトは実行しません。パッケージを指定すると `ramune add` と同じです。`ramune i` も同じコマンドです。
 
 ```bash
 ramune install
@@ -391,15 +394,16 @@ ramune install
 ### ramune x {#ramune-x}
 
 ```text
-ramune x <package> [args...]
+ramune x <command|package[@version]> [args...]
 ```
 
-`npx` のように、npm パッケージの実行ファイルを動かします。パッケージは一時ディレクトリにインストールされます。`PATH` に `bun` があれば `bun` で、なければ `npm install --no-fund --no-audit` でインストールします。Ramune はパッケージの `bin` のエントリを見つけ、`process.argv` を設定して、そのスクリプトを Ramune のランタイムで実行します。スコープ付きのパッケージとバージョン指定にも対応しています。
+`npx` と同じように、パッケージの実行ファイルを動かします。バージョンのない名前なら、まず `./package.json` の bin か、カレントディレクトリとその上にある `node_modules/.bin` のコマンドを探します。次に、指定したバージョンを満たすインストール済みのパッケージを探します。どちらもなければ、パッケージを `~/.cache/ramune/x`（`$XDG_CACHE_HOME/ramune/x`）にインストールします。バージョンや範囲を指定したときは最初にインストールしたものを使い続け、名前だけやタグのときは実行のたびにレジストリでバージョンを確かめます。実行ファイルは、パッケージの bin が 1 つならそれ、複数あればパッケージと同じ名前のものです。JavaScript なら `ramune run` と同じように `process.argv` を設定して Ramune で実行し、それ以外のファイルはプロセスとして実行します。インストールスクリプトは実行しません。
 
 このコマンドにフラグはありません。
 
 ```bash
 ramune x cowsay hello
+ramune x tsc --noEmit
 ```
 
 ## そのほかのコマンド {#other-commands}

@@ -10,25 +10,40 @@ $ ramune init
 Created package.json
 $ cat package.json
 {
-  "dependencies": {},
-  "main": "index.ts",
   "name": "my-app",
+  "version": "1.0.0",
+  "main": "index.ts",
   "type": "module",
-  "version": "1.0.0"
+  "dependencies": {}
 }
 ```
 
-The package is named after the directory, its entry point is `index.ts` (what [`ramune run`](run.md#run-the-packagejson-entry) runs with no file name), and it is an ES module package. `ramune init` stops if a `package.json` already exists.
+The package is named after the directory, as `npm init` names it (lowercase, with hyphens for spaces). Its entry point is `index.ts` (what [`ramune run`](run.md#run-the-packagejson-entry) runs with no file name), and it is an ES module package. `ramune init` stops if a `package.json` already exists.
 
 ## Add packages
 
-```bash
-ramune add hono zod              # add dependencies
-ramune add lodash@4              # a version or range
-ramune add -d @types/node        # add to devDependencies
+```console
+$ ramune add hono zod
++ hono@5.0.0
++ zod@4.6.7
+added 2 packages in 431ms
+$ ramune add -D @types/node
++ @types/node@26.6.11
+added 2 packages in 560ms
 ```
 
-For each package, `ramune add` picks the highest version that matches the range you give, or the version the registry tags `latest` when you give none (other tags, such as `next`, work too). It prints the version as `+ name@version`, records `^version` in `package.json` (creating the file if needed), and then installs, as `ramune install` does.
+`ramune add` installs packages as `npm install <package>` does. For each one it picks the version npm would pick: the version tagged `latest` when it matches what you ask for, else the highest matching version, passing over deprecated versions and those whose `engines.node` excludes Node.js 26.14.0 while another version matches. You can ask for a version, a range or a tag, such as `lodash@4` or `react@next`. It prints `+ name@version`, saves the package in `package.json` as npm saves it (`^version`, or the range you gave when `^version` is not inside it), creating the file if needed, and then installs, as `ramune install` does.
+
+| Flag | Saves to |
+|---|---|
+| `-D`, `-d`, `--dev`, `--save-dev` | `devDependencies` |
+| `-O`, `--optional`, `--save-optional` | `optionalDependencies` |
+| `-P`, `--save-prod` | `dependencies` |
+| `-E`, `--exact`, `--save-exact` | Saves the version itself, without `^`. |
+
+The flags apply to every package of the command. Without one, a package already in `devDependencies` or `optionalDependencies` stays there, and any other goes to `dependencies`. `ramune install <package>` is `ramune add <package>`.
+
+`package.json` keeps its indentation, line endings and key order. The dependency objects are sorted by name, as npm writes them.
 
 Then import the package as usual:
 
@@ -38,58 +53,70 @@ import { Hono } from "hono";
 
 ## Install packages
 
-```bash
-ramune install
+```console
+$ ramune install
+added 4 packages in 529ms
 ```
 
-`ramune install` installs the `dependencies` and `devDependencies` of `package.json` into `node_modules`:
-
-- With no `ramune.lock`, it prints `Resolving packages...`, resolves every package and its dependencies against the npm registry, installs them, and writes `ramune.lock`.
-- With a `ramune.lock`, it prints `Installing from ramune.lock...` and installs exactly the versions it lists, without resolving again.
-
-It prints `Done` at the end, or `No dependencies to install` when `package.json` lists none.
+`ramune install` installs what `package.json` depends on (`dependencies`, `devDependencies`, `optionalDependencies` and `peerDependencies`) and lays `node_modules` out as npm does: each package goes as high up as it can, and a package that needs another version than the one there gets its own copy nested under it. It keeps the versions `ramune.lock` records while they still meet `package.json`, resolves the rest against the registry, removes what the tree no longer has, and writes `ramune.lock`. It reports what changed as npm does (`added 4 packages`, `removed 1 package`, `changed 2 packages`), or `up to date`. When `ramune.lock` and `node_modules` are current, it makes no network request.
 
 ??? info "How packages are installed"
-    - Downloads run in parallel, and each tarball is checked against the registry's SHA-512 integrity hash before it is unpacked. A package already in `node_modules` is skipped.
-    - `node_modules` is flat: each package name gets one version.
-    - Package scripts (`preinstall`, `postinstall` and the like) never run. Packages that need a native addon (`.node` files), such as `bcrypt`, `sharp` or `better-sqlite3`, do not work in Ramune anyway; use pure JavaScript alternatives.
-    - Optional dependencies that fail to resolve or download (for example, ones built for another platform) are skipped.
-    - Ramune talks to the public registry, `https://registry.npmjs.org`. Other registries and `.npmrc` settings are not used.
+    - Downloads run in parallel, and each tarball is checked against the registry's integrity hash (SHA-512) before it is unpacked. `node_modules` changes only once every download has passed.
+    - Dependencies resolve as npm resolves them, peer dependencies included: a peer dependency is installed beside the package that needs it, and an unmet one is a warning. Deprecated packages are warnings too.
+    - Optional dependencies built for another platform (their `os`, `cpu` or `libc`) are recorded in `ramune.lock` but not installed, and neither is what only they need. A required package built for another platform is an error.
+    - Each `node_modules` gets a `.bin` with links to the executables of its packages (not on Windows).
+    - Package scripts (`preinstall`, `postinstall` and the like) never run; the install names the packages that have them. Packages that need a native addon (`.node` files), such as `bcrypt`, `sharp` or `better-sqlite3`, do not work in Ramune anyway; use pure JavaScript alternatives.
+    - Dependencies on git repositories, tarball URLs or local paths (`file:`) are not supported. Aliases (`npm:name@range`) are.
 
 ## Remove packages
 
 ```console
-$ ramune remove lodash
-- lodash
+$ ramune remove zod
+- zod
+removed 1 package in 36ms
 ```
 
-`ramune remove` deletes the package from `dependencies` and `devDependencies`, deletes `node_modules/lodash`, and drops it from `ramune.lock`. Packages that only it depended on stay in `node_modules`.
-
-`ramune add` and `ramune remove` rewrite `package.json` with two-space indentation and its keys in alphabetical order.
+`ramune remove` deletes the package from every dependency object of `package.json` and then installs, so the package leaves `node_modules`, and so do the packages only it needed. A dependency object left empty is deleted, as npm deletes it.
 
 ## Keep installs reproducible with ramune.lock
 
-`ramune.lock` records the exact version, tarball URL and integrity hash of every installed package. It is JSON:
+`ramune.lock` records the tree: each package by its place in `node_modules`, with its version, tarball URL and integrity hash, in the form of the `packages` of npm's `package-lock.json`:
 
 ```json title="ramune.lock"
 {
-  "version": 1,
+  "version": 2,
   "packages": {
-    "hono@4.12.14": {
-      "name": "hono",
-      "version": "4.12.14",
-      "integrity": "sha512-am5zfg3yu6sqn5yjKBNqhnTX7Cv+m00ox+7jbaKkrLMRJ4rAdldd1xPd/JzbBWspqaQv6RSTrgFN95EsfhC+7w==",
-      "tarball": "https://registry.npmjs.org/hono/-/hono-4.12.14.tgz"
+    "node_modules/hono": {
+      "version": "5.0.0",
+      "resolved": "https://registry.npmjs.org/hono/-/hono-5.0.0.tgz",
+      "integrity": "sha512-+EP4+PFiq78pifh+iQKBQFkavoP37i+ZAPaV1cVdU+fpBRe25Sp1M2pwZb01Ixt5d3GL5Hndtv9V9pGHgw7hxw==",
+      "engines": {
+        "node": ">=22.12.0"
+      }
     }
   }
 }
 ```
 
-Commit it, so every machine and CI run installs the same versions.
+Commit it, so every machine and CI run installs the same tree. When `package.json` changes, `ramune install` keeps the recorded versions that still meet it and resolves the rest. A `ramune.lock` of Ramune's earlier format (`"version": 1`) is read as version pins and written again in this one.
 
-When `package.json` asks for a package the lock file does not have, or for a version range its pinned version does not satisfy, `ramune install` resolves what is missing, keeps the other pins, and writes the lock file again.
+Packages come from the npm registry, or from the registry the `npm_config_registry` environment variable names, as with npm and Bun. `.npmrc` files are not read.
 
-Packages come from the npm registry, or from the registry the `npm_config_registry` environment variable names, as with npm and Bun.
+## Run a package's command with ramune x
+
+```console
+$ ramune x cowsay hello
+ _______
+< hello >
+ -------
+        \   ^__^
+         \  (oo)\_______
+            (__)\       )\/\
+                ||----w |
+                ||     ||
+```
+
+`ramune x` runs what `npx` runs. A bare name is first a command of the project's own `package.json` or of a `node_modules/.bin` in the current directory or above it, so `ramune x tsc` runs the project's TypeScript. Next comes an installed package of that name, when it meets the version you ask for (`ramune x cowsay@1`). Otherwise the package is installed into Ramune's cache, `~/.cache/ramune/x` (or `$XDG_CACHE_HOME/ramune/x`): a version or range keeps what it installed the first time, and a bare name or a tag asks the registry for its version on each run. The command is the package's only executable, or the one named after the package. A JavaScript executable runs in Ramune, as `ramune run` runs a file; any other (a binary, a shell script) runs as a process.
 
 ## Use a package without installing it
 

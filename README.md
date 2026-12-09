@@ -399,9 +399,10 @@ export default defineConfig([
 
 ```bash
 ramune init                      # create package.json
-ramune add lodash dayjs          # add dependencies
+ramune add lodash dayjs          # add dependencies (-D: devDependencies)
 ramune remove lodash             # remove
-ramune install                   # install all
+ramune install                   # install all, in npm's layout, with ramune.lock
+ramune x cowsay hello            # run a package's command, like npx
 ```
 
 ### Build (esbuild)

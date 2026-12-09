@@ -62,6 +62,7 @@ test:
 	go test -count=1 -timeout 120s ./internal/bigmod
 	go test -count=1 -timeout 120s ./internal/keccak
 	go test -count=1 -timeout 120s ./internal/argon2
+	go test -count=1 -timeout 120s ./internal/registry
 	go test -count=1 -timeout 120s ./tsgotranspile
 	go test -count=1 -timeout 120s ./workers
 	go test -count=1 -timeout 300s ./internal/gotranspiler/... ./jsrt

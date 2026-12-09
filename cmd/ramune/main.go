@@ -16,6 +16,8 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"embed"
 	"encoding/base64"
 	"encoding/json"
@@ -27,10 +29,12 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	goruntime "runtime"
 	"runtime/debug"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -167,8 +171,8 @@ func cliMain() {
 		addCmd(os.Args[2:])
 	case "remove":
 		removeCmd(os.Args[2:])
-	case "install":
-		installCmd()
+	case "install", "i":
+		installCmd(os.Args[2:])
 	case "setup-jit":
 		setupJITCmd()
 	case "x":
@@ -219,9 +223,9 @@ Commands:
   transpile <files> Transpile TS to Go source (--compile for binary)
   typegen <pkg...>  Generate .d.ts for Go packages (go: imports)
   init              Initialize a new project (creates package.json)
-  add <pkg...>      Add npm packages to package.json
-  remove <pkg...>   Remove npm packages from package.json
-  install           Install packages from package.json
+  add <pkg...>      Add npm packages to package.json and install them
+  remove <pkg...>   Remove npm packages from package.json and node_modules
+  install [pkg...]  Install packages from package.json (with packages, add them)
   skills install    Install Ramune Agent Skill for AI agents
   version           Show version
   help              Show this help
@@ -1347,78 +1351,59 @@ func initCmd() {
 		os.Exit(1)
 	}
 	cwd, _ := os.Getwd()
-	name := filepath.Base(cwd)
-	pkg := map[string]any{
-		"name":         name,
-		"version":      "1.0.0",
-		"main":         "index.ts",
-		"type":         "module",
-		"dependencies": map[string]string{},
+	name, _ := json.Marshal(initPackageName(filepath.Base(cwd)))
+	content := "{\n  \"name\": " + string(name) + ",\n  \"version\": \"1.0.0\",\n  \"main\": \"index.ts\",\n  \"type\": \"module\",\n  \"dependencies\": {}\n}\n"
+	if err := os.WriteFile("package.json", []byte(content), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
 	}
-	data, _ := json.MarshalIndent(pkg, "", "  ")
-	os.WriteFile("package.json", append(data, '\n'), 0o644)
 	fmt.Println("Created package.json")
 }
 
-func addCmd(args []string) {
-	// Parse -d flag for devDependencies.
-	dev := false
-	var packages []string
+// initPackageName is the name npm init gives a project in a directory:
+// the directory's name without a node- prefix or a .js or -js suffix,
+// with whitespace as hyphens, lowercased.
+func initPackageName(dir string) string {
+	n := strings.TrimPrefix(dir, "node-")
+	for _, suffix := range []string{".js", "-js"} {
+		n = strings.TrimSuffix(n, suffix)
+	}
+	return strings.ToLower(strings.Join(strings.Fields(n), "-"))
+}
+
+// parseInstallArgs reads the packages and save flags of ramune add and
+// ramune install.
+func parseInstallArgs(cmd string, args []string) registry.Options {
+	opts := registry.Options{Dir: "."}
 	for _, a := range args {
-		if a == "-d" {
-			dev = true
-		} else {
-			packages = append(packages, a)
+		switch a {
+		case "-d", "-D", "--dev", "--save-dev":
+			opts.SaveType = "dev"
+		case "-O", "--optional", "--save-optional":
+			opts.SaveType = "optional"
+		case "-P", "--save-prod":
+			opts.SaveType = "prod"
+		case "-E", "--exact", "--save-exact":
+			opts.SaveExact = true
+		default:
+			if strings.HasPrefix(a, "-") {
+				fmt.Fprintf(os.Stderr, "error: unknown flag %s\n", a)
+				fmt.Fprintf(os.Stderr, "usage: ramune %s [-D|--dev] [-O|--optional] [-E|--exact] <package> [package...]\n", cmd)
+				os.Exit(1)
+			}
+			opts.Add = append(opts.Add, a)
 		}
 	}
+	return opts
+}
 
-	if len(packages) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: ramune add [-d] <package> [package...]")
+func addCmd(args []string) {
+	opts := parseInstallArgs("add", args)
+	if len(opts.Add) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: ramune add [-D|--dev] [-O|--optional] [-E|--exact] <package> [package...]")
 		os.Exit(1)
 	}
-
-	// Read or create package.json.
-	var pkg map[string]any
-	if data, err := os.ReadFile("package.json"); err == nil {
-		json.Unmarshal(data, &pkg)
-	} else {
-		pkg = map[string]any{"name": "app", "version": "1.0.0", "dependencies": map[string]string{}}
-	}
-
-	depsKey := "dependencies"
-	if dev {
-		depsKey = "devDependencies"
-	}
-
-	deps, _ := pkg[depsKey].(map[string]any)
-	if deps == nil {
-		deps = map[string]any{}
-	}
-
-	// Resolve each package from the npm registry to get the actual version.
-	for _, arg := range packages {
-		name := arg
-		versionRange := "latest"
-		if i := strings.LastIndex(arg, "@"); i > 0 {
-			name = arg[:i]
-			versionRange = arg[i+1:]
-		}
-
-		resolved, err := registry.ResolvePackage(name, versionRange)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
-		}
-		deps[name] = "^" + resolved.Version
-		fmt.Printf("+ %s@%s\n", name, resolved.Version)
-	}
-
-	pkg[depsKey] = deps
-	data, _ := json.MarshalIndent(pkg, "", "  ")
-	os.WriteFile("package.json", append(data, '\n'), 0o644)
-
-	// Install packages.
-	installCmd()
+	runInstall(opts)
 }
 
 func removeCmd(args []string) {
@@ -1426,106 +1411,64 @@ func removeCmd(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: ramune remove <package> [package...]")
 		os.Exit(1)
 	}
-
-	data, err := os.ReadFile("package.json")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "No package.json found")
-		os.Exit(1)
-	}
-
-	var pkg map[string]any
-	json.Unmarshal(data, &pkg)
-
-	deps, _ := pkg["dependencies"].(map[string]any)
-	devDeps, _ := pkg["devDependencies"].(map[string]any)
 	for _, name := range args {
-		delete(deps, name)
-		if devDeps != nil {
-			delete(devDeps, name)
-		}
-		os.RemoveAll(filepath.Join("node_modules", name))
 		fmt.Printf("- %s\n", name)
 	}
-
-	pkg["dependencies"] = deps
-	if devDeps != nil {
-		pkg["devDependencies"] = devDeps
-	}
-	out, _ := json.MarshalIndent(pkg, "", "  ")
-	os.WriteFile("package.json", append(out, '\n'), 0o644)
-
-	// Update lockfile.
-	lf, _ := registry.ReadLockfile("ramune.lock")
-	if lf != nil {
-		for key := range lf.Packages {
-			for _, name := range args {
-				if strings.HasPrefix(key, name+"@") {
-					delete(lf.Packages, key)
-				}
-			}
-		}
-		registry.WriteLockfile("ramune.lock", lf)
-	}
+	runInstall(registry.Options{Dir: ".", Remove: args})
 }
 
-func installCmd() {
-	data, err := os.ReadFile("package.json")
+// installCmd installs package.json's dependencies; with packages, it adds
+// them as ramune add does.
+func installCmd(args []string) {
+	runInstall(parseInstallArgs("install", args))
+}
+
+// runInstall installs as npm install does and reports as npm reports.
+func runInstall(opts registry.Options) {
+	start := time.Now()
+	// An interrupt cancels the install, which then removes what it
+	// downloaded.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	res, err := registry.Install(ctx, opts)
+	stop()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "No package.json found")
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+	for _, w := range res.Warnings {
+		fmt.Fprintf(os.Stderr, "warn: %s\n", w)
+	}
+	if len(res.InstallScripts) > 0 {
+		fmt.Fprintf(os.Stderr, "note: Ramune does not run install scripts; these packages have them: %s\n", strings.Join(res.InstallScripts, ", "))
+	}
+	for _, s := range res.Saved {
+		fmt.Printf("+ %s\n", s)
+	}
+	fmt.Println(installSummary(res, time.Since(start)))
+}
 
-	var pkg struct {
-		Dependencies    map[string]string `json:"dependencies"`
-		DevDependencies map[string]string `json:"devDependencies"`
-	}
-	json.Unmarshal(data, &pkg)
-	// Merge dependencies and devDependencies.
-	allDeps := make(map[string]string)
-	for name, version := range pkg.Dependencies {
-		allDeps[name] = version
-	}
-	for name, version := range pkg.DevDependencies {
-		allDeps[name] = version
-	}
-	if len(allDeps) == 0 {
-		fmt.Println("No dependencies to install")
-		return
-	}
-
-	// Check for lockfile. It covers the dependencies when it pins a
-	// version of each that satisfies package.json's range; then the
-	// install needs no resolution, as npm's does.
-	lf, _ := registry.ReadLockfile("ramune.lock")
-	covered := lf != nil && len(lf.Packages) > 0
-	if covered {
-		for name, version := range allDeps {
-			if !registry.LockSatisfies(lf, name, version) {
-				covered = false
-				break
-			}
+// installSummary is npm's summary line: what node_modules gained, lost and
+// got again, or up to date.
+func installSummary(res *registry.Result, took time.Duration) string {
+	var parts []string
+	for _, c := range []struct {
+		verb string
+		n    int
+	}{{"added", res.Added}, {"removed", res.Removed}, {"changed", res.Changed}} {
+		if c.n == 1 {
+			parts = append(parts, c.verb+" 1 package")
+		} else if c.n > 1 {
+			parts = append(parts, fmt.Sprintf("%s %d packages", c.verb, c.n))
 		}
 	}
-	if covered {
-		fmt.Println("Installing from ramune.lock...")
-		if err := registry.InstallFromLockfile(lf, "node_modules"); err != nil {
-			fmt.Fprintf(os.Stderr, "install failed: %v\n", err)
-			os.Exit(1)
-		}
-	} else {
-		// Resolve what the lockfile lacks (or everything, without one),
-		// keeping the versions it pins where they satisfy the ranges, and
-		// write the closure back: the lockfile gains the new packages and
-		// keeps the old pins.
-		fmt.Println("Resolving packages...")
-		resolved, err := registry.ResolveAndInstallWithLock(allDeps, lf, "node_modules")
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "install failed: %v\n", err)
-			os.Exit(1)
-		}
-		registry.WriteLockfile("ramune.lock", registry.LockfileFromResolved(resolved))
+	summary := "up to date"
+	if len(parts) > 0 {
+		summary = strings.Join(parts, ", ")
 	}
-	fmt.Println("Done")
+	if took < time.Second {
+		return fmt.Sprintf("%s in %dms", summary, took.Milliseconds())
+	}
+	return fmt.Sprintf("%s in %.0fs", summary, took.Seconds())
 }
 
 func evalCmd(args []string) {
@@ -1790,141 +1733,108 @@ func buildCmd(args []string) {
 	}
 }
 
-// execPkgCmd implements `ramune x <package> [args...]` (like npx).
-// It installs the package to a temp dir, finds its bin entry, and runs it.
+// execPkgCmd implements `ramune x <command|package[@version]> [args...]`,
+// which runs what npm exec (npx) runs: a local bin, an installed package
+// that meets the spec, or the package installed into Ramune's cache.
 func execPkgCmd(args []string) {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: ramune x <package> [args...]")
+		fmt.Fprintln(os.Stderr, "usage: ramune x <command|package[@version]> [args...]")
 		os.Exit(1)
 	}
-
-	pkgSpec := args[0]
-	pkgArgs := args[1:]
-
-	// Parse "cowsay@1" into name + version.
-	pkgName := pkgSpec
-	if i := strings.LastIndex(pkgSpec, "@"); i > 0 {
-		pkgName = pkgSpec[:i]
+	cwd, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
 	}
-	// Handle scoped packages: @scope/pkg
-	if strings.HasPrefix(pkgSpec, "@") {
-		if slash := strings.Index(pkgSpec, "/"); slash > 0 {
-			rest := pkgSpec[slash+1:]
-			if at := strings.LastIndex(rest, "@"); at > 0 {
-				pkgName = pkgSpec[:slash+1+at]
-			} else {
-				pkgName = pkgSpec
-			}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	bin, res, err := registry.ExecBin(ctx, cwd, pkgExecCacheDir(), args[0])
+	stop()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+	if res != nil {
+		for _, w := range res.Warnings {
+			fmt.Fprintf(os.Stderr, "warn: %s\n", w)
+		}
+		if len(res.InstallScripts) > 0 {
+			fmt.Fprintf(os.Stderr, "note: Ramune does not run install scripts; these packages have them: %s\n", strings.Join(res.InstallScripts, ", "))
 		}
 	}
-
-	// Create temp work dir.
-	workDir, err := os.MkdirTemp("", "ramune-x-*")
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
-	}
-	defer os.RemoveAll(workDir)
-
-	// Detect package manager.
-	pmCmd := "npm"
-	if _, err := exec.LookPath("bun"); err == nil {
-		pmCmd = "bun"
-	}
-
-	// Write minimal package.json.
-	os.WriteFile(filepath.Join(workDir, "package.json"), []byte(`{"name":"ramune-x","private":true}`), 0o644)
-
-	// Install the package.
-	installArgs := []string{"install", pkgSpec}
-	if pmCmd == "npm" {
-		installArgs = append(installArgs, "--no-fund", "--no-audit")
-	}
-	cmd := exec.Command(pmCmd, installArgs...)
-	cmd.Dir = workDir
-	cmd.Stderr = os.Stderr
-	if out, err := cmd.Output(); err != nil {
-		fmt.Fprintf(os.Stderr, "install failed: %v\n%s\n", err, out)
-		os.Exit(1)
-	}
-
-	// Find the bin entry in the installed package.
-	binPath := findPackageBin(workDir, pkgName)
-	if binPath == "" {
-		fmt.Fprintf(os.Stderr, "error: no bin entry found for %s\n", pkgName)
-		os.Exit(1)
-	}
-
-	// Read the bin script.
-	code, err := os.ReadFile(binPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
-	}
-
-	// Set up runtime.
-	rt, err := createRuntimeWithOpts([]string{pkgSpec})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
-	}
-	defer rt.Close()
-
-	// Provide process.argv.
-	jsArgs := `["ramune","` + pkgName + `"`
-	for _, a := range pkgArgs {
-		jsArgs += `,"` + strings.ReplaceAll(strings.ReplaceAll(a, `\`, `\\`), `"`, `\"`) + `"`
-	}
-	jsArgs += `]`
-	rt.Exec(`if(typeof process!=='undefined')process.argv=` + jsArgs)
-	rt.Exec(fmt.Sprintf(`globalThis.__filename=%q;globalThis.__dirname=%q;`, binPath, filepath.Dir(binPath)))
-
-	// Execute: the bin script is the main module.
-	exitCode, err := runmain.Run(rt, binPath, string(code), runmain.Main, false)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(1)
-	}
-	if exitCode != 0 {
-		rt.Close()
-		os.RemoveAll(workDir)
-		os.Exit(exitCode)
-	}
+	os.Exit(runBinFile(bin, args[1:]))
 }
 
-// findPackageBin looks for the "bin" field in a package's package.json.
-func findPackageBin(workDir, pkgName string) string {
-	pkgJSONPath := filepath.Join(workDir, "node_modules", pkgName, "package.json")
-	data, err := os.ReadFile(pkgJSONPath)
+// pkgExecCacheDir is where ramune x installs packages, beside the bundles
+// of Dependencies.
+func pkgExecCacheDir() string {
+	if d := os.Getenv("XDG_CACHE_HOME"); d != "" {
+		return filepath.Join(d, "ramune", "x")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".cache", "ramune", "x")
+}
+
+// runBinFile runs a package's bin and returns its exit code. A script for
+// node (or one without #!) runs as ramune run runs a file: process.argv[1]
+// is the path given, the main module its real path. Another file (a #!
+// script for another interpreter, a binary) runs as a process.
+func runBinFile(bin string, args []string) int {
+	argv1, err := filepath.Abs(bin)
 	if err != nil {
-		return ""
+		argv1 = bin
 	}
-	var pkg map[string]any
-	json.Unmarshal(data, &pkg)
-
-	// "bin" can be a string or an object.
-	switch bin := pkg["bin"].(type) {
-	case string:
-		return filepath.Join(workDir, "node_modules", pkgName, bin)
-	case map[string]any:
-		// Try the package name first, then any entry.
-		baseName := pkgName
-		if slash := strings.LastIndex(pkgName, "/"); slash >= 0 {
-			baseName = pkgName[slash+1:]
-		}
-		if path, ok := bin[baseName].(string); ok {
-			return filepath.Join(workDir, "node_modules", pkgName, path)
-		}
-		for _, path := range bin {
-			if s, ok := path.(string); ok {
-				return filepath.Join(workDir, "node_modules", pkgName, s)
+	filename := argv1
+	if real, err := filepath.EvalSymlinks(argv1); err == nil {
+		filename = real
+	}
+	code, err := os.ReadFile(filename)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	if !isNodeScript(code) {
+		cmd := exec.Command(argv1, args...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				return exitErr.ExitCode()
 			}
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
 		}
+		return 0
 	}
 
-	// Fallback: try "main" field.
-	if main, ok := pkg["main"].(string); ok {
-		return filepath.Join(workDir, "node_modules", pkgName, main)
+	rt, err := createRuntimeWithOpts(nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
 	}
-	return ""
+	defer rt.Close()
+	names, _ := json.Marshal([]string{filename, filepath.Dir(filename)})
+	rt.Exec(fmt.Sprintf(`(function(n){globalThis.__filename=n[0];globalThis.__dirname=n[1];})(%s);`, names))
+	argv, _ := json.Marshal(append([]string{"ramune", argv1}, args...))
+	rt.Exec(fmt.Sprintf(`if(typeof process!=='undefined')process.argv=%s;`, argv))
+
+	kind := runmain.File
+	if isTypeScript(filename) && modformat.IsTypeScriptModule(filename, code) || !isTypeScript(filename) && modformat.IsESM(filename, code) {
+		kind = runmain.Module
+	}
+	exitCode, err := runmain.Run(rt, filename, string(code), kind, false)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 1
+	}
+	return exitCode
+}
+
+// isNodeScript reports whether a bin is JavaScript for node: its #! line
+// names node (or bun), or it has none and is text.
+func isNodeScript(code []byte) bool {
+	if line, ok := bytes.CutPrefix(code, []byte("#!")); ok {
+		line, _, _ = bytes.Cut(line, []byte("\n"))
+		return bytes.Contains(line, []byte("node")) || bytes.Contains(line, []byte("bun"))
+	}
+	return !bytes.ContainsRune(code[:min(len(code), 8000)], 0)
 }

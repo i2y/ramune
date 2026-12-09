@@ -1,8 +1,10 @@
 package ramune
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -159,52 +161,25 @@ func stripSubpath(name string) string {
 	return base
 }
 
-// installPackages resolves and downloads packages from the npm registry.
+// installPackages installs packages from the npm registry into
+// dir/node_modules as npm installs a package.json's dependencies, which it
+// writes to dir/package.json. Packages node_modules has already stay.
 func installPackages(dir string, pkgs []string) error {
-	nodeModulesDir := filepath.Join(dir, "node_modules")
-
-	basePkgs := make([]string, 0, len(pkgs))
-	seen := make(map[string]bool, len(pkgs))
 	deps := make(map[string]string, len(pkgs))
 	for _, pkg := range pkgs {
 		fullName, version := registry.ParsePackageSpec(pkg)
-		name := stripSubpath(fullName)
-		if !seen[name] {
-			seen[name] = true
-			spec := name
-			if version != "*" {
-				spec = name + "@" + version
-			}
-			basePkgs = append(basePkgs, spec)
+		if name := stripSubpath(fullName); deps[name] == "" {
 			deps[name] = version
 		}
 	}
-
-	// Write package.json for esbuild compatibility.
-	var buf strings.Builder
-	buf.WriteString(`{"dependencies":{`)
-	first := true
-	keys := make([]string, 0, len(deps))
-	for k := range deps {
-		keys = append(keys, k)
+	pkgJSON, err := json.Marshal(map[string]any{"dependencies": deps})
+	if err != nil {
+		return err
 	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		if !first {
-			buf.WriteByte(',')
-		}
-		fmt.Fprintf(&buf, "%q:%q", k, deps[k])
-		first = false
-	}
-	buf.WriteString("}}")
-
-	pkgJSON := filepath.Join(dir, "package.json")
-	if err := os.WriteFile(pkgJSON, []byte(buf.String()), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "package.json"), pkgJSON, 0o644); err != nil {
 		return fmt.Errorf("ramune: failed to write package.json: %w", err)
 	}
-
-	// Resolve and download from npm registry (using base package names only).
-	_, err := registry.ResolveAndInstall(basePkgs, nodeModulesDir)
+	_, err = registry.Install(context.Background(), registry.Options{Dir: dir, NoLockfile: true, KeepExtraneous: true})
 	return err
 }
 

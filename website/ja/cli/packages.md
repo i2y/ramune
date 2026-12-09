@@ -10,25 +10,40 @@ $ ramune init
 Created package.json
 $ cat package.json
 {
-  "dependencies": {},
-  "main": "index.ts",
   "name": "my-app",
+  "version": "1.0.0",
+  "main": "index.ts",
   "type": "module",
-  "version": "1.0.0"
+  "dependencies": {}
 }
 ```
 
-パッケージの名前は、ディレクトリ名になります。エントリポイントは `index.ts` で、ファイル名を指定しない [`ramune run`](run.md#run-the-packagejson-entry) はこれを実行します。パッケージは ES モジュールのパッケージになります。`package.json` がすでにあれば、`ramune init` はそこで止まります。
+パッケージの名前は、`npm init` と同じく、ディレクトリ名を小文字にして空白をハイフンに変えたものになります。エントリポイントは `index.ts` で、ファイル名を指定しない [`ramune run`](run.md#run-the-packagejson-entry) はこれを実行します。パッケージは ES モジュールのパッケージになります。`package.json` がすでにあれば、`ramune init` はそこで止まります。
 
 ## パッケージを追加する {#add-packages}
 
-```bash
-ramune add hono zod              # dependencies に加える
-ramune add lodash@4              # バージョンや範囲を指定する
-ramune add -d @types/node        # devDependencies に加える
+```console
+$ ramune add hono zod
++ hono@5.0.0
++ zod@4.6.7
+added 2 packages in 431ms
+$ ramune add -D @types/node
++ @types/node@26.6.11
+added 2 packages in 560ms
 ```
 
-`ramune add` は、パッケージごとに、指定した範囲に合う最も新しいバージョンを選びます。範囲を指定しなければ、レジストリが `latest` のタグを付けたバージョンを選びます（`next` のようなほかのタグも使えます）。選んだバージョンを `+ name@version` の形で表示し、`package.json` に `^version` と記録して（ファイルがなければ作ります）、`ramune install` と同じようにインストールします。
+`ramune add` は、`npm install <package>` と同じようにパッケージをインストールします。バージョンは npm と同じ規則で選びます。`latest` のタグが付いたバージョンが指定に合えばそれを、合わなければ指定に合う最も新しいバージョンを選びます。このとき、非推奨のバージョンや、`engines.node` が Node.js 26.14.0 を外しているバージョンは、ほかに合うバージョンがあれば避けます。`lodash@4` や `react@next` のように、バージョン、範囲、タグを指定できます。選んだバージョンを `+ name@version` と表示し、npm と同じ形で `package.json` に保存します（`^version`。指定した範囲に `^version` が収まらないときは、指定した範囲のまま）。ファイルがなければ作ります。そのあと、`ramune install` と同じようにインストールします。
+
+| フラグ | 保存先 |
+|---|---|
+| `-D`、`-d`、`--dev`、`--save-dev` | `devDependencies` |
+| `-O`、`--optional`、`--save-optional` | `optionalDependencies` |
+| `-P`、`--save-prod` | `dependencies` |
+| `-E`、`--exact`、`--save-exact` | `^` を付けずにバージョンそのものを保存する |
+
+フラグは、コマンドに指定したすべてのパッケージに効きます。フラグがなければ、すでに `devDependencies` か `optionalDependencies` にあるパッケージはそこに残り、それ以外は `dependencies` に入ります。`ramune install <package>` は `ramune add <package>` と同じです。
+
+`package.json` のインデント、改行コード、キーの順序はそのまま保ちます。依存オブジェクトの中は、npm と同じく名前順に並べます。
 
 あとは、いつもどおりにパッケージを import します。
 
@@ -38,58 +53,70 @@ import { Hono } from "hono";
 
 ## パッケージをインストールする {#install-packages}
 
-```bash
-ramune install
+```console
+$ ramune install
+added 4 packages in 529ms
 ```
 
-`ramune install` は、`package.json` の `dependencies` と `devDependencies` を `node_modules` にインストールします。
-
-- `ramune.lock` がなければ、`Resolving packages...` と表示し、すべてのパッケージとその依存パッケージを npm レジストリで解決してインストールし、`ramune.lock` を書き出します。
-- `ramune.lock` があれば、`Installing from ramune.lock...` と表示し、解決し直さずに、ロックファイルにあるとおりのバージョンをインストールします。
-
-最後に `Done` と表示します。`package.json` に依存パッケージが 1 つもなければ、`No dependencies to install` と表示します。
+`ramune install` は、`package.json` が依存するパッケージ（`dependencies`、`devDependencies`、`optionalDependencies`、`peerDependencies`）をインストールし、`node_modules` を npm と同じ配置にします。各パッケージはできるだけ上の階層に置き、そこにあるものとは別のバージョンが必要なパッケージには、その下に専用のコピーを入れます。`ramune.lock` に記録したバージョンは、`package.json` を満たすかぎりそのまま使い、残りをレジストリで解決します。ツリーにないものは削除し、`ramune.lock` を書き出します。変わった内容を npm と同じ形（`added 4 packages`、`removed 1 package`、`changed 2 packages`）で、何も変わらなければ `up to date` と表示します。`ramune.lock` と `node_modules` が最新なら、ネットワークには一度もアクセスしません。
 
 ??? info "パッケージのインストールの仕組み"
-    - ダウンロードは並列に行います。各 tarball は、展開する前に、レジストリにある SHA-512 の integrity ハッシュと照合します。すでに `node_modules` にあるパッケージは飛ばします。
-    - `node_modules` はフラットです。1 つのパッケージ名に対して、入るバージョンは 1 つだけです。
-    - パッケージのスクリプト（`preinstall`、`postinstall` など）は一切実行しません。`bcrypt`、`sharp`、`better-sqlite3` のようにネイティブアドオン（`.node` ファイル）が必要なパッケージは、そもそも Ramune では動きません。純粋な JavaScript で書かれた代わりのパッケージを使ってください。
-    - 解決やダウンロードに失敗したオプションの依存パッケージ（たとえば、ほかのプラットフォーム向けのもの）は飛ばします。
-    - Ramune が使うのは、公開レジストリの `https://registry.npmjs.org` です。ほかのレジストリや `.npmrc` の設定は使いません。
+    - ダウンロードは並列に行います。各 tarball は、展開する前に、レジストリにある integrity ハッシュ（SHA-512）と照合します。`node_modules` を書き換えるのは、すべてのダウンロードが照合に通ってからです。
+    - 依存パッケージは、peer dependency も含めて、npm と同じように解決します。peer dependency は、それを必要とするパッケージと同じ階層に入ります。満たせない peer dependency は警告になります。非推奨のパッケージも警告になります。
+    - ほかのプラットフォーム向け（`os`、`cpu`、`libc` が合わない）のオプションの依存パッケージは、`ramune.lock` には記録しますが、インストールはしません。それだけが必要とするパッケージもインストールしません。ほかのプラットフォーム向けのパッケージが必須の依存にあれば、エラーになります。
+    - 各 `node_modules` には、そこにあるパッケージの実行ファイルへのリンクを集めた `.bin` を作ります（Windows を除く）。
+    - パッケージのスクリプト（`preinstall`、`postinstall` など）は一切実行しません。スクリプトを持つパッケージがあれば、その名前を表示します。`bcrypt`、`sharp`、`better-sqlite3` のようにネイティブアドオン（`.node` ファイル）が必要なパッケージは、そもそも Ramune では動きません。純粋な JavaScript で書かれた代わりのパッケージを使ってください。
+    - git リポジトリ、tarball の URL、ローカルのパス（`file:`）への依存には対応していません。エイリアス（`npm:name@range`）には対応しています。
 
 ## パッケージを削除する {#remove-packages}
 
 ```console
-$ ramune remove lodash
-- lodash
+$ ramune remove zod
+- zod
+removed 1 package in 36ms
 ```
 
-`ramune remove` は、パッケージを `dependencies` と `devDependencies` から外し、`node_modules/lodash` を削除して、`ramune.lock` からも取り除きます。そのパッケージだけが依存していたパッケージは、`node_modules` に残ります。
-
-`ramune add` と `ramune remove` は、`package.json` を書き直すとき、インデントをスペース 2 つにし、キーをアルファベット順に並べます。
+`ramune remove` は、パッケージを `package.json` のすべての依存オブジェクトから外し、インストールし直します。そのため、そのパッケージと、それだけが必要としていたパッケージが `node_modules` から消えます。空になった依存オブジェクトは、npm と同じく削除します。
 
 ## `ramune.lock` でインストールを再現できるようにする {#keep-installs-reproducible-with-ramunelock}
 
-`ramune.lock` は、インストールしたすべてのパッケージについて、正確なバージョン、tarball の URL、integrity ハッシュを記録します。形式は JSON です。
+`ramune.lock` はツリーを記録します。各パッケージを `node_modules` での位置で表し、バージョン、tarball の URL、integrity ハッシュを、npm の `package-lock.json` の `packages` と同じ形で書きます。
 
 ```json title="ramune.lock"
 {
-  "version": 1,
+  "version": 2,
   "packages": {
-    "hono@4.12.14": {
-      "name": "hono",
-      "version": "4.12.14",
-      "integrity": "sha512-am5zfg3yu6sqn5yjKBNqhnTX7Cv+m00ox+7jbaKkrLMRJ4rAdldd1xPd/JzbBWspqaQv6RSTrgFN95EsfhC+7w==",
-      "tarball": "https://registry.npmjs.org/hono/-/hono-4.12.14.tgz"
+    "node_modules/hono": {
+      "version": "5.0.0",
+      "resolved": "https://registry.npmjs.org/hono/-/hono-5.0.0.tgz",
+      "integrity": "sha512-+EP4+PFiq78pifh+iQKBQFkavoP37i+ZAPaV1cVdU+fpBRe25Sp1M2pwZb01Ixt5d3GL5Hndtv9V9pGHgw7hxw==",
+      "engines": {
+        "node": ">=22.12.0"
+      }
     }
   }
 }
 ```
 
-このファイルをコミットしておけば、どのマシンでも、どの CI の実行でも、同じバージョンがインストールされます。
+このファイルをコミットしておけば、どのマシンでも、どの CI の実行でも、同じツリーがインストールされます。`package.json` を変えたときは、記録したバージョンのうち、まだ `package.json` を満たすものはそのまま使い、残りを解決します。Ramune の以前の形式（`"version": 1`）の `ramune.lock` は、バージョンの固定として読み込み、この形式で書き直します。
 
-`package.json` が、ロックファイルにないパッケージや、固定したバージョンでは満たせないバージョンの範囲を求めているときは、`ramune install` は足りない分だけを解決し、ほかの固定はそのまま残して、ロックファイルを書き直します。
+パッケージは npm のレジストリから取得します。環境変数 `npm_config_registry` があれば、npm や Bun と同じく、そこに書かれたレジストリから取得します。`.npmrc` は読みません。
 
-パッケージは npm のレジストリから取得します。環境変数 `npm_config_registry` があれば、npm や Bun と同じく、そこに書かれたレジストリから取得します。
+## ramune x でパッケージのコマンドを実行する {#run-a-packages-command-with-ramune-x}
+
+```console
+$ ramune x cowsay hello
+ _______
+< hello >
+ -------
+        \   ^__^
+         \  (oo)\_______
+            (__)\       )\/\
+                ||----w |
+                ||     ||
+```
+
+`ramune x` は `npx` と同じものを実行します。バージョンのない名前なら、まずプロジェクトの `package.json` の bin か、カレントディレクトリとその上にある `node_modules/.bin` のコマンドを探します。そのため、`ramune x tsc` はプロジェクトの TypeScript を実行します。次に、指定したバージョンを満たす、その名前のインストール済みのパッケージを探します（`ramune x cowsay@1`）。どちらもなければ、パッケージを Ramune のキャッシュ `~/.cache/ramune/x`（`$XDG_CACHE_HOME/ramune/x`）にインストールします。バージョンや範囲を指定したときは最初にインストールしたものを使い続け、名前だけやタグのときは実行のたびにレジストリでバージョンを確かめます。実行するのは、パッケージの実行ファイルが 1 つならそれ、複数あればパッケージと同じ名前のものです。JavaScript の実行ファイルは、`ramune run` がファイルを実行するのと同じように Ramune で実行し、それ以外（バイナリやシェルスクリプト）はプロセスとして実行します。
 
 ## インストールせずにパッケージを使う {#use-a-package-without-installing-it}
 

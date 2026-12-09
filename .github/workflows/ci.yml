@@ -142,6 +142,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: go test -count=1 -timeout 120s ./cmd/ramune
 
+      - name: Test package manager
+        if: ${{ !cancelled() }}
+        run: go test -count=1 -timeout 120s ./internal/registry
+
       - name: Smoke test CLI
         if: ${{ !cancelled() }}
         run: ./ramune.exe eval "1+1"
