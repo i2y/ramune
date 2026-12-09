@@ -18,7 +18,7 @@
 === "macOS"
 
     ```bash
-    VERSION=0.29.0
+    VERSION=0.29.1
     curl -fsSL "https://github.com/i2y/ramune/releases/download/v$VERSION/ramune-$VERSION-darwin-arm64.tar.gz" | tar -xz
     sudo mv ramune ramune-toolchain /usr/local/bin/
     ```
@@ -26,7 +26,7 @@
 === "Linux"
 
     ```bash
-    VERSION=0.29.0
+    VERSION=0.29.1
     ARCH=x64   # または arm64
     curl -fsSL "https://github.com/i2y/ramune/releases/download/v$VERSION/ramune-$VERSION-linux-$ARCH.tar.gz" | tar -xz
     sudo mv ramune ramune-toolchain /usr/local/bin/
@@ -36,7 +36,7 @@
 
 === "Windows"
 
-    [リリースのページ](https://github.com/i2y/ramune/releases)から `ramune-0.29.0-win32-x64.zip`（または `ramune-0.29.0-win32-arm64.zip`）をダウンロードして展開し、そのフォルダを `PATH` に追加します。アーカイブには `ramune.exe`、`ramune-toolchain.exe`、`THIRD_PARTY_NOTICES` が入っています。
+    [リリースのページ](https://github.com/i2y/ramune/releases)から `ramune-0.29.1-win32-x64.zip`（または `ramune-0.29.1-win32-arm64.zip`）をダウンロードして展開し、そのフォルダを `PATH` に追加します。アーカイブには `ramune.exe`、`ramune-toolchain.exe`、`THIRD_PARTY_NOTICES` が入っています。
 
 ビルド済みのバイナリは、どれも既定のエンジンである Ekuma で動きます。システムに JavaScript のライブラリが要らない代わりに、CPU のスループットでは JavaScriptCore に及びません。JavaScriptCore とその JIT を使うなら、[`go install -tags jsc` でインストール](#javascriptcore)してください。2 つのエンジンの比較は「[エンジンを選ぶ](backends.md)」にあります。
 
@@ -139,11 +139,11 @@ $ ramune version
   ┏━┓┏━┓┏┳┓╻ ╻┏┓╻┏━╸  ○
   ┣┳┛┣━┫┃┃┃┃ ┃┃┗┫┣╸ ○
   ╹┗╸╹ ╹╹ ╹┗━┛╹ ╹┗━╸ 。
-  0.29.0 · JS/TS runtime for Go (Ekuma)
+  0.29.1 · JS/TS runtime for Go (Ekuma)
 
 ```
 
-最後の行に、バージョンとエンジンが表示されます。エンジンは `Ekuma` か、`-tags jsc` のビルドなら `JavaScriptCore` です。`go install` でビルドしたものは、モジュールのバージョン（`v0.29.0`）を表示します。`ramune help` は、すべてのコマンドを一覧にします。
+最後の行に、バージョンとエンジンが表示されます。エンジンは `Ekuma` か、`-tags jsc` のビルドなら `JavaScriptCore` です。`go install` でビルドしたものは、モジュールのバージョン（`v0.29.1`）を表示します。`ramune help` は、すべてのコマンドを一覧にします。
 
 ## Agent Skill をインストールする {#install-the-agent-skill}
 

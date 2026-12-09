@@ -101,7 +101,7 @@ No Go toolchain required. Each [release](https://github.com/i2y/ramune/releases)
 
 ```bash
 # macOS (Apple silicon); on Linux use linux-x64 or linux-arm64
-VERSION=0.29.0
+VERSION=0.29.1
 curl -fsSL "https://github.com/i2y/ramune/releases/download/v$VERSION/ramune-$VERSION-darwin-arm64.tar.gz" | tar -xz
 sudo mv ramune ramune-toolchain /usr/local/bin/
 ```

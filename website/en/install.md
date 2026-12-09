@@ -18,7 +18,7 @@ Each [release](https://github.com/i2y/ramune/releases) has an archive for macOS 
 === "macOS"
 
     ```bash
-    VERSION=0.29.0
+    VERSION=0.29.1
     curl -fsSL "https://github.com/i2y/ramune/releases/download/v$VERSION/ramune-$VERSION-darwin-arm64.tar.gz" | tar -xz
     sudo mv ramune ramune-toolchain /usr/local/bin/
     ```
@@ -26,7 +26,7 @@ Each [release](https://github.com/i2y/ramune/releases) has an archive for macOS 
 === "Linux"
 
     ```bash
-    VERSION=0.29.0
+    VERSION=0.29.1
     ARCH=x64   # or arm64
     curl -fsSL "https://github.com/i2y/ramune/releases/download/v$VERSION/ramune-$VERSION-linux-$ARCH.tar.gz" | tar -xz
     sudo mv ramune ramune-toolchain /usr/local/bin/
@@ -36,7 +36,7 @@ Each [release](https://github.com/i2y/ramune/releases) has an archive for macOS 
 
 === "Windows"
 
-    Download `ramune-0.29.0-win32-x64.zip` (or `ramune-0.29.0-win32-arm64.zip`) from the [releases page](https://github.com/i2y/ramune/releases), extract it, and add the folder to your `PATH`. The archive holds `ramune.exe`, `ramune-toolchain.exe` and `THIRD_PARTY_NOTICES`.
+    Download `ramune-0.29.1-win32-x64.zip` (or `ramune-0.29.1-win32-arm64.zip`) from the [releases page](https://github.com/i2y/ramune/releases), extract it, and add the folder to your `PATH`. The archive holds `ramune.exe`, `ramune-toolchain.exe` and `THIRD_PARTY_NOTICES`.
 
 The prebuilt binaries all run on Ekuma, the default engine: they need no JavaScript library on the system, at the cost of JavaScriptCore's CPU throughput. For JavaScriptCore and its JIT, [install with `go install -tags jsc`](#javascriptcore). [Choose a backend](backends.md) compares the two.
 
@@ -139,11 +139,11 @@ $ ramune version
   ┏━┓┏━┓┏┳┓╻ ╻┏┓╻┏━╸  ○
   ┣┳┛┣━┫┃┃┃┃ ┃┃┗┫┣╸ ○
   ╹┗╸╹ ╹╹ ╹┗━┛╹ ╹┗━╸ 。
-  0.29.0 · JS/TS runtime for Go (Ekuma)
+  0.29.1 · JS/TS runtime for Go (Ekuma)
 
 ```
 
-The last line names the version and the engine: `Ekuma`, or `JavaScriptCore` for a `-tags jsc` build. A `go install` build shows the module version (`v0.29.0`). `ramune help` lists every command.
+The last line names the version and the engine: `Ekuma`, or `JavaScriptCore` for a `-tags jsc` build. A `go install` build shows the module version (`v0.29.1`). `ramune help` lists every command.
 
 ## Install the Agent Skill
 
