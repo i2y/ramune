@@ -577,8 +577,23 @@ func rsaPublicExponentArray(e int) []int {
 	return out
 }
 
+// jwaHashSuffix is what names hash in JSON Web Algorithms' alg values ("256"
+// in "RS256" and "HS256"): SHA-1 and SHA-2 have one, other hashes none.
+func jwaHashSuffix(hash string) string {
+	switch hash {
+	case "SHA-1", "SHA-256", "SHA-384", "SHA-512":
+		return strings.TrimPrefix(hash, "SHA-")
+	}
+	return ""
+}
+
+// rsaAlgExpected is the alg of an RSA key of algorithm alg and hash, or ""
+// when there is none.
 func rsaAlgExpected(alg, hash string) string {
-	bits := strings.TrimPrefix(hash, "SHA-")
+	bits := jwaHashSuffix(hash)
+	if bits == "" {
+		return ""
+	}
 	switch alg {
 	case "RSASSA-PKCS1-v1_5":
 		return "RS" + bits
@@ -617,6 +632,12 @@ func aesAlgExpected(alg string, bits int) string {
 	return fmt.Sprintf("A%d%s", bits, suffix)
 }
 
+// hmacAlgExpected is the alg of an HMAC key with hash, or "" when there is
+// none.
 func hmacAlgExpected(hash string) string {
-	return "HS" + strings.TrimPrefix(hash, "SHA-")
+	bits := jwaHashSuffix(hash)
+	if bits == "" {
+		return ""
+	}
+	return "HS" + bits
 }

@@ -537,15 +537,20 @@ var supportedAlgorithms = {
 		'Argon2i': 'Algorithm',
 		'Argon2id': 'Algorithm'
 	},
-	wrapKey: { 'AES-KW': 'Algorithm', 'AES-OCB': 'AeadParams', 'ChaCha20-Poly1305': 'AeadParams' },
-	unwrapKey: { 'AES-KW': 'Algorithm', 'AES-OCB': 'AeadParams', 'ChaCha20-Poly1305': 'AeadParams' },
-	encapsulateKey: kemAlgorithms,
-	encapsulateBits: kemAlgorithms,
-	decapsulateKey: kemAlgorithms,
-	decapsulateBits: kemAlgorithms,
-	getPublicKey: {
+	// The other encryption algorithms wrap and unwrap keys with their
+	// encrypt and decrypt operations.
+	wrapKey: { 'AES-KW': 'Algorithm' },
+	unwrapKey: { 'AES-KW': 'Algorithm' },
+	encapsulate: kemAlgorithms,
+	decapsulate: kemAlgorithms,
+	'get shared key length': kemAlgorithms,
+	// Only SubtleCrypto.supports() normalizes for exportKey (and
+	// getPublicKey): exportKey() uses the key's algorithm.
+	exportKey: {
 		'RSASSA-PKCS1-v1_5': 'Algorithm', 'RSA-PSS': 'Algorithm', 'RSA-OAEP': 'Algorithm',
 		'ECDSA': 'Algorithm', 'ECDH': 'Algorithm', 'Ed25519': 'Algorithm', 'X25519': 'Algorithm',
+		'AES-CTR': 'Algorithm', 'AES-CBC': 'Algorithm', 'AES-GCM': 'Algorithm', 'AES-KW': 'Algorithm', 'HMAC': 'Algorithm',
+		'AES-OCB': 'Algorithm', 'ChaCha20-Poly1305': 'Algorithm', 'KMAC128': 'Algorithm', 'KMAC256': 'Algorithm',
 		'ML-DSA-44': 'Algorithm', 'ML-DSA-65': 'Algorithm', 'ML-DSA-87': 'Algorithm',
 		'ML-KEM-512': 'Algorithm', 'ML-KEM-768': 'Algorithm', 'ML-KEM-1024': 'Algorithm',
 		'MLKEM768-P256': 'Algorithm', 'MLKEM768-X25519': 'Algorithm', 'MLKEM1024-P384': 'Algorithm'
@@ -1008,6 +1013,7 @@ function checkKeyType(slots, type) {
 // The encrypt and decrypt operations of the encryption algorithms, which
 // wrapKey and unwrapKey also use.
 function cipher(normalized, slots, bytes, encrypt) {
+	runParameterSteps(encrypt ? 'encrypt' : 'decrypt', normalized, null);
 	if (normalized.name === 'RSA-OAEP') {
 		checkKeyType(slots, encrypt ? 'public' : 'private');
 		return (encrypt ? go.rsaEncrypt : go.rsaDecrypt)(slots.type, slots.material, bytes,
@@ -1030,11 +1036,11 @@ function signatureHash(normalized, slots) {
 // of bits.
 function deriveBits(normalized, slots, length) {
 	var name = normalized.name;
+	runParameterSteps('deriveBits', normalized, length);
 	var publicMaterial = null;
 	if (name === 'ECDH' || name === 'X25519') {
 		checkKeyType(slots, 'private');
 		var publicKey = keySlots(normalized['public']);
-		checkKeyType(publicKey, 'public');
 		if (publicKey.algorithm.name !== slots.algorithm.name) {
 			throw domException('InvalidAccessError', 'The public key is not a ' + name + ' key');
 		}
@@ -1042,8 +1048,6 @@ function deriveBits(normalized, slots, length) {
 			throw domException('InvalidAccessError', 'The public key is on a different curve');
 		}
 		publicMaterial = publicKey.material;
-	} else if (length === null || length % 8 !== 0) {
-		throw domException('OperationError', 'The length must be a multiple of 8');
 	}
 	var hash = normalized.hash !== undefined ? normalized.hash.name : '';
 	return go.deriveBits(name, slots.type, slots.material, length === null ? -1 : length, hash,
@@ -1052,36 +1056,390 @@ function deriveBits(normalized, slots, length) {
 		normalized.memory || 0, normalized.passes || 0, normalized.version === undefined ? -1 : normalized.version);
 }
 
-// The get key length operation of a derived key's algorithm: null for HKDF,
-// PBKDF2 and Argon2, whose keys take what the derivation gives.
-function keyLength(normalized) {
-	switch (normalized.name) {
-	case 'AES-CTR':
-	case 'AES-CBC':
-	case 'AES-GCM':
-	case 'AES-KW':
-	case 'AES-OCB':
-		if (normalized.length !== 128 && normalized.length !== 192 && normalized.length !== 256) {
-			throw domException('OperationError', 'The AES key length must be 128, 192 or 256');
-		}
-		return normalized.length;
-	case 'ChaCha20-Poly1305':
-		return 256;
-	case 'KMAC128':
-		return normalized.length === undefined ? 128 : normalized.length;
-	case 'KMAC256':
-		return normalized.length === undefined ? 256 : normalized.length;
-	case 'HMAC':
-		if (normalized.length === undefined) {
-			var hash = normalized.hash.name;
-			if (hash === 'SHA-1' || hash === 'SHA-256') return 512;
-			if (hash === 'SHA-384' || hash === 'SHA-512') return 1024;
-			throw domException('NotSupportedError', 'The hash ' + hash + ' has no block size');
-		}
-		if (normalized.length === 0) throw typeError('The HMAC key length must not be zero');
-		return normalized.length;
+// --- Parameters ---
+
+// The hash functions of the keyed algorithms (HMAC, RSASSA-PKCS1-v1_5,
+// RSA-PSS, RSA-OAEP, ECDSA, HKDF and PBKDF2), with their output lengths and
+// the block sizes that are HMAC keys' default lengths (Table 2 of NIST SP
+// 800-224, and 512 bits for SHA-1). cSHAKE, TurboSHAKE and KangarooTwelve,
+// whose output length is a parameter, are digest algorithms only: the
+// Modern Algorithms draft does not expect another algorithm to use them.
+var keyedHashes = {
+	__proto__: null,
+	'SHA-1': { outputLength: 160, blockSize: 512 },
+	'SHA-256': { outputLength: 256, blockSize: 512 },
+	'SHA-384': { outputLength: 384, blockSize: 1024 },
+	'SHA-512': { outputLength: 512, blockSize: 1024 },
+	'SHA3-256': { outputLength: 256, blockSize: 1088 },
+	'SHA3-384': { outputLength: 384, blockSize: 832 },
+	'SHA3-512': { outputLength: 512, blockSize: 576 }
+};
+
+// The hash function of normalized's hash member, which a NotSupportedError
+// rejects when the algorithm cannot use it.
+function keyedHash(normalized) {
+	var hash = keyedHashes[normalized.hash.name];
+	if (hash === undefined) {
+		throw domException('NotSupportedError', normalized.name + ' cannot use the hash ' + normalized.hash.name);
 	}
+	return hash;
+}
+
+var namedCurves = ['P-256', 'P-384', 'P-521'];
+
+// The length in bits of an ECDH secret: the field element to octet string
+// conversion's for the curve (RFC 6090, 6.2).
+var ecdhSecretLengths = { __proto__: null, 'P-256': 256, 'P-384': 384, 'P-521': 528 };
+
+// The most bits PBKDF2 derives here (webcryptoMaxPBKDF2Bytes in
+// webcrypto_ops.go).
+var maxPBKDF2Length = 65536 * 8;
+
+// The value of a BigInteger, a big-endian Uint8Array, up to 2^31 - 1, and
+// Infinity above.
+function smallBigInteger(bytes) {
+	var value = 0;
+	for (var i = 0; i < bytes.length; i++) {
+		value = value * 256 + bytes[i];
+		if (value > 0x7fffffff) return Infinity;
+	}
+	return value;
+}
+
+function aesLength(normalized) {
+	if (normalized.length !== 128 && normalized.length !== 192 && normalized.length !== 256) {
+		throw domException('OperationError', 'The AES key length must be 128, 192 or 256');
+	}
+	return normalized.length;
+}
+
+function aesCtrParameters(normalized) {
+	if (normalized.counter.length !== 16) throw domException('OperationError', 'The counter must be 16 bytes');
+	if (normalized.length === 0 || normalized.length > 128) {
+		throw domException('OperationError', 'The counter length must be from 1 to 128 bits');
+	}
+}
+
+function aesCbcParameters(normalized) {
+	if (normalized.iv.length !== 16) throw domException('OperationError', 'The iv must be 16 bytes');
+}
+
+// The steps on AES-GCM's iv and additional data reject more than 2^64 - 1
+// bytes, which no buffer holds. GCM itself takes an iv of at least one bit
+// (NIST SP 800-38D, 5.2.1.1).
+function aesGcmIV(normalized) {
+	if (normalized.iv.length === 0) throw domException('OperationError', 'The iv must not be empty');
+}
+
+function aesGcmTagLength(normalized) {
+	var tagLength = normalized.tagLength;
+	if (tagLength !== undefined && tagLength !== 32 && tagLength !== 64 && tagLength !== 96 && tagLength !== 104 &&
+		tagLength !== 112 && tagLength !== 120 && tagLength !== 128) {
+		throw domException('OperationError', 'The tag length must be 32, 64, 96, 104, 112, 120 or 128');
+	}
+}
+
+// AES-OCB: this implementation, as OpenSSL, takes no empty nonce.
+function aesOcbParameters(normalized) {
+	if (normalized.iv.length === 0) throw domException('OperationError', 'The iv must not be empty');
+	if (normalized.iv.length > 15) throw domException('OperationError', 'The iv must be at most 15 bytes');
+	var tagLength = normalized.tagLength;
+	if (tagLength !== undefined && tagLength !== 64 && tagLength !== 96 && tagLength !== 128) {
+		throw domException('OperationError', 'The tag length must be 64, 96 or 128');
+	}
+}
+
+function chaChaParameters(normalized) {
+	if (normalized.iv.length !== 12) throw domException('OperationError', 'The iv must be 12 bytes');
+	if (normalized.tagLength !== undefined && normalized.tagLength !== 128) {
+		throw domException('OperationError', 'The tag length must be 128');
+	}
+}
+
+function ecdsaParameters(normalized) {
+	keyedHash(normalized);
+}
+
+function mldsaParameters(normalized) {
+	if (normalized.context !== undefined && normalized.context.length > 255) {
+		throw domException('OperationError', 'The context must be at most 255 bytes');
+	}
+}
+
+// This KMAC, cSHAKE and KMAC key are byte-oriented: the draft has such an
+// implementation reject a length that is not a whole number of bytes with
+// a NotSupportedError.
+function kmacParameters(normalized) {
+	if (normalized.outputLength % 8 !== 0) {
+		throw domException('NotSupportedError', 'The KMAC outputLength must be a multiple of 8');
+	}
+}
+
+function kmacKeyParameters(normalized) {
+	if (normalized.length !== undefined && normalized.length % 8 !== 0) {
+		throw domException('NotSupportedError', 'The KMAC key length must be a multiple of 8');
+	}
+}
+
+function cShakeParameters(normalized) {
+	if (normalized.outputLength % 8 !== 0) {
+		throw domException('NotSupportedError', 'The cSHAKE outputLength must be a multiple of 8');
+	}
+}
+
+function turboShakeParameters(normalized) {
+	if (normalized.outputLength === 0 || normalized.outputLength % 8 !== 0) {
+		throw domException('OperationError', 'The outputLength must be a positive multiple of 8');
+	}
+	var domainSeparation = normalized.domainSeparation === undefined ? 0x1f : normalized.domainSeparation;
+	if (domainSeparation < 0x01 || domainSeparation > 0x7f) {
+		throw domException('OperationError', 'The domainSeparation must be from 0x01 to 0x7F');
+	}
+}
+
+function kangarooTwelveParameters(normalized) {
+	if (normalized.outputLength === 0 || normalized.outputLength % 8 !== 0) {
+		throw domException('OperationError', 'The outputLength must be a positive multiple of 8');
+	}
+}
+
+// HMAC's generate key steps compute the key's length.
+function hmacKeyGenParameters(normalized) {
+	var hash = keyedHash(normalized);
+	if (normalized.length === undefined) return hash.blockSize;
+	if (normalized.length === 0) throw domException('OperationError', 'The HMAC key length must not be zero');
+	return normalized.length;
+}
+
+// https://w3c.github.io/webcrypto/#dfn-validate-rsa-key-generation-parameters,
+// after the limits of this implementation (those of Node, whose messages
+// these are): moduli of 512 to 16384 bits, public exponents of up to 2^31 - 1.
+function rsaKeyGenParameters(normalized) {
+	keyedHash(normalized);
+	var modulusLength = normalized.modulusLength;
+	var publicExponent = smallBigInteger(copyBytes(normalized.publicExponent));
+	if (modulusLength < 512) throw domException('OperationError', 'algorithm.modulusLength must be at least 512');
+	if (modulusLength > 16384) throw domException('OperationError', 'modulusLength must be from 512 to 16384');
+	if (publicExponent > 0x7fffffff) {
+		throw domException('OperationError', 'algorithm.publicExponent must be at most 2^31 - 1');
+	}
+	if (modulusLength < 4 || publicExponent < 3 || publicExponent % 2 === 0 ||
+		publicExponent >= Math.pow(2, modulusLength) - 1) {
+		throw domException('OperationError', 'algorithm.publicExponent is not valid for the modulus length');
+	}
+}
+
+function ecParameters(normalized) {
+	if (namedCurves.indexOf(normalized.namedCurve) < 0) {
+		throw domException('NotSupportedError', "The named curve '" + normalized.namedCurve + "' is not supported");
+	}
+}
+
+function rsaImportParameters(normalized) {
+	keyedHash(normalized);
+}
+
+function hmacImportParameters(normalized) {
+	keyedHash(normalized);
+	if (normalized.length === 0) throw domException('DataError', 'The HMAC key length must not be zero');
+}
+
+// ECDH and X25519: the checks of the public member and of the length.
+function ecdhParameters(normalized, length) {
+	var publicKey = keySlots(normalized['public']);
+	if (publicKey.type !== 'public') throw domException('InvalidAccessError', 'The public member is not a public key');
+	if (publicKey.algorithm.name !== normalized.name) {
+		throw domException('InvalidAccessError', 'The public key is not a ' + normalized.name + ' key');
+	}
+	var maximumLength = normalized.name === 'X25519' ? 256 : ecdhSecretLengths[publicKey.algorithm.namedCurve];
+	if (length !== null && length > maximumLength) {
+		throw domException('OperationError', 'The length must be at most ' + maximumLength + ' bits');
+	}
+}
+
+function hkdfParameters(normalized, length) {
+	var hash = keyedHash(normalized);
+	if (length === null || length % 8 !== 0) throw domException('OperationError', 'The length must be a multiple of 8');
+	if (length > 255 * hash.outputLength) {
+		throw domException('OperationError', 'The length must be at most ' + 255 * hash.outputLength + ' bits');
+	}
+}
+
+function pbkdf2Parameters(normalized, length) {
+	keyedHash(normalized);
+	if (length !== null && length > maxPBKDF2Length) {
+		throw domException('OperationError', 'PBKDF2 derives at most ' + maxPBKDF2Length / 8 + ' bytes');
+	}
+	if (length === null || length % 8 !== 0) throw domException('OperationError', 'The length must be a multiple of 8');
+	if (normalized.iterations === 0) throw domException('OperationError', 'The iterations must not be zero');
+}
+
+function argon2Parameters(normalized, length) {
+	if (length === null || length < 32 || length % 8 !== 0) {
+		throw domException('OperationError', 'The length must be a multiple of 8 of at least 32');
+	}
+	if (normalized.version !== undefined && normalized.version !== 0x13) {
+		throw domException('OperationError', 'The Argon2 version must be 19 (0x13)');
+	}
+	if (normalized.parallelism === 0 || normalized.parallelism > 16777215) {
+		throw domException('OperationError', 'The parallelism must be from 1 to 16777215');
+	}
+	if (normalized.memory < 8 * normalized.parallelism) {
+		throw domException('OperationError', 'The memory must be at least 8 times the parallelism');
+	}
+	if (normalized.passes === 0) throw domException('OperationError', 'The passes must not be zero');
+}
+
+// HMAC's get key length operation.
+function hmacKeyLength(normalized) {
+	var hash = keyedHash(normalized);
+	if (normalized.length === undefined) return hash.blockSize;
+	if (normalized.length === 0) throw typeError('The HMAC key length must not be zero');
+	return normalized.length;
+}
+
+function kmacKeyLength(normalized) {
+	if (normalized.length !== undefined) return normalized.length;
+	return normalized.name === 'KMAC128' ? 128 : 256;
+}
+
+function chaChaKeyLength() {
+	return 256;
+}
+
+// HKDF, PBKDF2 and Argon2 keys take what the derivation gives.
+function kdfKeyLength() {
 	return null;
+}
+
+// The steps of each algorithm's operations that read only the parameters:
+// those before the first step that uses a key, data or key data, generates
+// a key or returns a value, in the specification's order, after the limits
+// of this implementation. Each operation runs them first, and
+// SubtleCrypto.supports() runs nothing else, so the two agree:
+// https://wicg.github.io/webcrypto-modern-algos/#dfn-determine-support-from-operation-steps
+// The usages of generateKey are checked before these, by the method, as the
+// generate key operations check them first. The other operations' first
+// steps use the key or the data: export key, wrap key, unwrap key,
+// encapsulate and decapsulate.
+var signatureSteps = {
+	__proto__: null,
+	'ECDSA': ecdsaParameters,
+	'KMAC128': kmacParameters,
+	'KMAC256': kmacParameters,
+	'ML-DSA-44': mldsaParameters,
+	'ML-DSA-65': mldsaParameters,
+	'ML-DSA-87': mldsaParameters
+};
+var noParameterSteps = { __proto__: null };
+var parameterSteps = {
+	__proto__: null,
+	encrypt: {
+		__proto__: null,
+		'AES-CTR': aesCtrParameters,
+		'AES-CBC': aesCbcParameters,
+		'AES-GCM': function(normalized) {
+			aesGcmIV(normalized);
+			aesGcmTagLength(normalized);
+		},
+		'AES-OCB': aesOcbParameters,
+		'ChaCha20-Poly1305': chaChaParameters
+	},
+	decrypt: {
+		__proto__: null,
+		'AES-CTR': aesCtrParameters,
+		'AES-CBC': aesCbcParameters,
+		'AES-GCM': function(normalized) {
+			aesGcmTagLength(normalized);
+			aesGcmIV(normalized);
+		},
+		'AES-OCB': aesOcbParameters,
+		'ChaCha20-Poly1305': chaChaParameters
+	},
+	sign: signatureSteps,
+	verify: signatureSteps,
+	exportKey: noParameterSteps,
+	wrapKey: noParameterSteps,
+	unwrapKey: noParameterSteps,
+	encapsulate: noParameterSteps,
+	decapsulate: noParameterSteps,
+	digest: {
+		__proto__: null,
+		'cSHAKE128': cShakeParameters,
+		'cSHAKE256': cShakeParameters,
+		'TurboSHAKE128': turboShakeParameters,
+		'TurboSHAKE256': turboShakeParameters,
+		'KT128': kangarooTwelveParameters,
+		'KT256': kangarooTwelveParameters
+	},
+	generateKey: {
+		__proto__: null,
+		'RSASSA-PKCS1-v1_5': rsaKeyGenParameters,
+		'RSA-PSS': rsaKeyGenParameters,
+		'RSA-OAEP': rsaKeyGenParameters,
+		'ECDSA': ecParameters,
+		'ECDH': ecParameters,
+		'AES-CTR': aesLength,
+		'AES-CBC': aesLength,
+		'AES-GCM': aesLength,
+		'AES-KW': aesLength,
+		'AES-OCB': aesLength,
+		'HMAC': hmacKeyGenParameters,
+		'KMAC128': kmacKeyParameters,
+		'KMAC256': kmacKeyParameters
+	},
+	importKey: {
+		__proto__: null,
+		'RSASSA-PKCS1-v1_5': rsaImportParameters,
+		'RSA-PSS': rsaImportParameters,
+		'RSA-OAEP': rsaImportParameters,
+		'ECDSA': ecParameters,
+		'ECDH': ecParameters,
+		'HMAC': hmacImportParameters,
+		'KMAC128': kmacKeyParameters,
+		'KMAC256': kmacKeyParameters
+	},
+	deriveBits: {
+		__proto__: null,
+		'ECDH': ecdhParameters,
+		'X25519': ecdhParameters,
+		'HKDF': hkdfParameters,
+		'PBKDF2': pbkdf2Parameters,
+		'Argon2d': argon2Parameters,
+		'Argon2i': argon2Parameters,
+		'Argon2id': argon2Parameters
+	},
+	'get key length': {
+		__proto__: null,
+		'AES-CTR': aesLength,
+		'AES-CBC': aesLength,
+		'AES-GCM': aesLength,
+		'AES-KW': aesLength,
+		'AES-OCB': aesLength,
+		'HMAC': hmacKeyLength,
+		'KMAC128': kmacKeyLength,
+		'KMAC256': kmacKeyLength,
+		'ChaCha20-Poly1305': chaChaKeyLength,
+		'HKDF': kdfKeyLength,
+		'PBKDF2': kdfKeyLength,
+		'Argon2d': kdfKeyLength,
+		'Argon2i': kdfKeyLength,
+		'Argon2id': kdfKeyLength
+	}
+};
+
+// Runs the parameter steps of op for normalized's algorithm and returns
+// what they compute (an HMAC key's length, a derived key's length), or
+// undefined.
+function runParameterSteps(op, normalized, length) {
+	var steps = parameterSteps[op][normalized.name];
+	return steps === undefined ? undefined : steps(normalized, length);
+}
+
+// The get key length operation of a derived key's algorithm, whose steps all
+// read only the parameters: null for HKDF, PBKDF2 and Argon2.
+function keyLength(normalized) {
+	return runParameterSteps('get key length', normalized, null);
 }
 
 // The steps of an algorithm's import key operation that come before it reads
@@ -1129,6 +1487,7 @@ function importedAlgorithm(normalized, result) {
 // that follow it.
 function importKey(format, data, normalized, extractable, usages) {
 	var name = normalized.name;
+	runParameterSteps('importKey', normalized, null);
 	checkImport(name, format, data, extractable, usages);
 	var hash = normalized.hash !== undefined ? normalized.hash.name : '';
 	var length = normalized.length === undefined ? -1 : normalized.length;
@@ -1235,6 +1594,7 @@ subtleMethod('sign', 3, function(algorithm, key, data) {
 	var normalized = normalizeAlgorithm('sign', algorithm);
 	var bytes = copyBytes(data);
 	var slots = checkKeyFor(key, normalized, 'sign');
+	runParameterSteps('sign', normalized, null);
 	if (normalized.name !== 'HMAC' && normalized.name !== 'KMAC128' && normalized.name !== 'KMAC256') checkKeyType(slots, 'private');
 	return arrayBuffer(go.sign(normalized.name, slots.type, slots.material, bytes, signatureHash(normalized, slots),
 		normalized.saltLength || 0, normalized.customization || emptyBytes, normalized.context || emptyBytes,
@@ -1251,6 +1611,7 @@ subtleMethod('verify', 4, function(algorithm, key, signature, data) {
 	var signatureBytes = copyBytes(signature);
 	var bytes = copyBytes(data);
 	var slots = checkKeyFor(key, normalized, 'verify');
+	runParameterSteps('verify', normalized, null);
 	if (normalized.name !== 'HMAC' && normalized.name !== 'KMAC128' && normalized.name !== 'KMAC256') checkKeyType(slots, 'public');
 	return !!go.verify(normalized.name, slots.type, slots.material, signatureBytes, bytes,
 		signatureHash(normalized, slots), normalized.saltLength || 0, normalized.customization || emptyBytes,
@@ -1262,7 +1623,9 @@ subtleMethod('digest', 2, function(algorithm, data) {
 	algorithm = algorithmIdentifier(algorithm);
 	bufferSource(data, 'data');
 	var normalized = normalizeAlgorithm('digest', algorithm);
-	return arrayBuffer(go.digest(normalized.name, copyBytes(data), normalized.functionName || emptyBytes,
+	var bytes = copyBytes(data);
+	runParameterSteps('digest', normalized, null);
+	return arrayBuffer(go.digest(normalized.name, bytes, normalized.functionName || emptyBytes,
 		normalized.customization || emptyBytes, normalized.outputLength || 0,
 		normalized.domainSeparation === undefined ? 0x1f : normalized.domainSeparation));
 });
@@ -1276,7 +1639,9 @@ subtleMethod('generateKey', 3, function(algorithm, extractable, usages) {
 	var name = normalized.name;
 	var allowed = secretUsages[name] || publicUsages[name].concat(privateUsages[name]);
 	checkUsages(usages, allowed, name);
-	var length = normalized.length === undefined ? -1 : normalized.length;
+	// The parameter steps give AES and HMAC keys their lengths.
+	var length = runParameterSteps('generateKey', normalized, null);
+	if (length === undefined) length = normalized.length === undefined ? -1 : normalized.length;
 	var hash = normalized.hash !== undefined ? normalized.hash.name : '';
 	var result = go.generateKey(name, length, normalized.modulusLength || 0, normalized.publicExponent || emptyBytes,
 		hash, normalized.namedCurve || '');
@@ -1406,7 +1771,7 @@ subtleMethod('unwrapKey', 7, function(format, wrappedKey, unwrappingKey, unwrapA
 subtleMethod('encapsulateBits', 2, function(algorithm, encapsulationKey) {
 	algorithm = algorithmIdentifier(algorithm);
 	cryptoKey(encapsulationKey, 'encapsulationKey');
-	var normalized = normalizeAlgorithm('encapsulateBits', algorithm);
+	var normalized = normalizeAlgorithm('encapsulate', algorithm);
 	var slots = checkKeyFor(encapsulationKey, normalized, 'encapsulateBits');
 	checkKeyType(slots, 'public');
 	var result = go.encapsulate(normalized.name, slots.type, slots.material);
@@ -1418,7 +1783,7 @@ subtleMethod('decapsulateBits', 3, function(algorithm, decapsulationKey, ciphert
 	algorithm = algorithmIdentifier(algorithm);
 	cryptoKey(decapsulationKey, 'decapsulationKey');
 	bufferSource(ciphertext, 'ciphertext');
-	var normalized = normalizeAlgorithm('decapsulateBits', algorithm);
+	var normalized = normalizeAlgorithm('decapsulate', algorithm);
 	var bytes = copyBytes(ciphertext);
 	var slots = checkKeyFor(decapsulationKey, normalized, 'decapsulateBits');
 	checkKeyType(slots, 'private');
@@ -1431,7 +1796,7 @@ subtleMethod('encapsulateKey', 5, function(algorithm, encapsulationKey, sharedKe
 	sharedKeyAlgorithm = algorithmIdentifier(sharedKeyAlgorithm);
 	extractable = !!extractable;
 	usageValues = keyUsages(usageValues);
-	var normalized = normalizeAlgorithm('encapsulateKey', algorithm);
+	var normalized = normalizeAlgorithm('encapsulate', algorithm);
 	var shared = normalizeAlgorithm('importKey', sharedKeyAlgorithm);
 	var slots = checkKeyFor(encapsulationKey, normalized, 'encapsulateKey');
 	checkKeyType(slots, 'public');
@@ -1446,7 +1811,7 @@ subtleMethod('decapsulateKey', 6, function(algorithm, decapsulationKey, cipherte
 	sharedKeyAlgorithm = algorithmIdentifier(sharedKeyAlgorithm);
 	extractable = !!extractable;
 	usageValues = keyUsages(usageValues);
-	var normalized = normalizeAlgorithm('decapsulateKey', algorithm);
+	var normalized = normalizeAlgorithm('decapsulate', algorithm);
 	var shared = normalizeAlgorithm('importKey', sharedKeyAlgorithm);
 	var bytes = copyBytes(ciphertext);
 	var slots = checkKeyFor(decapsulationKey, normalized, 'decapsulateKey');
@@ -1469,6 +1834,127 @@ subtleMethod('getPublicKey', 2, function(key, usageValues) {
 	return createKey('public', true, slots.algorithm, usageIntersection(usageValues, allowed),
 		go.publicMaterial(slots.algorithm.name, slots.material));
 });
+
+// --- SubtleCrypto.supports() ---
+
+var hasOwnProperty = Object.prototype.hasOwnProperty;
+
+var supportsOperations = ['encrypt', 'decrypt', 'sign', 'verify', 'digest', 'generateKey', 'deriveKey', 'deriveBits',
+	'importKey', 'exportKey', 'wrapKey', 'unwrapKey', 'encapsulateKey', 'encapsulateBits', 'decapsulateKey',
+	'decapsulateBits', 'getPublicKey'];
+
+// The algorithm normalized, or null where normalizing throws.
+function tryNormalizeAlgorithm(op, alg) {
+	try {
+		return normalizeAlgorithm(op, alg);
+	} catch (e) {
+		return null;
+	}
+}
+
+// https://wicg.github.io/webcrypto-modern-algos/#dfn-determine-support-from-operation-steps
+function determineSupport(op, normalized, length) {
+	try {
+		runParameterSteps(op, normalized, length);
+	} catch (e) {
+		return false;
+	}
+	return true;
+}
+
+// https://wicg.github.io/webcrypto-modern-algos/#dfn-check-support-for-an-algorithm
+function checkSupport(op, alg, length) {
+	if (op === 'encapsulateKey' || op === 'encapsulateBits') op = 'encapsulate';
+	if (op === 'decapsulateKey' || op === 'decapsulateBits') op = 'decapsulate';
+	var normalized;
+	if (op === 'getPublicKey') {
+		// The algorithms that derive a public key from a private one are
+		// those whose keys come in pairs.
+		normalized = tryNormalizeAlgorithm('exportKey', alg);
+		return normalized !== null && call(hasOwnProperty, publicUsages, normalized.name);
+	}
+	normalized = tryNormalizeAlgorithm(op, alg);
+	if (normalized === null) {
+		if (op === 'wrapKey') return checkSupport('encrypt', alg, length);
+		if (op === 'unwrapKey') return checkSupport('decrypt', alg, length);
+		return false;
+	}
+	return determineSupport(op, normalized, length);
+}
+
+// Whether importing bits bits of key data in the "raw-secret" format can
+// succeed. The algorithms that take that format check only the length of
+// the data, so zero bytes of that length stand for all data of that length.
+function rawSecretImportPossible(normalized, bits) {
+	var name = normalized.name;
+	if (importFormats[name].indexOf('raw-secret') < 0) return false;
+	try {
+		go.importKey('raw-secret', new Uint8Array(bits / 8), name, normalized.hash !== undefined ? normalized.hash.name : '',
+			normalized.namedCurve || '', normalized.length === undefined ? -1 : normalized.length, false, '');
+	} catch (e) {
+		return false;
+	}
+	return true;
+}
+
+// The get shared key length operation: ML-KEM's and the hybrid KEMs' shared
+// keys are all 256 bits.
+function sharedKeyLength() {
+	return 256;
+}
+
+// https://wicg.github.io/webcrypto-modern-algos/#SubtleCrypto-method-supports
+function supportsWithLength(operation, algorithm, length) {
+	if (supportsOperations.indexOf(operation) < 0) return false;
+	return checkSupport(operation, algorithm, length);
+}
+
+function supportsWithAdditionalAlgorithm(operation, algorithm, additionalAlgorithm) {
+	if (supportsOperations.indexOf(operation) < 0) return false;
+	if (operation === 'deriveKey' || operation === 'unwrapKey') {
+		if (!checkSupport('importKey', additionalAlgorithm, null)) return false;
+	} else if (operation === 'wrapKey') {
+		if (!checkSupport('exportKey', additionalAlgorithm, null)) return false;
+	}
+	if (operation === 'encapsulateKey' || operation === 'decapsulateKey') {
+		var normalized = tryNormalizeAlgorithm('get shared key length', algorithm);
+		if (normalized === null) return false;
+		var bits = sharedKeyLength(normalized);
+		var normalizedAdditional = tryNormalizeAlgorithm('importKey', additionalAlgorithm);
+		if (normalizedAdditional === null) return false;
+		if (!determineSupport('importKey', normalizedAdditional, null)) return false;
+		if (!rawSecretImportPossible(normalizedAdditional, bits)) return false;
+	}
+	var length = null;
+	if (operation === 'deriveKey') {
+		if (!checkSupport('get key length', additionalAlgorithm, null)) return false;
+		// Normalized again, as the draft has it. Getters that answer
+		// differently the second time can still make it throw.
+		var lengthAlgorithm = tryNormalizeAlgorithm('get key length', additionalAlgorithm);
+		if (lengthAlgorithm === null || !determineSupport('get key length', lengthAlgorithm, null)) return false;
+		length = keyLength(lengthAlgorithm);
+		operation = 'deriveBits';
+	}
+	return checkSupport(operation, algorithm, length);
+}
+
+defineMethod(SubtleCrypto, 'supports', {
+	supports(operation, algorithm) {
+		var count = arguments.length;
+		requireArguments(count, 2, 'supports');
+		operation = webIDLString(operation);
+		algorithm = algorithmIdentifier(algorithm);
+		var last = arguments[2];
+		// WebIDL's overload resolution at the third argument: undefined,
+		// null and numbers are a length, anything else an additional
+		// algorithm.
+		if (count < 3 || last === undefined || last === null || typeof last === 'number') {
+			var length = last === undefined || last === null ? null : enforceRange(last, 4294967295, 'length');
+			return supportsWithLength(operation, algorithm, length);
+		}
+		return supportsWithAdditionalAlgorithm(operation, algorithm, algorithmIdentifier(last));
+	}
+}.supports);
 
 // --- Crypto ---
 

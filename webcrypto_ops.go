@@ -14,6 +14,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha3"
 	"crypto/sha512"
 	"crypto/subtle"
 	"crypto/x509"
@@ -33,6 +34,12 @@ func wcHashNew(name string) (func() hash.Hash, gocrypto.Hash, error) {
 		return sha512.New384, gocrypto.SHA384, nil
 	case "SHA-512":
 		return sha512.New, gocrypto.SHA512, nil
+	case "SHA3-256":
+		return func() hash.Hash { return sha3.New256() }, gocrypto.SHA3_256, nil
+	case "SHA3-384":
+		return func() hash.Hash { return sha3.New384() }, gocrypto.SHA3_384, nil
+	case "SHA3-512":
+		return func() hash.Hash { return sha3.New512() }, gocrypto.SHA3_512, nil
 	}
 	return nil, 0, fmt.Errorf("NotSupportedError: unsupported hash algorithm")
 }
@@ -82,16 +89,10 @@ func generateWebcryptoKey(alg string, length, bits int, expb []byte, hashName, c
 		}
 		return map[string]any{"type": "secret", "key": &webcryptoKey{secret: b}, "length": float64(length)}, nil
 	case "HMAC":
-		// length is -1 when the algorithm has none: the hash's block size.
-		if length == -1 {
-			if hashName == "SHA-384" || hashName == "SHA-512" {
-				length = 1024
-			} else {
-				length = 512
-			}
-		}
+		// The script passes the length: the parameters', else the hash's
+		// block size (hmacKeyGenParameters in webcrypto.go).
 		if length <= 0 {
-			return nil, wcOpError("the HMAC key length must not be zero")
+			return nil, wcOpError("the HMAC key length must be positive")
 		}
 		// A length that is not a whole number of bytes leaves the last
 		// bits of the key zero, as importKey does.
@@ -977,7 +978,10 @@ func importWebcrypto(format string, keyData any, alg, hashName, curveName string
 			}
 			bits := len(raw) * 8
 			if alg == "HMAC" {
-				if av, _ := jwkString(j, "alg"); av != "" && av != hmacAlgExpected(hashName) {
+				// The standard checks alg for SHA-1 and SHA-2 only: no
+				// specification gives HMAC with another hash an alg.
+				want := hmacAlgExpected(hashName)
+				if av, _ := jwkString(j, "alg"); want != "" && av != "" && av != want {
 					return nil, wcDataError("JWK alg does not match the algorithm")
 				}
 			} else if strings.HasPrefix(alg, "AES") || alg == "ChaCha20-Poly1305" || alg == "KMAC128" || alg == "KMAC256" {
@@ -1162,7 +1166,10 @@ func exportJWK(typ string, k *webcryptoKey, alg, hashName, curveName, usagesCSV 
 		j["kty"] = "oct"
 		j["k"] = b64uEncode(k.secret)
 		if alg == "HMAC" {
-			j["alg"] = hmacAlgExpected(hashName)
+			// HMAC with a hash that has no alg (SHA-3) exports none.
+			if av := hmacAlgExpected(hashName); av != "" {
+				j["alg"] = av
+			}
 		} else {
 			j["alg"] = symmetricJWKAlgExpected(alg, len(k.secret)*8)
 		}
@@ -1172,7 +1179,13 @@ func exportJWK(typ string, k *webcryptoKey, alg, hashName, curveName, usagesCSV 
 			pub = &k.rsaPriv.PublicKey
 		}
 		j["kty"] = "RSA"
-		j["alg"] = rsaAlgExpected(alg, hashName)
+		// No specification gives RSA with SHA-3 an alg, and the standard
+		// has the export fail then.
+		av := rsaAlgExpected(alg, hashName)
+		if av == "" {
+			return nil, fmt.Errorf("NotSupportedError: an %s key whose hash is %s has no JSON Web Key alg", alg, hashName)
+		}
+		j["alg"] = av
 		j["n"] = b64uEncode(bigIntBytes(pub.N))
 		j["e"] = b64uEncode(rsaPublicExponentBytes(pub.E))
 		if priv := k.rsaPriv; priv != nil {
