@@ -1,13 +1,16 @@
 package registry
 
 import (
+	"cmp"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -61,10 +64,11 @@ type npmrcFixture struct {
 		Results []string
 	}
 	// Braces are minimatch's brace expansions of patterns, without
-	// duplicates.
+	// duplicates, and glob's where its limit makes them differ.
 	Braces []struct {
 		Pattern string
-		Result  []string
+		braceDigest
+		Glob *braceDigest
 	}
 	// Canon is Canonicalize's unit and result, where they differ, for a
 	// regular expression with the i flag and without the u flag.
@@ -280,7 +284,7 @@ func TestMinimatchAsNpm(t *testing.T) {
 	for _, c := range fx.Minimatch {
 		for i := range 8 {
 			dot, partial, nocase := i&4 != 0, i&2 != 0, i&1 != 0
-			m, err := compileGlobSet(c.Pattern, dot, nocase)
+			m, err := compileGlobSet(c.Pattern, dot, nocase, minimatchBraceMax)
 			if err != nil {
 				t.Fatalf("%q: %v", c.Pattern, err)
 			}
@@ -313,7 +317,7 @@ func TestMinimatchAsNpm(t *testing.T) {
 		t.Logf("zcanon.go for npmrc.json's canon:\n%s", canonRangesSource(canon))
 	}
 	for _, c := range fx.Classes {
-		m, err := compileGlobSet(c.Pattern, true, true)
+		m, err := compileGlobSet(c.Pattern, true, true, minimatchBraceMax)
 		if err != nil {
 			t.Fatalf("%q: %v", c.Pattern, err)
 		}
@@ -338,26 +342,73 @@ func TestMinimatchAsNpm(t *testing.T) {
 	}
 }
 
+// braceDigest is an expansion: its patterns, or for a long one their
+// number and the SHA-256 of the patterns joined by NULs.
+type braceDigest struct {
+	Result []string
+	Count  int
+	SHA256 string
+}
+
+func (d braceDigest) equal(got []string) bool {
+	if d.SHA256 == "" {
+		return slices.Equal(got, d.Result) || len(got) == 0 && len(d.Result) == 0
+	}
+	sum := sha256.Sum256([]byte(strings.Join(got, "\x00")))
+	return len(got) == d.Count && hex.EncodeToString(sum[:]) == d.SHA256
+}
+
 // TestBraceExpandAsNpm checks the port of brace-expansion against
-// minimatch's braceExpand.
+// minimatch's braceExpand, with minimatch's limit and with glob's.
 func TestBraceExpandAsNpm(t *testing.T) {
 	fx, _ := readNPMRCFixture(t)
 	if len(fx.Braces) == 0 {
 		t.Fatal("no brace expansions in npmrc.json")
 	}
 	for _, c := range fx.Braces {
-		got, err := braceExpand(c.Pattern)
-		if err != nil {
-			t.Errorf("braceExpand(%q): %v", c.Pattern, err)
-			continue
-		}
-		if !slices.Equal(got, c.Result) && !(len(got) == 0 && len(c.Result) == 0) {
-			t.Errorf("braceExpand(%q) = %q, want %q", c.Pattern, got, c.Result)
+		for _, x := range []struct {
+			max  int
+			want braceDigest
+		}{{minimatchBraceMax, c.braceDigest}, {globBraceMax, *cmp.Or(c.Glob, &c.braceDigest)}} {
+			got, err := braceExpand(c.Pattern, x.max)
+			if err != nil {
+				t.Errorf("braceExpand(%.80q, %d): %v", c.Pattern, x.max, err)
+				continue
+			}
+			if !x.want.equal(got) {
+				t.Errorf("braceExpand(%.80q, %d) = %d patterns %.100q, want npm's %d %.100q", c.Pattern, x.max, len(got), got, max(x.want.Count, len(x.want.Result)), x.want.Result)
+			}
 		}
 	}
-	for _, p := range []string{"{1..20000}", "{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}{o,p}{q,r}{s,t}{u,v}{w,x}{y,z}{0,1}"} {
-		if _, err := braceExpand(p); !errors.Is(err, errBraceLimit) {
-			t.Errorf("braceExpand(%q): %v, want the limit's error", p, err)
+	// brace-expansion's placeholders, of a random length, decide where npm
+	// cuts this expansion short (72,929 patterns in one run).
+	if _, err := braceExpand("{}{1..100000}", minimatchBraceMax); !errors.Is(err, errBraceLength) {
+		t.Errorf("braceExpand of {} and 100,000 numbers: %v, want errBraceLength", err)
+	}
+}
+
+// TestWorkspacePatternLength checks minimatch's limit on the length of a
+// pattern: glob refuses a pattern with the slash mapWorkspaces adds past
+// 65,536 characters, and glob's Ignore a negated pattern past it.
+func TestWorkspacePatternLength(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "packages", "a")
+	writeNpmrc(t, filepath.Join(dir, "package.json"), `{"name":"a"}`)
+	for _, c := range []struct {
+		pattern string
+		fails   bool
+	}{
+		{strings.Repeat("1", 65535), false},
+		{strings.Repeat("1", 65536), true},
+		{"!" + strings.Repeat("1", 65536), false},
+		{"!" + strings.Repeat("1", 65537), true},
+	} {
+		in, err := isWorkspace(root, []any{"packages/*", c.pattern}, dir)
+		if c.fails && !errors.Is(err, errPatternLength) || !c.fails && (err != nil || !in) {
+			t.Errorf("a pattern of %d characters: %v, %v", len(c.pattern), in, err)
 		}
 	}
 }

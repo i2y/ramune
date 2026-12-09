@@ -25,9 +25,11 @@ import (
 // other syntax (extglobs, POSIX classes, escapes, comments, . or ..
 // segments) is an error, as Ramune cannot tell what npm would make of it.
 //
-// Two of npm's errors are not found: mapWorkspaces reads the package.json
+// Some of npm's errors are not found: mapWorkspaces reads the package.json
 // of every workspace, and fails when one does not parse or two have the
-// same name; Ramune reads only the directory's own.
+// same name, where Ramune reads only the directory's own; and V8 cannot
+// compile the regular expressions of some very long patterns (on macOS
+// and Windows, a negated pattern with 32,767 letters in a row).
 
 // errGlobSyntax is a workspaces pattern whose syntax Ramune does not match.
 var errGlobSyntax = errors.New("uses glob syntax that ramune does not support")
@@ -62,22 +64,45 @@ func (s globSet) match(f string, partial bool) bool {
 	return false
 }
 
+// maxPatternLength is minimatch's limit on the length of a pattern, past
+// which it throws.
+const maxPatternLength = 64 * 1024
+
+var (
+	// errPatternLength is a pattern that minimatch refuses for its length.
+	errPatternLength = errors.New("is longer than 65,536 characters, which npm refuses")
+	// errGlobAbsolute is a pattern that expands to an absolute path, which
+	// glob matches outside the project.
+	errGlobAbsolute = errors.New("expands to an absolute path, which ramune does not support")
+)
+
 // compileGlobSet compiles pattern as minimatch does with the dot and
-// nocase options: the empty pattern, which matches the empty path, or the
-// patterns of its brace expansions.
-func compileGlobSet(pattern string, dot, nocase bool) (globSet, error) {
+// nocase options and braceMax as braceExpandMax: the empty pattern, which
+// matches the empty path, or the patterns of its brace expansions. Of
+// those, "/" is left out: glob finds the file system's root with it, which
+// mapWorkspaces joins to the project's directory, so it names the project
+// itself, never a directory below it.
+func compileGlobSet(pattern string, dot, nocase bool, braceMax int) (globSet, error) {
 	switch {
+	case utf16Len(pattern) > maxPatternLength:
+		return nil, errPatternLength
 	case pattern == "":
 		return globSet{{empty: true}}, nil
 	case strings.HasPrefix(pattern, "#"), strings.Contains(pattern, `\`):
 		return nil, errGlobSyntax
 	}
-	globs, err := braceExpand(pattern)
+	globs, err := braceExpand(pattern, braceMax)
 	if err != nil {
 		return nil, err
 	}
 	set := make(globSet, 0, len(globs))
 	for _, g := range globs {
+		switch {
+		case g == "/":
+			continue
+		case strings.HasPrefix(g, "/"), globDrive(g):
+			return nil, errGlobAbsolute
+		}
 		m, err := compileGlob(g, dot, nocase)
 		if err != nil {
 			return nil, err
@@ -85,6 +110,14 @@ func compileGlobSet(pattern string, dot, nocase bool) (globSet, error) {
 		set = append(set, m)
 	}
 	return set, nil
+}
+
+// globDrive is whether glob takes the first part of g for a drive: on
+// Windows, a letter and a colon.
+func globDrive(g string) bool {
+	first, _, _ := strings.Cut(g, "/")
+	return runtime.GOOS == "windows" && len(first) == 2 && first[1] == ':' &&
+		('a' <= first[0] && first[0] <= 'z' || 'A' <= first[0] && first[0] <= 'Z')
 }
 
 // compileGlob compiles a pattern of a brace expansion, as minimatch does
@@ -647,7 +680,7 @@ func newGlobIgnore(patterns []string, nocase bool) (*globIgnore, error) {
 			// An empty pattern has no pattern sets.
 			continue
 		}
-		set, err := compileGlobSet(p, true, nocase)
+		set, err := compileGlobSet(p, true, nocase, minimatchBraceMax)
 		if err != nil {
 			return nil, fmt.Errorf("workspaces pattern %q %w", "!"+p, err)
 		}
@@ -776,12 +809,17 @@ func workspacePatterns(ws any) (patterns, negated []string, err error) {
 	if !ok {
 		return nil, nil, errors.New("workspaces config expects an Array")
 	}
+	compiled := map[string]globSet{}
 	compile := func(p string) (globSet, error) {
-		m, err := compileGlobSet(p, false, false)
-		if err != nil {
-			err = fmt.Errorf("workspaces pattern %q %w", p, err)
+		if m, ok := compiled[p]; ok {
+			return m, nil
 		}
-		return m, err
+		m, err := compileGlobSet(p, false, false, minimatchBraceMax)
+		if err != nil {
+			return nil, fmt.Errorf("workspaces pattern %q %w", p, err)
+		}
+		compiled[p] = m
+		return m, nil
 	}
 	for _, v := range list {
 		pattern, ok := v.(string)
@@ -839,9 +877,11 @@ var globNocase = runtime.GOOS == "darwin" || runtime.GOOS == "windows"
 // Windows glob finds entries without regard to case (and, for a name after
 // **, to Unicode normalization), but mapWorkspaces then keeps only what a
 // pattern matches as it is written and npm compares paths as strings, so
-// case matters to whether dir is listed. Ramune leaves out one corner of
+// case matters to whether dir is listed. Ramune leaves out two corners of
 // that: a directory that glob finds only without regard to case, but that
-// another pattern matches in part.
+// another pattern matches in part; and one whose name the patterns also
+// spell in another case (as {A..z} does), which glob may list under that
+// spelling, so that npm does not list dir.
 func isWorkspace(root string, ws any, dir string) (bool, error) {
 	patterns, negated, err := workspacePatterns(ws)
 	if err != nil || len(patterns) == 0 {
@@ -851,6 +891,20 @@ func isWorkspace(root string, ws any, dir string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	// glob compiles every pattern, with the slash that mapWorkspaces adds
+	// so that it matches directories, before it walks.
+	walks := make([]globSet, 0, len(patterns))
+	for _, p := range patterns {
+		gp := p
+		if !strings.HasSuffix(gp, "/") {
+			gp += "/"
+		}
+		set, err := compileGlobSet(gp, false, false, globBraceMax)
+		if err != nil {
+			return false, fmt.Errorf("workspaces pattern %q %w", p, err)
+		}
+		walks = append(walks, set)
+	}
 	r, err := filepath.Rel(root, dir)
 	if err != nil {
 		return false, nil
@@ -858,27 +912,13 @@ func isWorkspace(root string, ws any, dir string) (bool, error) {
 	rel := strings.Split(filepath.ToSlash(r), "/")
 	relPath := strings.Join(rel, "/")
 	found := false
-	for _, p := range patterns {
-		if p == "" {
-			// glob("/"), the file system's root.
-			continue
-		}
-		gp := p
-		if !strings.HasSuffix(gp, "/") {
-			gp += "/"
-		}
-		set, err := compileGlobSet(gp, false, false)
-		if err != nil {
-			return false, fmt.Errorf("workspaces pattern %q %w", p, err)
-		}
+walk:
+	for _, set := range walks {
 		for _, gm := range set {
 			if globHas(rel, gm, ign) {
 				found = true
-				break
+				break walk
 			}
-		}
-		if found {
-			break
 		}
 	}
 	if !found {
@@ -888,7 +928,7 @@ func isWorkspace(root string, ws any, dir string) (bool, error) {
 	// that has a package.json.
 	kept := false
 	for _, p := range patterns {
-		pm, _ := compileGlobSet(p, false, false)
+		pm, _ := compileGlobSet(p, false, false, minimatchBraceMax)
 		if pm.match(relPath, true) {
 			kept = true
 			break

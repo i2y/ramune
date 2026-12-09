@@ -109,7 +109,7 @@ removed 1 package in 36ms
 - `https-proxy`、`proxy`、`noproxy`。設定がなければ、環境変数 `https_proxy`、`http_proxy`、`proxy`、`no_proxy` を npm と同じように読みます。使えるプロキシは http、https、socks5 です。
 - `replace-registry-host`。tarball の URL を、npm と同じように、設定したレジストリへ移します。既定で移すのは `registry.npmjs.org` の URL です。
 
-レジストリを指定しない認証情報（単独の `_authToken`、`_auth`、`username`、`_password`）は、npm と同じく拒否します。読めないファイルや受け付けない値について npm は警告を出して無視しますが、Ramune はエラーで止まります。`workspaces` のパターンが、名前、`*`、`?`、`**`、文字クラス、波括弧以外の glob の構文（extglob やバックスラッシュによるエスケープなど）を使っているときもエラーで止まります。npm がどのディレクトリに一致させるかを判断できないためです。
+レジストリを指定しない認証情報（単独の `_authToken`、`_auth`、`username`、`_password`）は、npm と同じく拒否します。読めないファイルや受け付けない値について npm は警告を出して無視しますが、Ramune はエラーで止まります。`workspaces` のパターンが、名前、`*`、`?`、`**`、文字クラス、波括弧以外の glob の構文（extglob やバックスラッシュによるエスケープなど）を使っているときや、波括弧の展開が絶対パスになるときもエラーで止まります。npm がどのディレクトリに一致させるかを判断できないためです。
 
 ## ramune x でパッケージのコマンドを実行する {#run-a-packages-command-with-ramune-x}
 

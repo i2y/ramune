@@ -2,32 +2,53 @@ package registry
 
 import (
 	"errors"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
 )
 
-// This file is brace-expansion 5.0.12, which minimatch 10 expands braces
-// with, for patterns without backslashes, which Ramune refuses. Where
-// brace-expansion would cut an expansion short (more than braceMax
-// results, or nesting or rewriting past its limits), Ramune stops with an
-// error instead.
+// This file is brace-expansion 5.0.12 and balanced-match 4.0.4, with which
+// minimatch 10 expands braces, for the patterns Ramune accepts (no
+// backslashes, no NUL characters). It keeps brace-expansion's limits: an
+// expansion stops at a number of results (100,000 for minimatch, 10,000
+// for glob's patterns) or 4,000,000 characters, and past 1,000 levels of
+// nesting or 1,000 rewrites of {a},b} the rest of a pattern stays as it
+// is. Lengths are JavaScript's, in UTF-16 code units,
+// and the numbers of sequences are JavaScript's numbers.
+//
+// brace-expansion holds the braces that do not expand as placeholders of
+// a random length. Where that length decides whether an expansion reaches
+// the limit on characters, npm's patterns are random, and braceExpand
+// returns errBraceLength.
 
-// errBraceLimit is a pattern whose braces expand past the limits.
-var errBraceLimit = errors.New("expands to too many patterns")
+// errBraceLength is a pattern whose expansion npm cuts short at a random
+// point, or not at all.
+var errBraceLength = errors.New("expands to so many characters that npm cuts its expansion short at random")
 
 const (
-	braceMax         = 10_000 // brace-expansion's is 100,000
+	// minimatchBraceMax is brace-expansion's limit on the number of
+	// results, which minimatch keeps; globBraceMax is glob's, which glob
+	// gives the minimatch of each pattern it walks (braceExpandMax).
+	minimatchBraceMax = 100_000
+	globBraceMax      = 10_000
+
 	braceMaxLength   = 4_000_000
 	braceMaxDepth    = 1_000
 	braceMaxRewrites = 1_000
 )
 
-// The placeholders of braces that do not expand: brace-expansion's are
-// random, and Ramune refuses patterns with NUL characters.
+// braceOpen and braceClose stand for brace-expansion's placeholders, which
+// are '\0OPEN' and '\0CLOSE', String(Math.random()) and '\0': 1 to 24
+// characters longer than these. Ramune refuses patterns with NUL
+// characters, so none holds them.
 const (
 	braceOpen  = "\x00OPEN\x00"
 	braceClose = "\x00CLOSE\x00"
+	// The shortest and the longest String(Math.random()): "0", and
+	// "0.00000" followed by 17 digits.
+	braceRandomLo = 1
+	braceRandomHi = 24
 )
 
 var (
@@ -35,10 +56,11 @@ var (
 	braceAlphaSequence   = regexp.MustCompile(`^[a-zA-Z]\.\.[a-zA-Z](?:\.\.-?\d+)?$`)
 )
 
-// braceExpand is minimatch's braceExpand: the pattern itself when no
-// '{' is followed by a '}' with no '{' or line terminator between them,
-// else brace-expansion's expand, without duplicates.
-func braceExpand(pattern string) ([]string, error) {
+// braceExpand is minimatch's braceExpand, without duplicates as a
+// Minimatch keeps it: the pattern itself when no '{' is followed by a '}'
+// with no '{' or line terminator between them, else brace-expansion's
+// expand with up to max results.
+func braceExpand(pattern string, max int) ([]string, error) {
 	if !hasBraceSet(pattern) {
 		return []string{pattern}, nil
 	}
@@ -50,12 +72,12 @@ func braceExpand(pattern string) ([]string, error) {
 	if strings.HasPrefix(str, "{}") {
 		str = braceOpen + braceClose + str[2:]
 	}
-	e := &braceExpander{}
+	e := &braceExpander{max: max}
 	out := e.expand(str, 0, true)
-	if e.cut {
-		return nil, errBraceLimit
+	if e.random {
+		return nil, errBraceLength
 	}
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(out))
 	globs := make([]string, 0, len(out))
 	for _, s := range out {
 		s = strings.ReplaceAll(strings.ReplaceAll(s, braceOpen, "{"), braceClose, "}")
@@ -91,33 +113,58 @@ func lineTerminatorAt(s string, i int) bool {
 	return s[i] == '\n' || s[i] == '\r' || strings.HasPrefix(s[i:], " ") || strings.HasPrefix(s[i:], " ")
 }
 
-// braceExpander expands braces; cut records that a limit cut an expansion
-// short.
+// braceLen is the JavaScript length of strings that may hold
+// placeholders: lo with the shortest placeholders, hi with the longest.
+type braceLen struct{ lo, hi int }
+
+func (l braceLen) plus(m braceLen) braceLen {
+	return braceLen{l.lo + m.lo, l.hi + m.hi}
+}
+
+func braceLength(s string) braceLen {
+	n := utf16Len(s)
+	p := strings.Count(s, braceOpen) + strings.Count(s, braceClose)
+	return braceLen{n + p*braceRandomLo, n + p*braceRandomHi}
+}
+
+// braceExpander expands braces into up to max results; random records a
+// length that the placeholders' length decides.
 type braceExpander struct {
-	cut bool
+	max    int
+	random bool
+}
+
+// over is whether brace-expansion finds a length past braceMaxLength.
+// Every such test whose answer the placeholders' length does not decide
+// is answered alike for every length, so brace-expansion then takes the
+// same steps as Ramune.
+func (e *braceExpander) over(l braceLen) bool {
+	if l.lo <= braceMaxLength && l.hi > braceMaxLength {
+		e.random = true
+	}
+	return l.lo > braceMaxLength
 }
 
 // combine is brace-expansion's combine: acc[a] + pre + values[v] for every
-// combination.
+// combination, up to e.max results and braceMaxLength characters.
 func (e *braceExpander) combine(acc []string, pre string, values []string, dropEmpties bool) []string {
 	out := []string{}
-	length := 0
+	var length braceLen
 	for _, a := range acc {
 		for _, v := range values {
-			if len(out) >= braceMax {
-				e.cut = true
+			if len(out) >= e.max {
 				return out
 			}
 			s := a + pre + v
 			if dropEmpties && s == "" {
 				continue
 			}
-			if length+len(s) > braceMaxLength {
-				e.cut = true
+			l := length.plus(braceLength(s))
+			if e.over(l) {
 				return out
 			}
 			out = append(out, s)
-			length += len(s)
+			length = l
 		}
 	}
 	return out
@@ -125,8 +172,8 @@ func (e *braceExpander) combine(acc []string, pre string, values []string, dropE
 
 // expand is brace-expansion's expand_.
 func (e *braceExpander) expand(str string, depth int, isTop bool) []string {
+	// Past the depth, the rest stays as it is.
 	if depth > braceMaxDepth {
-		e.cut = true
 		return []string{str}
 	}
 	acc := []string{""}
@@ -151,15 +198,11 @@ func (e *braceExpander) expand(str string, depth int, isTop bool) []string {
 		isSequence := isAlpha || braceNumericSequence.MatchString(body)
 		if !isSequence && !strings.Contains(body, ",") {
 			// {a},b}
-			if braceRewrites(post) {
-				if rewrites >= braceMaxRewrites {
-					e.cut = true
-				} else {
-					rewrites++
-					str = pre + "{" + body + braceClose + post
-					isTop = true
-					continue
-				}
+			if rewrites < braceMaxRewrites && braceRewrites(post) {
+				rewrites++
+				str = pre + "{" + body + braceClose + post
+				isTop = true
+				continue
 			}
 			return e.combine(acc, pre+"{"+body+"}"+post, []string{""}, dropEmpties)
 		}
@@ -188,6 +231,7 @@ func (e *braceExpander) expand(str string, depth int, isTop bool) []string {
 					continue
 				}
 			}
+			// The values that combine would drop count against no limit.
 			dropsEmpties := dropEmpties && post == "" && pre == ""
 			for _, a := range acc {
 				if a != "" {
@@ -196,19 +240,22 @@ func (e *braceExpander) expand(str string, depth int, isTop bool) []string {
 				}
 			}
 			values = []string{}
-			length := 0
+			var length braceLen
 		parts:
 			for _, part := range n {
 				for _, v := range e.expand(part, depth+1, false) {
 					if dropsEmpties && v == "" {
 						continue
 					}
-					if len(values) >= braceMax || length+len(v) > braceMaxLength {
-						e.cut = true
+					if len(values) >= e.max {
+						break parts
+					}
+					l := length.plus(braceLength(v))
+					if e.over(l) {
 						break parts
 					}
 					values = append(values, v)
-					length += len(v)
+					length = l
 				}
 			}
 		}
@@ -237,33 +284,15 @@ func braceRewrites(post string) bool {
 }
 
 // sequence is brace-expansion's expandSequence of a body such as 1..5,
-// 01..10..3 or a..e.
+// 01..10..3 or a..e, in JavaScript's numbers.
 func (e *braceExpander) sequence(body string, isAlpha bool) []string {
 	n := strings.Split(body, "..")
-	numeric := func(s string) (int, bool) {
-		if isAlpha && s[0] != '-' && (s[0] < '0' || s[0] > '9') {
-			return int(s[0]), true
-		}
-		// Integers past 2^53 lose precision in JavaScript.
-		v, err := strconv.Atoi(s)
-		return v, err == nil && -1<<53 < v && v < 1<<53
-	}
-	x, okx := numeric(n[0])
-	y, oky := numeric(n[1])
-	incr := 1
-	if len(n) == 3 {
-		v, ok := numeric(n[2])
-		if !ok {
-			e.cut = true
-			return nil
-		}
-		incr = max(v, -v, 1)
-	}
-	if !okx || !oky {
-		e.cut = true
-		return nil
-	}
+	x, y := braceNumeric(n[0]), braceNumeric(n[1])
 	width := max(len(n[0]), len(n[1]))
+	incr := 1.0
+	if len(n) == 3 {
+		incr = math.Max(math.Abs(braceNumeric(n[2])), 1)
+	}
 	reverse := y < x
 	if reverse {
 		incr = -incr
@@ -272,25 +301,27 @@ func (e *braceExpander) sequence(body string, isAlpha bool) []string {
 	for _, s := range n {
 		// /^-?0\d/
 		s = strings.TrimPrefix(s, "-")
-		if len(s) >= 2 && s[0] == '0' && s[1] >= '0' && s[1] <= '9' {
-			pad = true
-		}
+		pad = pad || len(s) > 1 && s[0] == '0' && '0' <= s[1] && s[1] <= '9'
 	}
 	out := []string{}
 	length := 0
-	for i := x; (!reverse && i <= y) || (reverse && i >= y); i += incr {
-		if len(out) >= braceMax {
-			e.cut = true
-			break
-		}
+	for i := x; (reverse && i >= y || !reverse && i <= y) && len(out) < e.max; i += incr {
 		var c string
 		if isAlpha {
-			c = string(rune(i))
-			if c == `\` {
+			// i stays between two letters' codes.
+			if c = string(rune(i)); c == `\` {
 				c = ""
 			}
 		} else {
-			c = strconv.Itoa(i)
+			// i is never NaN here: NaN ends the loop.
+			switch {
+			case math.IsInf(i, 1):
+				c = "Infinity"
+			case math.IsInf(i, -1):
+				c = "-Infinity"
+			default:
+				c = jsNumberToString(i)
+			}
 			if need := width - len(c); pad && need > 0 {
 				z := strings.Repeat("0", need)
 				if i < 0 {
@@ -301,13 +332,23 @@ func (e *braceExpander) sequence(body string, isAlpha bool) []string {
 			}
 		}
 		if length+len(c) > braceMaxLength {
-			e.cut = true
 			break
 		}
 		out = append(out, c)
 		length += len(c)
 	}
 	return out
+}
+
+// braceNumeric is brace-expansion's numeric: parseInt(s, 10) of a
+// sequence's number, ±Infinity past a float64's range, or the code of its
+// letter.
+func braceNumeric(s string) float64 {
+	if c := s[0]; c == '-' || '0' <= c && c <= '9' {
+		f, _ := strconv.ParseFloat(s, 64)
+		return f
+	}
+	return float64(s[0])
 }
 
 // braceCommaParts is brace-expansion's parseCommaParts: the body split at

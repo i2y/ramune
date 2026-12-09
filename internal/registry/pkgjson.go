@@ -148,7 +148,16 @@ func stringifyJSON(v any, gap string) string {
 	return b.String()
 }
 
-func utf16Len(s string) int { return len(utf16.Encode([]rune(s))) }
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		n++
+		if r > 0xFFFF {
+			n++
+		}
+	}
+	return n
+}
 
 func writeJSON(b *strings.Builder, v any, gap, indent string) {
 	switch x := v.(type) {

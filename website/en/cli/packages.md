@@ -109,7 +109,7 @@ Packages come from the registries npm's configuration names, read as npm 11 read
 - `https-proxy`, `proxy` and `noproxy`, or else the `https_proxy`, `http_proxy`, `proxy` and `no_proxy` environment variables as npm reads them. A proxy is http, https or socks5.
 - `replace-registry-host`, which moves tarball URLs to the configured registry as npm does: by default, those of `registry.npmjs.org`.
 
-As npm does, Ramune refuses credentials that name no registry (`_authToken`, `_auth`, `username` and `_password` on their own). Where npm warns about a file it cannot read or a value it does not accept and goes on without it, Ramune stops with an error. It also stops at a `workspaces` pattern that uses glob syntax other than names, `*`, `?`, `**`, character classes and braces (extglobs or backslash escapes, for example), as it cannot tell which directories npm would match.
+As npm does, Ramune refuses credentials that name no registry (`_authToken`, `_auth`, `username` and `_password` on their own). Where npm warns about a file it cannot read or a value it does not accept and goes on without it, Ramune stops with an error. It also stops at a `workspaces` pattern that uses glob syntax other than names, `*`, `?`, `**`, character classes and braces (extglobs or backslash escapes, for example), or whose braces expand to an absolute path, as it cannot tell which directories npm would match.
 
 ## Run a package's command with ramune x
 

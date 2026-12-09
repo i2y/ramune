@@ -109,9 +109,20 @@ const main = async () => {
     }
     out.minimatch.push({ pattern, results });
   }
-  // minimatch's brace expansions, without duplicates as Minimatch keeps them.
+  // minimatch's brace expansions, without duplicates as Minimatch keeps them,
+  // and glob's, with its braceExpandMax, where they differ. A long one is its
+  // number of patterns and the SHA-256 of the patterns joined by NULs.
+  const digest = (r) => (r.length > 100
+    ? { count: r.length, sha256: require('crypto').createHash('sha256').update(r.join('\0')).digest('hex') }
+    : { result: r });
   for (const pattern of cases.braces) {
-    out.braces.push({ pattern, result: [...new Set(minimatch.braceExpand(pattern))] });
+    const r = [...new Set(minimatch.braceExpand(pattern))];
+    const g = [...new Set(minimatch.braceExpand(pattern, { braceExpandMax: 10_000 }))];
+    const c = { pattern, ...digest(r) };
+    if (g.length !== r.length || g.some((s, i) => s !== r[i])) {
+      c.glob = digest(g);
+    }
+    out.braces.push(c);
   }
   // Canonicalize of each code unit for a regular expression with the i
   // flag and without the u flag, where it is not the unit itself.
