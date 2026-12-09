@@ -79,6 +79,7 @@ Unless `--no-config` is set, `serve` reads `ramune.toml` for dependencies, permi
 | `--no-config` | boolean | `false` | Skip loading `ramune.toml`. |
 | `--secrets-prefix` | string | empty | Prefix for variables in `env.SECRETS`. Empty means `RAMUNE_SECRET_`. |
 | `--wait-until-timeout` | duration | `30s` | Timeout for promises passed to `ctx.waitUntil`. Use `0` to wait indefinitely. |
+| `--error-stacks` | boolean | `false` | Answer a fetch handler's uncaught exception with the error and its stack in the 500 response, for development. Without it the body is `Internal Server Error`, and the stack goes to standard error. |
 | `--env-file` | string | empty | Load environment variables from this file instead of `.env` and `.env.local`. |
 | `--sandbox` | boolean | `false` | Deny all permissions by default. |
 | `--allow-read` | string | empty | With sandboxed or TOML permissions, allow file reads. Use `true` for all paths or a comma-separated list. |

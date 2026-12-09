@@ -28,6 +28,7 @@ ramune serve worker.ts                     # listen on :3000
 ramune serve --port 8080 worker.ts         # another port
 ramune serve --workers 4 worker.ts         # 4 runtimes, requests round-robined
 ramune serve --sqlite :memory: worker.ts   # env.DB and env.KV that vanish on exit
+ramune serve --error-stacks worker.ts      # 500 responses show the error and its stack
 ```
 
 ++ctrl+c++ (or `SIGTERM`) stops the server after the requests in flight finish, waiting at most 5 seconds.
@@ -53,7 +54,7 @@ export default {
 :   A Go [`http.ServeMux`](https://pkg.go.dev/net/http#ServeMux) pattern such as `/api/hello`, `/posts/{id}` or `/files/{rest...}`. Other paths answer `404 page not found`. Without `route`, the handler gets every path.
 
 `fetch(request, env, ctx)`
-:   Gets a standard `Request` and returns a `Response` (or a Promise of one). An exception answers `500` with the error and its stack as plain text.
+:   Gets a standard `Request` and returns a `Response` (or a Promise of one). An exception answers `500 Internal Server Error` and goes to standard error with its stack. `--error-stacks` puts the error and its stack in the response's body instead, for development: the stack shows file paths and code to whoever sent the request. A streamed body that fails after its status went out ends the response before its end, so the client cannot take it for complete.
 
 `scheduled(event, env, ctx)` and `cron`
 :   Run on a schedule; see [Run code on a schedule](#run-code-on-a-schedule).
@@ -109,16 +110,17 @@ export default {
 
 ```console
 $ curl http://localhost:3000/
-{"info":{"meta":{"changes":1,"last_row_id":1},"success":true},"results":[{"body":"hello","id":1}],"count":1}
+{"info":{"meta":{"changes":1,"last_row_id":1},"success":true},"results":[{"id":1,"body":"hello"}],"count":1}
 ```
 
 - `prepare(sql).bind(...values)` binds `?` placeholders in order.
-- `.all()` returns `{ results, success }`, `.first()` the first row or `null` (`.first("column")` one value), `.run()` `{ success, meta: { changes, last_row_id } }`.
+- `.all()` returns `{ results, success }`, `.first()` the first row or `null` (`.first("column")` one value), `.run()` `{ success, meta: { changes, last_row_id } }`. A row's keys come in the order of the statement's columns.
+- `.raw()` returns each row as the array of its values, and `.raw({ columnNames: true })` puts the array of the columns' names first.
 - `exec(sql)` runs a statement without parameters.
 
 !!! note "Differences from D1"
     - The methods return their results directly, not Promises. `await` works on them as shown, but `.then()` does not.
-    - `batch()` and `raw()` are not implemented, and `.all()` has no `meta`.
+    - `batch()` is not implemented, and `.all()` has no `meta`.
 
 ### Where the data lives
 
@@ -275,6 +277,7 @@ prefix = "RAMUNE_SECRET_"
 | `--secrets-prefix <p>` | `RAMUNE_SECRET_` | The prefix of `env.SECRETS` variables. |
 | `--wait-until-timeout <d>` | `30s` | How long `ctx.waitUntil` work may run; `0` for no limit. |
 | `--env-file <file>` | `.env`, `.env.local` | Where environment variables come from. |
+| `--error-stacks` | | Answers an exception with the error and its stack in the body of the 500 response, for development. |
 | `-p <package>` | | An npm package to load; repeatable. |
 | `--sandbox`, `--allow-*` | | Permissions; see [Sandbox untrusted code](sandbox.md). |
 
@@ -291,7 +294,7 @@ Each worker is a separate runtime with its own copy of your module, so module-le
 `ramune serve` gives you the shape of Cloudflare Workers, not Cloudflare's platform:
 
 - **Built in:** `fetch`, `route`, `env.KV`, `env.DB` (the subset above), `env.SECRETS`, `ctx.waitUntil`, `scheduled` and `cron`, and the WinterTC web APIs (`fetch`, `Request`, `Response`, `Headers`, streams, `crypto.subtle` and more; see [Web APIs](../reference/web.md)).
-- **Partial:** `env.DB` lacks `batch()`, `raw()` and the `meta` of `.all()`. The default stores are one local SQLite file.
+- **Partial:** `env.DB` lacks `batch()` and the `meta` of `.all()`. The default stores are one local SQLite file.
 - **Bring your own:** Durable Objects, Queues, R2, AI Gateway, Service Bindings and Hyperdrive are not built in. Write them as a Go callback plus a small JavaScript facade, and add bindings such as `env.QUEUE` or `env.EMAIL` the same way: see [`workers/BINDINGS.md`](https://github.com/i2y/ramune/blob/main/workers/BINDINGS.md) and the runnable [`examples/workers/custom-binding/`](https://github.com/i2y/ramune/tree/main/examples/workers/custom-binding).
 
 More handlers (hello, SSE, Hono and an HTML guestbook) are in [`examples/workers/`](https://github.com/i2y/ramune/tree/main/examples/workers), and a walkthrough of a Hono app in [Web apps with Hono](../apps/web.md). To serve the same modules from your own Go program, see [HTTP servers and Workers](../go/http.md).

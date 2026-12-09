@@ -79,6 +79,7 @@ Workers 形式の ES モジュールを HTTP サーバーとして動かしま�
 | `--no-config` | boolean | `false` | `ramune.toml` を読み込まない |
 | `--secrets-prefix` | string | empty | `env.SECRETS` に入れる変数の接頭辞。空なら `RAMUNE_SECRET_` |
 | `--wait-until-timeout` | duration | `30s` | `ctx.waitUntil` に渡した Promise を待つ時間の上限。`0` なら無期限に待つ |
+| `--error-stacks` | boolean | `false` | fetch ハンドラの例外に、エラーとスタックを本文に載せた 500 で応答する。開発用。付けなければ本文は `Internal Server Error` で、スタックは標準エラーに出る |
 | `--env-file` | string | empty | `.env` と `.env.local` の代わりに、このファイルから環境変数を読み込む |
 | `--sandbox` | boolean | `false` | 既定ですべての権限を拒否する |
 | `--allow-read` | string | empty | サンドボックスか TOML で権限を設定したとき、ファイルの読み込みを許可する。すべてのパスなら `true`、一部ならカンマ区切りで並べる |

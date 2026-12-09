@@ -165,6 +165,12 @@ type DBBackend interface {
     Query(sql string, params []any) (rows []map[string]any, err error)
     Exec(sql string, params []any) (changes, lastInsertID int64, err error)
 }
+
+// Optional: a DBBackend that also returns a read's columns in order.
+type DBRowsBackend interface {
+    DBBackend
+    QueryRows(sql string, params []any) (columns []string, rows [][]any, err error)
+}
 ```
 
 ```go
@@ -173,6 +179,8 @@ handler, _ := workers.Register(rt, "w.ts", src,
     workers.WithDBBackend(myPostgres),
 )
 ```
+
+`QueryRows` も持つ `DBBackend`（`DBRowsBackend`。SQLite のバックエンドもそうです）なら、env.DB の行のキーが D1 と同じく SELECT の列の順に並び、`raw()` も使えます。`Query` だけのバックエンドでは、Go の map に順序がないので行のキーは整列した順になり、`raw()` は例外を投げます。
 
 実装は、複数の goroutine から同時に呼ばれても安全でなければなりません。同じバインディングに独自のバックエンドと `WithSQLite` を両方指定すると、エラーになります。オブジェクトストレージのバインディング（`env.<bucket>.get/put/delete/list`）用には、3 つめのインターフェース `BlobBackend`（`WithBlobBackend`）があります。
 
@@ -204,6 +212,7 @@ TypeScript の型と、複数のバインディングを重ねるパターンま
 | `WithCrons(exprs...)` | モジュールの `scheduled(event, env, ctx)` 関数を起動する cron 式。モジュールの default export に `cron` フィールドを書いてもよい |
 | `WithFetchFunc(fn)` | このワーカーの `fetch` を独自の関数に置き換える。外向きのリクエストをプロキシやポリシーに通すのに使う |
 | `WithExtraEnvJS(js)` | 前の節のように `env` を拡張する |
+| `WithErrorStacks()` | fetch ハンドラの例外に、エラーとスタックを本文に載せた 500 で応答する。開発用。付けなければ本文は `Internal Server Error`。どちらでもエラーは `console.error` に出る |
 
 ### 1 回のトランスパイルを複数のランタイムで使う {#several-runtimes-one-transpile}
 

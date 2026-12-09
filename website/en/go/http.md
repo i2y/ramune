@@ -165,6 +165,12 @@ type DBBackend interface {
     Query(sql string, params []any) (rows []map[string]any, err error)
     Exec(sql string, params []any) (changes, lastInsertID int64, err error)
 }
+
+// Optional: a DBBackend that also returns a read's columns in order.
+type DBRowsBackend interface {
+    DBBackend
+    QueryRows(sql string, params []any) (columns []string, rows [][]any, err error)
+}
 ```
 
 ```go
@@ -173,6 +179,8 @@ handler, _ := workers.Register(rt, "w.ts", src,
     workers.WithDBBackend(myPostgres),
 )
 ```
+
+A `DBBackend` that also has `QueryRows` (a `DBRowsBackend`, as the SQLite one is) gives env.DB's rows their keys in the order of the SELECT's columns, as D1 does, and makes `raw()` work. With `Query` alone a row's keys come sorted, because a Go map has no order, and `raw()` throws.
 
 Implementations must be safe for concurrent use. Supplying a backend together with `WithSQLite` for the same binding is rejected. There is a third interface, `BlobBackend` (`WithBlobBackend`), for object-storage bindings (`env.<bucket>.get/put/delete/list`).
 
@@ -204,6 +212,7 @@ The walkthrough, with TypeScript types and the pattern for stacking several bind
 | `WithCrons(exprs...)` | Cron expressions that fire the module's `scheduled(event, env, ctx)` function. A `cron` field in the module's default export works too. |
 | `WithFetchFunc(fn)` | Replaces `fetch` for this worker with your own function, to route outgoing requests through a proxy or a policy. |
 | `WithExtraEnvJS(js)` | Extends `env`, as shown above. |
+| `WithErrorStacks()` | Answers a fetch handler's uncaught exception with the error and its stack in the body of the 500 response, for development. Without it the body is `Internal Server Error`. The error goes to `console.error` either way. |
 
 ### Several runtimes, one transpile
 

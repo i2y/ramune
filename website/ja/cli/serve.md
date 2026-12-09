@@ -28,6 +28,7 @@ ramune serve worker.ts                     # :3000 で待ち受ける
 ramune serve --port 8080 worker.ts         # 別のポートで待ち受ける
 ramune serve --workers 4 worker.ts         # 4 つのランタイムにラウンドロビンで振り分ける
 ramune serve --sqlite :memory: worker.ts   # 終了すると消える env.DB と env.KV を使う
+ramune serve --error-stacks worker.ts      # 500 の応答にエラーとスタックを載せる
 ```
 
 ++ctrl+c++（または `SIGTERM`）を受けると、サーバーは処理中のリクエストが終わるのを待ってから止まります。待つのは最大 5 秒です。
@@ -53,7 +54,7 @@ export default {
 :   Go の [`http.ServeMux`](https://pkg.go.dev/net/http#ServeMux)（英語）のパターンです（`/api/hello`、`/posts/{id}`、`/files/{rest...}` など）。ほかのパスには `404 page not found` と応答します。`route` がなければ、ハンドラはすべてのパスを受け取ります。
 
 `fetch(request, env, ctx)`
-:   標準の `Request` を受け取り、`Response`（またはその Promise）を返します。例外が起きると、エラーとそのスタックをプレーンテキストにして、`500` で応答します。
+:   標準の `Request` を受け取り、`Response`（またはその Promise）を返します。例外が起きると `500 Internal Server Error` で応答し、エラーとそのスタックを標準エラーに出します。`--error-stacks` を付けると、エラーとスタックを応答の本文に載せます。スタックからはファイルのパスやコードが、リクエストを送った人に見えるので、開発中だけに使ってください。ストリームで返している本文が、ステータスを送ったあとで失敗したときは、応答を途中で打ち切ります。クライアントが不完全な応答を完全なものと取り違えないためです。
 
 `scheduled(event, env, ctx)` と `cron`
 :   スケジュールに従って動きます。「[決まった時刻にコードを動かす](#run-code-on-a-schedule)」を参照してください。
@@ -109,16 +110,17 @@ export default {
 
 ```console
 $ curl http://localhost:3000/
-{"info":{"meta":{"changes":1,"last_row_id":1},"success":true},"results":[{"body":"hello","id":1}],"count":1}
+{"info":{"meta":{"changes":1,"last_row_id":1},"success":true},"results":[{"id":1,"body":"hello"}],"count":1}
 ```
 
 - `prepare(sql).bind(...values)` は、`?` のプレースホルダに順に値をバインドします。
-- `.all()` は `{ results, success }` を返します。`.first()` は最初の行か `null` を（`.first("column")` なら 1 つの値を）、`.run()` は `{ success, meta: { changes, last_row_id } }` を返します。
+- `.all()` は `{ results, success }` を返します。`.first()` は最初の行か `null` を（`.first("column")` なら 1 つの値を）、`.run()` は `{ success, meta: { changes, last_row_id } }` を返します。行のキーは、文の列の順に並びます。
+- `.raw()` は、各行を値の配列にして返します。`.raw({ columnNames: true })` なら、列名の配列が先頭に付きます。
 - `exec(sql)` は、パラメータのない文を実行します。
 
 !!! note "D1 との違い"
     - メソッドは、Promise ではなく結果そのものを返します。上の例のように `await` は使えますが、`.then()` は使えません。
-    - `batch()` と `raw()` は実装されていません。`.all()` の結果には `meta` がありません。
+    - `batch()` は実装されていません。`.all()` の結果には `meta` がありません。
 
 ### データの保存場所 {#where-the-data-lives}
 
@@ -274,6 +276,7 @@ prefix = "RAMUNE_SECRET_"
 | `--no-config` | | 設定ファイルを無視する |
 | `--secrets-prefix <p>` | `RAMUNE_SECRET_` | `env.SECRETS` に入れる変数の接頭辞 |
 | `--wait-until-timeout <d>` | `30s` | `ctx.waitUntil` の処理を続けられる時間。`0` なら無制限 |
+| `--error-stacks` | | 例外が起きたとき、500 の応答の本文にエラーとスタックを載せる。開発用 |
 | `--env-file <file>` | `.env`、`.env.local` | 環境変数を読み込むファイル |
 | `-p <package>` | | 読み込む npm パッケージ。繰り返し指定できる |
 | `--sandbox`、`--allow-*` | | 権限。「[信頼できないコードを隔離する](sandbox.md)」を参照 |
@@ -291,7 +294,7 @@ ramune serve --workers 4 worker.ts
 `ramune serve` が提供するのは Cloudflare Workers の形であって、Cloudflare のプラットフォームではありません。
 
 - **組み込み**：`fetch`、`route`、`env.KV`、`env.DB`（上で説明した範囲）、`env.SECRETS`、`ctx.waitUntil`、`scheduled` と `cron`、WinterTC の Web API（`fetch`、`Request`、`Response`、`Headers`、ストリーム、`crypto.subtle` など。「[Web プラットフォーム API](../reference/web.md)」を参照）。
-- **一部だけ**：`env.DB` には `batch()`、`raw()`、`.all()` の `meta` がありません。既定の保存先は、ローカルの SQLite ファイル 1 つです。
+- **一部だけ**：`env.DB` には `batch()` と `.all()` の `meta` がありません。既定の保存先は、ローカルの SQLite ファイル 1 つです。
 - **自分で用意するもの**：Durable Objects、Queues、R2、AI Gateway、Service Bindings、Hyperdrive は組み込まれていません。これらは Go のコールバックと JavaScript の薄いラッパーで書けます。`env.QUEUE` や `env.EMAIL` のようなバインディングも、同じ方法で追加できます。[`workers/BINDINGS.md`](https://github.com/i2y/ramune/blob/main/workers/BINDINGS.md)（英語）と、動かせる例の [`examples/workers/custom-binding/`](https://github.com/i2y/ramune/tree/main/examples/workers/custom-binding) を参照してください。
 
 ほかのハンドラの例（hello、SSE、Hono、HTML のゲストブック）は、[`examples/workers/`](https://github.com/i2y/ramune/tree/main/examples/workers) にあります。Hono のアプリを作る手順は、「[Hono で作る Web アプリ](../apps/web.md)」で説明しています。同じモジュールを自分の Go のプログラムから提供するには、「[HTTP サーバーと Workers](../go/http.md)」を参照してください。
