@@ -648,15 +648,17 @@ func TestNodeCompat(t *testing.T) {
 		var cp = require('child_process');
 		var env = Object.assign({}, process.env, { RAMUNE_TEST_CHILD_HELPER: 'echo-hello' });
 		var result = cp.spawnSync(` + strconv.Quote(os.Args[0]) + `, [], { env: env });
-		result.stdout.toString().trim();
+		JSON.stringify([result.stdout.toString().trim(), result.status, result.signal]);
 	`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v4.Close()
+	// A child that exits by itself has its status and no signal (on
+	// Windows, a signal is that of a kill).
 	s4, _ := v4.GoString()
-	if s4 != "hello" {
-		t.Fatalf("spawnSync echo got %q, want 'hello'", s4)
+	if s4 != `["hello",0,null]` {
+		t.Fatalf("spawnSync echo got %s, want [\"hello\",0,null]", s4)
 	}
 }
 

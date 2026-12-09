@@ -92,6 +92,15 @@ func runSyncChild(payloads *bytePayloadStore, command string, args []string, opt
 		return pipeErr
 	}
 
+	// killSignal is the signal of the last kill that succeeded, 0 for none:
+	// libuv's exit_signal, which a Windows child's exit reports (on Unix the
+	// wait status has the signal).
+	killSignal := 0
+	killed := func(sig int) {
+		mu.Lock()
+		killSignal = sig
+		mu.Unlock()
+	}
 	var killOnce sync.Once
 	kill := func() {
 		killOnce.Do(func() {
@@ -100,11 +109,15 @@ func runSyncChild(payloads *bytePayloadStore, command string, args []string, opt
 			mu.Unlock()
 			if !alreadyExited {
 				errno := signalChild(cmd.Process, opts.KillSignal)
-				if errno != 0 && errno != uvErrorNumber("ESRCH") {
+				if errno == 0 {
+					killed(opts.KillSignal)
+				} else if errno != uvErrorNumber("ESRCH") {
 					setError(errno)
 					// An invalid or unsupported kill signal falls back to
 					// SIGKILL, as SyncProcessRunner.Kill does.
-					_ = signalChild(cmd.Process, int(syscall.SIGKILL))
+					if signalChild(cmd.Process, int(syscall.SIGKILL)) == 0 {
+						killed(int(syscall.SIGKILL))
+					}
 				}
 			}
 			// A descendant can keep a pipe open after its parent exits; as
@@ -234,7 +247,10 @@ func runSyncChild(payloads *bytePayloadStore, command string, args []string, opt
 	state := <-stateCh
 	code, signal := 0, 0
 	if state != nil {
-		code, signal = childExit(state, opts.KillSignal)
+		mu.Lock()
+		sig := killSignal
+		mu.Unlock()
+		code, signal = childExit(state, sig)
 	}
 
 	// output has one entry per stdio entry of the child, null except for a
