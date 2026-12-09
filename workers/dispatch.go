@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/i2y/ramune"
+	"github.com/i2y/ramune/internal/namedscript"
 	"github.com/i2y/ramune/internal/tsgo/core"
 	"github.com/i2y/ramune/tsgotranspile"
 )
@@ -320,7 +321,7 @@ func (d *fetchDispatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// The read lock keeps a scheduled dispatch from running
 		// concurrently with this request on the runtime.
 		d.gate.RLock()
-		_, err := d.rt.EvalAsyncWithContext(ctx, code)
+		err := namedscript.EvalAsyncInternal(ctx, d.rt, namedscript.Dispatcher, code)
 		d.gate.RUnlock()
 		errCh <- err
 	}()
@@ -569,5 +570,5 @@ func registerScheduledWithID(rt *ramune.Runtime, cacheKey, expr, id string) erro
 		})();`,
 		id, expr, cacheKey, expr, expr,
 	)
-	return rt.Exec(js)
+	return namedscript.ExecInternal(rt, namedscript.Dispatcher, js)
 }

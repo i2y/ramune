@@ -82,10 +82,11 @@ function rawStack(error) {
 	return trace;
 }
 
-// The beginning of the script names of the runtime's scripts that change a
-// realm's built-ins (this script's name up to its last slash,
-// node:internal/ramune/: this one and Object.assign's), whose frames traces
-// leave out as V8's leave out its built-ins. The first frame of the trace
+// The beginning of the script names of the runtime's stand-ins for native
+// code (this script's name up to its last slash, node:internal/ramune/: this
+// one, Object.assign's, the lazy graph of Node's internals and the Workers
+// dispatcher), whose frames traces leave out as V8's leave out its
+// built-ins. The first frame of the trace
 // is this anonymous function's, `    at <script>:<line>:<column>`.
 var ownLocation = (function () {
 	var lines = reflectApply(stringSplit, rawStack(new ErrorCtor()), ['\n']);

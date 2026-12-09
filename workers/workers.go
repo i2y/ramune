@@ -301,7 +301,7 @@ func AttachPrepared(rt *ramune.Runtime, p *Prepared, opts ...Option) (http.Handl
 		`(function(){ if (typeof __workers_export !== "undefined") { globalThis[%q] = __workers_export.default; delete globalThis.__workers_export; } })();`,
 		p.cacheKey,
 	)
-	if err := rt.Exec(persist); err != nil {
+	if err := namedscript.ExecInternal(rt, namedscript.Internal, persist); err != nil {
 		return nil, fmt.Errorf("workers: persist default export: %w", err)
 	}
 
@@ -323,7 +323,7 @@ func AttachPrepared(rt *ramune.Runtime, p *Prepared, opts ...Option) (http.Handl
 		}
 		exprs = append(exprs, cfg.ExtraCrons...)
 		if len(exprs) > 0 {
-			if err := rt.Exec(scheduledDispatchJS); err != nil {
+			if err := namedscript.ExecInternal(rt, namedscript.Dispatcher, scheduledDispatchJS); err != nil {
 				return nil, fmt.Errorf("workers: install scheduled dispatch: %w", err)
 			}
 			schedTarget = &scheduleTarget{rt: rt, cacheKey: p.cacheKey, gate: gate}

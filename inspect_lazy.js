@@ -1386,11 +1386,15 @@ function buildModuleSupport() {
 	};
 	var realmModule = {
 		__proto__: null,
-		// The ids of the modules Node builds in, of those the runtime has.
+		// The ids of the modules Node builds in, of those the runtime has,
+		// and internal/ramune, the runtime's own scripts on Ekuma
+		// (internalScriptName in engine_ekuma.go), which stand in for Node's
+		// internal modules: inspect dims their frames as it dims those of
+		// Node's (the only use of exists).
 		BuiltinModule: {
 			__proto__: null,
 			exists: function exists(id) {
-				return id === 'util' || (embedded[id] === true && P.StringPrototypeStartsWith(id, 'binding:') === false);
+				return id === 'util' || id === 'internal/ramune' || (embedded[id] === true && P.StringPrototypeStartsWith(id, 'binding:') === false);
 			},
 			// Whether require takes the builtin module id without the node:
 			// scheme, as the runtime knows its builtin modules

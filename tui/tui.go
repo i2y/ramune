@@ -28,6 +28,7 @@ import (
 	gossh "golang.org/x/crypto/ssh"
 
 	"github.com/i2y/ramune"
+	"github.com/i2y/ramune/internal/namedscript"
 )
 
 // tuiSession owns one BubbleTea program backed by JS update/view callbacks.
@@ -552,7 +553,7 @@ func Install(r *ramune.Runtime) error {
 		return err
 	}
 
-	return r.Exec(`(function() {
+	return namedscript.ExecInternal(r, namedscript.Internal, `(function() {
 	globalThis.Ramune.tui = {
 		run: function(opts) {
 			opts = opts || {};

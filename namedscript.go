@@ -1,6 +1,7 @@
 package ramune
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
@@ -9,12 +10,52 @@ import (
 
 func init() {
 	namedscript.Exec = func(rt any, name, script string, source *namedscript.Source) error {
-		r, ok := rt.(*Runtime)
-		if !ok {
-			return fmt.Errorf("ramune: namedscript: %T is not a *ramune.Runtime", rt)
+		r, err := namedscriptRuntime(rt)
+		if err != nil {
+			return err
 		}
 		return r.execNamed(name, script, source)
 	}
+	namedscript.ExecInternal = func(rt any, name, script string) error {
+		r, err := namedscriptRuntime(rt)
+		if err != nil {
+			return err
+		}
+		return r.execInternal(name, script)
+	}
+	namedscript.EvalAsyncInternal = func(ctx context.Context, rt any, name, code string) error {
+		r, err := namedscriptRuntime(rt)
+		if err != nil {
+			return err
+		}
+		run := func(script string) error { return r.execInternal(name, script) }
+		v, err := r.evalAsync(ctx, code, "EvalAsyncWithContext", run)
+		if v != nil {
+			v.Close()
+		}
+		return err
+	}
+}
+
+func namedscriptRuntime(rt any) (*Runtime, error) {
+	r, ok := rt.(*Runtime)
+	if !ok {
+		return nil, fmt.Errorf("ramune: namedscript: %T is not a *ramune.Runtime", rt)
+	}
+	return r, nil
+}
+
+// execInternal runs code of the runtime's own as a script named name,
+// namedscript.Internal or Dispatcher, as Exec runs an embedder's.
+func (r *Runtime) execInternal(name, code string) error {
+	if r.closed.Load() {
+		return ErrAlreadyClosed
+	}
+	err := ErrAlreadyClosed
+	r.dispatch(func() {
+		err = r.execInternalLocked(code, name)
+	})
+	return err
 }
 
 // execNamed runs script as a script named name, whose code was made from

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/hajimehoshi/ekuma"
+
+	"github.com/i2y/ramune/internal/namedscript"
 )
 
 // Engine returns the name of the JS engine backend.
@@ -154,8 +156,17 @@ const ekumaHelpersJS = `(() => {
 	};
 })()`
 
-// scriptName names evaluated sources in stack traces and syntax errors.
-const scriptName = "<eval>"
+// userScriptName names, in stack traces and syntax errors, the scripts of
+// the code that embedders and programs pass in: Exec, Eval,
+// EvalWithContext, EvalAsync, CallbackContext's Eval and Exec, and
+// vm.runInContext.
+const userScriptName = "<eval>"
+
+// internalScriptName names the runtime's own scripts: the event loop and the
+// polyfills, and the code that the packages built on this one run as the
+// runtime's (namedscript.ExecInternal). Traces show their frames as Node's
+// show its node:internal modules' (see namedscript.Internal).
+const internalScriptName = namedscript.Internal
 
 // scriptCache keeps the parses of short sources that are evaluated more than
 // once, such as the event loop's "__eventLoop.runTask(4)". A source is cached
@@ -163,9 +174,12 @@ const scriptName = "<eval>"
 // call with an instance ID in it, do not fill the cache. Evaluating a parsed
 // script again behaves as evaluating its source again.
 type scriptCache struct {
-	seen    map[string]struct{}
-	scripts map[string]*ekuma.Script
+	seen    map[scriptKey]struct{}
+	scripts map[scriptKey]*ekuma.Script
 }
+
+// scriptKey is a source under a script name.
+type scriptKey struct{ name, code string }
 
 const (
 	scriptCacheMaxLen = 256  // the longest source cached
@@ -173,33 +187,34 @@ const (
 	scriptSeenCap     = 4096 // the most sources seen once, before they are forgotten
 )
 
-func (c *scriptCache) parse(ctx context.Context, vm *ekuma.VM, code string) (*ekuma.Script, error) {
+func (c *scriptCache) parse(ctx context.Context, vm *ekuma.VM, name, code string) (*ekuma.Script, error) {
 	if len(code) > scriptCacheMaxLen {
-		return vm.ParseScript(ctx, scriptName, code)
+		return vm.ParseScript(ctx, name, code)
 	}
-	if s, ok := c.scripts[code]; ok {
+	key := scriptKey{name, code}
+	if s, ok := c.scripts[key]; ok {
 		return s, nil
 	}
-	s, err := vm.ParseScript(ctx, scriptName, code)
+	s, err := vm.ParseScript(ctx, name, code)
 	if err != nil {
 		return nil, err
 	}
 	if c.seen == nil {
-		c.seen = make(map[string]struct{})
-		c.scripts = make(map[string]*ekuma.Script)
+		c.seen = make(map[scriptKey]struct{})
+		c.scripts = make(map[scriptKey]*ekuma.Script)
 	}
-	if _, ok := c.seen[code]; !ok {
+	if _, ok := c.seen[key]; !ok {
 		if len(c.seen) >= scriptSeenCap {
 			clear(c.seen)
 		}
-		c.seen[code] = struct{}{}
+		c.seen[key] = struct{}{}
 		return s, nil
 	}
-	delete(c.seen, code)
+	delete(c.seen, key)
 	if len(c.scripts) >= scriptCacheCap {
 		clear(c.scripts)
 	}
-	c.scripts[code] = s
+	c.scripts[key] = s
 	return s, nil
 }
 
@@ -629,7 +644,7 @@ func (r *Runtime) Eval(code string) (*Value, error) {
 	var val *Value
 	err := ErrAlreadyClosed
 	r.dispatch(func() {
-		val, err = r.evalLocked(code)
+		val, err = r.evalUserLocked(code)
 	})
 	return val, err
 }
@@ -667,7 +682,7 @@ func (r *Runtime) EvalWithContext(ctx context.Context, code string) (*Value, err
 		previousCtx := r.currentCtx
 		r.currentCtx = evalCtx
 		defer func() { r.currentCtx = previousCtx }()
-		result, e := r.evaluateIn(evalCtx, code)
+		result, e := r.evaluateIn(evalCtx, userScriptName, code)
 		if e != nil {
 			if ctx.Err() != nil && errors.Is(e, context.Canceled) {
 				err = ctx.Err()
@@ -711,7 +726,7 @@ func (r *Runtime) Exec(code string) error {
 	}
 	err := ErrAlreadyClosed
 	r.dispatch(func() {
-		err = r.execLocked(code)
+		err = r.execUserLocked(code)
 	})
 	return err
 }
@@ -752,15 +767,22 @@ func (r *Runtime) reportUnhandledRejections() error {
 	return nil
 }
 
-// evaluate parses and evaluates code. Must be called on the engine goroutine.
+// evaluate parses and evaluates code of the runtime's own. Must be called on
+// the engine goroutine.
 func (r *Runtime) evaluate(code string) (ekuma.Value, error) {
-	ctx, leave := r.entry()
-	defer leave()
-	return r.evaluateIn(ctx, code)
+	return r.evaluateAs(internalScriptName, code)
 }
 
-func (r *Runtime) evaluateIn(ctx context.Context, code string) (ekuma.Value, error) {
-	s, err := r.scripts.parse(ctx, r.vm, code)
+// evaluateAs parses and evaluates code as a script named name. Must be
+// called on the engine goroutine.
+func (r *Runtime) evaluateAs(name, code string) (ekuma.Value, error) {
+	ctx, leave := r.entry()
+	defer leave()
+	return r.evaluateIn(ctx, name, code)
+}
+
+func (r *Runtime) evaluateIn(ctx context.Context, name, code string) (ekuma.Value, error) {
+	s, err := r.scripts.parse(ctx, r.vm, name, code)
 	if err != nil {
 		return ekuma.Undefined, err
 	}
@@ -816,9 +838,19 @@ func (r *Runtime) exceptionInfo(exc ekuma.Value) (msg, stack string) {
 	return msg, s.String()
 }
 
-// evalLocked evaluates JS on the engine goroutine.
+// evalLocked evaluates JS of the runtime's own on the engine goroutine.
 func (r *Runtime) evalLocked(code string) (*Value, error) {
 	result, err := r.evalScriptLocked(code, "Eval")
+	if err != nil {
+		return nil, err
+	}
+	return r.wrapValue(result), nil
+}
+
+// evalUserLocked is evalLocked for code that an embedder or a program passes
+// in, whose frames traces show as <eval>'s.
+func (r *Runtime) evalUserLocked(code string) (*Value, error) {
+	result, err := r.evalUserScriptLocked(code, "Eval")
 	if err != nil {
 		return nil, err
 	}
@@ -857,8 +889,8 @@ func (r *Runtime) evalNamedScriptLocked(code, name, context string) (ekuma.Value
 	return result, nil
 }
 
-// evalScriptLocked evaluates JS on the engine goroutine and returns the raw
-// value.
+// evalScriptLocked evaluates JS of the runtime's own on the engine goroutine
+// and returns the raw value.
 func (r *Runtime) evalScriptLocked(code, context string) (ekuma.Value, error) {
 	result, err := r.evaluate(code)
 	if err != nil {
@@ -867,10 +899,34 @@ func (r *Runtime) evalScriptLocked(code, context string) (ekuma.Value, error) {
 	return result, nil
 }
 
-// execLocked evaluates JS on the engine goroutine, discarding the result.
+// evalUserScriptLocked is evalScriptLocked for code that an embedder or a
+// program passes in (see userScriptName).
+func (r *Runtime) evalUserScriptLocked(code, context string) (ekuma.Value, error) {
+	result, err := r.evaluateAs(userScriptName, code)
+	if err != nil {
+		return ekuma.Undefined, r.jsError(context, err)
+	}
+	return result, nil
+}
+
+// execLocked evaluates JS of the runtime's own on the engine goroutine,
+// discarding the result.
 func (r *Runtime) execLocked(code string) error {
 	_, err := r.evalScriptLocked(code, "Exec")
 	return err
+}
+
+// execUserLocked is execLocked for code that an embedder or a program passes
+// in (see userScriptName).
+func (r *Runtime) execUserLocked(code string) error {
+	_, err := r.evalUserScriptLocked(code, "Exec")
+	return err
+}
+
+// execInternalLocked is execLocked for the runtime's own code named name,
+// namedscript.Internal or Dispatcher (whose frames traces leave out).
+func (r *Runtime) execInternalLocked(code, name string) error {
+	return r.execNamedLocked(code, name)
 }
 
 // GlobalObject returns the global object.

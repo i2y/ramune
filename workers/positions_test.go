@@ -53,23 +53,24 @@ export default {
 // checkThrowingSourceStack checks the stack of throwingSource's error,
 // the body of a response under WithErrorStacks, of the module file: its
 // frames name the file, and on Ekuma they show the positions of the
-// source, those Node shows.
+// source, those Node shows, and the stack ends with the handler's frames,
+// as a Workers runtime's does, whose dispatcher is native code.
 func checkThrowingSourceStack(t *testing.T, file string, status int, body string) {
 	t.Helper()
 	if status != 500 || !strings.HasPrefix(body, "workers: Error: boom-at-source\n") {
 		t.Fatalf("GET / = %d %q, want 500 with the error's stack", status, body)
 	}
-	want := []string{file + ":"}
 	if ekumaBackend {
-		want = []string{
-			"    at deepInside (" + file + ":4:9)\n",
-			"    at Object.fetch (" + file + ":8:26)\n",
+		want := "workers: Error: boom-at-source\n" +
+			"    at deepInside (" + file + ":4:9)\n" +
+			"    at Object.fetch (" + file + ":8:26)\n"
+		if body != want {
+			t.Errorf("stack %q, want %q", body, want)
 		}
+		return
 	}
-	for _, w := range want {
-		if !strings.Contains(body, w) {
-			t.Errorf("stack %q lacks %q", body, w)
-		}
+	if !strings.Contains(body, file+":") {
+		t.Errorf("stack %q lacks %q", body, file+":")
 	}
 }
 

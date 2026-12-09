@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/i2y/ramune"
+	"github.com/i2y/ramune/internal/namedscript"
 )
 
 // KVBackend is the contract for an env.KV storage backend.
@@ -233,7 +234,7 @@ func installKVBackend(rt *ramune.Runtime, b KVBackend) error {
 	}); err != nil {
 		return err
 	}
-	return rt.Exec(kvBuilderJS)
+	return namedscript.ExecInternal(rt, namedscript.Internal, kvBuilderJS)
 }
 
 // installBlobBackend registers the four __env_blob_* callbacks and
@@ -386,7 +387,7 @@ func installBlobBackend(rt *ramune.Runtime, b BlobBackend) error {
 		return err
 	}
 
-	return rt.Exec(blobBuilderJS)
+	return namedscript.ExecInternal(rt, namedscript.Internal, blobBuilderJS)
 }
 
 // installDBBackend registers __env_db_exec and installs a __buildEnvDB
@@ -444,7 +445,7 @@ func installDBBackend(rt *ramune.Runtime, b DBBackend) error {
 	}); err != nil {
 		return err
 	}
-	return rt.Exec(dbBuilderJS)
+	return namedscript.ExecInternal(rt, namedscript.Internal, dbBuilderJS)
 }
 
 // queryRows runs a read through a DBRowsBackend. The columns and the

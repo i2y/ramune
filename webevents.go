@@ -1323,8 +1323,9 @@ var stackFrame = /^(?:[^\n]*@|\s*at (?:[^\n]*\()?)([^\n]+?):(\d+):(\d+)\)?$/;
 
 // The location of the first frame in stack that is in a script of the
 // page's, as { filename, lineno, colno }, or null. The runtime's own scripts
-// have no URL (JavaScriptCore writes none, Ekuma <eval>), and its ports of
-// Node.js's modules are node: scripts.
+// have no URL in JavaScriptCore's traces and are node:internal/ramune
+// scripts in Ekuma's, its ports of Node.js's modules are node: scripts, and
+// <eval> is the code that embedders pass to Exec and Eval.
 function stackLocation(stack) {
 	if (typeof stack !== 'string') return null;
 	var lines = callFunction(stringSplit, stack, '\n');

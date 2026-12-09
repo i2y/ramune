@@ -4,7 +4,7 @@ package ramune
 
 // EvalFloat64 evaluates JS code and returns the result as float64.
 func (cc *CallbackContext) EvalFloat64(code string) (float64, error) {
-	result, err := cc.rt.evalScriptLocked(code, "CallbackEval")
+	result, err := cc.rt.evalUserScriptLocked(code, "CallbackEval")
 	if err != nil {
 		return 0, err
 	}
@@ -13,7 +13,7 @@ func (cc *CallbackContext) EvalFloat64(code string) (float64, error) {
 
 // EvalString evaluates JS code and returns the result as string.
 func (cc *CallbackContext) EvalString(code string) (string, error) {
-	result, err := cc.rt.evalScriptLocked(code, "CallbackEval")
+	result, err := cc.rt.evalUserScriptLocked(code, "CallbackEval")
 	if err != nil {
 		return "", err
 	}
@@ -22,7 +22,7 @@ func (cc *CallbackContext) EvalString(code string) (string, error) {
 
 // EvalBool evaluates JS code and returns the result as bool.
 func (cc *CallbackContext) EvalBool(code string) (bool, error) {
-	result, err := cc.rt.evalScriptLocked(code, "CallbackEval")
+	result, err := cc.rt.evalUserScriptLocked(code, "CallbackEval")
 	if err != nil {
 		return false, err
 	}
@@ -31,7 +31,7 @@ func (cc *CallbackContext) EvalBool(code string) (bool, error) {
 
 // Eval evaluates JS code and returns the result as any (Go value).
 func (cc *CallbackContext) Eval(code string) (any, error) {
-	result, err := cc.rt.evalScriptLocked(code, "CallbackEval")
+	result, err := cc.rt.evalUserScriptLocked(code, "CallbackEval")
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +40,7 @@ func (cc *CallbackContext) Eval(code string) (any, error) {
 
 // Exec executes JavaScript code, discarding the result.
 func (cc *CallbackContext) Exec(code string) error {
-	_, err := cc.rt.evalScriptLocked(code, "CallbackExec")
+	_, err := cc.rt.evalUserScriptLocked(code, "CallbackExec")
 	return err
 }
 

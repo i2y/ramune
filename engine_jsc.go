@@ -956,15 +956,29 @@ func (r *Runtime) Exec(code string) error {
 	}
 	var err error
 	r.dispatch(func() {
-		err = r.execLocked(code)
+		err = r.execUserLocked(code)
 	})
 	return err
 }
 
-// execLocked evaluates code with the mutex already held.
+// execLocked evaluates code of the runtime's own with the mutex already held.
 func (r *Runtime) execLocked(code string) error {
 	_, err := r.evalScriptLocked(code, "Exec")
 	return err
+}
+
+// execUserLocked is execLocked for code that an embedder or a program passes
+// in. JavaScriptCore names neither kind of script: their frames have no URL
+// (Ekuma's tell them apart, see internalScriptName).
+func (r *Runtime) execUserLocked(code string) error {
+	return r.execLocked(code)
+}
+
+// execInternalLocked is execLocked for the runtime's own code that Ekuma
+// names name (namedscript.Internal or Dispatcher). Its frames have no URL,
+// as those of the runtime's other scripts.
+func (r *Runtime) execInternalLocked(code, _ string) error {
+	return r.execLocked(code)
 }
 
 // GlobalObject returns the global object for this context.

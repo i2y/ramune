@@ -40,6 +40,7 @@ import (
 	"github.com/i2y/ramune/internal/cliflag"
 	"github.com/i2y/ramune/internal/importcall"
 	"github.com/i2y/ramune/internal/modformat"
+	"github.com/i2y/ramune/internal/namedscript"
 	"github.com/i2y/ramune/internal/nodecolor"
 	"github.com/i2y/ramune/internal/registry"
 	"github.com/i2y/ramune/internal/runmain"
@@ -1109,7 +1110,8 @@ func runTestFileWithTimeout(file string, packages packageList, timeoutMS int) ([
 	}
 	defer rt.Close()
 
-	if err := rt.Exec(testFrameworkJS); err != nil {
+	// The framework is the runtime's own code.
+	if err := namedscript.ExecInternal(rt, namedscript.Internal, testFrameworkJS); err != nil {
 		return nil, err
 	}
 	if timeoutMS != 0 {
@@ -1674,7 +1676,7 @@ globalThis.bench = function(name, fn, opts) {
 			continue
 		}
 
-		rt.Exec(benchFramework)
+		namedscript.ExecInternal(rt, namedscript.Internal, benchFramework)
 
 		abs, _ := filepath.Abs(file)
 		rt.Exec(fmt.Sprintf(`globalThis.__filename=%q;globalThis.__dirname=%q;`, abs, filepath.Dir(abs)))

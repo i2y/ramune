@@ -3,6 +3,7 @@
 package ramune
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -110,5 +111,90 @@ func TestNodeErrorStackOnEkuma(t *testing.T) {
 	}
 	if got := evalString(t, r, `typeof globalThis.__ramuneStackTrace`); got != "undefined" {
 		t.Fatalf("hooks left on the global: %q", got)
+	}
+}
+
+// The frames of the code that embedders pass to Exec and EvalAsync are
+// <eval>'s, and those of the runtime's own code, here the event loop's that
+// runs a timer, are node:internal/ramune's, as Node's traces name its
+// internal modules' frames. A bound Go object's glue is the runtime's too.
+func TestRuntimeScriptNames(t *testing.T) {
+	r, err := New()
+	if err != nil {
+		t.Skipf("New: %v", err)
+	}
+	defer r.Close()
+	if err := r.Exec("function boom() { throw new Error('boom'); }"); err != nil {
+		t.Fatal(err)
+	}
+	v, err := r.EvalAsync(`new Promise(function(resolve) {
+		setTimeout(function() { try { boom(); } catch (e) { resolve(e.stack); } }, 0);
+	})`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	stack, err := v.GoString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := strings.Split(stack, "\n")[1:]
+	if len(frames) < 3 || !strings.HasPrefix(frames[0], "    at boom (<eval>:1:") || !strings.HasPrefix(frames[1], "    at <eval>:2:") {
+		t.Fatalf("stack %q: want boom's frame and the timer function's, both <eval>'s, then the event loop's", stack)
+	}
+	for _, frame := range frames[2:] {
+		if !strings.Contains(frame, " (node:internal/ramune:") && !strings.HasPrefix(frame, "    at node:internal/ramune:") {
+			t.Errorf("stack %q: frame %q is not the runtime's", stack, frame)
+		}
+	}
+
+	// The thrown error's frames: the bound method's glue, then the caller.
+	if err := r.Bind("failer", &boundFailer{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Exec("function callBound() { try { failer.fail(); } catch (e) { return e.stack; } }"); err != nil {
+		t.Fatal(err)
+	}
+	stack = evalString(t, r, "callBound()")
+	glue := strings.Index(stack, " (node:internal/ramune:")
+	caller := strings.Index(stack, "\n    at callBound (<eval>:1:")
+	if glue == -1 || caller == -1 || glue > caller {
+		t.Fatalf("bound method's stack %q: want the glue's frame, the runtime's, then callBound's", stack)
+	}
+}
+
+// boundFailer is a Go object whose bound method throws.
+type boundFailer struct{}
+
+func (*boundFailer) Fail() error { return errors.New("bound failure") }
+
+// Node's inspect dims the frames of the runtime's own scripts, as it dims
+// those of Node's internal modules, and not those of the code embedders
+// pass in.
+func TestInspectDimsRuntimeFrames(t *testing.T) {
+	r, err := New(NodeCompat())
+	if err != nil {
+		t.Skipf("New: %v", err)
+	}
+	defer r.Close()
+	v, err := r.EvalAsync(`new Promise(function(resolve) {
+		setTimeout(function() { resolve(require('util').inspect(new Error('x'), { colors: true })); }, 0);
+	})`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	text, err := v.GoString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) < 3 || !strings.HasPrefix(lines[1], "    at <eval>:2:") {
+		t.Fatalf("inspect = %q: want the timer function's frame, as it is, then the event loop's", text)
+	}
+	for _, line := range lines[2:] {
+		if !strings.HasPrefix(line, "\x1b[90m    at ") || !strings.HasSuffix(line, "\x1b[39m") || !strings.Contains(line, "node:internal/ramune:") {
+			t.Errorf("inspect = %q: line %q is not a dimmed frame of the runtime's", text, line)
+		}
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"unicode"
+
+	"github.com/i2y/ramune/internal/namedscript"
 )
 
 // Bind exposes a Go struct as a JavaScript object on globalThis.
@@ -172,7 +174,8 @@ func (r *Runtime) Bind(name string, v any) error {
 	sb.WriteString(fmt.Sprintf("  globalThis[%s] = obj;\n", mustJSONString(name)))
 	sb.WriteString("})();\n")
 
-	return r.Exec(sb.String())
+	// The accessors and methods are the runtime's glue.
+	return r.execInternal(namedscript.Internal, sb.String())
 }
 
 // fieldJSName returns the JS property name for a struct field.

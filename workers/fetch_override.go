@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/i2y/ramune"
+	"github.com/i2y/ramune/internal/namedscript"
 )
 
 // installPerWorkerFetch registers a __wk_fetch_impl Go callback and
@@ -78,7 +79,7 @@ func installPerWorkerFetch(rt *ramune.Runtime, fn func(*http.Request) (*http.Res
 	}); err != nil {
 		return err
 	}
-	return rt.Exec(perWorkerFetchJS)
+	return namedscript.ExecInternal(rt, namedscript.Internal, perWorkerFetchJS)
 }
 
 // perWorkerFetchJS overrides globalThis.fetch with a thin wrapper that

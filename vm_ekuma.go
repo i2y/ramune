@@ -56,7 +56,7 @@ func (r *Runtime) installVM() error {
 		}
 		ctx, leave := r.entry()
 		defer leave()
-		script, err := realm.ParseScript(ctx, scriptName, code)
+		script, err := realm.ParseScript(ctx, userScriptName, code)
 		if err != nil {
 			return nil, &JSError{Context: "vm.runInContext", Message: err.Error()}
 		}

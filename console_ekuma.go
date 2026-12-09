@@ -61,8 +61,11 @@ func (r *Runtime) installConsoleHooksLocked() error {
 func (r *Runtime) evalInspectModuleLocked() error {
 	inspectNodeScriptOnce.Do(func() {
 		// Not under this Runtime's context: the result, or the error, is
-		// kept for every Runtime of the process.
-		inspectLazyUnbound, inspectNodeParseErr = ekuma.ParseUnboundScript(context.Background(), scriptName+"#lazy", inspectLazyJS)
+		// kept for every Runtime of the process. The graph stands in for
+		// V8's primordials and Node's C++ bindings: its name begins with
+		// node:internal/ramune/, so traces leave out its frames, as they
+		// leave out built-ins' (see stackTraceScriptName).
+		inspectLazyUnbound, inspectNodeParseErr = ekuma.ParseUnboundScript(context.Background(), "node:internal/ramune/inspect_lazy", inspectLazyJS)
 	})
 	if inspectNodeParseErr != nil {
 		return r.jsError("Parse inspect", inspectNodeParseErr)

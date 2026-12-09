@@ -324,19 +324,21 @@ func (r *Runtime) waitHandlerEventsLocked(deadline time.Time) {
 // timeout; it fails when nothing left in the event loop can settle the
 // Promise. Use EvalAsyncWithContext to bound it.
 func (r *Runtime) EvalAsync(code string) (*Value, error) {
-	return r.evalAsync(context.Background(), code, "EvalAsync")
+	return r.evalAsync(context.Background(), code, "EvalAsync", r.Exec)
 }
 
 // EvalAsyncWithContext is EvalAsync, which also stops once ctx is done and
 // then returns ctx.Err(). The script keeps running; only the wait stops.
 func (r *Runtime) EvalAsyncWithContext(ctx context.Context, code string) (*Value, error) {
-	return r.evalAsync(ctx, code, "EvalAsyncWithContext")
+	return r.evalAsync(ctx, code, "EvalAsyncWithContext", r.Exec)
 }
 
-// evalAsync runs EvalAsync and EvalAsyncWithContext. Each call has its own
-// record in the event loop (__eventLoop.awaitAsync), so calls from several
-// goroutines at once each get their own Promise's result.
-func (r *Runtime) evalAsync(ctx context.Context, code, where string) (*Value, error) {
+// evalAsync runs EvalAsync and EvalAsyncWithContext, and the runtime's own
+// code (namedscript.EvalAsyncInternal): run runs the script that starts the
+// call, as the caller's code. Each call has its own record in the event
+// loop (__eventLoop.awaitAsync), so calls from several goroutines at once
+// each get their own Promise's result.
+func (r *Runtime) evalAsync(ctx context.Context, code, where string, run func(string) error) (*Value, error) {
 	if r.closed.Load() {
 		return nil, ErrAlreadyClosed
 	}
@@ -345,7 +347,7 @@ func (r *Runtime) evalAsync(ctx context.Context, code, where string) (*Value, er
 	}
 	id := r.asyncCalls.Add(1)
 	// The newline ends a line comment the code may end with.
-	if err := r.Exec(fmt.Sprintf("__eventLoop.awaitAsync(%d, (%s\n));", id, code)); err != nil {
+	if err := run(fmt.Sprintf("__eventLoop.awaitAsync(%d, (%s\n));", id, code)); err != nil {
 		return nil, err
 	}
 	state := fmt.Sprintf("__eventLoop.asyncState(%d)", id)

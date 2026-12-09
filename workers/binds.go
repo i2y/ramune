@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/i2y/ramune"
+	"github.com/i2y/ramune/internal/namedscript"
 )
 
 // installedRuntimes tracks which Runtimes have had the bindings
@@ -49,10 +50,12 @@ func installBindings(rt *ramune.Runtime, cfg *Config) error {
 	if err := registerEnvBinds(rt, b); err != nil {
 		return err
 	}
-	if err := rt.Exec(envJSCode); err != nil {
+	if err := namedscript.ExecInternal(rt, namedscript.Internal, envJSCode); err != nil {
 		return fmt.Errorf("workers: install env JS: %w", err)
 	}
-	if err := rt.Exec(fetchDispatchJS); err != nil {
+	// The dispatcher runs as a Workers runtime's native one, which leaves no
+	// frames under a handler's.
+	if err := namedscript.ExecInternal(rt, namedscript.Dispatcher, fetchDispatchJS); err != nil {
 		return fmt.Errorf("workers: install fetch dispatch JS: %w", err)
 	}
 	// SQLite installs both KV + DB backends; WithKVBackend/WithDBBackend

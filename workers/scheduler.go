@@ -8,6 +8,7 @@ import (
 
 	"github.com/i2y/ramune"
 	"github.com/i2y/ramune/internal/cronexpr"
+	"github.com/i2y/ramune/internal/namedscript"
 )
 
 // This file implements the workers package's cron scheduler: the Go-side
@@ -259,10 +260,7 @@ func (s *workerScheduler) dispatchOn(t *scheduleTarget, due time.Time, expr stri
 	)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	v, err := t.rt.EvalAsyncWithContext(ctx, code)
-	if v != nil {
-		v.Close()
-	}
+	err := namedscript.EvalAsyncInternal(ctx, t.rt, namedscript.Dispatcher, code)
 	// A failing dispatch is reported by the module machinery itself
 	// (console.error in the JS); the scheduler keeps running.
 	_ = err
