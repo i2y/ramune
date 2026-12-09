@@ -28,7 +28,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	goruntime "runtime"
 	"runtime/debug"
 	"strings"
@@ -40,6 +39,7 @@ import (
 	"github.com/i2y/ramune"
 	"github.com/i2y/ramune/internal/cliflag"
 	"github.com/i2y/ramune/internal/importcall"
+	"github.com/i2y/ramune/internal/modformat"
 	"github.com/i2y/ramune/internal/registry"
 	"github.com/i2y/ramune/internal/runmain"
 	"github.com/i2y/ramune/internal/tsgo/core"
@@ -532,7 +532,7 @@ func runCmd(args []string) {
 	esm := false
 	async := false
 	if isTypeScript(filename) {
-		if isTypeScriptModule(filename, code) {
+		if modformat.IsTypeScriptModule(filename, code) {
 			esm = true
 		} else {
 			rewritten := importcall.Rewrite(string(code), filename)
@@ -544,7 +544,7 @@ func runCmd(args []string) {
 		}
 	}
 	if !esm {
-		esm = isESM(filename, code)
+		esm = modformat.IsESM(filename, code)
 	}
 	if !esm {
 		code = []byte(importcall.Rewrite(string(code), filename))
@@ -1060,72 +1060,6 @@ func transformTypeScript(filename string, code []byte) ([]byte, error) {
 	return []byte(r.JS), nil
 }
 
-// isESM reports whether the file filename, of code, is an ES module: a .mjs
-// file, or one that is not a .cjs or .cts file and that its package scope's
-// "type": "module" or its syntax (import and export statements,
-// import.meta) makes one.
-func isESM(filename string, code []byte) bool {
-	switch filepath.Ext(filename) {
-	case ".mjs":
-		return true
-	case ".cjs", ".cts":
-		return false
-	}
-	if filename != "-" && packageScopeType(filename) == "module" {
-		return true
-	}
-	// Check for import/export keywords, and import.meta, which Node's
-	// module syntax detection takes too.
-	src := string(code)
-	importRe := regexp.MustCompile(`(?m)^\s*(import\s+|export\s+(default\s+|const\s+|function\s+|class\s+|let\s+|var\s+|\{))`)
-	return importRe.MatchString(src) || importcall.UsesImportMeta(src, filename)
-}
-
-// packageScopeType returns the "type" field of the package.json of the
-// package scope of the file filename, which Node's GetPackageScopeConfig
-// finds: the first package.json in the file's directory or a parent of it,
-// up to the root, but not one directly inside a node_modules directory. It
-// returns "" when there is none, or when that package.json has no "type"
-// or does not parse.
-func packageScopeType(filename string) string {
-	abs, err := filepath.Abs(filename)
-	if err != nil {
-		return ""
-	}
-	for dir := filepath.Dir(abs); filepath.Base(dir) != "node_modules"; {
-		if data, err := os.ReadFile(filepath.Join(dir, "package.json")); err == nil {
-			var pkg struct {
-				Type string `json:"type"`
-			}
-			if json.Unmarshal(data, &pkg) != nil {
-				return ""
-			}
-			return pkg.Type
-		}
-		// The root is its own parent: filepath.Dir of "/" is "/", and of
-		// a volume such as `C:\` that volume.
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
-	}
-	return ""
-}
-
-// isTypeScriptModule reports whether the TypeScript file filename, of code,
-// is an ES module: a .mts file, or one that is not a .cts file and that the
-// package's type or its syntax makes one (isESM).
-func isTypeScriptModule(filename string, code []byte) bool {
-	switch filepath.Ext(filename) {
-	case ".mts":
-		return true
-	case ".cts":
-		return false
-	}
-	return isESM(filename, code)
-}
-
 type testResult struct {
 	Name    string `json:"name"`
 	Pass    bool   `json:"pass"`
@@ -1176,7 +1110,7 @@ func runTestFileWithTimeout(file string, packages packageList, timeoutMS int) ([
 	// __filename), rewritten before tsgo, whose CommonJS emit would make
 	// them require() calls.
 	src := importcall.Rewrite(string(code), file)
-	if isTypeScript(file) || isESM(file, code) {
+	if isTypeScript(file) || modformat.IsESM(file, code) {
 		transformed, err := transformTypeScript(file, []byte(src))
 		if err != nil {
 			return nil, err

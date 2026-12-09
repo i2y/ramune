@@ -6592,6 +6592,9 @@ func nodeCompatJSSource() string {
 	var entryPending = false;
 	var entryMainURL = '';
 	var entryModuleKey = '';
+	// entryFromMemory reports whether the program's ES module entry is of a
+	// file whose source is not the file's (RunFileOptions.Source).
+	var entryFromMemory = false;
 
 	// emitProcessEvent emits beforeExit or exit with the exit code, and
 	// reports whether process had listeners for it. What a listener
@@ -6644,12 +6647,19 @@ func nodeCompatJSSource() string {
 		}]);
 	}
 
+	// programLoadMemoryEntry evaluates the program's ES module entry of the
+	// source source, which is not a file's: the module read from standard
+	// input, whose identity is the [eval1] URL Node gives it, or the module
+	// of a file whose source the program was given (entryFromMemory), whose
+	// identity is the file's.
 	function programLoadMemoryEntry(source) {
-				var filename = path.join(tryGetCwd(), '[eval1]');
+				var stdin = !entryFromMemory;
+				var base = stdin ? tryGetCwd() : path.dirname(entryName);
+				var filename = stdin ? path.join(base, '[eval1]') : entryName;
 				var url = entryMainURL;
 				var module = new Module(filename, null);
 				module.filename = filename;
-				module.path = tryGetCwd();
+				module.path = base;
 				module.paths = Module._nodeModulePaths(module.path);
 				module[kURL] = url;
 				entryModuleKey = url;
@@ -6721,7 +6731,8 @@ func nodeCompatJSSource() string {
 			// after an exception nothing handled (by default, the program
 			// ends on the main thread); options.stopped() reports whether
 			// the program is stopping, and options.worker that it is a
-			// worker's.
+			// worker's. options.memory says that the 'esm' entry's source
+			// is not its file's: runEntry is given it (entryFromMemory).
 			start: function(kind, name, options) {
 				entryModule = undefined;
 				programEnd = options !== undefined && typeof options.end === 'function' ? options.end : defaultProgramEnd;
@@ -6730,6 +6741,7 @@ func nodeCompatJSSource() string {
 				programEnded = false;
 				entryName = name;
 				entryKind = kind;
+				entryFromMemory = kind === 'esm' && options !== undefined && options !== null && options.memory === true;
 				var module;
 				var base;
 				if (kind === 'main') {
@@ -6771,8 +6783,8 @@ func nodeCompatJSSource() string {
 				globalThis.exports = module.exports;
 				globalThis.require = makeRequireFunction(module);
 			},
-			// loadMemoryEntry evaluates the ES module read from standard input.
-			// It has no file; its identity is the [eval1] URL Node gives it.
+			// loadMemoryEntry evaluates the program's ES module entry whose
+			// source is not a file's (programLoadMemoryEntry).
 			loadMemoryEntry: programLoadMemoryEntry,
 
 			// runEntry(entry, shape) runs the entry: a script for shape
@@ -6790,7 +6802,7 @@ func nodeCompatJSSource() string {
 					var previousStatCache = statCache;
 					if (previousStatCache === null) statCache = new resolutionMapConstructor();
 					try {
-						evaluation = entryName === '[stdin]' ? programLoadMemoryEntry(entry) : loadImport(entryName, entryMainURL, { __proto__: null }, 'entry');
+						evaluation = entryName === '[stdin]' || entryFromMemory ? programLoadMemoryEntry(entry) : loadImport(entryName, entryMainURL, { __proto__: null }, 'entry');
 					} catch (error) {
 						webEvents.reportException(error);
 						return;

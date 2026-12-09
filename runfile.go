@@ -13,7 +13,7 @@ import (
 	"github.com/i2y/ramune/tsgotranspile"
 )
 
-// RunFileOptions tunes RunFile. The zero value is fine.
+// RunFileOptions tunes RunFile and RunProgram. The zero value is fine.
 type RunFileOptions struct {
 	// Argv supplies the script arguments visible as process.argv inside the
 	// script. RunFile follows Node.js convention: process.argv is always set
@@ -26,6 +26,16 @@ type RunFileOptions struct {
 	//   Argv: []string{"--flag"}     -> process.argv = ["ramune", "/abs/foo.ts", "--flag"]
 	//   Argv: []string{"ramune","X"} -> process.argv = ["ramune", "X"]   (verbatim)
 	Argv []string
+
+	// Source, when not nil, is the entry's source, which runs as the file at
+	// path: that file is not read and need not exist, but path still names
+	// the entry. It is the module's file (__filename, import.meta.url, the
+	// directory its imports and requires resolve from), and whether the
+	// entry is an ES module is decided as for that file: by its extension,
+	// the package scope above it, and then the source's syntax. A program
+	// that `ramune compile` builds runs its bundle this way, as a file next
+	// to the executable.
+	Source []byte
 }
 
 // RunFile executes a JS or TypeScript file in rt with the same setup the
@@ -57,41 +67,11 @@ type RunFileOptions struct {
 // reached via vendored `./src/...` imports). For a JS string with no
 // imports, Runtime.Exec is enough.
 func RunFile(rt *Runtime, path string, opts RunFileOptions) error {
-	abs := path
-	if !filepath.IsAbs(abs) {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return fmt.Errorf("ramune: RunFile: %w", err)
-		}
-		abs = filepath.Join(cwd, path)
-	}
-	source, err := os.ReadFile(abs)
-	if err != nil {
-		return fmt.Errorf("ramune: RunFile: %w", err)
-	}
-
-	// process.argv[1] is the entry's absolute path, and the main module is
-	// its real path, as in Node.
-	name := mainModulePath(abs)
-	if err := setRunGlobals(rt, name, abs, opts.Argv); err != nil {
-		return err
-	}
-
-	code, asyncEntry, esm, err := compileRunFile(name, source)
+	run, err := prepareRunFile(rt, path, opts, "RunFile")
 	if err != nil {
 		return err
 	}
-	kind := "main"
-	if esm {
-		kind = "esm"
-	}
-	entry, shape := entrySource(code, asyncEntry)
-	if esm {
-		// An ES module entry is the loader's: the program loads the file
-		// itself, and the source is only for an entry that has no file.
-		entry, shape = string(source), entryScript
-	}
-	_, uncaught, err := rt.runProgram(context.Background(), startProgramAs(kind, name), name, entry, shape)
+	_, uncaught, err := rt.runProgram(context.Background(), run.start, run.name, run.entry, run.shape)
 	if err != nil {
 		return err
 	}
@@ -100,6 +80,92 @@ func RunFile(rt *Runtime, path string, opts RunFileOptions) error {
 		return uncaught
 	}
 	return nil
+}
+
+// RunProgram runs the program whose entry is the file at path in rt as the
+// process's program, as the ramune command runs one, and returns its exit
+// code. The entry runs as RunFile runs it, with the same options. In
+// addition, while the program runs the process ends as Node.js's does on a
+// signal that no script listens for, and once the program ends, the
+// terminal and standard input get back the modes they had, as Node.js
+// leaves them when it exits.
+//
+// The exit code is the one the program decided: process.exitCode, 13 for
+// an entry whose top-level await never settled, or the code of an exception
+// nothing handled, which was reported on the Runtime's console. err is an
+// error that was not reported there: the file could not be read or
+// compiled, or the Runtime failed; the exit code is then 1. process.exit()
+// ends the process itself, as in Node.js.
+//
+// A main function that runs a program and exits with its code:
+//
+//	code, err := ramune.RunProgram(rt, "app.ts", ramune.RunFileOptions{Argv: os.Args[1:]})
+//	if err != nil {
+//		fmt.Fprintln(os.Stderr, err)
+//	}
+//	rt.Close()
+//	os.Exit(code)
+func RunProgram(rt *Runtime, path string, opts RunFileOptions) (exitCode int, err error) {
+	run, err := prepareRunFile(rt, path, opts, "RunProgram")
+	if err != nil {
+		return 1, err
+	}
+	return rt.runProcessProgram(run.start, run.name, run.entry, run.shape)
+}
+
+// fileProgram is a program whose entry is a file, ready to run
+// (prepareRunFile): its start, the entry's file name, and the entry script
+// of the shape shape (runProgram).
+type fileProgram struct {
+	start        func(*Value) error
+	name         string
+	entry, shape string
+}
+
+// prepareRunFile prepares the program whose entry is the file at path, of
+// the source opts.Source or else the file's, for RunFile and RunProgram
+// (caller, which errors name): it sets process.argv and the globals of the
+// entry, and compiles the entry.
+func prepareRunFile(rt *Runtime, path string, opts RunFileOptions, caller string) (fileProgram, error) {
+	abs := path
+	if !filepath.IsAbs(abs) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return fileProgram{}, fmt.Errorf("ramune: %s: %w", caller, err)
+		}
+		abs = filepath.Join(cwd, path)
+	}
+	source := opts.Source
+	if source == nil {
+		var err error
+		if source, err = os.ReadFile(abs); err != nil {
+			return fileProgram{}, fmt.Errorf("ramune: %s: %w", caller, err)
+		}
+	}
+
+	// process.argv[1] is the entry's absolute path, and the main module is
+	// its real path, as in Node.
+	name := mainModulePath(abs)
+	if err := setRunGlobals(rt, name, abs, opts.Argv); err != nil {
+		return fileProgram{}, err
+	}
+
+	code, asyncEntry, esm, err := compileRunFile(name, source)
+	if err != nil {
+		return fileProgram{}, err
+	}
+	if esm {
+		// An ES module entry is the loader's: the program loads the file
+		// itself, unless the source is not the file's, which the program
+		// then evaluates as the file's module.
+		start := startProgramAs("esm", name)
+		if opts.Source != nil {
+			start = startMemoryModule(name)
+		}
+		return fileProgram{start: start, name: name, entry: string(source), shape: entryScript}, nil
+	}
+	entry, shape := entrySource(code, asyncEntry)
+	return fileProgram{start: startProgramAs("main", name), name: name, entry: entry, shape: shape}, nil
 }
 
 // compileRunFile turns the source of the file at abs into the code that

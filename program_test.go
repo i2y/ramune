@@ -330,3 +330,116 @@ func TestRunFileESMEntryGraphErrors(t *testing.T) {
 		}
 	})
 }
+
+// runSourceProgram runs source as the file entryName of a directory holding
+// files, which does not hold entryName itself, with RunProgram, in a Runtime
+// whose console's stderr is returned, and returns RunProgram's exit code and
+// error and the value of expr afterwards.
+func runSourceProgram(t *testing.T, entryName, source string, files map[string]string, expr string) (string, int, error, string) {
+	t.Helper()
+	probe := newOrSkip(t)
+	if err := probe.Close(); err != nil {
+		t.Fatalf("closing availability probe: %v", err)
+	}
+	var stderr bytes.Buffer
+	rt, err := ramune.New(ramune.NodeCompat(), ramune.WithStderr(&stderr))
+	if err != nil {
+		t.Fatalf("ramune.New: %v", err)
+	}
+	defer rt.Close()
+	dir := writeRunFileFixtures(t, files)
+	if real, err := realPath(dir); err == nil {
+		dir = real
+	}
+	entry := filepath.Join(dir, entryName)
+	code, runErr := ramune.RunProgram(rt, entry, ramune.RunFileOptions{Source: []byte(source), Argv: []string{"--flag"}})
+	got := evalRunFileString(t, rt, expr)
+	return strings.ReplaceAll(got, dir, "<dir>"), code, runErr, stderr.String()
+}
+
+// An ES module entry whose source is given runs as the module of its file,
+// which need not exist: its URL is the file's, it is the main module, its
+// imports resolve from the file's directory, and it has top-level await.
+func TestRunProgramSourceESModule(t *testing.T) {
+	got, code, err, stderr := runSourceProgram(t, "app.mjs", `import { value } from './sibling.mjs';
+import path from 'node:path';
+const fromURL = new URL(import.meta.url).pathname.split('/').pop();
+await new Promise((resolve) => setTimeout(resolve, 1));
+globalThis.__result = [value, fromURL, import.meta.main, path.basename(import.meta.filename), typeof require, process.argv.slice(2).join()].join();
+`, map[string]string{"sibling.mjs": "export const value = 'sibling';\n"}, "globalThis.__result")
+	if err != nil || code != 0 {
+		t.Fatalf("RunProgram = %d, %v; stderr %q", code, err, stderr)
+	}
+	if want := "sibling,app.mjs,true,app.mjs,undefined,--flag"; got != want {
+		t.Fatalf("result = %q, want %q", got, want)
+	}
+}
+
+// A CommonJS entry whose source is given is the main module of its file.
+func TestRunProgramSourceCommonJS(t *testing.T) {
+	got, code, err, stderr := runSourceProgram(t, "app.cjs", `const { value } = require('./sibling.cjs');
+globalThis.__result = [value, require.main === module, __filename, process.argv[1]].join();
+`, map[string]string{"sibling.cjs": "exports.value = 'sibling';\n"}, "globalThis.__result")
+	if err != nil || code != 0 {
+		t.Fatalf("RunProgram = %d, %v; stderr %q", code, err, stderr)
+	}
+	if want := "sibling,true,<dir>" + string(filepath.Separator) + "app.cjs,<dir>" + string(filepath.Separator) + "app.cjs"; got != want {
+		t.Fatalf("result = %q, want %q", got, want)
+	}
+}
+
+// A TypeScript ES module entry whose source is given compiles as the file's.
+func TestRunProgramSourceTypeScriptModule(t *testing.T) {
+	got, code, err, stderr := runSourceProgram(t, "app.mts", `const n: number = await Promise.resolve(41);
+globalThis.__result = String(n + 1);
+`, nil, "globalThis.__result")
+	if err != nil || code != 0 {
+		t.Fatalf("RunProgram = %d, %v; stderr %q", code, err, stderr)
+	}
+	if got != "42" {
+		t.Fatalf("result = %q, want 42", got)
+	}
+}
+
+// RunProgram returns the exit code the program decides: process.exitCode,
+// 13 for top-level await that never settles, and 1 for an exception
+// nothing handled, which the console reports.
+func TestRunProgramExitCode(t *testing.T) {
+	for _, tt := range []struct {
+		name, entry, source string
+		want                int
+		stderr              string
+	}{
+		{"exitCode", "a.mjs", "process.exitCode = 3;\n", 3, ""},
+		{"unsettled await", "b.mjs", "await new Promise(() => {});\n", 13, "Detected unsettled top-level await"},
+		{"uncaught", "c.cjs", "setTimeout(() => { throw new Error('boom'); }, 1);\n", 1, "Error: boom"},
+		{"rejection", "d.mjs", "await Promise.reject(new TypeError('nope'));\n", 1, "TypeError: nope"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, code, err, stderr := runSourceProgram(t, tt.entry, tt.source, nil, "''")
+			if err != nil {
+				t.Fatalf("RunProgram: %v", err)
+			}
+			if code != tt.want {
+				t.Fatalf("exit code = %d, want %d; stderr %q", code, tt.want, stderr)
+			}
+			if !strings.Contains(stderr, tt.stderr) {
+				t.Fatalf("stderr = %q, want %q in it", stderr, tt.stderr)
+			}
+		})
+	}
+}
+
+// RunProgram returns an error the console did not report, such as a file
+// that cannot be read, with the exit code 1.
+func TestRunProgramMissingFile(t *testing.T) {
+	rt := newRunFileRuntime(t)
+	defer rt.Close()
+	code, err := ramune.RunProgram(rt, filepath.Join(t.TempDir(), "missing.js"), ramune.RunFileOptions{})
+	if err == nil || code != 1 {
+		t.Fatalf("RunProgram = %d, %v; want 1 and an error", code, err)
+	}
+	if !strings.Contains(err.Error(), "ramune: RunProgram:") {
+		t.Fatalf("error = %q, want it to name RunProgram", err)
+	}
+}

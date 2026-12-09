@@ -26,6 +26,7 @@ import (
 	"github.com/i2y/ramune/internal/gotranspiler"
 	"github.com/i2y/ramune/internal/gotranspiler/composer"
 	"github.com/i2y/ramune/internal/importcall"
+	"github.com/i2y/ramune/internal/modformat"
 	"github.com/i2y/ramune/internal/tsgo/ast"
 	"github.com/i2y/ramune/internal/tsgo/bundled"
 	"github.com/i2y/ramune/internal/tsgo/compiler"
@@ -37,6 +38,7 @@ import (
 	"github.com/i2y/ramune/internal/tsgo/tsoptions"
 	"github.com/i2y/ramune/internal/tsgo/tspath"
 	"github.com/i2y/ramune/internal/tsgo/vfs/osvfs"
+	"github.com/i2y/ramune/tsgotranspile"
 	"github.com/i2y/ramune/workers"
 )
 
@@ -737,12 +739,18 @@ func accumulateNativeFuncs(modName, pkgImport, pkgAlias string, funcs []gotransp
 }
 
 // bundleForCompile bundles the program at absPath for the binary compile
-// makes, which runs the bundle as a script. Packages resolve as they do for
-// `ramune run`: under Node's conditions and "main" field, and a require()
-// that esbuild cannot resolve throws when it runs (importcall.Build). It
-// prints esbuild's warnings and errors, and reports whether esbuild bundled
-// the program.
-func bundleForCompile(absPath string, minify bool) (string, bool) {
+// makes. Packages resolve as they do for `ramune run`: under Node's
+// conditions and "main" field, and a require() that esbuild cannot resolve
+// throws when it runs (importcall.Build). An ES module entry (esm) bundles as
+// an ES module, which may have top-level await, and the binary runs it as
+// the module of its file (ramune.RunProgram); the CommonJS modules bundled
+// into it find there the require, __filename and __dirname that esbuild
+// leaves to the program (esmBundleGlobals). Any other entry bundles as
+// CommonJS, which the binary runs as the main module. banner, the hybrid
+// shim, runs before the bundle's own code. bundleForCompile prints
+// esbuild's warnings and errors, and reports whether esbuild bundled the
+// program.
+func bundleForCompile(absPath string, esm, minify bool, banner string) (string, bool) {
 	buildOpts := api.BuildOptions{
 		EntryPoints: []string{absPath},
 		Bundle:      true,
@@ -756,6 +764,16 @@ func bundleForCompile(absPath string, minify bool) (string, bool) {
 		MainFields: importcall.NodeMainFields(),
 		Conditions: importcall.NodeConditions(),
 	}
+	if esm {
+		buildOpts.Format = api.FormatESModule
+		banner = esmRequireBanner + banner
+		buildOpts.Inject = []string{esmGlobalsPath}
+		buildOpts.Plugins = []api.Plugin{esmGlobalsPlugin()}
+	}
+	if banner != "" {
+		// esbuild puts the banner after a hashbang.
+		buildOpts.Banner = map[string]string{"js": banner}
+	}
 	if minify {
 		buildOpts.MinifySyntax = true
 		buildOpts.MinifyWhitespace = true
@@ -767,6 +785,64 @@ func bundleForCompile(absPath string, minify bool) (string, bool) {
 		return "", false
 	}
 	return string(result.OutputFiles[0].Contents), true
+}
+
+// The program an ES module bundle runs in has no require, __filename or
+// __dirname, which esbuild leaves to it: its output calls require() for the
+// modules it does not bundle (Node's builtins, and packages it could not
+// resolve) through a helper that looks for a require, and the CommonJS
+// modules it bundles keep their uses of __filename and __dirname. The bundle
+// gets them as esbuild's documentation suggests for Node: a banner declares
+// require, created from the bundle's URL, and an injected module gives
+// __filename and __dirname, those of the bundle's file. esbuild renames the
+// bundle's own top-level bindings named require, so the banner's does not
+// clash with them; the injected values replace only the uses that no
+// binding of the program declares.
+const (
+	esmRequireBanner = "const require = globalThis.process.getBuiltinModule(\"node:module\").createRequire(import.meta.url);\n"
+	esmGlobalsPath   = "ramune-compile:esm-globals"
+	esmGlobalsSource = "export var __filename = import.meta.filename;\nexport var __dirname = import.meta.dirname;\n"
+)
+
+// esmGlobalsPlugin serves the module esmGlobalsPath names, which an ES
+// module bundle injects.
+func esmGlobalsPlugin() api.Plugin {
+	return api.Plugin{
+		Name: "ramune-compile-esm-globals",
+		Setup: func(build api.PluginBuild) {
+			build.OnResolve(api.OnResolveOptions{Filter: "^" + regexp.QuoteMeta(esmGlobalsPath) + "$"}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
+				return api.OnResolveResult{Path: esmGlobalsPath, Namespace: "ramune-compile"}, nil
+			})
+			build.OnLoad(api.OnLoadOptions{Filter: ".*", Namespace: "ramune-compile"}, func(args api.OnLoadArgs) (api.OnLoadResult, error) {
+				contents := esmGlobalsSource
+				return api.OnLoadResult{Contents: &contents, Loader: api.LoaderJS}, nil
+			})
+		},
+	}
+}
+
+// compiledEntryName is the name of the file whose module a compiled
+// program's bundle runs as, in the executable's directory: the entry's base
+// name, with the extension of an ES module or a CommonJS one, which decides
+// how the binary runs it.
+func compiledEntryName(filename string, esm bool) string {
+	ext := ".cjs"
+	if esm {
+		ext = ".mjs"
+	}
+	return strings.TrimSuffix(filepath.Base(filename), filepath.Ext(filename)) + ext
+}
+
+// prependScript returns code with text, a script, before it, but after the
+// hashbang code may begin with, which must stay first.
+func prependScript(code, text string) string {
+	if strings.HasPrefix(code, "#!") {
+		if i := strings.IndexByte(code, '\n'); i >= 0 {
+			return code[:i+1] + text + code[i+1:]
+		}
+		return code + "\n" + text
+	}
+	return text + code
 }
 
 // workersModuleSource is the module a compiled Workers-style program
@@ -897,6 +973,26 @@ func compileCmd(args []string) {
 		os.Exit(1)
 	}
 	originalSrc := string(code)
+	// Workers-style is the entry's shape, decided at compile time on its
+	// source: the generated program is the workers server for it, the plain
+	// program for anything else.
+	workersStyle := workers.IsWorkersStyle(originalSrc)
+	// The plain program runs its entry as ramune run does: an ES module, as
+	// ramune run decides it, bundles as an ES module, and so does an entry
+	// with top-level await that its extension does not make CommonJS, as
+	// Node's syntax detection makes it one. A Workers-style module bundles
+	// as CommonJS, which workers.Register runs.
+	esm := false
+	if !workersStyle {
+		if isTypeScript(filename) {
+			esm = modformat.IsTypeScriptModule(filename, code)
+		} else {
+			esm = modformat.IsESM(filename, code)
+		}
+		if ext := filepath.Ext(filename); !esm && ext != ".cjs" && ext != ".cts" {
+			esm = tsgotranspile.HasTopLevelAwait(originalSrc, filename)
+		}
+	}
 
 	if isTypeScript(filename) {
 		code, err = transformTypeScript(filename, code)
@@ -904,22 +1000,6 @@ func compileCmd(args []string) {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
-	}
-
-	absPath, _ := filepath.Abs(filename)
-	bundledJS := string(code)
-	bundled, bundleOK := bundleForCompile(absPath, minify)
-	if bundleOK {
-		bundledJS = bundled
-	}
-	// Workers-style is the entry's shape, decided at compile time on its
-	// source (transformTypeScript has turned export default into
-	// module.exports): the generated program is the workers server for it,
-	// the plain program for anything else.
-	workersStyle := workers.IsWorkersStyle(originalSrc)
-	if workersStyle && !bundleOK {
-		fmt.Fprintf(os.Stderr, "error: %s: a Workers-style module must bundle: the binary has no files to import from\n", filename)
-		os.Exit(1)
 	}
 
 	if output == "" {
@@ -933,7 +1013,7 @@ func compileCmd(args []string) {
 	}
 	defer os.RemoveAll(tmpDir)
 
-	var nativeImports, nativeModules string
+	var nativeImports, nativeModules, shim string
 	if hybrid && isTypeScript(filename) {
 		safeBase := gotranspiler.GoPackageName(strings.TrimSuffix(filepath.Base(filename), filepath.Ext(filename)))
 		pkgAlias := "nativehybrid_" + safeBase
@@ -971,10 +1051,36 @@ func compileCmd(args []string) {
 				os.Exit(1)
 			}
 			accumulateNativeFuncs(modName, "ramune-compiled-app/"+pkgAlias, pkgAlias, funcs, &nativeImports, &nativeModules)
-			// Prepend so the shim's module-scope reassignments override
-			// hoisted user bindings before any top-level call runs. See
-			// BuildShimWithClasses for the hoisting rationale.
-			bundledJS = res.ShimJS + bundledJS
+			// The shim runs before the program's code, so that its
+			// module-scope reassignments override hoisted user bindings
+			// before any top-level call runs. See BuildShimWithClasses for
+			// the hoisting rationale.
+			shim = res.ShimJS
+		}
+	}
+
+	absPath, _ := filepath.Abs(filename)
+	bundledJS, bundleOK := bundleForCompile(absPath, esm, minify, shim)
+	if workersStyle && !bundleOK {
+		fmt.Fprintf(os.Stderr, "error: %s: a Workers-style module must bundle: the binary has no files to import from\n", filename)
+		os.Exit(1)
+	}
+	if !bundleOK {
+		// esbuild printed why the program did not bundle. The binary runs
+		// the entry alone, as ramune run would: its imports resolve from
+		// the executable's directory when it runs. TypeScript has been
+		// compiled to CommonJS.
+		bundledJS = string(code)
+		if isTypeScript(filename) {
+			esm = false
+		}
+		if shim != "" {
+			if esm {
+				// The shim needs a require, which an ES module has none of.
+				fmt.Fprintf(os.Stderr, "warning: %s: the program did not bundle: its functions run as JavaScript\n", filename)
+			} else {
+				bundledJS = prependScript(bundledJS, shim)
+			}
 		}
 	}
 
@@ -1152,41 +1258,69 @@ func main() {
 }
 `, nativeImports, runtimeOpts, strconv.Quote(strings.TrimSuffix(filepath.Base(filename), filepath.Ext(filename))+".js"))
 	} else {
+		// The program runs as ramune run runs its entry (RunProgram): the
+		// bundle is the module of a file next to the executable, whose
+		// name's extension says whether it is an ES module, process.argv
+		// holds the binary's arguments, the event loop runs until no work is
+		// left (a server keeps it running until it stops), and the binary
+		// exits with the program's exit code.
 		mainGo = fmt.Sprintf(`package main
 
 import (
 	_ "embed"
-	"log"
+	"fmt"
+	"os"
+	"path/filepath"
 
 	"github.com/i2y/ramune"
 	"github.com/i2y/ramune/tui"
 %s)
 
 //go:embed app.bundle.js
-var appJS string
+var appJS []byte
+
+// entryName is the name of the file whose module the bundle runs as, in the
+// executable's directory.
+const entryName = %s
 
 func main() {
 	rt, err := ramune.New(%s)
 	if err != nil {
-		log.Fatal(err)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-	defer rt.Close()
-
 	if err := tui.Install(rt); err != nil {
-		log.Fatal(err)
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-
-	if err := rt.Exec(appJS); err != nil {
-		log.Fatal(err)
+	entry := entryPath()
+	argv := append([]string{"ramune", entry}, os.Args[1:]...)
+	code, err := ramune.RunProgram(rt, entry, ramune.RunFileOptions{Source: appJS, Argv: argv})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
 	}
-
-	// The event loop runs until no work is left; a server keeps it
-	// running until it stops.
-	if err := rt.RunEventLoop(); err != nil {
-		log.Fatal(err)
-	}
+	rt.Close()
+	os.Exit(code)
 }
-`, nativeImports, runtimeOpts)
+
+// entryPath is the path of the file whose module the bundle runs as: the
+// imports and requires that the bundle leaves to run time resolve from its
+// directory, the executable's.
+func entryPath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		// Without the executable's path, the working directory's.
+		if abs, err := filepath.Abs(entryName); err == nil {
+			return abs
+		}
+		return entryName
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	return filepath.Join(filepath.Dir(exe), entryName)
+}
+`, nativeImports, strconv.Quote(compiledEntryName(filename, esm)), runtimeOpts)
 	}
 
 	if err := os.WriteFile(filepath.Join(tmpDir, "main.go"), []byte(mainGo), 0o644); err != nil {

@@ -67,19 +67,29 @@ func init() {
 		default:
 			return 1, fmt.Errorf("ramune: runmain: unknown kind %d", kind)
 		}
-		// While the program runs, its process ends as Node's does on a
-		// signal no script listens for (SignalExit).
-		disarm := armSignalExit()
-		defer disarm()
-		exitCode, _, err := r.runProgram(context.Background(), start, filename, entry, shape)
-		// The ramune command exits once the program ends. As Node does when
-		// the process exits (ResetStdio), the terminal gets back its mode
-		// and standard input its blocking mode, after the program's read
-		// handles close.
-		r.closeReadHandles()
-		resetStdio()
-		return exitCode, err
+		return r.runProcessProgram(start, filename, entry, shape)
 	}
+}
+
+// runProcessProgram runs a program in r as the process's program, as the
+// ramune command and RunProgram run one (runProgram's arguments), and
+// returns its exit code and an error it did not report on the console.
+func (r *Runtime) runProcessProgram(start func(*Value) error, name, entry, shape string) (int, error) {
+	// While the program runs, its process ends as Node's does on a signal
+	// no script listens for (SignalExit).
+	disarm := armSignalExit()
+	defer disarm()
+	exitCode, _, err := r.runProgram(context.Background(), start, name, entry, shape)
+	// The process exits once the program ends. As Node does when the
+	// process exits (ResetStdio), the terminal gets back its mode and
+	// standard input its blocking mode, after the program's read handles
+	// close.
+	r.closeReadHandles()
+	resetStdio()
+	if err != nil {
+		return 1, err
+	}
+	return exitCode, nil
 }
 
 // mainModulePath is the file of the main module whose entry is the file
@@ -102,6 +112,24 @@ func startProgramAs(kind, name string) func(*Value) error {
 		}
 		defer start.Close()
 		v, err := start.Call(kind, name)
+		if err != nil {
+			return err
+		}
+		return v.Close()
+	}
+}
+
+// startMemoryModule starts a program on the main thread whose entry is an ES
+// module of the file name whose source is not the file's: the entry script
+// the program runs is the module's source (RunFileOptions.Source).
+func startMemoryModule(name string) func(*Value) error {
+	return func(api *Value) error {
+		start, err := api.AttrErr("start")
+		if err != nil {
+			return err
+		}
+		defer start.Close()
+		v, err := start.Call("esm", name, map[string]any{"memory": true})
 		if err != nil {
 			return err
 		}
