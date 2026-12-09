@@ -20,6 +20,8 @@ type semverFixture struct {
 	Compare         []string             `json:"compare"`
 	SubsetRanges    []string             `json:"subsetRanges"`
 	Subset          []string             `json:"subset"`
+	IntersectRanges []string             `json:"intersectRanges"`
+	Intersects      map[string][]string  `json:"intersects"`
 	Pick            []struct {
 		Packument string `json:"packument"`
 		Spec      string `json:"spec"`
@@ -151,6 +153,35 @@ func TestSemverSubsetAsNodeSemver(t *testing.T) {
 			}
 			if got := subsetRange(sub, dom, semverLoose); got != (want == '1') {
 				t.Errorf("subset(%q, %q) = %v, want %v", sub, dom, got, want == '1')
+			}
+		}
+	}
+}
+
+func TestSemverIntersectsAsNodeSemver(t *testing.T) {
+	f := loadSemverFixture(t)
+	if len(f.IntersectRanges) == 0 {
+		t.Fatal("the fixture has no intersects rows")
+	}
+	for mode, opts := range semverModes {
+		rows := f.Intersects[mode]
+		if len(rows) != len(f.IntersectRanges) {
+			t.Fatalf("%s: %d rows for %d ranges", mode, len(rows), len(f.IntersectRanges))
+		}
+		for i, r1 := range f.IntersectRanges {
+			for j, r2 := range f.Ranges {
+				want := rows[i][j]
+				got, err := intersectsRange(r1, r2, opts)
+				switch {
+				case want == 't':
+					if err == nil {
+						t.Errorf("%s: intersects(%q, %q) = %v, want an error (node-semver throws)", mode, r1, r2, got)
+					}
+				case err != nil:
+					t.Errorf("%s: intersects(%q, %q): %v, want %v", mode, r1, r2, err, want == '1')
+				case got != (want == '1'):
+					t.Errorf("%s: intersects(%q, %q) = %v, want %v", mode, r1, r2, got, want == '1')
+				}
 			}
 		}
 	}

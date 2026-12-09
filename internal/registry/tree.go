@@ -34,12 +34,20 @@ func (t edgeType) peer() bool     { return t == edgePeer || t == edgePeerOptiona
 // edge is a dependency of a node: the spec of the package of the name
 // that node_modules resolution finds from the node.
 type edge struct {
-	from    *node
-	name    string
-	spec    string
-	typ     edgeType
-	ds      *depSpec
-	specErr error
+	from *node
+	name string
+	// spec is the spec in effect: an override's (see overrides.go), else
+	// rawSpec, the one the manifest gives.
+	spec, rawSpec string
+	typ           edgeType
+	ds            *depSpec
+	specErr       error
+	rawDS         *depSpec
+	rawErr        error
+	// overrides is the override set that applies to the edge, and to the
+	// node it resolves to, which the tree tracks while it has overrides.
+	overrides *overrideSet
+	to        *node
 }
 
 // node is a package in the tree, or the project's root.
@@ -65,6 +73,11 @@ type node struct {
 	// and what only it needs.
 	inert    bool
 	detached bool
+
+	// overrides is the override set that applies to the node, and in the
+	// edges that resolve to it, in the order they came.
+	overrides *overrideSet
+	in        []*edge
 }
 
 func (n *node) target() *node {
@@ -161,12 +174,13 @@ func (n *node) loadEdges() {
 			if include != nil && !include(name) {
 				continue
 			}
-			e := &edge{from: n, name: name, spec: spec, typ: typ}
+			e := &edge{from: n, name: name, spec: spec, rawSpec: spec, typ: typ}
 			if err := validPackageName(name); err != nil {
-				e.specErr = err
+				e.rawErr = err
 			} else {
-				e.ds, e.specErr = parseDepSpec(name, spec)
+				e.rawDS, e.rawErr = parseDepSpec(name, spec)
 			}
+			e.ds, e.specErr = e.rawDS, e.rawErr
 			n.edges[name] = e
 		}
 	}
@@ -182,6 +196,12 @@ func (n *node) loadEdges() {
 		n.edgeNames = append(n.edgeNames, name)
 	}
 	sort.Slice(n.edgeNames, func(i, j int) bool { return localeCompare(n.edgeNames[i], n.edgeNames[j]) < 0 })
+	if n.overrides != nil {
+		for _, name := range n.edgeNames {
+			e := n.edges[name]
+			e.setOverrides(n.overrides.edgeRule(e))
+		}
+	}
 }
 
 // resolve is node_modules resolution of name from n.
@@ -194,13 +214,27 @@ func resolve(n *node, name string) *node {
 	return nil
 }
 
-// specOK is Arborist's depValid: whether n meets e's spec.
+// specOK is Arborist's Edge#satisfiedBy: whether n meets e's spec. Under
+// an override rule for a range of versions, a node that meets only the
+// spec as written must be outside that range.
 func specOK(e *edge, n *node) bool {
-	if e.specErr != nil || n == nil {
+	if n == nil {
 		return false
 	}
 	t := n.target()
-	return e.ds.satisfiedBy(t.pkgName(), t.version(), t.resolved)
+	met := func(ds *depSpec, err error) bool {
+		return err == nil && ds.satisfiedBy(t.pkgName(), t.version(), t.resolved)
+	}
+	if e.overrides == nil || e.overrides.keySpec == "" {
+		return met(e.ds, e.specErr)
+	}
+	if met(e.ds, e.specErr) {
+		return true
+	}
+	if !met(e.rawDS, e.rawErr) {
+		return false
+	}
+	return !met(parseDepSpec(e.name, e.overrides.keySpec))
 }
 
 // valid is Arborist's Edge#valid: the node e resolves to meets it, or
@@ -214,7 +248,7 @@ func valid(e *edge) bool {
 	if e.typ.peer() && to.parent == e.from && !e.from.isRoot {
 		return false
 	}
-	return specOK(e, to)
+	return specOK(e, to) && !overridesConflict(e, to)
 }
 
 // tree holds the nodes of an install and indexes who depends on a name.
@@ -222,10 +256,17 @@ type tree struct {
 	root       *node
 	dependents map[string]map[*node]struct{}
 	links      map[*node]struct{}
+
+	// overrides is the root's override set: when there is one, each
+	// change of the tree updates the sets of its edges and nodes.
+	overrides *overrideSet
+	// overridesChanged is told of a node whose set changed.
+	overridesChanged func(*node)
+	overrideDepth    int
 }
 
 func newTree(root *node) *tree {
-	t := &tree{root: root, dependents: map[string]map[*node]struct{}{}, links: map[*node]struct{}{}}
+	t := &tree{root: root, dependents: map[string]map[*node]struct{}{}, links: map[*node]struct{}{}, overrides: root.overrides}
 	t.index(root)
 	return t
 }
@@ -270,17 +311,28 @@ func (t *tree) attach(n, parent *node) {
 		c.detached = false
 		t.index(c)
 	})
+	if t.overrides != nil {
+		t.reloadSubtree(n)
+		t.reloadNamed(parent, n.name)
+	}
 }
 
 // detach removes n and its subtree from the tree.
 func (t *tree) detach(n *node) {
-	if n.parent != nil && n.parent.children[n.name] == n {
-		delete(n.parent.children, n.name)
+	parent := n.parent
+	if parent != nil && parent.children[n.name] == n {
+		delete(parent.children, n.name)
 	}
 	t.walk(n, func(c *node) {
 		c.detached = true
 		t.unindex(c)
 	})
+	if t.overrides != nil {
+		t.walk(n, t.dropEdges)
+		if parent != nil {
+			t.reloadNamed(parent, n.name)
+		}
+	}
 }
 
 // replace puts n where old is; old's children become n's.
@@ -297,6 +349,13 @@ func (t *tree) replace(old, n *node) {
 	t.unindex(old)
 	n.detached = false
 	t.index(n)
+	if t.overrides != nil {
+		t.dropEdges(old)
+		for _, name := range n.edgeNames {
+			t.reloadEdge(n.edges[name], false)
+		}
+		t.reloadNamed(parent, n.name)
+	}
 }
 
 // walk visits n and its subtree in location order.
@@ -409,6 +468,21 @@ func (b *builder) build() error {
 	if b.warned == nil {
 		b.warned = map[string]bool{}
 	}
+	// A node whose override set changes after it was processed may have
+	// edges the new set makes invalid: it is processed again.
+	b.t.overridesChanged = func(n *node) {
+		if n.isRoot || n.detached || n.link != nil {
+			return
+		}
+		for _, name := range n.edgeNames {
+			if !n.bundled(name) && !valid(n.edges[name]) {
+				delete(b.seen, n)
+				heap.Push(&b.queue, n)
+				return
+			}
+		}
+	}
+	defer func() { b.t.overridesChanged = nil }()
 	b.prune()
 	heap.Push(&b.queue, b.t.root)
 	for _, n := range b.t.nodes() {
@@ -423,6 +497,9 @@ func (b *builder) build() error {
 		if err := b.ctx.Err(); err != nil {
 			return err
 		}
+		if b.t.overrides != nil && b.t.overrides.top.err != nil {
+			return b.t.overrides.top.err
+		}
 		n := heap.Pop(&b.queue).(*node)
 		if (n.detached && !n.isRoot) || b.seen[n] {
 			continue
@@ -431,6 +508,9 @@ func (b *builder) build() error {
 		b.step(n)
 	}
 	b.prune()
+	if b.t.overrides != nil && b.t.overrides.top.err != nil {
+		return b.t.overrides.top.err
+	}
 	return nil
 }
 
@@ -537,7 +617,9 @@ func (b *builder) nodeFor(e *edge) (*node, error) {
 	if m.Deprecated != "" {
 		b.warn("deprecated %s@%s: %s", m.Name, m.Version, m.Deprecated)
 	}
-	dep := &node{name: e.name, m: m, resolved: m.Tarball, integrity: m.Integrity}
+	// The new node takes the edge's override set, as Arborist's does from
+	// the virtual root it is loaded in.
+	dep := &node{name: e.name, m: m, resolved: m.Tarball, integrity: m.Integrity, overrides: e.overrides}
 	dep.loadEdges()
 	return dep, nil
 }
@@ -724,8 +806,8 @@ func (b *builder) pruneDedupable(n *node, descend, explicit bool) {
 // canDedupe is Arborist's Node#canDedupe (without a preference to dedupe):
 // a node below a top-level one can go when nothing depends on it, or when
 // the node its grandparent resolves is the same package, or can replace
-// it and has the same version or a greater one, or an explicit request
-// placed it.
+// it and has the same version, or a greater one where no override chose
+// this one's, or an explicit request placed it.
 func (b *builder) canDedupe(n *node, explicit bool) bool {
 	if n.isRoot || n.parent == nil || n.parent.isRoot {
 		return false
@@ -752,7 +834,7 @@ func (b *builder) canDedupe(n *node, explicit bool) bool {
 		return false
 	}
 	c := compareVersions(ov, nv)
-	if c == 0 || c > 0 {
+	if c == 0 || c > 0 && !overridden(n) {
 		return true
 	}
 	return explicit
@@ -846,9 +928,13 @@ func (b *builder) canPlaceCurrent(t *node, e *edge, dep, current *node) placemen
 }
 
 // canReplace is Arborist's Node#canReplaceWith: every dependent of
-// current, but those only current's own dependencies hold, accepts dep.
+// current, but those only current's own dependencies hold, accepts dep,
+// and a current with dependencies has dep's override set.
 func (b *builder) canReplace(dep, current *node) bool {
 	if dep.pkgName() != current.pkgName() {
+		return false
+	}
+	if len(current.edges) > 0 && !dep.overrides.isEqual(current.overrides) {
 		return false
 	}
 	inside := b.gatherDepSet([]*node{current}, func(e *edge, to *node) bool {
@@ -1067,6 +1153,12 @@ func (b *builder) finish() error {
 				continue
 			}
 			to := resolve(n, name)
+			if to != nil && specOK(e, to) && overridesConflict(e, to) {
+				// Arborist keeps such a node, and so leaves the edge
+				// invalid.
+				b.warn("the override rules for %s from %s conflict with those of the %s@%s it uses", name, describe(n), to.pkgName(), to.version())
+				continue
+			}
 			if e.typ.peer() {
 				found := "nothing"
 				if to != nil {

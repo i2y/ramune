@@ -58,6 +58,20 @@ out.subset = out.subsetRanges.map((sub) => ranges.map((dom) => {
   try { return semver.subset(sub, dom, { loose: true }) ? '1' : '0'; } catch (e) { return 't'; }
 }).join(''));
 
+// intersects: per mode, one row per range of intersectRanges, a character
+// per range of ranges (1 intersects, 0 not, t throws), as Arborist's
+// overrides call it.
+out.intersectRanges = ['', '*', '1.2.3', '=1.2.3', '^1.2.3', '~1.2', '1.x', '2.x', '<2', '>=1.2.3 <2.0.0', '<1.0.0',
+  '>2.0.0', '>1.2.3', '<=1.2.3', '1.x || >=2.5.0', '<0.0.0-0', '>=0.0.0', '1.2.3-beta.2', '^1.2.3-beta.2',
+  '>=1.0.0-alpha', '^0.0.3', '<1.2.3-0', '>=1.2.3 <1.2.3', '1.2.3 - 2.3.4', '>=1.2.3-beta <1.2.4', '>=2.0.0-0',
+  'latest', 'garbage', '01.2.3'];
+out.intersects = {};
+for (const [name, opts] of Object.entries(modes)) {
+  out.intersects[name] = out.intersectRanges.map((r1) => ranges.map((r2) => {
+    try { return semver.intersects(r1, r2, opts) ? '1' : '0'; } catch (e) { return 't'; }
+  }).join(''));
+}
+
 // pick-manifest: which version npm picks for a spec.
 const manifest = (v, extra) => Object.assign({ name: 'p', version: v, dist: { tarball: 'https://r/p-' + v + '.tgz' } }, extra);
 const packuments = {

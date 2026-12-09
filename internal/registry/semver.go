@@ -797,6 +797,123 @@ func cleanVersion(version string, loose bool) (string, bool) {
 	return validVersion(s, loose)
 }
 
+// intersectsRange is semver.intersects(r1, r2) (Range#intersects): some
+// comparator set of each range, both satisfiable, has every comparator of
+// the one intersect every comparator of the other. The error is the one
+// node-semver throws for an invalid range.
+func intersectsRange(r1, r2 string, opts semverOptions) (bool, error) {
+	a, err := parseRange(r1, opts)
+	if err != nil {
+		return false, err
+	}
+	b, err := parseRange(r2, opts)
+	if err != nil {
+		return false, err
+	}
+	for _, as := range a.set {
+		if !isSatisfiable(as, opts) {
+			continue
+		}
+		for _, bs := range b.set {
+			if isSatisfiable(bs, opts) && setsIntersect(as, bs, opts) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func setsIntersect(as, bs []*comparator, opts semverOptions) bool {
+	for _, x := range as {
+		for _, y := range bs {
+			if !x.intersects(y, opts) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isSatisfiable is classes/range.js's: each comparator of the set
+// intersects those before it.
+func isSatisfiable(comps []*comparator, opts semverOptions) bool {
+	remaining := append([]*comparator(nil), comps...)
+	if len(remaining) == 0 {
+		return true
+	}
+	test := remaining[len(remaining)-1]
+	remaining = remaining[:len(remaining)-1]
+	for len(remaining) > 0 {
+		for _, other := range remaining {
+			if !test.intersects(other, opts) {
+				return false
+			}
+		}
+		test = remaining[len(remaining)-1]
+		remaining = remaining[:len(remaining)-1]
+	}
+	return true
+}
+
+// intersects is Comparator#intersects.
+func (c *comparator) intersects(o *comparator, opts semverOptions) bool {
+	if c.operator == "" {
+		if c.value == "" {
+			return true
+		}
+		r, err := parseRange(o.value, opts)
+		if err != nil {
+			return false
+		}
+		v, err := parseVersion(c.value, opts.loose)
+		if err != nil {
+			return false
+		}
+		return r.test(v)
+	}
+	if o.operator == "" {
+		if o.value == "" {
+			return true
+		}
+		r, err := parseRange(c.value, opts)
+		if err != nil {
+			return false
+		}
+		return r.test(o.semver)
+	}
+	if c.semver == nil || o.semver == nil {
+		// An operator with no version: range parsing never makes one.
+		return false
+	}
+	// Nothing can be lower than these.
+	if opts.includePrerelease && (c.value == "<0.0.0-0" || o.value == "<0.0.0-0") {
+		return false
+	}
+	if !opts.includePrerelease && (strings.HasPrefix(c.value, "<0.0.0") || strings.HasPrefix(o.value, "<0.0.0")) {
+		return false
+	}
+	// The same direction.
+	if strings.HasPrefix(c.operator, ">") && strings.HasPrefix(o.operator, ">") {
+		return true
+	}
+	if strings.HasPrefix(c.operator, "<") && strings.HasPrefix(o.operator, "<") {
+		return true
+	}
+	// The same version, both sides inclusive.
+	if c.semver.version == o.semver.version && strings.Contains(c.operator, "=") && strings.Contains(o.operator, "=") {
+		return true
+	}
+	// Opposite directions that overlap.
+	cmp := compareVersions(c.semver, o.semver)
+	if cmp < 0 && strings.HasPrefix(c.operator, ">") && strings.HasPrefix(o.operator, "<") {
+		return true
+	}
+	if cmp > 0 && strings.HasPrefix(c.operator, "<") && strings.HasPrefix(o.operator, ">") {
+		return true
+	}
+	return false
+}
+
 // subsetRange is semver.subset(sub, dom): every version sub allows, dom
 // allows too.
 func subsetRange(sub, dom string, opts semverOptions) bool {

@@ -534,7 +534,7 @@ func TestInstallReplacesChangedVersion(t *testing.T) {
 }
 
 // The layouts of the next two tests are npm 11.21.3's for the same steps
-// from the same fake registry.
+// from the same fake registry (TestInstallTreesAsNpm).
 
 func TestInstallDedupesAfterReplacingAtTheRoot(t *testing.T) {
 	r := newFakeRegistry(t)

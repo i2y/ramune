@@ -195,7 +195,14 @@ func rootNode(pj *packageJSON, deps depMaps) (*node, error) {
 		}
 	}
 	root := &node{isRoot: true, m: m}
+	ov, _ := pj.content.get("overrides")
+	if root.overrides, err = parseOverrides(ov, m); err != nil {
+		return nil, err
+	}
 	root.loadEdges()
+	if err := assertRootOverrides(root); err != nil {
+		return nil, err
+	}
 	return root, nil
 }
 

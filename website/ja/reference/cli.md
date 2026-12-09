@@ -385,7 +385,7 @@ ramune remove lodash
 ramune install [-D|-O|-P] [-E] [package...]
 ```
 
-`package.json` の依存パッケージを、npm と同じ配置で `node_modules` にインストールします。`ramune.lock` に記録したバージョンは、`package.json` を満たすかぎりそのまま使い、残りを npm レジストリ（環境変数 `npm_config_registry` があればそのレジストリ）で解決します。ツリーにないパッケージは削除し、`ramune.lock` を npm の `package-lock.json` の `packages` と同じ形で書き出します。パッケージのスクリプトは実行しません。パッケージを指定すると `ramune add` と同じです。`ramune i` も同じコマンドです。
+`package.json` の依存パッケージを、npm と同じ配置で `node_modules` にインストールします。`package.json` の `overrides` も npm と同じように適用します。`ramune.lock` に記録したバージョンは、`package.json` を満たすかぎりそのまま使い、残りを npm レジストリ（環境変数 `npm_config_registry` があればそのレジストリ）で解決します。ツリーにないパッケージは削除し、`ramune.lock` を npm の `package-lock.json` の `packages` と同じ形で書き出します。パッケージのスクリプトは実行しません。パッケージを指定すると `ramune add` と同じです。`ramune i` も同じコマンドです。
 
 ```bash
 ramune install
