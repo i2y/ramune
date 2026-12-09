@@ -2,11 +2,149 @@ package ramune_test
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
+
+// Ramune.serve listens on the hostname option and reports the address and
+// port it bound. IPv6 literals work, with their brackets in server.url.
+func TestBunServeHostname(t *testing.T) {
+	r := newNodeCompatOrSkip(t)
+	defer r.Close()
+
+	v, err := r.Eval(`
+		globalThis.hostServer = Ramune.serve({
+			hostname: '127.0.0.1',
+			port: 0,
+			fetch: function() { return new Response('bound'); }
+		});
+		JSON.stringify([hostServer.hostname, hostServer.port > 0, hostServer.url.href]);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := v.String()
+	v.Close()
+	var parts []any
+	if err := json.Unmarshal([]byte(got), &parts); err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) != 3 || parts[0] != "127.0.0.1" || parts[1] != true {
+		t.Fatalf("server properties: %s", got)
+	}
+	url, _ := parts[2].(string)
+	done := make(chan error, 1)
+	go func() { done <- r.RunEventLoopFor(2 * time.Second) }()
+	resp, err := http.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s: %v", url, err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if string(body) != "bound" {
+		t.Fatalf("body %q", body)
+	}
+	if err := r.Exec(`hostServer.stop()`); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+
+	if ln, err := net.Listen("tcp", "[::1]:0"); err == nil {
+		ln.Close()
+		v, err := r.Eval(`
+			globalThis.v6Server = Ramune.serve({
+				hostname: '::1', port: 0,
+				fetch: function() { return new Response('v6'); }
+			});
+			JSON.stringify([v6Server.hostname, v6Server.url.hostname, v6Server.url.href]);
+		`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := v.String()
+		v.Close()
+		if wantPrefix := `["::1","[::1]","http://[::1]:`; !strings.HasPrefix(got, wantPrefix) {
+			t.Fatalf("IPv6 server properties: got %s, want prefix %s", got, wantPrefix)
+		}
+		if err := r.Exec(`v6Server.stop()`); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Without a hostname the server listens on every interface and, as Bun's,
+// reports localhost; server.port is the bound port when port 0 is given.
+func TestBunServeDefaultHostname(t *testing.T) {
+	r := newNodeCompatOrSkip(t)
+	defer r.Close()
+	v, err := r.Eval(`
+		globalThis.defaultServer = Ramune.serve({ port: 0, fetch: function() { return new Response('x'); } });
+		var out = JSON.stringify([defaultServer.hostname, defaultServer.port > 0, defaultServer.url.href === 'http://localhost:' + defaultServer.port + '/']);
+		defaultServer.stop();
+		out;
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if got := v.String(); got != `["localhost",true,true]` {
+		t.Fatalf("got %s", got)
+	}
+}
+
+// An async handler that rejects, or a handler that throws, answers 500
+// with the error, and the server goes on serving: the rejection is the
+// server's to handle, not an unhandled one that ends the program. A
+// handler's result arriving after its request timed out does not answer
+// the next request.
+func TestBunServeRejectedHandlerKeepsServing(t *testing.T) {
+	r := newNodeCompatOrSkip(t)
+	defer r.Close()
+	v, err := r.Eval(`
+		globalThis.rejectServer = Ramune.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
+			var path = new URL(req.url).pathname;
+			if (path === '/throw') throw new Error('sync boom');
+			if (path === '/reject') { await new Promise(function(r) { setTimeout(r, 5); }); throw new Error('async boom'); }
+			return new Response('ok ' + path);
+		} });
+		String(rejectServer.port);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := v.String()
+	v.Close()
+	go func() {
+		for _, step := range []struct{ path, want string }{
+			{"/throw", "500 Error: sync boom"},
+			{"/reject", "500 Error: async boom"},
+			{"/after", "200 ok /after"},
+		} {
+			resp, err := http.Get("http://127.0.0.1:" + port + step.path)
+			if err != nil {
+				t.Errorf("GET %s: %v", step.path, err)
+				break
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if got := fmt.Sprintf("%d %s", resp.StatusCode, body); got != step.want {
+				t.Errorf("GET %s: got %q, want %q", step.path, got, step.want)
+			}
+		}
+		r.Exec(`rejectServer.stop()`)
+	}()
+	if err := r.RunEventLoop(); err != nil {
+		t.Fatalf("the event loop ended with %v", err)
+	}
+}
 
 func TestBunFileReadWrite(t *testing.T) {
 	r := sharedNodeCompat(t)

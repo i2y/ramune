@@ -98,7 +98,7 @@ func TestGCIntervalCollectsInServe(t *testing.T) {
 	}
 	v, err := r.Eval(gcIntervalScript + `
 		globalThis.gcServer = Ramune.serve({
-			port: 0,
+			port: 0, hostname: "127.0.0.1",
 			fetch(req) {
 				leaveGarbage();
 				return new Response("ok");

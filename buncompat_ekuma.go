@@ -98,9 +98,9 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 		return
 	}
 
-	// Async path: __bunHandle stores the Promise in a single global. This is
-	// safe because processRequests calls handleSingleRequest sequentially on
-	// the engine goroutine.
+	// Async path: __bunHandle hands over the record of the Promise's result
+	// in a single global. This is safe because processRequests calls
+	// handleSingleRequest sequentially on the engine goroutine.
 	if raw == "__async__" {
 		var ok bool
 		if raw, ok = s.awaitResponse(r); !ok {
@@ -112,69 +112,58 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 	s.respond(req.ID, parseHTTPResponse(raw, r.bytePayloads))
 }
 
-// awaitResponse waits for the promise that an async handler left in
-// globalThis.__bunPendingPromise, running event loop ticks, and returns the
-// serialized response. It reports false if there is no such promise.
+// awaitResponse waits for the record of an async handler's result that
+// __bunAwaitResult left in globalThis.__bunPendingResult, running turns of
+// the event loop, and returns the serialized response. It reports false if
+// there is no such record.
 func (s *bunServerState) awaitResponse(r *Runtime) (string, bool) {
 	global := r.vm.Global()
 	ctx := context.Background()
-	promise, err := global.Get(ctx, "__bunPendingPromise")
-	global.Delete(ctx, "__bunPendingPromise")
-	if err != nil || s.handlers.extract.Type() != ekuma.TypeFunction {
+	record, err := global.Get(ctx, "__bunPendingResult")
+	global.Delete(ctx, "__bunPendingResult")
+	if err != nil || record.Type() != ekuma.TypeObject {
 		return "", false
 	}
+	return awaitResultRecord(r, record), true
+}
 
-	var raw string
-	var settled bool
-	onFulfilled := r.vm.FuncOf("", func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
-		var v ekuma.Value
-		if len(args) > 0 {
-			v = args[0]
-		}
-		ext, err := r.call(s.handlers.extract, v)
-		if err != nil {
-			raw = "500\n[]\n" + errorString(r, err)
-		} else {
-			raw = r.toGoString(ext)
-		}
-		settled = true
-		return nil, nil
-	})
-	onRejected := r.vm.FuncOf("", func(_ context.Context, _ ekuma.Value, args []ekuma.Value) (any, error) {
-		var e ekuma.Value
-		if len(args) > 0 {
-			e = args[0]
-		}
-		raw = "500\n[]\n" + r.toGoString(e)
-		settled = true
-		return nil, nil
-	})
-	callCtx, leave := r.entry()
-	_, err = promise.Call(callCtx, "then", onFulfilled, onRejected)
-	leave()
-	if err != nil {
-		return "", false
-	}
-
-	// Run event loop ticks until the Promise settles or the deadline passes,
-	// sleeping between ticks while timers are pending.
+// awaitResultRecord runs turns of the event loop until the reactions of an
+// async handler's Promise fill in record ({ done, raw }) or 10 s pass, and
+// returns the serialized response. Between turns it waits as the event
+// loop waits. Must be called on the engine goroutine.
+func awaitResultRecord(r *Runtime, record ekuma.Value) string {
 	deadline := time.Now().Add(10 * time.Second)
-	for !settled && time.Now().Before(deadline) {
+	for {
+		if raw, done := resultRecordRaw(r, record); done {
+			return raw
+		}
+		if !time.Now().Before(deadline) {
+			return "500\n[]\nasync handler timeout"
+		}
 		// An iteration of the event loop whose poll phase delivers the
-		// events of processes and sockets only: the server's own requests
+		// events of the async I/O managers: the server's own requests
 		// wait for the outer loop.
 		r.runTurnLocked(r.pollHandlerEvents)
-		if settled {
-			break
+		if raw, done := resultRecordRaw(r, record); done {
+			return raw
 		}
-		if d := r.nextDelayLocked(); d > 0 {
-			time.Sleep(min(d, 100*time.Millisecond))
-		}
+		r.waitHandlerEventsLocked(deadline)
 	}
-	if !settled {
-		return "500\n[]\nasync handler timeout", true
+}
+
+// resultRecordRaw is the serialized response of a handler's result record,
+// and whether the record is done.
+func resultRecordRaw(r *Runtime, record ekuma.Value) (string, bool) {
+	ctx := context.Background()
+	done, err := record.Get(ctx, "done")
+	if err != nil || done.Type() != ekuma.TypeBoolean || !done.Bool() {
+		return "", false
 	}
-	return raw, true
+	raw, err := record.Get(ctx, "raw")
+	if err != nil {
+		return "500\n[]\n" + errorString(r, err), true
+	}
+	return r.toGoString(raw), true
 }
 
 // errorString returns the message of an error from the VM.

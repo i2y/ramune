@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -72,15 +73,28 @@ func (r *Runtime) installBunCompat() error {
 				r.bunSrv.idleTimeout = time.Duration(ms) * time.Millisecond
 			}
 		}
-		// The server listens on every interface.
-		if err := r.perms.CheckNet(netAddress("0.0.0.0", int(port))); err != nil {
-			return nil, err
+		// The hostname option as given; without one the server listens on
+		// every interface and, as Bun's, reports localhost.
+		var given string
+		if len(args) >= 4 {
+			given, _ = args[3].(string)
 		}
-		actualPort, err := r.bunSrv.start(int(port))
+		actualPort, err := r.bunSrv.start(listenHostname(given), int(port), r.perms)
 		if err != nil {
 			return nil, err
 		}
-		return float64(actualPort), nil
+		hostname, urlHost := given, given
+		if strings.TrimSpace(given) == "" {
+			hostname, urlHost = "localhost", "localhost"
+		} else if strings.Contains(given, ":") && !strings.HasPrefix(given, "[") {
+			urlHost = "[" + given + "]"
+		}
+		out, _ := json.Marshal(map[string]any{
+			"port":     actualPort,
+			"hostname": hostname,
+			"url":      fmt.Sprintf("http://%s:%d/", urlHost, actualPort),
+		})
+		return string(out), nil
 	}); err != nil {
 		return err
 	}
@@ -300,10 +314,57 @@ type pendingHTTPReq struct {
 	Body        string
 }
 
-func (s *bunServerState) start(port int) (int, error) {
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+// listenHostname is the host a server listens on for the hostname option:
+// the wildcard address when it is empty, without the brackets an IPv6
+// literal may be written with.
+func listenHostname(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "0.0.0.0"
+	}
+	if len(host) > 2 && strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return host[1 : len(host)-1]
+	}
+	return host
+}
+
+// resolveListenHost resolves the hostname a server listens on to the
+// address the listener would bind: a literal is itself, and a name goes
+// through the resolver net.Listen uses, whose first answer it tries
+// first.
+func resolveListenHost(hostname string) (string, error) {
+	if ip := net.ParseIP(hostname); ip != nil {
+		return hostname, nil
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(context.Background(), hostname)
+	if err != nil {
+		return "", err
+	}
+	if len(addrs) == 0 {
+		return "", fmt.Errorf("listen: %s resolves to no address", hostname)
+	}
+	return addrs[0].IP.String(), nil
+}
+
+func (s *bunServerState) start(hostname string, port int, perms *Permissions) (int, error) {
+	// Resolve the hostname before binding: a literal is itself, a name
+	// goes through the resolver the listener would use, and the first
+	// address is the one net.Listen would bind. The permission check
+	// runs on that address before anything binds.
+	bindHost, err := resolveListenHost(hostname)
 	if err != nil {
 		return 0, err
+	}
+	if err := perms.CheckNet(netAddress(bindHost, port)); err != nil {
+		return 0, err
+	}
+	ln, err := net.Listen("tcp", netAddress(bindHost, port))
+	if err != nil {
+		return 0, err
+	}
+	actualPort := port
+	if tcp, ok := ln.Addr().(*net.TCPAddr); ok {
+		actualPort = tcp.Port
 	}
 
 	if s.rt.gcConfig.GCPercent != 0 {
@@ -417,7 +478,7 @@ func (s *bunServerState) start(port int) (int, error) {
 	}
 	go s.server.Serve(ln)
 
-	return ln.Addr().(*net.TCPAddr).Port, nil
+	return actualPort, nil
 }
 
 func (s *bunServerState) stop() {
@@ -841,16 +902,40 @@ func bunCompatJSSource() string {
 		return wi && typeof wi.createRequest === 'function' ? wi.createRequest(url, init) : new Request(url, init);
 	}
 
+	// An async handler's result: a record its reactions fill in with the
+	// serialized response, which the Go side reads after each turn of the
+	// event loop it runs while the request waits (globalThis
+	// .__bunPendingResult hands the record over; requests are handled one
+	// at a time on the engine goroutine). The reactions are attached inside
+	// the call that made the Promise, so a rejection, which the server
+	// answers with a 500 as Bun's does, is handled before the microtask
+	// checkpoint that ends the call and is never reported as unhandled. A
+	// record outlives a request that timed out without touching the next.
+	function __bunAwaitResult(r) {
+		var record = { done: false, raw: '' };
+		function fail(e) {
+			var text;
+			try { text = String(e); } catch (_) { text = 'Error'; }
+			record.raw = '500\n[]\n' + text;
+			record.done = true;
+		}
+		r.then(function(v) {
+			var raw;
+			try { raw = __bunExtract(v); } catch (e) { fail(e); return; }
+			record.raw = raw;
+			record.done = true;
+		}, fail);
+		globalThis.__bunPendingResult = record;
+		return '__async__';
+	}
+
 	// Fast path for HTTP-only requests (no WebSocket overhead).
 	// body is the request's bytes, a Uint8Array, or undefined.
 	globalThis.__bunHandleFast = function(method, url, headers, body) {
 		var h = globalThis.__bunFetchHandler;
 		if (!h) return '503\n\n';
 		var r = h(__incomingRequest(url, { method: method, body: body, headers: headers }));
-		if (r && typeof r.then === 'function') {
-			globalThis.__bunPendingPromise = r;
-			return '__async__';
-		}
+		if (r && typeof r.then === 'function') return __bunAwaitResult(r);
 		return __bunExtract(r);
 	};
 
@@ -865,10 +950,7 @@ func bunCompatJSSource() string {
 			globalThis.__bunLastUpgradeOk = false;
 			return '__upgrade__';
 		}
-		if (r && typeof r.then === 'function') {
-			globalThis.__bunPendingPromise = r;
-			return '__async__';
-		}
+		if (r && typeof r.then === 'function') return __bunAwaitResult(r);
 		return __bunExtract(r);
 	};
 
@@ -932,11 +1014,13 @@ func bunCompatJSSource() string {
 				globalThis.__bunWSHandlers = opts.websocket;
 			}
 
-			var actualPort = __go_bun_serve_start(port, !!opts.websocket, opts.idleTimeout || 0);
+			var hostname = opts.hostname === undefined || opts.hostname === null ? '' : String(opts.hostname);
+			var bound = JSON.parse(__go_bun_serve_start(port, !!opts.websocket, opts.idleTimeout || 0, hostname));
 
 			var server = {
-				port: actualPort,
-				hostname: 'localhost',
+				port: bound.port,
+				hostname: bound.hostname,
+				url: new URL(bound.url),
 				upgrade: function(req) {
 					if (!req._reqId) return false;
 					var connId = __go_ws_upgrade(req._reqId);

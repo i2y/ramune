@@ -148,76 +148,61 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 		return
 	}
 
-	// Async path: __bunHandle stores the Promise in a single global.
-	// This is safe because processRequests calls handleSingleRequest
-	// sequentially while holding the JSC lock — no concurrent access.
+	// Async path: __bunHandle hands over the record of the Promise's
+	// result in a single global. This is safe because processRequests
+	// calls handleSingleRequest sequentially while holding the JSC lock: no
+	// concurrent access.
 	if raw == "__async__" {
-		asyncKey := asyncRespKey(req.ID)
-		setupCode := `globalThis.__bunPendingPromise.then(` +
-			`function(v){globalThis['` + asyncKey + `']=__bunExtract(v);},` +
-			`function(e){globalThis['` + asyncKey + `']='500\n[]\n'+String(e);});` +
-			`delete globalThis.__bunPendingPromise;`
-		setupJS := r.jsStringCreate(setupCode)
-		setupResult := r.jsEvaluateScript(r.ctx, setupJS, 0, 0, 0, nil)
-		r.jsStringRelease(setupJS)
-
-		if setupResult == 0 {
-			cleanJS := r.jsStringCreate("delete globalThis.__bunPendingPromise")
-			r.jsEvaluateScript(r.ctx, cleanJS, 0, 0, 0, nil)
-			r.jsStringRelease(cleanJS)
-			s.respond(req.ID, httpResponse{Status: 500, Body: "async setup failed"})
-			return
-		}
-
-		// Run event loop ticks until the Promise resolves or timeout.
-		// Unlike the old tight loop (1000 iterations), this respects
-		// setTimeout delays by sleeping between ticks when timers are pending.
-		checkCode := `globalThis['` + asyncKey + `']`
-		checkJS := r.jsStringCreate(checkCode)
-		nextDelayJS := r.jsStringCreate("__eventLoop.nextDelay()")
-
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			// An iteration of the event loop whose poll phase delivers the
-			// events of processes and sockets only: the server's own
-			// requests wait for the outer loop.
-			r.runTurnLocked(r.pollHandlerEvents)
-			checkResult := r.jsEvaluateScript(r.ctx, checkJS, 0, 0, 0, nil)
-
-			if checkResult != 0 && !r.jsValueIsNull(r.ctx, checkResult) && !r.jsValueIsUndefined(r.ctx, checkResult) {
-				raw = r.jsValueToGoString(checkResult)
-				cleanJS := r.jsStringCreate("delete globalThis['" + asyncKey + "']")
-				r.jsEvaluateScript(r.ctx, cleanJS, 0, 0, 0, nil)
-				r.jsStringRelease(cleanJS)
-				break
-			}
-
-			// Check next timer delay and sleep if needed.
-			delayResult := r.jsEvaluateScript(r.ctx, nextDelayJS, 0, 0, 0, nil)
-			if delayResult != 0 {
-				ms := r.jsValueToNumber(r.ctx, delayResult, nil)
-				if ms > 0 {
-					d := timerDelay(ms)
-					if d > 100*time.Millisecond {
-						d = 100 * time.Millisecond
-					}
-					time.Sleep(d)
-				}
-			}
-		}
-
-		r.jsStringRelease(checkJS)
-		r.jsStringRelease(nextDelayJS)
-
-		if raw == "__async__" {
-			cleanJS := r.jsStringCreate("delete globalThis['" + asyncKey + "']")
-			r.jsEvaluateScript(r.ctx, cleanJS, 0, 0, 0, nil)
-			r.jsStringRelease(cleanJS)
-			raw = "500\n[]\nasync handler timeout"
-		}
+		raw = awaitResultRecordJSC(r, asyncRespKey(req.ID), "__bunPendingResult")
 	}
 
 	// Parse response format.
 	resp := parseHTTPResponse(raw, r.bytePayloads)
 	s.respond(req.ID, resp)
+}
+
+// awaitResultRecordJSC moves the record of an async handler's result
+// ({ done, raw }, which the Promise's reactions fill in) from the global
+// named from to the global named key, runs turns of the event loop until
+// the record is done or 10 s pass, and returns the serialized response.
+// Between turns it waits as the event loop waits. Must be called on the
+// engine goroutine.
+func awaitResultRecordJSC(r *Runtime, key, from string) string {
+	run := func(code string) uintptr {
+		js := r.jsStringCreate(code)
+		defer r.jsStringRelease(js)
+		return r.jsEvaluateScript(r.ctx, js, 0, 0, 0, nil)
+	}
+	if run(`(function(){var r=globalThis.`+from+`;delete globalThis.`+from+`;if(r===null||typeof r!=='object')throw new TypeError('no result record');globalThis['`+key+`']=r;})()`) == 0 {
+		return "500\n[]\nasync setup failed"
+	}
+	defer run(`delete globalThis['` + key + `']`)
+
+	checkJS := r.jsStringCreate(`(function(r){return r&&r.done===true?String(r.raw):undefined;})(globalThis['` + key + `'])`)
+	defer r.jsStringRelease(checkJS)
+	check := func() (string, bool) {
+		v := r.jsEvaluateScript(r.ctx, checkJS, 0, 0, 0, nil)
+		if v == 0 || r.jsValueIsUndefined(r.ctx, v) {
+			return "", false
+		}
+		return r.jsValueToGoString(v), true
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if raw, done := check(); done {
+			return raw
+		}
+		if !time.Now().Before(deadline) {
+			return "500\n[]\nasync handler timeout"
+		}
+		// An iteration of the event loop whose poll phase delivers the
+		// events of the async I/O managers: the server's own requests
+		// wait for the outer loop.
+		r.runTurnLocked(r.pollHandlerEvents)
+		if raw, done := check(); done {
+			return raw
+		}
+		r.waitHandlerEventsLocked(deadline)
+	}
 }

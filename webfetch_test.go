@@ -571,6 +571,7 @@ func TestBunServeHeadersAndBodiesExact(t *testing.T) {
 	v, err := r.Eval(`
 		var server = Bun.serve({
 			port: 0,
+			hostname: "127.0.0.1",
 			fetch: function(req) {
 				var path = new URL(req.url).pathname;
 				if (path === '/cookies') {
