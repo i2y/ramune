@@ -13,10 +13,13 @@ const rootURL = url.pathToFileURL(root).href;
 
 function mask(value) {
   if (typeof value === 'string') {
-    return value
+    const masked = value
       .split(rootURL).join('file://<root>')
       .split(rootURL.slice('file://'.length)).join('<root>')
       .split(root).join('<root>');
+    // Separators after a masked root are path separators Node prints with
+    // '\\' on win32; the masked form uses '/' on every platform.
+    return process.platform === 'win32' ? masked.replace(/(<root>)([^\s'"]*)/g, (m, base, rest) => base + rest.replace(/\\/g, '/')) : masked;
   }
   if (Array.isArray(value)) return value.map(mask);
   if (value !== null && typeof value === 'object') {
@@ -998,5 +1001,15 @@ add('zz-cleanup', async () => {
   fs.rmSync(root, { recursive: true, force: true });
   return 'removed';
 });
+
+
+// An absolute Windows path is not a valid ESM specifier: Node on win32
+// requires a file: URL instead. These cases exercise POSIX's absolute-path
+// form, so they cannot share the fixture there.
+if (process.platform === 'win32') {
+  for (const index of [252, 253]) {
+    cases[index] = () => ({ corpusSkip: 'Node on win32 rejects a Windows absolute path in import(); use a file: URL' });
+  }
+}
 
 module.exports = cases;

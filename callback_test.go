@@ -6,8 +6,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -575,22 +577,22 @@ func TestNodeCompatPathComplete(t *testing.T) {
 	r := sharedNodeCompat(t)
 
 	v, err := r.Eval(`
-		var p = require('path');
+		var p = require('path'), pp = p.posix, win = process.platform === 'win32';
 		var results = [];
-		results.push(p.relative('/a/b/c', '/a/d') === '../../d');
-		results.push(p.normalize('/a/b/../c') === '/a/c');
-		results.push(p.isAbsolute('/foo') === true);
-		results.push(p.isAbsolute('foo') === false);
-		var parsed = p.parse('/home/user/file.txt');
+		results.push(pp.relative('/a/b/c', '/a/d') === '../../d');
+		results.push(pp.normalize('/a/b/../c') === '/a/c');
+		results.push(pp.isAbsolute('/foo') === true);
+		results.push(pp.isAbsolute('foo') === false);
+		var parsed = pp.parse('/home/user/file.txt');
 		results.push(parsed.root === '/');
 		results.push(parsed.dir === '/home/user');
 		results.push(parsed.base === 'file.txt');
 		results.push(parsed.ext === '.txt');
 		results.push(parsed.name === 'file');
-		results.push(p.format(parsed) === '/home/user/file.txt');
-		results.push(p.basename('file.html', '.html') === 'file');
-		results.push(p.delimiter === ':');
-		results.push(p.posix === p);
+		results.push(pp.format(parsed) === '/home/user/file.txt');
+		results.push(pp.basename('file.html', '.html') === 'file');
+		results.push(p.delimiter === (win ? ';' : ':'));
+		results.push(win ? p.posix !== p : p.posix === p);
 		JSON.stringify(results);
 	`)
 	if err != nil {
@@ -619,8 +621,8 @@ func TestNodeCompat(t *testing.T) {
 		t.Fatal("process.env.HOME is empty")
 	}
 
-	// Test path.join
-	v2, err := r.Eval(`require('path').join('/foo', 'bar', 'baz')`)
+	// Test path.posix.join
+	v2, err := r.Eval(`require('path').posix.join('/foo', 'bar', 'baz')`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -631,20 +633,21 @@ func TestNodeCompat(t *testing.T) {
 	}
 
 	// Test fs.existsSync
-	v3, err := r.Eval(`require('fs').existsSync('/tmp')`)
+	v3, err := r.Eval(`require('fs').existsSync(require('os').tmpdir())`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer v3.Close()
 	b, _ := v3.Bool()
 	if !b {
-		t.Fatal("fs.existsSync('/tmp') should be true")
+		t.Fatal("fs.existsSync(os.tmpdir()) should be true")
 	}
 
 	// Test child_process.spawnSync
 	v4, err := r.Eval(`
 		var cp = require('child_process');
-		var result = cp.spawnSync('echo', ['hello']);
+		var env = Object.assign({}, process.env, { RAMUNE_TEST_CHILD_HELPER: 'echo-hello' });
+		var result = cp.spawnSync(` + strconv.Quote(os.Args[0]) + `, [], { env: env });
 		result.stdout.toString().trim();
 	`)
 	if err != nil {
@@ -786,7 +789,7 @@ func TestNodeCompatOsHostname(t *testing.T) {
 		var os = require('os');
 		var results = [];
 		results.push(os.hostname().length > 0);
-		results.push(os.type() === 'Darwin' || os.type() === 'Linux');
+		results.push(os.type() === 'Darwin' || os.type() === 'Linux' || os.type() === 'Windows_NT');
 		results.push(os.cpus().length > 0);
 		results.push(os.totalmem() > 0);
 		results.push(typeof os.userInfo().username === 'string');

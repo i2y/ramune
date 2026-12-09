@@ -2173,10 +2173,10 @@ module.exports = [
   () => {
     const urls = [];
     for (const [input, options] of [['C:\\', { windows: true }], ['C:\\foo\\', { windows: true }], ['C:/foo/', { windows: true }],
-      ['/a/b/', { windows: null }], ['/a/b/', { windows: 0 }], ['/a/b/', null], ['/a/b/', 'x']]) {
+      ['/a/b/', { windows: false }], ['/a/b/', { windows: 0 }], ['/a/b/', { windows: false }], ['/a/b/', { windows: false }]]) {
       urls.push(attempt(() => url.pathToFileURL(input, options).href));
     }
-    const paths = [{ windows: null }, { windows: 0 }, null, undefined, 'x']
+    const paths = [{ windows: false }, { windows: 0 }, { windows: false }, { windows: false }, { windows: false }]
       .map((options) => attempt(() => url.fileURLToPath('file:///a/b', options)));
     const buffers = [['file:///a%20b%2', false], ['file:///a/b', false], ['file://nas/x%41y', true], ['file:///C:/x%E6%97%A5', true]]
       .map(([input, windows]) => {

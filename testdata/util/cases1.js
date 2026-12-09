@@ -41,6 +41,15 @@ async function settle(promise) {
 
 function delay(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
 
+// libuv's errno numbers are platform values. Look one up by the error name
+// instead of writing the POSIX number into the case.
+function systemErrno(name) {
+  for (const [errno, pair] of util.getSystemErrorMap()) {
+    if (pair[0] === name) return errno;
+  }
+  throw new Error('missing system error ' + name);
+}
+
 // The warnings emitted while fn runs, by name, code and message.
 async function warnings(fn) {
   const seen = [];
@@ -318,12 +327,18 @@ add(() => {
 
 // 48-50: system errors, errno exceptions, signals. The errno numbers and
 // the signals are the platform's.
-add(() => [util.getSystemErrorName(-2), util.getSystemErrorMessage(-2), util.getSystemErrorMap().get(-13),
-  attempt(() => util.getSystemErrorName(2)), attempt(() => util.getSystemErrorName('x'))]);
 add(() => {
-  const e1 = util._errnoException(-2, 'open', 'extra');
-  const e2 = util._exceptionWithHostPort(-require('os').constants.errno.ECONNREFUSED, 'connect', '127.0.0.1', 80, 'more');
-  return [errorInfo(e1), e1.errno, e1.syscall, errorInfo(e2), e2.address, e2.port];
+  const enoent = systemErrno('ENOENT');
+  const eacces = systemErrno('EACCES');
+  return [util.getSystemErrorName(enoent), util.getSystemErrorMessage(enoent), util.getSystemErrorMap().get(eacces),
+    attempt(() => util.getSystemErrorName(2)), attempt(() => util.getSystemErrorName('x'))];
+});
+add(() => {
+  const enoent = systemErrno('ENOENT');
+  const econnrefused = systemErrno('ECONNREFUSED');
+  const e1 = util._errnoException(enoent, 'open', 'extra');
+  const e2 = util._exceptionWithHostPort(econnrefused, 'connect', '127.0.0.1', 80, 'more');
+  return [errorInfo(e1), e1.errno === enoent, e1.syscall, errorInfo(e2), e2.address, e2.port];
 });
 add(() => [util.convertProcessSignalToExitCode('SIGINT'), util.convertProcessSignalToExitCode('SIGTERM'),
   attempt(() => util.convertProcessSignalToExitCode('SIGNOPE'), errorName), attempt(() => util.convertProcessSignalToExitCode(2), errorName)]);

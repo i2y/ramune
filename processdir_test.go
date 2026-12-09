@@ -43,7 +43,6 @@ func evalString(t *testing.T, r *Runtime, expr string) string {
 // process.chdir asks the read permission of the directory, as Node's
 // permission model does.
 func TestProcessChdirPermission(t *testing.T) {
-	restoreWorkingDirectory(t)
 	allowed, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -52,6 +51,7 @@ func TestProcessChdirPermission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	restoreWorkingDirectory(t)
 	r, err := New(NodeCompat(), WithPermissions(&Permissions{Read: PermDenied, ReadPaths: []string{allowed}}))
 	if err != nil {
 		t.Skipf("runtime unavailable: %v", err)
@@ -81,11 +81,11 @@ func TestProcessChdirPermission(t *testing.T) {
 // chdir is every Runtime's, and a Runtime reads the directory again after
 // it.
 func TestProcessChdirAcrossRuntimes(t *testing.T) {
-	restoreWorkingDirectory(t)
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
+	restoreWorkingDirectory(t)
 	a, err := New(NodeCompat())
 	if err != nil {
 		t.Skipf("runtime unavailable: %v", err)

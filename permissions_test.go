@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -334,8 +335,10 @@ func TestSandboxCoversEveryFileAPI(t *testing.T) {
 			t.Errorf("%s was created", p)
 		}
 	}
-	if info, err := os.Stat(secret); err != nil || info.Mode().Perm() != 0o600 {
-		t.Errorf("secret changed: %v %v", info, err)
+	info, err := os.Stat(secret)
+	data, readErr := os.ReadFile(secret)
+	if err != nil || readErr != nil || info.Size() != int64(len("secret")) || string(data) != "secret" || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
+		t.Errorf("secret changed: %v %v %v", info, err, readErr)
 	}
 }
 

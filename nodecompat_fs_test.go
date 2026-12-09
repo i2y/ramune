@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -23,7 +24,7 @@ func TestFsReadFileCallback(t *testing.T) {
 	v, err := r.EvalAsync(`
 		new Promise(function(resolve, reject) {
 			var fs = require('fs');
-			fs.readFile('` + tmp + `', 'utf8', function(err, data) {
+			fs.readFile(` + strconv.Quote(tmp) + `, 'utf8', function(err, data) {
 				if (err) reject(err);
 				else resolve(data);
 			});
@@ -54,7 +55,7 @@ func TestFsPromisesReadFile(t *testing.T) {
 	v, err := r.EvalAsync(`
 		(async function() {
 			var fs = require('fs');
-			return await fs.promises.readFile('` + tmp + `', 'utf8');
+			return await fs.promises.readFile(` + strconv.Quote(tmp) + `, 'utf8');
 		})()
 	`)
 	if err != nil {
@@ -79,8 +80,8 @@ func TestFsPromisesWriteReadRoundTrip(t *testing.T) {
 	v, err := r.EvalAsync(`
 		(async function() {
 			var fs = require('fs');
-			await fs.promises.writeFile('` + tmp + `', 'round trip content');
-			return await fs.promises.readFile('` + tmp + `', 'utf8');
+			await fs.promises.writeFile(` + strconv.Quote(tmp) + `, 'round trip content');
+			return await fs.promises.readFile(` + strconv.Quote(tmp) + `, 'utf8');
 		})()
 	`)
 	if err != nil {
@@ -112,7 +113,7 @@ func TestFsPromisesWriteReadRoundTrip(t *testing.T) {
 func TestFsMkdtemp(t *testing.T) {
 	r := newNodeCompatOrSkip(t)
 	defer r.Close()
-	dir, err := filepath.EvalSymlinks(t.TempDir())
+	dir, err := realPath(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,12 +169,16 @@ func TestFsMkdtemp(t *testing.T) {
 		"x1": "x-" + xRandom, "x2": "x-" + xRandom, "callback": "c-" + random, "promise": "p-" + random,
 	} {
 		made, _ := out[key].(string)
-		if !regexp.MustCompile(`^` + regexp.QuoteMeta(dir) + `/` + pattern + `$`).MatchString(made) {
-			t.Errorf("%s: made %q, want %s/%s", key, made, dir, pattern)
+		separator := `/`
+		if key == "url" && runtime.GOOS == "windows" {
+			separator = `\`
+		}
+		if !regexp.MustCompile(`^` + regexp.QuoteMeta(dir) + regexp.QuoteMeta(separator) + pattern + `$`).MatchString(made) {
+			t.Errorf("%s: made %q, want %s%s%s", key, made, dir, separator, pattern)
 			continue
 		}
 		info, err := os.Stat(made)
-		if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		if err != nil || !info.IsDir() || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o700) {
 			t.Errorf("%s: %q is not a directory with mode 0700 (%v)", key, made, err)
 		}
 	}

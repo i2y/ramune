@@ -19,6 +19,9 @@ function makeMasker(dir) {
   return function mask(s) {
     if (typeof s !== 'string') return s;
     for (const [from, to] of pairs) s = s.split(from).join(to);
+    // Separators after a masked directory are path separators Node prints
+    // with '\\' on win32; the masked form uses '/' on every platform.
+    if (process.platform === 'win32') s = s.replace(/(<(?:start|tmp|dir)>)([^\s'"]*)/g, (m, base, rest) => base + rest.replace(/\\/g, '/'));
     return s;
   };
 }
@@ -114,7 +117,7 @@ module.exports = [
     process.chdir('./sub/../sub/.');
     out.push(m(process.cwd()));
     process.chdir('/');
-    out.push(process.cwd());
+    out.push(process.cwd() === path.parse(process.cwd()).root);
     out.push(process.env.PWD === pwd);
     return out;
   }),
@@ -159,8 +162,11 @@ module.exports = [
   ]),
 
   // 9: what umask refuses.
-  () => withMask(() => ['8', '0o22', '', ' 22', '-1', '1e3', -1, 1.5, 2 ** 32, NaN, Infinity, null, true, {}, [], 22n]
-    .map((v) => attempt(() => process.umask(v)).concat([process.umask()]))),
+  () => withMask(() => {
+    const before = process.umask();
+    return ['8', '0o22', '', ' 22', '-1', '1e3', -1, 1.5, 2 ** 32, NaN, Infinity, null, true, {}, [], 22n]
+      .map((v) => attempt(() => process.umask(v)).concat([process.umask() === before]));
+  }),
 
   // 10: a worker may not change the process's directory or mask.
   () => runWorker(`
@@ -200,6 +206,7 @@ module.exports = [
         process.chdir(path.join(dir, '..'));
         w.postMessage('again');
       }
+      if (msg[0] === 'umask') return [msg[0], msg[1] === process.umask()];
       return [msg[0], m(String(msg[1]))];
     }).finally(() => {
       process.chdir(start);
@@ -208,3 +215,12 @@ module.exports = [
     });
   },
 ];
+// Windows cannot remove a process's working directory, and its umask is a
+// no-op rather than the POSIX mask these cases read and set.
+if (process.platform === 'win32') {
+  const reasons = {
+    6: 'Windows cannot remove the working directory of its process',
+    8: 'Node on win32 has no POSIX umask semantics; process.umask is a no-op',
+  };
+  for (const [index, reason] of Object.entries(reasons)) module.exports[index] = () => ({ corpusSkip: reason });
+}

@@ -68,7 +68,7 @@ function collect(message) {
 	if (results.length === 2) globalThis.__result = results.sort().join();
 }
 new Worker(path.join(__dirname, 'lib', 'worker.js')).on('message', collect);
-const b = JSON.stringify(path.join(__dirname, 'lib', 'b.js'));
+const b = JSON.stringify(require('url').pathToFileURL(path.join(__dirname, 'lib', 'b.js')).href);
 new Worker("import(" + b + ").then((ns) => require('worker_threads').parentPort.postMessage('eval ' + ns.where))", { eval: true }).on('message', collect);
 `,
 		"lib/worker.js": `const { parentPort } = require('worker_threads');

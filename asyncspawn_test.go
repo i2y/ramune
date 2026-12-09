@@ -1,7 +1,10 @@
 package ramune_test
 
 import (
+	"fmt"
+	"os"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -119,7 +122,11 @@ func TestAsyncSpawnErrorEvent(t *testing.T) {
 	}
 	defer v.Close()
 
-	want := `{"events":[["error","spawn ramune-cp-missing-4f871f2d ENOENT","ENOENT",-2,"spawn ramune-cp-missing-4f871f2d","ramune-cp-missing-4f871f2d",["x"]],["close",-2,null]],"pidUndefined":true,"exitCode":-2}`
+	errno := -2
+	if runtime.GOOS == "windows" {
+		errno = -4058
+	}
+	want := fmt.Sprintf(`{"events":[["error","spawn ramune-cp-missing-4f871f2d ENOENT","ENOENT",%d,"spawn ramune-cp-missing-4f871f2d","ramune-cp-missing-4f871f2d",["x"]],["close",%d,null]],"pidUndefined":true,"exitCode":%d}`, errno, errno, errno)
 	if got := v.String(); got != want {
 		t.Fatalf("spawn error events:\n got %s\nwant %s", got, want)
 	}
@@ -136,7 +143,9 @@ func TestAsyncSpawnTimeoutClosesOutput(t *testing.T) {
 	start := time.Now()
 	v, err := r.EvalAsync(`
 		new Promise(function(resolve) {
-			require('child_process').exec('sleep 5; true', { timeout: 100 }, function(err, stdout, stderr) {
+			var helper = ` + strconv.Quote(os.Args[0]) + `;
+			var env = Object.assign({}, process.env, { RAMUNE_TEST_CHILD_HELPER: 'sleep-parent' });
+			require('child_process').exec('"' + helper + '"', { timeout: 100, env: env }, function(err, stdout, stderr) {
 				resolve(JSON.stringify({
 					signal: err && err.signal,
 					killed: err && err.killed,

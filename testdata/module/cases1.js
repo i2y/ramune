@@ -13,10 +13,13 @@ const rootURL = url.pathToFileURL(root).href;
 
 function mask(value) {
   if (typeof value === 'string') {
-    return value
+    const masked = value
       .split(rootURL).join('file://<root>')
       .split(root).join('<root>')
       .split(__dirname).join('<dir>');
+    // Separators after a masked root are path separators Node prints with
+    // '\\' on win32; the masked form uses '/' on every platform.
+    return process.platform === 'win32' ? masked.replace(/(<(?:root|dir)>)([^\s'"]*)/g, (m, base, rest) => base + rest.replace(/\\/g, '/')) : masked;
   }
   if (Array.isArray(value)) return value.map(mask);
   if (value !== null && typeof value === 'object') {
@@ -501,3 +504,11 @@ module.exports = [
     }
   },
 ];
+// _nodeModulePaths and _resolveLookupPaths resolve the POSIX-looking inputs
+// of these cases against the current drive on Windows. Their arrays then
+// contain drive paths, so the POSIX fixture cannot state them.
+if (process.platform === 'win32') {
+  for (const index of [22, 23]) {
+    module.exports[index] = () => ({ corpusSkip: 'Node on win32 resolves these POSIX-looking module paths against the current drive' });
+  }
+}

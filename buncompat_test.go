@@ -202,8 +202,8 @@ func TestBunBuild(t *testing.T) {
 
 	v, err := r.EvalAsync(`
 		Bun.build({
-			entrypoints: ["` + entry + `"],
-			outdir: "` + outdir + `"
+			entrypoints: [` + strconv.Quote(entry) + `],
+			outdir: ` + strconv.Quote(outdir) + `
 		}).then(function(result) {
 			return JSON.stringify({success: result.success, count: result.outputs.length});
 		})
@@ -235,8 +235,8 @@ func TestBunBuildMinify(t *testing.T) {
 
 	v, err := r.EvalAsync(`
 		Bun.build({
-			entrypoints: ["` + entry + `"],
-			outdir: "` + outdir + `",
+			entrypoints: [` + strconv.Quote(entry) + `],
+			outdir: ` + strconv.Quote(outdir) + `,
 			minify: true
 		}).then(function(result) {
 			return JSON.stringify({success: result.success});

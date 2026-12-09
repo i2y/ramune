@@ -200,9 +200,22 @@ module.exports = [
     errInfo(() => os.setPriority(0, 99)), errInfo(() => os.setPriority('x', 0)), errInfo(() => os.setPriority(0, 'x'))],
   // 10: constants, endianness, tmpdir and devNull shapes.
   () => [os.endianness() === 'LE' || os.endianness() === 'BE', typeof os.constants.signals.SIGINT,
-    typeof os.constants.errno.ENOENT, os.constants.priority.PRIORITY_LOW, typeof os.tmpdir(), os.devNull,
+    typeof os.constants.errno.ENOENT, os.constants.priority.PRIORITY_LOW, typeof os.tmpdir(), os.devNull === (process.platform === 'win32' ? '\\\\.\\nul' : '/dev/null'),
     os.EOL === '\n' || os.EOL === '\r\n'],
   // 11: os function property shapes, including the Symbol.toPrimitive methods of lib/os.js.
   () => [typeof os.hostname[Symbol.toPrimitive], typeof os.cpus[Symbol.toPrimitive], typeof os.networkInterfaces[Symbol.toPrimitive],
     os.hostname[Symbol.toPrimitive]('string') === os.hostname(), typeof os.EOL, Object.isFrozen(os.constants) === false],
 ];
+// The independent sources of these cases are POSIX interfaces and system
+// tools. They do not exist on Windows, so the comparison cannot run there.
+if (process.platform === 'win32') {
+  const reasons = {
+    0: 'Windows has no POSIX uname or hostname tool for this comparison',
+    1: 'Windows has no sysctl or /proc memory source for this comparison',
+    2: 'Windows has no sysctl, /proc or getconf CPU source for this comparison',
+    3: 'Windows has neither ifconfig nor /sys/class/net for this interface comparison',
+    7: 'Windows has no sysctl or /proc uptime source for this comparison',
+    8: 'Windows has no sysctl or /proc load-average source for this comparison',
+  };
+  for (const [index, reason] of Object.entries(reasons)) module.exports[index] = () => ({ corpusSkip: reason });
+}

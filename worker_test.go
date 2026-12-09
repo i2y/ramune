@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/i2y/ramune"
@@ -31,7 +32,7 @@ func TestWorkerBasic(t *testing.T) {
 	v, err := rt.EvalAsync(`
 		new Promise(function(resolve) {
 			var { Worker } = require('worker_threads');
-			var w = new Worker('` + workerFile + `', { workerData: 21 });
+			var w = new Worker(` + strconv.Quote(workerFile) + `, { workerData: 21 });
 			w.on('message', function(msg) {
 				w.terminate();
 				resolve(msg);
@@ -102,7 +103,7 @@ func TestWorkerPostMessage(t *testing.T) {
 	v, err := rt.EvalAsync(`
 		new Promise(function(resolve) {
 			var { Worker } = require('worker_threads');
-			var w = new Worker('` + workerFile + `', { workerData: null });
+			var w = new Worker(` + strconv.Quote(workerFile) + `, { workerData: null });
 			w.on('message', function(msg) {
 				resolve(msg);
 			});
@@ -194,11 +195,11 @@ parentPort.postMessage(JSON.stringify([import.meta.url, import.meta.filename, im
 	}
 	defer v.Close()
 	got, _ := v.GoString()
-	real, err := filepath.EvalSymlinks(workerFile)
+	real, err := realPath(workerFile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, _ := json.Marshal([]any{"file://" + real, real, true})
+	want, _ := json.Marshal([]any{fileURL(real), real, true})
 	if got != string(want) {
 		t.Fatalf("the worker's import.meta gives %s, want %s", got, want)
 	}

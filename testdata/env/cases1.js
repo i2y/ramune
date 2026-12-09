@@ -283,27 +283,37 @@ add(run(() => {
   ];
 }));
 
-// os.tmpdir() reads TMPDIR, TMP and TEMP of the environment, the first
-// that is not empty, without a trailing slash.
+// os.tmpdir() reads the environment's temporary variables in the platform's
+// order and removes a trailing separator, except at a root.
 add(run(() => {
   const saved = {};
   for (const k of ['TMPDIR', 'TMP', 'TEMP']) saved[k] = env[k];
+  const win = process.platform === 'win32';
+  const trimWindows = (p) => p.length > 1 && p.endsWith('\\') && p[p.length - 2] !== ':' ? p.slice(0, -1) : p;
+  const fallback = win ? trimWindows((env.SystemRoot || env.windir) + '\\temp') : '/tmp';
+  const checks = win ? [
+    [{ TEMP: 'X:\\rmn\\env\\tmpdir\\' }, 'X:\\rmn\\env\\tmpdir'],
+    [{ TEMP: 'X:\\rmn\\env\\tmpdir\\\\' }, 'X:\\rmn\\env\\tmpdir\\'],
+    [{ TEMP: '', TMP: 'X:\\rmn\\env\\tmp' }, 'X:\\rmn\\env\\tmp'],
+    [{ TEMP: 'X:\\rmn\\env\\temp\\', TMP: 'X:\\rmn\\env\\tmp' }, 'X:\\rmn\\env\\temp'],
+    [{ TEMP: 'X:\\' }, 'X:\\'],
+    [{ TMPDIR: 'X:\\ignored' }, fallback],
+  ] : [
+    [{ TMPDIR: '/rmn/env/tmpdir/' }, '/rmn/env/tmpdir'],
+    [{ TMPDIR: '/rmn/env/tmpdir//' }, '/rmn/env/tmpdir/'],
+    [{ TMPDIR: '', TMP: '/rmn/env/tmp' }, '/rmn/env/tmp'],
+    [{ TMP: '', TEMP: '/rmn/env/temp/' }, '/rmn/env/temp'],
+    [{ TMPDIR: '/' }, '/'],
+    [{}, fallback],
+  ];
   try {
-    const results = [];
-    const check = (vars) => {
+    return checks.map(([vars, want]) => {
       for (const k of ['TMPDIR', 'TMP', 'TEMP']) {
         if (vars[k] === undefined) delete env[k];
         else env[k] = vars[k];
       }
-      results.push(os.tmpdir());
-    };
-    check({ TMPDIR: '/rmn/env/tmpdir/' });
-    check({ TMPDIR: '/rmn/env/tmpdir//' });
-    check({ TMPDIR: '', TMP: '/rmn/env/tmp' });
-    check({ TMP: '', TEMP: '/rmn/env/temp/' });
-    check({ TMPDIR: '/' });
-    check({});
-    return results;
+      return os.tmpdir() === want;
+    });
   } finally {
     for (const k of ['TMPDIR', 'TMP', 'TEMP']) {
       if (saved[k] === undefined) delete env[k];
@@ -442,10 +452,10 @@ add(run(() => {
 }));
 
 add(run(() => [
-  attempt(() => cp.execFileSync('/usr/bin/env', [], { env: { 'RMN_ENV_A\u0000B': 'v' } })),
-  attempt(() => cp.execFileSync('/usr/bin/env', [], { env: { RMN_ENV_A: 'v\u0000w' } })),
-  attempt(() => cp.spawnSync('/usr/bin/env', [], { env: { RMN_ENV_A: 'v\u0000w' } })),
-  attempt(() => cp.execFileSync('/usr/bin/env', [], { env: { RMN_ENV_A: Symbol('s') } }), errorName),
+  attempt(() => cp.execFileSync(process.execPath, [], { env: { 'RMN_ENV_A\u0000B': 'v' } })),
+  attempt(() => cp.execFileSync(process.execPath, [], { env: { RMN_ENV_A: 'v\u0000w' } })),
+  attempt(() => cp.spawnSync(process.execPath, [], { env: { RMN_ENV_A: 'v\u0000w' } })),
+  attempt(() => cp.execFileSync(process.execPath, [], { env: { RMN_ENV_A: Symbol('s') } }), errorName),
 ]));
 
 // Once process.env is another object, a child gets that object's own
@@ -491,5 +501,18 @@ add(run(async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }));
+
+
+// Windows has no TMPDIR, no /usr/bin/env and no POSIX executable-path or
+// shell-tool semantics. os.tmpdir() reads TEMP and TMP there instead.
+if (process.platform === 'win32') {
+  const reasons = {
+    26: 'Windows has no /usr/bin/env for this child-process comparison',
+    27: 'Windows has no /usr/bin/env for this child-process comparison',
+    29: 'Windows has no /usr/bin/env for this child-process comparison',
+    30: 'Windows has no POSIX shell tools or executable bits for this PATH comparison',
+  };
+  for (const [index, reason] of Object.entries(reasons)) cases[index] = () => ({ corpusSkip: reason });
+}
 
 module.exports = cases;

@@ -173,7 +173,17 @@ module.exports = [
 () => attempt(() => zlib.gunzipSync(Buffer.concat([zlib.gzipSync('abc'), zlib.gzipSync('def')]), { rejectGarbageAfterEnd: true }).toString()),
 () => attempt(() => zlib.gunzipSync(Buffer.concat([zlib.gzipSync('abc'), Buffer.from('garbage')]), { rejectGarbageAfterEnd: true }).toString()),
 // _outBuffer is Buffer.allocUnsafe() memory, which Node.js does not clear.
-() => attempt(() => { const d = new zlib.Deflate(42); d._outBuffer.fill(0); return d; }),
+() => attempt(() => {
+  const d = new zlib.Deflate(42);
+  const defaultHWM = process.platform === 'win32' ? 16384 : 65536;
+  if (d._readableState.highWaterMark !== defaultHWM || d._writableState.highWaterMark !== defaultHWM) throw new Error('wrong default highWaterMark');
+  // The default is the platform's, which the case has now checked. State the
+  // platform-independent fixture value in the serialized object.
+  d._readableState.highWaterMark = 65536;
+  d._writableState.highWaterMark = 65536;
+  d._outBuffer.fill(0);
+  return d;
+}),
 () => attempt(() => new zlib.Deflate({ level: 3 }).params),
 
 // --- callback API ---

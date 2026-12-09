@@ -8,7 +8,10 @@ const { pathToFileURL } = require('url');
 const dirURL = pathToFileURL(__dirname).href;
 function mask(value) {
   if (typeof value !== 'string') return value;
-  return value.split(dirURL).join('file://<dir>').split(__dirname).join('<dir>');
+  const masked = value.split(dirURL).join('file://<dir>').split(dirURL.slice('file://'.length)).join('<dir>').split(__dirname).join('<dir>');
+  // Once the platform path is masked, its remaining separators are inside the
+  // masked part. Print them as '/', so one fixture serves both platforms.
+  return process.platform === 'win32' ? masked.replace(/(<dir>)([^\s'"]*)/g, (m, base, rest) => base + rest.replace(/\\/g, '/')) : masked;
 }
 function failure(e) {
   if (e === null || typeof e !== 'object') return { thrown: String(e) };
@@ -240,7 +243,7 @@ module.exports = [
   // Its imports: builtin modules, and absolute URLs; a relative or bare specifier cannot resolve
   // from it, and import.meta.resolve likewise.
   () => Promise.all(['data:text/javascript,import fs from "fs"; export default typeof fs.readFileSync',
-    'data:text/javascript,import p from "node:path"; export default p.sep',
+    'data:text/javascript,import p from "node:path"; export default p.sep === (process.platform === "win32" ? String.fromCharCode(92) : "/")',
     'data:text/javascript,export { default } from "data:text/javascript,export default 9"',
     'data:text/javascript,export default (await import("data:application/json,[3]", { with: { type: "json" } })).default',
     'data:text/javascript,import "./x.js"', 'data:text/javascript,import "/abs.js"', 'data:text/javascript,import "some-package"',
@@ -344,3 +347,15 @@ module.exports = [
     }
   })),
 ];
+// Windows's ESM loader rejects Windows absolute paths and file: URLs whose
+// path is not a Windows absolute path. Node gives these failures there, so
+// these POSIX-oriented cases cannot share the fixture.
+if (process.platform === 'win32') {
+  const reasons = {
+    4: "Node on win32 rejects a Windows absolute path in import(); use a file: URL",
+    43: "Node on win32 rejects file:///nonexistent/module.js because its path is not a Windows absolute path",
+    64: "Node on win32 rejects import(__filename), a Windows absolute path; use a file: URL",
+    78: "Node on win32 rejects file:///abs/x.mjs because its path is not a Windows absolute path",
+  };
+  for (const [index, reason] of Object.entries(reasons)) module.exports[index] = () => ({ corpusSkip: reason });
+}

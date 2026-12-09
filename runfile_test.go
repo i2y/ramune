@@ -10,7 +10,14 @@ import (
 	"testing"
 
 	"github.com/i2y/ramune"
+	"github.com/i2y/ramune/internal/tsgo/nativepath"
 )
+
+// realPath is the canonical path Node's fs.realpath.native gives: on Windows
+// it also expands an 8.3 short name in a temporary path.
+func realPath(path string) (string, error) {
+	return nativepath.Realpath(path)
+}
 
 func newRunFileRuntime(t *testing.T) *ramune.Runtime {
 	t.Helper()
@@ -187,7 +194,7 @@ func runFileImportMeta(t *testing.T, entryName string, files map[string]string) 
 	if err := ramune.RunFile(rt, filepath.Join(dir, entryName), ramune.RunFileOptions{}); err != nil {
 		t.Fatalf("RunFile(%s): %v", entryName, err)
 	}
-	real, err := filepath.EvalSymlinks(dir)
+	real, err := realPath(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -285,12 +292,12 @@ func TestRunFileSyntaxErrorArrow(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "SyntaxError") {
 		t.Fatalf("RunFile returned %v, want the SyntaxError", err)
 	}
-	real, err := filepath.EvalSymlinks(dir)
+	real, err := realPath(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := strings.ReplaceAll(stderr.String(), real, "<dir>")
-	want := "file://<dir>/bad.mjs:2\nlet x = ;\n        ^\n\nUncaught SyntaxError: "
+	want := strings.ReplaceAll(fileURL(filepath.Join(real, "bad.mjs")), real, "<dir>") + ":2\nlet x = ;\n        ^\n\nUncaught SyntaxError: "
 	if !strings.HasPrefix(got, want) {
 		t.Fatalf("stderr is\n%s\nwant it to start with\n%s", got, want)
 	}

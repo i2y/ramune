@@ -67,7 +67,7 @@ module.exports = [
     } else {
       ps = command('ps', ['-o', 'ppid=', '-p', String(process.pid)]);
     }
-    return [ps === null ? 'external-unavailable' : String(process.ppid) === ps, typeof process.title, process.title.length > 0,
+    return [process.platform === 'win32' ? Number.isInteger(process.ppid) && process.ppid >= 0 : (ps === null ? 'external-unavailable' : String(process.ppid) === ps), typeof process.title, process.title.length > 0,
       typeof process.argv0, process.argv0.length > 0, process.debugPort, process.domain,
       Array.isArray(process._preload_modules), process._preload_modules.length];
   },
@@ -80,7 +80,7 @@ module.exports = [
     process.title = long;
     const truncated = process.title;
     process.title = old;
-    return [changed, truncated.length < long.length, truncated.length > 0,
+    return [changed, process.platform === 'win32' ? truncated.length <= long.length : truncated.length < long.length, truncated.length > 0,
       errInfo(() => { process.debugPort = 1; }), process.debugPort];
   },
   // 6: POSIX credential getters.
@@ -110,7 +110,7 @@ module.exports = [
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ramune-process-corpus-'));
     const file = path.join(dir, '.env');
     const missing = path.join(dir, 'missing.env');
-    const mask = (x) => x.map((v) => typeof v === 'string' ? v.replaceAll(dir, '<tmp>') : v);
+    const mask = (x) => x.map((v) => typeof v === 'string' ? (process.platform === 'win32' ? v.replaceAll(dir, '<tmp>').replace(/(<tmp>)([^\s'"]*)/g, (m, base, rest) => base + rest.replace(/\\/g, '/')) : v.replaceAll(dir, '<tmp>')) : v);
     try {
       fs.writeFileSync(file, 'RAMUNE_CORPUS_ENV=load-env-ok\nRAMUNE_CORPUS_KEEP=file\n');
       delete process.env.RAMUNE_CORPUS_ENV;
@@ -162,3 +162,16 @@ module.exports = [
   // 18: feature values (pinned: Ramune's true values intentionally differ from this Node build).
   () => Object.getOwnPropertyNames(process.features).map((name) => process.features[name]),
 ];
+// POSIX credentials, process debugging and execve either do not exist or
+// fail before argument validation on Windows. Their POSIX results cannot be
+// represented in the fixture.
+if (process.platform === 'win32') {
+  const reasons = {
+    6: 'Node on win32 has no POSIX credential getters',
+    7: 'Node on win32 has no POSIX credential setters',
+    8: 'Node on win32 has no POSIX setuid semantics',
+    9: 'Node on win32 has no POSIX process debugging operation',
+    10: 'Node on win32 throws ERR_FEATURE_UNAVAILABLE_ON_PLATFORM for process.execve before these POSIX validations',
+  };
+  for (const [index, reason] of Object.entries(reasons)) module.exports[index] = () => ({ corpusSkip: reason });
+}

@@ -201,7 +201,8 @@ func TestBufferBinaryRoundTrips(t *testing.T) {
 		fs.unlinkSync(path);
 		var hash = crypto.createHash('sha256').update(input).digest();
 		var round = zlib.gunzipSync(zlib.gzipSync(input));
-		var execed = cp.execSync('printf "a\\377b"');
+		var helperEnv = Object.assign({}, process.env, { RAMUNE_TEST_CHILD_HELPER: 'print-binary' });
+		var execed = cp.execFileSync(` + strconv.Quote(os.Args[0]) + `, [], { env: helperEnv });
 		return JSON.stringify([
 			Buffer.isBuffer(read), read.equals(input),
 			Buffer.isBuffer(hash), hash.length,
