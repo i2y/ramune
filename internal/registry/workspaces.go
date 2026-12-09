@@ -21,8 +21,8 @@ import (
 // loadLocalPrefix walks up to a package.json whose workspaces include the
 // directory, @npmcli/map-workspaces lists those workspaces with glob 13,
 // and glob matches with minimatch 10. The matching is theirs for patterns
-// made of names, *, ?, ** and character classes; a pattern with other
-// syntax (braces, extglobs, POSIX classes, escapes, comments, . or ..
+// made of names, *, ?, **, character classes and braces; a pattern with
+// other syntax (extglobs, POSIX classes, escapes, comments, . or ..
 // segments) is an error, as Ramune cannot tell what npm would make of it.
 //
 // Two of npm's errors are not found: mapWorkspaces reads the package.json
@@ -40,8 +40,8 @@ type mmPart struct {
 	seg      *segMatcher
 }
 
-// mmPattern is a compiled minimatch pattern (one brace set: braces are not
-// supported).
+// mmPattern is a compiled minimatch pattern without braces: one of the
+// patterns of a minimatch set.
 type mmPattern struct {
 	parts  []mmPart
 	dot    bool
@@ -49,24 +49,58 @@ type mmPattern struct {
 	empty  bool // the empty pattern, which matches only the empty path
 }
 
-// compileGlob compiles pattern as minimatch does with the dot and nocase
-// options and glob's optimizationLevel 2, which for the supported syntax
-// only folds adjacent globstars.
-func compileGlob(pattern string, dot, nocase bool) (*mmPattern, error) {
-	if pattern == "" {
-		return &mmPattern{empty: true}, nil
+// globSet is a compiled minimatch pattern: the patterns of its brace
+// expansions, of which one must match.
+type globSet []*mmPattern
+
+func (s globSet) match(f string, partial bool) bool {
+	for _, m := range s {
+		if m.match(f, partial) {
+			return true
+		}
 	}
-	if strings.HasPrefix(pattern, "#") || strings.ContainsAny(pattern, `\`) ||
-		(strings.Contains(pattern, "{") && strings.Contains(pattern, "}")) || strings.Contains(pattern, "[:") {
+	return false
+}
+
+// compileGlobSet compiles pattern as minimatch does with the dot and
+// nocase options: the empty pattern, which matches the empty path, or the
+// patterns of its brace expansions.
+func compileGlobSet(pattern string, dot, nocase bool) (globSet, error) {
+	switch {
+	case pattern == "":
+		return globSet{{empty: true}}, nil
+	case strings.HasPrefix(pattern, "#"), strings.Contains(pattern, `\`):
+		return nil, errGlobSyntax
+	}
+	globs, err := braceExpand(pattern)
+	if err != nil {
+		return nil, err
+	}
+	set := make(globSet, 0, len(globs))
+	for _, g := range globs {
+		m, err := compileGlob(g, dot, nocase)
+		if err != nil {
+			return nil, err
+		}
+		set = append(set, m)
+	}
+	return set, nil
+}
+
+// compileGlob compiles a pattern of a brace expansion, as minimatch does
+// with glob's optimizationLevel 2, which for the supported syntax only
+// folds adjacent globstars.
+func compileGlob(glob string, dot, nocase bool) (*mmPattern, error) {
+	if strings.Contains(glob, "[:") {
 		return nil, errGlobSyntax
 	}
 	for _, ext := range []string{"!(", "?(", "+(", "*(", "@("} {
-		if strings.Contains(pattern, ext) {
+		if strings.Contains(glob, ext) {
 			return nil, errGlobSyntax
 		}
 	}
 	m := &mmPattern{dot: dot, nocase: nocase}
-	for _, s := range slashSplit(pattern) {
+	for _, s := range slashSplit(glob) {
 		switch s {
 		case ".", "..":
 			return nil, errGlobSyntax
@@ -598,9 +632,10 @@ func (m *mmPattern) matchParts(file []string, pattern []mmPart, partial bool, fi
 	}
 }
 
-// globIgnore is glob's Ignore for relative patterns. Its patterns match
-// with the dot option, and without regard to case where glob's default
-// nocase is set (darwin and Windows).
+// globIgnore is glob's Ignore for relative patterns: a matcher for each
+// pattern of each ignore pattern's set. Its patterns match with the dot
+// option, and without regard to case where glob's default nocase is set
+// (darwin and Windows).
 type globIgnore struct {
 	all, children []*mmPattern
 }
@@ -612,13 +647,15 @@ func newGlobIgnore(patterns []string, nocase bool) (*globIgnore, error) {
 			// An empty pattern has no pattern sets.
 			continue
 		}
-		m, err := compileGlob(p, true, nocase)
+		set, err := compileGlobSet(p, true, nocase)
 		if err != nil {
 			return nil, fmt.Errorf("workspaces pattern %q %w", "!"+p, err)
 		}
-		ign.all = append(ign.all, m)
-		if last := m.parts[len(m.parts)-1]; last.globstar {
-			ign.children = append(ign.children, m)
+		for _, m := range set {
+			ign.all = append(ign.all, m)
+			if last := m.parts[len(m.parts)-1]; last.globstar {
+				ign.children = append(ign.children, m)
+			}
 		}
 	}
 	return ign, nil
@@ -739,8 +776,8 @@ func workspacePatterns(ws any) (patterns, negated []string, err error) {
 	if !ok {
 		return nil, nil, errors.New("workspaces config expects an Array")
 	}
-	compile := func(p string) (*mmPattern, error) {
-		m, err := compileGlob(p, false, false)
+	compile := func(p string) (globSet, error) {
+		m, err := compileGlobSet(p, false, false)
 		if err != nil {
 			err = fmt.Errorf("workspaces pattern %q %w", p, err)
 		}
@@ -830,12 +867,17 @@ func isWorkspace(root string, ws any, dir string) (bool, error) {
 		if !strings.HasSuffix(gp, "/") {
 			gp += "/"
 		}
-		gm, err := compileGlob(gp, false, false)
+		set, err := compileGlobSet(gp, false, false)
 		if err != nil {
 			return false, fmt.Errorf("workspaces pattern %q %w", p, err)
 		}
-		if globHas(rel, gm, ign) {
-			found = true
+		for _, gm := range set {
+			if globHas(rel, gm, ign) {
+				found = true
+				break
+			}
+		}
+		if found {
 			break
 		}
 	}
@@ -846,7 +888,7 @@ func isWorkspace(root string, ws any, dir string) (bool, error) {
 	// that has a package.json.
 	kept := false
 	for _, p := range patterns {
-		pm, _ := compileGlob(p, false, false)
+		pm, _ := compileGlobSet(p, false, false)
 		if pm.match(relPath, true) {
 			kept = true
 			break

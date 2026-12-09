@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"maps"
 	"math/big"
@@ -58,6 +59,12 @@ type npmrcFixture struct {
 	Minimatch []struct {
 		Pattern string
 		Results []string
+	}
+	// Braces are minimatch's brace expansions of patterns, without
+	// duplicates.
+	Braces []struct {
+		Pattern string
+		Result  []string
 	}
 	// Canon is Canonicalize's unit and result, where they differ, for a
 	// regular expression with the i flag and without the u flag.
@@ -273,7 +280,7 @@ func TestMinimatchAsNpm(t *testing.T) {
 	for _, c := range fx.Minimatch {
 		for i := range 8 {
 			dot, partial, nocase := i&4 != 0, i&2 != 0, i&1 != 0
-			m, err := compileGlob(c.Pattern, dot, nocase)
+			m, err := compileGlobSet(c.Pattern, dot, nocase)
 			if err != nil {
 				t.Fatalf("%q: %v", c.Pattern, err)
 			}
@@ -306,7 +313,7 @@ func TestMinimatchAsNpm(t *testing.T) {
 		t.Logf("zcanon.go for npmrc.json's canon:\n%s", canonRangesSource(canon))
 	}
 	for _, c := range fx.Classes {
-		m, err := compileGlob(c.Pattern, true, true)
+		m, err := compileGlobSet(c.Pattern, true, true)
 		if err != nil {
 			t.Fatalf("%q: %v", c.Pattern, err)
 		}
@@ -327,6 +334,30 @@ func TestMinimatchAsNpm(t *testing.T) {
 				bad++
 				t.Errorf("minimatch(U+%04X, %q, {dot: true, nocase: true}) = %v, want %v", u, c.Pattern, got, want)
 			}
+		}
+	}
+}
+
+// TestBraceExpandAsNpm checks the port of brace-expansion against
+// minimatch's braceExpand.
+func TestBraceExpandAsNpm(t *testing.T) {
+	fx, _ := readNPMRCFixture(t)
+	if len(fx.Braces) == 0 {
+		t.Fatal("no brace expansions in npmrc.json")
+	}
+	for _, c := range fx.Braces {
+		got, err := braceExpand(c.Pattern)
+		if err != nil {
+			t.Errorf("braceExpand(%q): %v", c.Pattern, err)
+			continue
+		}
+		if !slices.Equal(got, c.Result) && !(len(got) == 0 && len(c.Result) == 0) {
+			t.Errorf("braceExpand(%q) = %q, want %q", c.Pattern, got, c.Result)
+		}
+	}
+	for _, p := range []string{"{1..20000}", "{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}{o,p}{q,r}{s,t}{u,v}{w,x}{y,z}{0,1}"} {
+		if _, err := braceExpand(p); !errors.Is(err, errBraceLimit) {
+			t.Errorf("braceExpand(%q): %v, want the limit's error", p, err)
 		}
 	}
 }

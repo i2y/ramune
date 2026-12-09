@@ -27,7 +27,7 @@ const authHeader = (uri, opts) => {
 };
 
 const main = async () => {
-  const out = { ini: [], envReplace: [], nerfDart: [], auth: [], config: [], minimatch: [], canon: [], classes: [], workspaces: [] };
+  const out = { ini: [], envReplace: [], nerfDart: [], auth: [], config: [], minimatch: [], braces: [], canon: [], classes: [], workspaces: [] };
   for (const src of cases.ini) {
     let top = null;
     try {
@@ -108,6 +108,10 @@ const main = async () => {
       }
     }
     out.minimatch.push({ pattern, results });
+  }
+  // minimatch's brace expansions, without duplicates as Minimatch keeps them.
+  for (const pattern of cases.braces) {
+    out.braces.push({ pattern, result: [...new Set(minimatch.braceExpand(pattern))] });
   }
   // Canonicalize of each code unit for a regular expression with the i
   // flag and without the u flag, where it is not the unit itself.
