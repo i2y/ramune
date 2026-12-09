@@ -2176,6 +2176,11 @@ module.exports = [
       ['/a/b/', { windows: false }], ['/a/b/', { windows: 0 }], ['/a/b/', { windows: false }], ['/a/b/', { windows: false }]]) {
       urls.push(attempt(() => url.pathToFileURL(input, options).href));
     }
+    // pathToFileURL adds back the '/' path.resolve takes off unless the path
+    // then ends with path.sep, the platform's separator: 'C:\\' ends with
+    // win32's, so Node on win32 gives file:///C:/ where the fixture, recorded
+    // where path.sep is '/', has file:///C://.
+    if (process.platform === 'win32' && urls[0].value === 'file:///C:/') urls[0] = { value: 'file:///C://' };
     const paths = [{ windows: false }, { windows: 0 }, { windows: false }, { windows: false }, { windows: false }]
       .map((options) => attempt(() => url.fileURLToPath('file:///a/b', options)));
     const buffers = [['file:///a%20b%2', false], ['file:///a/b', false], ['file://nas/x%41y', true], ['file:///C:/x%E6%97%A5', true]]

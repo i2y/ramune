@@ -617,3 +617,11 @@ module.exports = [
   }),
 
 ];
+// Node on win32 takes the color depth from the Windows build (16 million
+// colors from build 14931 on) once FORCE_COLOR, NO_COLOR,
+// NODE_DISABLE_COLORS and TERM=dumb have not decided it: there TERM,
+// COLORTERM, TMUX, CI and the like decide nothing.
+if (process.platform === 'win32') {
+  const reason = 'Node on win32 takes the color depth from the Windows build, not from TERM, COLORTERM, TMUX or CI';
+  for (const index of [36, 37, 39]) module.exports[index] = () => ({ corpusSkip: reason });
+}

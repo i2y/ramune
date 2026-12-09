@@ -11,15 +11,21 @@ const { createRequire } = require('module');
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ramune-resolve-')));
 const rootURL = url.pathToFileURL(root).href;
 
+// A message may quote a path with JSON.stringify (an "exports" target), which
+// escapes each backslash of a win32 path.
+const rootJSON = JSON.stringify(root).slice(1, -1);
+
 function mask(value) {
   if (typeof value === 'string') {
     const masked = value
       .split(rootURL).join('file://<root>')
       .split(rootURL.slice('file://'.length)).join('<root>')
+      .split(rootJSON).join('<root>')
       .split(root).join('<root>');
     // Separators after a masked root are path separators Node prints with
-    // '\\' on win32; the masked form uses '/' on every platform.
-    return process.platform === 'win32' ? masked.replace(/(<root>)([^\s'"]*)/g, (m, base, rest) => base + rest.replace(/\\/g, '/')) : masked;
+    // '\\' on win32, escaped as '\\\\' in a JSON string; the masked form uses
+    // '/' on every platform.
+    return process.platform === 'win32' ? masked.replace(/(<root>)([^\s'"]*)/g, (m, base, rest) => base + rest.replace(/\\\\|\\/g, '/')) : masked;
   }
   if (Array.isArray(value)) return value.map(mask);
   if (value !== null && typeof value === 'object') {
@@ -135,12 +141,20 @@ function failure(e) {
   return out;
 }
 
+// DEP0151's message quotes the resolved file relative to the package, which
+// Node prints with '\\' separators on win32; the masked form uses '/'.
+function maskWarning(message) {
+  const masked = mask(message);
+  if (process.platform !== 'win32') return masked;
+  return masked.replace(/(resolved file at "|resolving the main entry point ")([^"]*)/, (m, before, file) => before + file.replace(/\\/g, '/'));
+}
+
 let warnings = [];
 process.on('warning', (warning) => {
   warnings.push({
     code: warning.code === undefined ? null : warning.code,
     name: warning.name,
-    message: mask(String(warning.message)),
+    message: maskWarning(String(warning.message)),
   });
 });
 function test(name, body) {

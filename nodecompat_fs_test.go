@@ -123,8 +123,10 @@ func TestFsMkdtemp(t *testing.T) {
 		var dir = ` + string(dirJSON) + `;
 		var warnings = [];
 		process.on('warning', function(w) { warnings.push(w.name + ': ' + w.message); });
+		// A message has the directory as it is, or as inspect quotes it,
+		// with each backslash of a Windows path escaped.
 		function attempt(f) {
-			try { return f(); } catch (e) { return e.name + ' ' + e.code + ': ' + e.message.split(dir).join('<dir>'); }
+			try { return f(); } catch (e) { return e.name + ' ' + e.code + ': ' + e.message.split(dir.replace(/\\/g, '\\\\')).join('<dir>').split(dir).join('<dir>'); }
 		}
 		var out = {};
 		out.plain = fs.mkdtempSync(dir + '/a-');

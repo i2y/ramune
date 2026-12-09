@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -29,6 +30,13 @@ func TestFetchCause(t *testing.T) {
 	again, _ := uvErrorValue("EAI_AGAIN")
 	// What http.Client.Do returns: the error in a url.Error.
 	do := func(err error) error { return &url.Error{Op: "Get", URL: "http://example.test/", Err: err} }
+	// The system errors of a refused connection and of a reset one, as Go's
+	// net package returns them: Winsock's on Windows, whose syscall
+	// ECONNREFUSED and ECONNRESET are values Go invents.
+	connRefused, connReset := syscall.ECONNREFUSED, syscall.ECONNRESET
+	if runtime.GOOS == "windows" {
+		connRefused, connReset = syscall.Errno(10061), syscall.Errno(10054) // WSAECONNREFUSED, WSAECONNRESET
+	}
 	for _, c := range []struct {
 		name string
 		err  error
@@ -39,11 +47,11 @@ func TestFetchCause(t *testing.T) {
 		{"redirect count", do(errFetchRedirectCount), &fetchCause{Message: "redirect count exceeded"}},
 		{"redirect: error", do(errFetchUnexpectedRedirect), &fetchCause{Message: "unexpected redirect"}},
 		{"redirect scheme", do(errFetchRedirectScheme), &fetchCause{Message: "URL scheme must be a HTTP(S) scheme"}},
-		{"refused", do(&net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8}, Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}),
+		{"refused", do(&net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8}, Err: &os.SyscallError{Syscall: "connect", Err: connRefused}}),
 			&fetchCause{Message: "connect ECONNREFUSED 127.0.0.1:8", Props: [][2]any{{"errno", refused}, {"code", "ECONNREFUSED"}, {"syscall", "connect"}, {"address", "127.0.0.1"}, {"port", 8}}}},
-		{"refused over IPv6", do(&net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv6loopback, Port: 8}, Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}),
+		{"refused over IPv6", do(&net.OpError{Op: "dial", Net: "tcp", Addr: &net.TCPAddr{IP: net.IPv6loopback, Port: 8}, Err: &os.SyscallError{Syscall: "connect", Err: connRefused}}),
 			&fetchCause{Message: "connect ECONNREFUSED ::1:8", Props: [][2]any{{"errno", refused}, {"code", "ECONNREFUSED"}, {"syscall", "connect"}, {"address", "::1"}, {"port", 8}}}},
-		{"reset", &net.OpError{Op: "read", Net: "tcp", Err: &os.SyscallError{Syscall: "read", Err: syscall.ECONNRESET}},
+		{"reset", &net.OpError{Op: "read", Net: "tcp", Err: &os.SyscallError{Syscall: "read", Err: connReset}},
 			&fetchCause{Message: "read ECONNRESET", Props: [][2]any{{"errno", reset}, {"code", "ECONNRESET"}, {"syscall", "read"}}}},
 		{"name not found", do(&net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "nonexistent.invalid", IsNotFound: true}}),
 			&fetchCause{Message: "getaddrinfo ENOTFOUND nonexistent.invalid", Props: [][2]any{{"errno", notFound}, {"code", "ENOTFOUND"}, {"syscall", "getaddrinfo"}, {"hostname", "nonexistent.invalid"}}}},

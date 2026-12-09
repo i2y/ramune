@@ -27,11 +27,20 @@ function makeMasker(dir) {
 }
 const mask = makeMasker();
 
+// libuv's error numbers are the negated errno values on Unix and numbers of
+// its own on win32 (UV_ENOENT is -4058 there): on win32 an error number is
+// compared as the Unix number of the same error.
+const unixErrnos = { ENOENT: -2 };
+function portableErrno(errno) {
+  if (process.platform !== 'win32' || typeof errno !== 'number') return errno;
+  const name = require('util').getSystemErrorName(errno);
+  return Object.hasOwn(unixErrnos, name) ? unixErrnos[name] : errno;
+}
 function errInfo(e, maskPath) {
   if (e === null || typeof e !== 'object') return ['thrown', typeof e];
   const m = maskPath || mask;
   const props = {};
-  for (const k of Object.keys(e)) props[k] = m(e[k]);
+  for (const k of Object.keys(e)) props[k] = k === 'errno' ? portableErrno(e[k]) : m(e[k]);
   return [e.name, m(e.message), props];
 }
 function attempt(fn, maskPath) {
@@ -215,12 +224,14 @@ module.exports = [
     });
   },
 ];
-// Windows cannot remove a process's working directory, and its umask is a
-// no-op rather than the POSIX mask these cases read and set.
+// Windows cannot remove a process's working directory, its C library's
+// _umask, which process.umask calls there, keeps the 0o600 bits of a mask
+// only, and libuv reports a chdir to a file (ERROR_DIRECTORY) as ENOENT.
 if (process.platform === 'win32') {
   const reasons = {
+    3: 'libuv on win32 reports a chdir to a file or through one as ENOENT, not ENOTDIR',
     6: 'Windows cannot remove the working directory of its process',
-    8: 'Node on win32 has no POSIX umask semantics; process.umask is a no-op',
+    8: 'Node on win32 keeps the 0o600 bits of a mask only, as the C library\'s _umask does',
   };
   for (const [index, reason] of Object.entries(reasons)) module.exports[index] = () => ({ corpusSkip: reason });
 }

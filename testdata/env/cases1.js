@@ -322,20 +322,35 @@ add(run(() => {
   }
 }));
 
-// os.homedir() reads HOME, or else the user database.
-add(run(() => {
-  const saved = env.HOME;
+// The variable os.homedir() reads: uv_os_homedir reads USERPROFILE on win32.
+const homeVar = process.platform === 'win32' ? 'USERPROFILE' : 'HOME';
+
+// os.homedir() reads HOME, or else the user database. On win32 it reads
+// USERPROFILE, or else the profile directory of the process's token, and
+// uv_os_homedir refuses a USERPROFILE shorter than three characters with
+// ENOENT, where an empty HOME is the answer: that refusal compares as the
+// empty answer.
+function emptyHome() {
+  if (process.platform !== 'win32') return os.homedir();
   try {
-    env.HOME = '/rmn/env/home';
+    return ['returned', os.homedir()];
+  } catch (error) {
+    return error.code === 'ERR_SYSTEM_ERROR' && error.info && error.info.code === 'ENOENT' ? '' : errorInfo(error);
+  }
+}
+add(run(() => {
+  const saved = env[homeVar];
+  try {
+    env[homeVar] = '/rmn/env/home';
     const set = os.homedir();
-    env.HOME = '';
-    const empty = os.homedir();
-    delete env.HOME;
+    env[homeVar] = '';
+    const empty = emptyHome();
+    delete env[homeVar];
     const database = os.homedir();
     return [set, empty, typeof database, database.length > 0, database !== set];
   } finally {
-    if (saved === undefined) delete env.HOME;
-    else env.HOME = saved;
+    if (saved === undefined) delete env[homeVar];
+    else env[homeVar] = saved;
   }
 }));
 
@@ -347,7 +362,7 @@ const os = require('os');
 const names = Object.keys(process.env).filter((k) => k.startsWith('RMN_ENV_') || /^[0-9]/.test(k)).sort();
 const result = { names, a: process.env.RMN_ENV_A === undefined ? null : process.env.RMN_ENV_A };
 process.env.RMN_ENV_FROM_WORKER = 'w';
-process.env.HOME = '/rmn/env/worker-home';
+process.env[process.platform === 'win32' ? 'USERPROFILE' : 'HOME'] = '/rmn/env/worker-home';
 result.homedir = os.homedir();
 process.env.RMN_ENV_EQ = 'eq';
 result.eq = 'RMN_ENV_EQ' in process.env;
@@ -375,13 +390,13 @@ function workerResult(options) {
 
 function withHome(fn) {
   return async () => {
-    const saved = env.HOME;
-    env.HOME = '/rmn/env/main-home';
+    const saved = env[homeVar];
+    env[homeVar] = '/rmn/env/main-home';
     try {
       return await fn();
     } finally {
-      if (saved === undefined) delete env.HOME;
-      else env.HOME = saved;
+      if (saved === undefined) delete env[homeVar];
+      else env[homeVar] = saved;
     }
   };
 }
@@ -411,7 +426,7 @@ add(run(withHome(async () => {
 add(run(withHome(async () => {
   env.RMN_ENV_A = 'a';
   const result = await workerResult({ env: SHARE_ENV });
-  const after = [ours(), env.HOME, os.homedir()];
+  const after = [ours(), env[homeVar], os.homedir()];
   return [result, after];
 })));
 

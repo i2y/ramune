@@ -218,4 +218,35 @@ if (process.platform === 'win32') {
     8: 'Windows has no sysctl or /proc load-average source for this comparison',
   };
   for (const [index, reason] of Object.entries(reasons)) module.exports[index] = () => ({ corpusSkip: reason });
+  // libuv's uv_os_get_passwd on win32 gives the uid and gid -1, no shell,
+  // the name GetUserNameW gives (the USERNAME variable) and the profile
+  // directory of the process's token (USERPROFILE's). uv_os_homedir reads
+  // USERPROFILE, refusing one shorter than three characters with ENOENT.
+  // These answers compare as the Unix cases' do.
+  module.exports[4] = () => {
+    const u = os.userInfo();
+    return [u.uid === -1, u.gid === -1, u.username === process.env.USERNAME,
+      [u.homedir === process.env.USERPROFILE, u.shell === null]];
+  };
+  module.exports[5] = () => {
+    const old = process.env.USERPROFILE;
+    const had = Object.prototype.hasOwnProperty.call(process.env, 'USERPROFILE');
+    try {
+      process.env.USERPROFILE = '';
+      let refused;
+      try {
+        os.homedir();
+        refused = false;
+      } catch (e) {
+        refused = e.code === 'ERR_SYSTEM_ERROR' && e.info !== undefined && e.info.code === 'ENOENT';
+      }
+      process.env.USERPROFILE = 'C:\\ramune-home-comparison';
+      const set = os.homedir();
+      delete process.env.USERPROFILE;
+      const unset = os.homedir();
+      return [refused, set === 'C:\\ramune-home-comparison', unset === os.userInfo().homedir];
+    } finally {
+      if (had) process.env.USERPROFILE = old; else delete process.env.USERPROFILE;
+    }
+  };
 }

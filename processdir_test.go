@@ -3,6 +3,7 @@ package ramune
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 )
@@ -106,10 +107,16 @@ func TestProcessChdirAcrossRuntimes(t *testing.T) {
 	if got, err := os.Getwd(); err != nil || got != dir {
 		t.Fatalf("the process's directory after the chdir: %q, %v; want %q", got, err, dir)
 	}
-	old := evalString(t, a, "String(process.umask(0o27))")
+	// On Windows the C library's _umask, which Node's process.umask calls
+	// there, keeps _S_IREAD and _S_IWRITE (0o600) only.
+	mask, want := "0o27", "23"
+	if runtime.GOOS == "windows" {
+		mask, want = "0o227", "128"
+	}
+	old := evalString(t, a, "String(process.umask("+mask+"))")
 	got := evalString(t, b, "String(process.umask())")
 	evalString(t, a, "String(process.umask("+old+"))")
-	if got != "23" {
-		t.Fatalf("the other Runtime's umask after umask(0o27): got %s, want 23", got)
+	if got != want {
+		t.Fatalf("the other Runtime's umask after umask(%s): got %s, want %s", mask, got, want)
 	}
 }
