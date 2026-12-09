@@ -37,6 +37,7 @@ import (
 	"github.com/i2y/ramune/internal/tsgo/tsoptions"
 	"github.com/i2y/ramune/internal/tsgo/tspath"
 	"github.com/i2y/ramune/internal/tsgo/vfs/osvfs"
+	"github.com/i2y/ramune/workers"
 )
 
 // Set at build time via -ldflags "-X main.version=..."
@@ -544,7 +545,21 @@ func typegenCmd(args []string) {
 // toolchain. fallbackVer is used only when neither is detectable. Runs
 // `go mod tidy` so callers can immediately invoke the build tool.
 func writeRamuneModule(tmpDir, moduleName, fallbackVer string) error {
-	goMod := fmt.Sprintf("module %s\n\ngo 1.26\n", moduleName)
+	goVersion := "1.26"
+	if local := findRamuneModPath(); local != "" {
+		// The replace points at a checkout whose go.mod may require a
+		// newer Go than the default line: copy its go directive, or
+		// building the binary fails with "requires go >= ...".
+		if data, err := os.ReadFile(filepath.Join(local, "go.mod")); err == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				if strings.HasPrefix(line, "go ") {
+					goVersion = strings.TrimSpace(strings.TrimPrefix(line, "go "))
+					break
+				}
+			}
+		}
+	}
+	goMod := fmt.Sprintf("module %s\n\ngo %s\n", moduleName, goVersion)
 	if local := findRamuneModPath(); local != "" {
 		goMod += fmt.Sprintf("\nrequire github.com/i2y/ramune v0.0.0\n\nreplace github.com/i2y/ramune => %s\n", local)
 	} else {
@@ -822,6 +837,17 @@ func bundleForCompile(absPath string, minify bool) (string, bool) {
 	return string(result.OutputFiles[0].Contents), true
 }
 
+// workersModuleSource is the module a compiled Workers-style program
+// registers: the program's CommonJS bundle (bundleForCompile), in which
+// esbuild has resolved every import at compile time, run inside the
+// module's default export, which is the bundle's exports.default.
+// workers.Prepare takes it as it takes the source of a module, and the
+// binary needs none of the module's files at run time.
+func workersModuleSource(bundle string) string {
+	return "export default (function () {\nvar module = { exports: {} };\nvar exports = module.exports;\n" +
+		bundle + "\nreturn module.exports.default;\n})();\n"
+}
+
 // printBuildMessages prints a build's warnings and errors to standard error,
 // in color on a terminal.
 func printBuildMessages(result api.BuildResult) {
@@ -938,6 +964,7 @@ func compileCmd(args []string) {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+	originalSrc := string(code)
 
 	if isTypeScript(filename) {
 		code, err = transformTypeScript(filename, code)
@@ -949,8 +976,18 @@ func compileCmd(args []string) {
 
 	absPath, _ := filepath.Abs(filename)
 	bundledJS := string(code)
-	if bundled, ok := bundleForCompile(absPath, minify); ok {
+	bundled, bundleOK := bundleForCompile(absPath, minify)
+	if bundleOK {
 		bundledJS = bundled
+	}
+	// Workers-style is the entry's shape, decided at compile time on its
+	// source (transformTypeScript has turned export default into
+	// module.exports): the generated program is the workers server for it,
+	// the plain program for anything else.
+	workersStyle := workers.IsWorkersStyle(originalSrc)
+	if workersStyle && !bundleOK {
+		fmt.Fprintf(os.Stderr, "error: %s: a Workers-style module must bundle: the binary has no files to import from\n", filename)
+		os.Exit(1)
 	}
 
 	if output == "" {
@@ -1009,7 +1046,11 @@ func compileCmd(args []string) {
 		}
 	}
 
-	if err := os.WriteFile(filepath.Join(tmpDir, "app.bundle.js"), []byte(bundledJS), 0o644); err != nil {
+	embedFile, embedData := "app.bundle.js", bundledJS
+	if workersStyle {
+		embedFile, embedData = "app.workers.js", workersModuleSource(bundledJS)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, embedFile), []byte(embedData), 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
@@ -1079,7 +1120,101 @@ func compileCmd(args []string) {
 		runtimeOpts += ",\n" + nativeModules
 	}
 
-	mainGo := fmt.Sprintf(`package main
+	var mainGo string
+	if workersStyle {
+		// A Workers-style module serves the way ramune serve serves it:
+		// the workers package over one runtime, the port from PORT else
+		// 3000, env.DB and env.KV over SQLite at .ramune/data.db in the
+		// working directory, env.SECRETS from RAMUNE_SECRET_*, serve's 30 s
+		// waitUntil timeout, ramune.toml of the working directory when
+		// present, and SIGINT/SIGTERM shutting the server down as serve
+		// does. The module is the program's bundle (workersModuleSource),
+		// so the binary needs none of the module's files.
+		mainGo = fmt.Sprintf(`package main
+
+import (
+	_ "embed"
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"time"
+
+	"github.com/i2y/ramune"
+	"github.com/i2y/ramune/workers"
+%s)
+
+//go:embed app.workers.js
+var moduleSrc string
+
+func main() {
+	port := 3000
+	if env := os.Getenv("PORT"); env != "" {
+		if n, err := strconv.Atoi(env); err == nil && n > 0 {
+			port = n
+		}
+	}
+
+	var tomlDerived workers.TOMLDerived
+	parsed, err := workers.LoadRamuneTOML("ramune.toml")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if parsed != nil {
+		tomlDerived, err = workers.ApplyRamuneTOML(parsed)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+
+	wkOpts := append([]workers.Option{}, tomlDerived.Options...)
+	wkOpts = append(wkOpts, workers.WithWaitUntilTimeout(30*time.Second))
+	if err := os.MkdirAll(".ramune", 0o755); err == nil {
+		wkOpts = append(wkOpts, workers.WithSQLite(filepath.Join(".ramune", "data.db")))
+	}
+
+	rtOpts := []ramune.Option{%s}
+	if len(tomlDerived.Dependencies) > 0 {
+		rtOpts = append(rtOpts, ramune.Dependencies(tomlDerived.Dependencies...))
+	}
+	if tomlDerived.Permissions != nil {
+		rtOpts = append(rtOpts, ramune.WithPermissions(tomlDerived.Permissions))
+	}
+	rt, err := ramune.New(rtOpts...)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer rt.Close()
+
+	handler, err := workers.Register(rt, %s, moduleSrc, wkOpts...)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	srv := &http.Server{Addr: fmt.Sprintf(":%%d", port), Handler: handler}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	fmt.Printf("listening on http://localhost:%%d\n", port)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}
+`, nativeImports, runtimeOpts, strconv.Quote(strings.TrimSuffix(filepath.Base(filename), filepath.Ext(filename))+".js"))
+	} else {
+		mainGo = fmt.Sprintf(`package main
 
 import (
 	_ "embed"
@@ -1106,6 +1241,7 @@ func main() {
 	if err := rt.Exec(appJS); err != nil {
 		log.Fatal(err)
 	}
+
 	// The event loop runs until no work is left; a server keeps it
 	// running until it stops.
 	if err := rt.RunEventLoop(); err != nil {
@@ -1113,6 +1249,7 @@ func main() {
 	}
 }
 `, nativeImports, runtimeOpts)
+	}
 
 	if err := os.WriteFile(filepath.Join(tmpDir, "main.go"), []byte(mainGo), 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
