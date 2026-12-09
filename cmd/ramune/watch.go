@@ -118,6 +118,7 @@ func runWatchMode(watchRoot string, childArgs []string) {
 			fmt.Fprintf(os.Stderr, "watch error: %v\n", err)
 			os.Exit(1)
 		}
+		tieChildToWatcher(cmd)
 		h := &childHandle{cmd: cmd, done: make(chan int, 1)}
 		go func() {
 			err := cmd.Wait()

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -24,7 +25,11 @@ func buildTestCLI(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bin := filepath.Join(root, ".cache", "bin", "ramune-watchtest")
+	name := "ramune-watchtest"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	bin := filepath.Join(root, ".cache", "bin", name)
 	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -35,6 +40,36 @@ func buildTestCLI(t *testing.T) string {
 		t.Fatalf("building ramune: %v\n%s", err, out)
 	}
 	return bin
+}
+
+// waitForHTTPServerGone waits until nothing answers at url: the server's
+// process is gone.
+func waitForHTTPServerGone(t *testing.T, url string) {
+	t.Helper()
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: time.Second}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := client.Get(url)
+		if err != nil {
+			return
+		}
+		resp.Body.Close()
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("server at %s still answers after its watcher ended", url)
+}
+
+// stopWatcher ends the watcher of cmd and the program it runs, and waits
+// for the watcher: SIGTERM, which the watcher forwards to the program, or
+// on Windows, which cannot send it, the watcher killed, whose job then
+// kills the program (watchjob_windows.go).
+func stopWatcher(cmd *exec.Cmd) {
+	if runtime.GOOS == "windows" {
+		cmd.Process.Kill()
+	} else {
+		cmd.Process.Signal(syscall.SIGTERM)
+	}
+	cmd.Wait()
 }
 
 // ramune run --watch starts watching when the program starts: a server,
@@ -71,12 +106,14 @@ Ramune.serve({
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		// SIGTERM, not Kill: the watcher forwards it to the child, so no
-		// server process outlives the test holding the port.
-		cmd.Process.Signal(syscall.SIGTERM)
-		cmd.Wait()
-	}()
+	stopped := false
+	stop := func() {
+		if !stopped {
+			stopped = true
+			stopWatcher(cmd)
+		}
+	}
+	defer stop()
 
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
 	waitForHTTPServer(t, base+"/")
@@ -95,6 +132,10 @@ Ramune.serve({
 			bodyBytes, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if string(bodyBytes) == "version-two" {
+				// Ending the watcher ends the server it runs: no process
+				// outlives it holding the port.
+				stop()
+				waitForHTTPServerGone(t, base+"/")
 				return
 			}
 		}
@@ -131,10 +172,7 @@ func TestRunWatchRestartsAfterProcessExit(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		cmd.Process.Signal(syscall.SIGTERM)
-		cmd.Wait()
-	}()
+	defer stopWatcher(cmd)
 
 	readOut := func() string {
 		data, _ := os.ReadFile(outFile)
