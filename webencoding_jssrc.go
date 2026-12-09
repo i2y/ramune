@@ -471,7 +471,10 @@ func webEncodingJSSource(utf8InJS bool) string {
 				newState = nativeParseInt(call(stringSlice, packed, 1, 9), 16);
 				text = call(stringSlice, packed, 9);
 			}
-			if (!stream) this.#state = 0;
+			// An error sets do not flush to false, as a call that is not
+			// streaming does, so the next call starts with a new decoder
+			// and BOM seen false.
+			if (!stream || (errored && this.#fatal)) this.#state = 0;
 			else this.#state = newState;
 			if (errored && this.#fatal) throw new TypeError('The encoded data was not valid');
 			return text;

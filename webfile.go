@@ -117,7 +117,15 @@ function copyBytes(bytes) {
 	out.set(bytes);
 	return out;
 }
+// https://webidl.spec.whatwg.org/#dfn-get-buffer-source-copy: the bytes of a
+// detached buffer are the empty byte sequence.
+var arrayBufferDetached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'detached').get;
+function bytesFromArrayBuffer(buffer) {
+	if (callFunction(arrayBufferDetached, buffer)) return new Uint8Array(0);
+	return copyBytes(new Uint8Array(buffer));
+}
 function bytesFromView(view) {
+	if (callFunction(arrayBufferDetached, view.buffer)) return new Uint8Array(0);
 	return copyBytes(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
 }
 function concatBytes(chunks) {
@@ -211,7 +219,7 @@ function blobPartsToItems(parts) {
 		if (isSharedArrayBuffer(part)) {
 			items.push({ string: usvString(part) });
 		} else if (part instanceof ArrayBuffer) {
-			items.push({ bytes: copyBytes(new Uint8Array(part)) });
+			items.push({ bytes: bytesFromArrayBuffer(part) });
 		} else if (ArrayBuffer.isView(part)) {
 			if (isSharedArrayBuffer(part.buffer)) {
 				throw new TypeError("Failed to construct 'Blob': The provided ArrayBufferView value must not be shared.");

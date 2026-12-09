@@ -58,6 +58,23 @@ func TestWebEncodingConformance(t *testing.T) {
 	if got := mustEvalString(t, r, `new TextDecoder('utf-8').decode(new Uint8Array([0xc0]))`); got != "\ufffd" {
 		t.Fatalf("non-fatal decode = %q", got)
 	}
+	// A decode() that throws resets the decoder: the next call starts anew,
+	// with BOM seen false, as one that is not streaming does.
+	for _, c := range []struct{ label, bom, bad, a string }{
+		{"utf-8", "0xef,0xbb,0xbf", "0xff", "0x41"},
+		{"utf-16le", "0xff,0xfe", "0x00,0xd8,0x00,0x00", "0x41,0x00"},
+		{"utf-16be", "0xfe,0xff", "0xd8,0x00,0x00,0x00", "0x00,0x41"},
+	} {
+		code := `(function(){var d=new TextDecoder('` + c.label + `',{fatal:true});var out=d.decode(new Uint8Array([` + c.bom + `,` + c.a + `]),{stream:true});` +
+			`try{d.decode(new Uint8Array([` + c.bad + `]),{stream:true});return 'no error'}catch(e){}` +
+			`return out+'|'+d.decode(new Uint8Array([` + c.bom + `,` + c.a + `]))})()`
+		if got := mustEvalString(t, r, code); got != "A|A" {
+			t.Fatalf("%s: decode after a fatal error = %q, want %q", c.label, got, "A|A")
+		}
+	}
+	if got := mustEvalString(t, r, `(function(){var d=new TextDecoder('iso-2022-jp',{fatal:true});try{d.decode(new Uint8Array([0x1b,0x28,0x4a,0xff]),{stream:true})}catch(e){}return d.decode(new Uint8Array([0x7e]))})()`); got != "~" {
+		t.Fatalf("iso-2022-jp after a fatal error = %q, want the ASCII state's %q", got, "~")
+	}
 	mustEvalTrue(t, r, `new TextDecoder('utf-8').decode(new Uint8Array([0xef,0xbb,0xbf,65])) === 'A'`)
 	mustEvalTrue(t, r, `new TextDecoder('utf-8',{ignoreBOM:true}).decode(new Uint8Array([0xef,0xbb,0xbf,65])) === '\ufeffA'`)
 

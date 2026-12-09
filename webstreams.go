@@ -779,6 +779,9 @@ var exports = {};
                 method = GetMethod(obj, SymbolAsyncIterator);
                 if (method === undefined) {
                     const syncMethod = GetMethod(obj, Symbol.iterator);
+                    if (syncMethod === undefined) {
+                        throw new TypeError('The object is not iterable');
+                    }
                     const syncIteratorRecord = GetIterator(obj, 'sync', syncMethod);
                     return CreateAsyncFromSyncIterator(syncIteratorRecord);
                 }
@@ -3729,13 +3732,13 @@ var exports = {};
         return [branch1, branch2];
     }
 
-    function isReadableStreamLike(stream) {
-        return typeIsObject(stream) && typeof stream.getReader !== 'undefined';
-    }
-
+    // https://streams.spec.whatwg.org/#rs-from, whose argument is an
+    // async_sequence<any>: an object, with an async iterator method or an
+    // iterator method (https://webidl.spec.whatwg.org/#js-to-async-iterable).
+    // A ReadableStream is one too.
     function ReadableStreamFrom(source) {
-        if (isReadableStreamLike(source)) {
-            return ReadableStreamFromDefaultReader(source.getReader());
+        if (!typeIsObject(source)) {
+            throw new TypeError('ReadableStream.from() requires an object that is async iterable or iterable');
         }
         return ReadableStreamFromIterable(source);
     }
@@ -3796,42 +3799,6 @@ var exports = {};
         stream = CreateReadableStream(startAlgorithm, pullAlgorithm, cancelAlgorithm, 0);
         return stream;
     }
-    function ReadableStreamFromDefaultReader(reader) {
-        let stream;
-        const startAlgorithm = noop;
-        function pullAlgorithm() {
-            let readPromise;
-            try {
-                readPromise = reader.read();
-            }
-            catch (e) {
-                return promiseRejectedWith(e);
-            }
-            return transformPromiseWith(readPromise, readResult => {
-                if (!typeIsObject(readResult)) {
-                    throw new TypeError('The promise returned by the reader.read() method must fulfill with an object');
-                }
-                if (readResult.done) {
-                    ReadableStreamDefaultControllerClose(stream._readableStreamController);
-                }
-                else {
-                    const value = readResult.value;
-                    ReadableStreamDefaultControllerEnqueue(stream._readableStreamController, value);
-                }
-            });
-        }
-        function cancelAlgorithm(reason) {
-            try {
-                return promiseResolvedWith(reader.cancel(reason));
-            }
-            catch (e) {
-                return promiseRejectedWith(e);
-            }
-        }
-        stream = CreateReadableStream(startAlgorithm, pullAlgorithm, cancelAlgorithm, 0);
-        return stream;
-    }
-
     function convertUnderlyingDefaultOrByteSource(source, context) {
         assertDictionary(source, context);
         const original = source;

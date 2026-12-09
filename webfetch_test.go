@@ -911,3 +911,22 @@ func TestFetchBlobURL(t *testing.T) {
 		checkEq(await (await fetch(new Request(request).clone())).text(), 'kept', 'and so do its copies');
 	`)
 }
+
+// TestWebBlobDetachedBufferParts checks that a part whose buffer is
+// detached adds no bytes, as getting a copy of the bytes held by a buffer
+// source returns none for a detached buffer.
+func TestWebBlobDetachedBufferParts(t *testing.T) {
+	r := newWebFetchRuntime(t)
+	defer r.Close()
+	runWebFetchScript(t, r, `
+		var buffer = new ArrayBuffer(8);
+		var view = new Uint8Array(buffer, 2, 4);
+		var data = new DataView(buffer);
+		structuredClone(buffer, { transfer: [buffer] });
+		checkEq(new Blob([buffer]).size, 0, 'detached ArrayBuffer');
+		checkEq(new Blob([view]).size, 0, 'view of a detached buffer');
+		checkEq(new Blob([data]).size, 0, 'DataView of a detached buffer');
+		var mixed = new Blob(['a', view, 'b']);
+		checkEq(await mixed.text(), 'ab', 'the detached part adds nothing');
+	`)
+}

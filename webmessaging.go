@@ -877,7 +877,8 @@ Object.defineProperty(MessagePort, 'length', { value: 0, configurable: true });
 	setLength(MessagePort.prototype[pair[0]], pair[1]);
 	defineMethod(MessagePort.prototype, pair[0], MessagePort.prototype[pair[0]]);
 });
-web.defineEventHandlerAttribute(MessagePort.prototype, 'close', 'onclose');
+// The close event is Node's (worker_threads), so no onclose: neither the
+// HTML Standard's MessagePort nor Node's has one.
 web.defineEventHandlerAttribute(MessagePort.prototype, 'message', 'onmessage');
 web.defineEventHandlerAttribute(MessagePort.prototype, 'messageerror', 'onmessageerror');
 ['onmessage', 'onmessageerror'].forEach(function(propertyName) {

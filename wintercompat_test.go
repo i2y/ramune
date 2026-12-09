@@ -269,6 +269,37 @@ func TestMessageChannel(t *testing.T) {
 	}
 }
 
+// TestMessagePortEventHandlers checks MessagePort's event handler
+// attributes, which the HTML Standard's IDL gives through the
+// MessageEventTarget mixin only: onmessage and onmessageerror, no onclose
+// (Node.js has none either). The close event itself still fires, as Node's
+// worker_threads ports fire it.
+func TestMessagePortEventHandlers(t *testing.T) {
+	r := newWinterTCOrSkip(t)
+	defer r.Close()
+
+	if err := r.Exec(`
+		globalThis.__mpResult = ['onmessage', 'onmessageerror', 'onclose'].map(function(n) { return n + ':' + (n in MessagePort.prototype); }).join(' ');
+		var mc = new MessageChannel();
+		mc.port1.addEventListener('close', function() { globalThis.__mpResult += ' close'; });
+		mc.port1.close();
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RunEventLoop(); err != nil {
+		t.Fatal(err)
+	}
+	v, err := r.Eval("globalThis.__mpResult")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	s, _ := v.GoString()
+	if want := "onmessage:true onmessageerror:true onclose:false close"; s != want {
+		t.Fatalf("got %q, want %q", s, want)
+	}
+}
+
 func TestMessageChannelBidirectional(t *testing.T) {
 	r := newWinterTCOrSkip(t)
 	defer r.Close()

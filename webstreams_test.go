@@ -209,6 +209,36 @@ func TestWebStreamsReadableStreamFrom(t *testing.T) {
 	requireStreamResult(t, got, "a|b|true")
 }
 
+// TestWebStreamsReadableStreamFromConversion checks the conversion of
+// from()'s argument to an async_sequence<any>: a value that is not an
+// object throws a TypeError, strings included, and an object is opened
+// through its async iterator method, else its iterator method.
+func TestWebStreamsReadableStreamFromConversion(t *testing.T) {
+	got := evalStreamScenario(t, `
+		var out = [];
+		['abc', 1, true, null, undefined, Symbol('s'), {}].forEach(function(value) {
+			try {
+				ReadableStream.from(value);
+				out.push('ok');
+			} catch (e) {
+				out.push(e.name);
+			}
+		});
+		var lookups = [];
+		var iterable = {};
+		Object.defineProperty(iterable, Symbol.asyncIterator, { get: function() { lookups.push('async'); return undefined; } });
+		Object.defineProperty(iterable, Symbol.iterator, { get: function() { lookups.push('sync'); return undefined; } });
+		try { ReadableStream.from(iterable); } catch (e) { out.push(e.name); }
+		var source = new ReadableStream({ start: function(c) { c.enqueue('x'); c.close(); } });
+		var reader = ReadableStream.from(source).getReader();
+		var first = await reader.read();
+		var stringObject = ReadableStream.from(new String('hi')).getReader();
+		var h = await stringObject.read();
+		return out.join(',') + '|' + lookups.join(',') + '|' + first.value + '|' + h.value;
+	`)
+	requireStreamResult(t, got, "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError|async,sync|x|h")
+}
+
 func TestWebStreamsTransformCancelHook(t *testing.T) {
 	got := evalStreamScenario(t, `
 		var reason = new Error('stop');
