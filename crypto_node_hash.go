@@ -14,6 +14,7 @@ import (
 	"hash"
 	"strings"
 
+	"github.com/i2y/ramune/internal/keccak"
 	"golang.org/x/crypto/blake2b"
 	"golang.org/x/crypto/blake2s"
 	"golang.org/x/crypto/ripemd160"
@@ -25,6 +26,20 @@ import (
 func canonicalDigestName(name string) string {
 	n := strings.ToLower(name)
 	n = strings.ReplaceAll(n, "_", "-")
+	switch n {
+	case "id-rsassa-pkcs1-v1-5-with-sha3-224":
+		return "sha3-224"
+	case "id-rsassa-pkcs1-v1-5-with-sha3-256":
+		return "sha3-256"
+	case "id-rsassa-pkcs1-v1-5-with-sha3-384":
+		return "sha3-384"
+	case "id-rsassa-pkcs1-v1-5-with-sha3-512":
+		return "sha3-512"
+	case "ssl3-md5":
+		return "md5"
+	case "ssl3-sha1":
+		return "sha1"
+	}
 	if strings.HasPrefix(n, "rsa-") {
 		n = strings.TrimPrefix(n, "rsa-")
 	}
@@ -47,6 +62,20 @@ func canonicalDigestName(name string) string {
 		return "shake128"
 	case "shake-256":
 		return "shake256"
+	case "cshake-128":
+		return "cshake128"
+	case "cshake-256":
+		return "cshake256"
+	case "cshake-keccak-128":
+		return "cshake-keccak128"
+	case "cshake-keccak-256":
+		return "cshake-keccak256"
+	case "keccak-kmac-128":
+		return "keccak-kmac128"
+	case "keccak-kmac-256":
+		return "keccak-kmac256"
+	case "sha256/192":
+		return "sha256-192"
 	case "md5sha1":
 		return "md5-sha1"
 	case "sha1-2":
@@ -81,6 +110,18 @@ var cryptoDigestTable = []string{
 	"md5-sha1",
 	"shake128",
 	"shake256",
+	"cshake128",
+	"cshake256",
+	"cshake-keccak128",
+	"cshake-keccak256",
+	"keccak-kmac128",
+	"keccak-kmac256",
+	"keccak-224",
+	"keccak-256",
+	"keccak-384",
+	"keccak-512",
+	"sha256-192",
+	"sm3",
 }
 
 func cryptoDigestID(name string) int {
@@ -105,7 +146,7 @@ func cryptoDigestArg(v any) string {
 	case string:
 		return x
 	case float64:
-		if x >= 1 && x <= 18 {
+		if x >= 1 && x < float64(len(cryptoDigestTable)) {
 			return cryptoDigestNameByID(int(x))
 		}
 	}
@@ -161,6 +202,22 @@ func cryptoHashFactory(name string) (digestFactory, bool, int, error) {
 		return digestFactory{name: n, xof: true}, true, 16, nil
 	case "shake256":
 		return digestFactory{name: n, xof: true}, true, 32, nil
+	case "cshake128", "cshake-keccak128", "keccak-kmac128":
+		return digestFactory{name: n, xof: true}, true, 32, nil
+	case "cshake256", "cshake-keccak256", "keccak-kmac256":
+		return digestFactory{name: n, xof: true}, true, 64, nil
+	case "keccak-224":
+		return fixed(28, func() hash.Hash { return keccak.New(144, 28, keccak.DSByteKeccak) })
+	case "keccak-256":
+		return fixed(32, func() hash.Hash { return keccak.New(136, 32, keccak.DSByteKeccak) })
+	case "keccak-384":
+		return fixed(48, func() hash.Hash { return keccak.New(104, 48, keccak.DSByteKeccak) })
+	case "keccak-512":
+		return fixed(64, func() hash.Hash { return keccak.New(72, 64, keccak.DSByteKeccak) })
+	case "sha256-192":
+		return fixed(24, newSHA256Trunc192)
+	case "sm3":
+		return fixed(32, newSM3Hash)
 	}
 	return digestFactory{}, false, 0, cryptoErr("Digest method not supported", "", "", "")
 }
@@ -229,12 +286,13 @@ type nodeHash struct {
 	outlen  int
 	h       hash.Hash
 	xof     *sha3.SHAKE
+	legacy  *keccak.State
 	// replay is the input of implementations without binary state. It is
 	// only populated when copy needs it.
 	replay []byte
 }
 
-func newNodeHash(name string, xofLen int) (*nodeHash, error) {
+func newNodeHash(name string, xofLen int, cshakeParams ...[]byte) (*nodeHash, error) {
 	f, xof, deflen, err := cryptoHashFactory(name)
 	if err != nil {
 		return nil, err
@@ -244,7 +302,17 @@ func newNodeHash(name string, xofLen int) (*nodeHash, error) {
 		if outlen < 0 {
 			outlen = deflen
 		}
-		return &nodeHash{factory: f, outlen: outlen, xof: newShake(nDigestCanonical(f.name))}, nil
+		if legacy := newLegacyNodeXOF(f.name); legacy != nil {
+			return &nodeHash{factory: f, outlen: outlen, legacy: legacy}, nil
+		}
+		var functionName, customization []byte
+		if len(cshakeParams) > 0 {
+			functionName = cshakeParams[0]
+		}
+		if len(cshakeParams) > 1 {
+			customization = cshakeParams[1]
+		}
+		return &nodeHash{factory: f, outlen: outlen, xof: newShake(nDigestCanonical(f.name), functionName, customization)}, nil
 	}
 	nh := &nodeHash{factory: f, outlen: deflen, h: f.newFn()}
 	if f.name == "ripemd160" {
@@ -255,16 +323,36 @@ func newNodeHash(name string, xofLen int) (*nodeHash, error) {
 
 func nDigestCanonical(n string) string { return canonicalDigestName(n) }
 
-func newShake(name string) *sha3.SHAKE {
-	if name == "shake128" {
+func newShake(name string, functionName, customization []byte) *sha3.SHAKE {
+	switch name {
+	case "shake128":
 		return sha3.NewSHAKE128()
+	case "cshake128":
+		return sha3.NewCSHAKE128(functionName, customization)
+	case "cshake256":
+		return sha3.NewCSHAKE256(functionName, customization)
 	}
 	return sha3.NewSHAKE256()
+}
+
+// newLegacyNodeXOF is the Keccak sponge with cSHAKE's padding that OpenSSL's
+// CSHAKE-KECCAK and KECCAK-KMAC digests are: cSHAKE without its encoded
+// function name and customization string.
+func newLegacyNodeXOF(name string) *keccak.State {
+	switch name {
+	case "cshake-keccak128", "keccak-kmac128":
+		return keccak.New(168, 32, keccak.DSByteCSHAKE)
+	case "cshake-keccak256", "keccak-kmac256":
+		return keccak.New(136, 64, keccak.DSByteCSHAKE)
+	}
+	return nil
 }
 
 func (h *nodeHash) update(p []byte) error {
 	if h.xof != nil {
 		h.xof.Write(p)
+	} else if h.legacy != nil {
+		h.legacy.Write(p)
 	} else {
 		h.h.Write(p)
 	}
@@ -280,6 +368,11 @@ func (h *nodeHash) digest() ([]byte, error) {
 		_, err := h.xof.Read(out)
 		return out, err
 	}
+	if h.legacy != nil {
+		out := make([]byte, h.outlen)
+		_, err := h.legacy.Read(out)
+		return out, err
+	}
 	return h.h.Sum(nil), nil
 }
 
@@ -290,10 +383,14 @@ func (h *nodeHash) copy() (*nodeHash, error) {
 		if err != nil {
 			return nil, err
 		}
-		out.xof = newShake(h.factory.name)
+		out.xof = newShake(h.factory.name, nil, nil)
 		if err := out.xof.UnmarshalBinary(data); err != nil {
 			return nil, err
 		}
+		return out, nil
+	}
+	if h.legacy != nil {
+		out.legacy = h.legacy.Copy()
 		return out, nil
 	}
 	if cloner, ok := h.h.(hash.Cloner); ok {
@@ -322,8 +419,8 @@ func (h *nodeHash) copy() (*nodeHash, error) {
 	return nil, cryptoErr("Hash copy is not supported for this digest", "", "", "")
 }
 
-func cryptoOneShotHash(name string, data []byte, xofLen int) ([]byte, error) {
-	h, err := newNodeHash(name, xofLen)
+func cryptoOneShotHash(name string, data []byte, xofLen int, cshakeParams ...[]byte) ([]byte, error) {
+	h, err := newNodeHash(name, xofLen, cshakeParams...)
 	if err != nil {
 		return nil, err
 	}
@@ -381,17 +478,23 @@ func cryptoHashesList() jsArray {
 	items := []string{
 		"RSA-MD5", "RSA-RIPEMD160", "RSA-SHA1", "RSA-SHA1-2", "RSA-SHA224", "RSA-SHA256",
 		"RSA-SHA3-224", "RSA-SHA3-256", "RSA-SHA3-384", "RSA-SHA3-512", "RSA-SHA384", "RSA-SHA512",
-		"RSA-SHA512/224", "RSA-SHA512/256",
+		"RSA-SHA512/224", "RSA-SHA512/256", "RSA-SM3",
 		"blake2b-512", "blake2b512", "blake2s-256", "blake2s256",
+		"cshake-128", "cshake-256", "cshake-keccak-128", "cshake-keccak-256", "cshake128", "cshake256",
+		"id-rsassa-pkcs1-v1_5-with-sha3-224", "id-rsassa-pkcs1-v1_5-with-sha3-256",
+		"id-rsassa-pkcs1-v1_5-with-sha3-384", "id-rsassa-pkcs1-v1_5-with-sha3-512",
+		"keccak-224", "keccak-256", "keccak-384", "keccak-512",
+		"keccak-kmac-128", "keccak-kmac-256", "keccak-kmac128", "keccak-kmac256",
 		"md5", "md5-sha1", "md5WithRSAEncryption",
 		"ripemd", "ripemd-160", "ripemd160", "ripemd160WithRSA", "rmd160",
-		"sha-1", "sha-224", "sha-256", "sha-384", "sha-512", "sha-512/224", "sha-512/256",
-		"sha1", "sha1WithRSAEncryption", "sha2-224", "sha2-256", "sha2-384", "sha2-512", "sha2-512/224", "sha2-512/256",
-		"sha224", "sha224WithRSAEncryption", "sha256", "sha256WithRSAEncryption",
+		"sha-1", "sha-224", "sha-256", "sha-256/192", "sha-384", "sha-512", "sha-512/224", "sha-512/256",
+		"sha1", "sha1WithRSAEncryption", "sha2-224", "sha2-256", "sha2-256/192", "sha2-384", "sha2-512", "sha2-512/224", "sha2-512/256",
+		"sha224", "sha224WithRSAEncryption", "sha256", "sha256-192", "sha256WithRSAEncryption",
 		"sha3-224", "sha3-256", "sha3-384", "sha3-512",
 		"sha384", "sha384WithRSAEncryption", "sha512", "sha512-224", "sha512-224WithRSAEncryption",
 		"sha512-256", "sha512-256WithRSAEncryption", "sha512WithRSAEncryption",
 		"shake-128", "shake-256", "shake128", "shake256",
+		"sm3", "sm3WithRSAEncryption", "ssl3-md5", "ssl3-sha1",
 	}
 	out := jsArray{}
 	for _, s := range items {

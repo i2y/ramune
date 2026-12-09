@@ -39,6 +39,7 @@ const {
     ERR_CRYPTO_INVALID_KEYLEN,
     ERR_CRYPTO_INVALID_STATE,
     ERR_CRYPTO_UNKNOWN_CIPHER,
+    ERR_FEATURE_UNAVAILABLE_ON_PLATFORM,
     ERR_INVALID_ARG_TYPE,
   },
 } = require('internal/errors');
@@ -73,9 +74,11 @@ const kKeyEncodingPKCS8 = 1;
 const kKeyEncodingSPKI = 2;
 const kKeyEncodingSEC1 = 3;
 
-function part2(name) {
+// A binding function of a feature Ramune does not implement: calling it
+// throws Node's error for a feature that is unavailable on the platform.
+function unavailable(feature) {
   return () => {
-    throw new Error(`crypto ${name} is not implemented yet (asymmetric keys are part 2)`);
+    throw new ERR_FEATURE_UNAVAILABLE_ON_PLATFORM(feature);
   };
 }
 
@@ -404,13 +407,11 @@ function webCryptoSlots(key) {
       material: copyBytes(Buffer.from(slots.material, 'base64')),
     });
   } else {
-    // Asymmetric KeyObject interop is part 2. The opaque material still
-    // makes equality and util.types behave for existing CryptoKeys.
-    keyHandleData.set(handle, {
-      __proto__: null,
-      type,
-      material: copyBytes(Buffer.from(slots.material, 'base64')),
-    });
+    // The material of an asymmetric CryptoKey is its key's PKCS #8 (private)
+    // or SubjectPublicKeyInfo (public) encoding, so its KeyObject is the key
+    // imported from that encoding, as KeyObject.from gives it in Node.
+    handle.init(type, Buffer.from(slots.material, 'base64'), kKeyFormatDER,
+      type === kKeyTypePublic ? kKeyEncodingSPKI : kKeyEncodingPKCS8);
   }
   return [
     type,
@@ -424,7 +425,7 @@ function webCryptoSlots(key) {
 }
 
 function isCryptoKeyBrand(value) {
-  return nativeCryptoKeySlots.has(value) || webCryptoSlots(value) !== undefined;
+  return cryptoKeySlots(value) !== undefined;
 }
 
 function cryptoKeySlots(value) {
@@ -482,7 +483,7 @@ function validStreamingDigest(algorithm) {
   return id;
 }
 
-const fixedDigestSizes = [0, 16, 20, 28, 32, 48, 64, 28, 32, 28, 32, 48, 64, 20, 64, 32, 36];
+const fixedDigestSizes = [0, 16, 20, 28, 32, 48, 64, 28, 32, 28, 32, 48, 64, 20, 64, 32, 36, 0, 0, 0, 0, 0, 0, 0, 0, 28, 32, 48, 64, 24, 32];
 
 function digestEncodingID(encoding) {
   switch (encoding) {
@@ -533,8 +534,24 @@ class Hash {
       this._id = registerHandle(this, id);
       return;
     }
-    if (functionName !== undefined || customization !== undefined)
-      throw new Error('cSHAKE is not implemented yet');
+    if (functionName !== undefined || customization !== undefined) {
+      const normalized = String(algorithm).toLowerCase().replaceAll('-', '');
+      if (normalized !== 'cshake128' && normalized !== 'cshake256')
+        throw new Error('Digest method not supported');
+      if (functionName !== undefined && functionName.byteLength !== 0) {
+        const e = new Error('error:1C800102:Provider routines::invalid function name');
+        e.code = 'ERR_OSSL_INVALID_FUNCTION_NAME';
+        e.library = 'Provider routines';
+        e.reason = 'invalid function name';
+        throw e;
+      }
+      // Node v26.14.0 (OpenSSL 3.5) refuses a customization string longer
+      // than 512 bytes as an unsupported digest method.
+      if (customization !== undefined && customization.byteLength > 512)
+        throw new Error('Digest method not supported');
+    }
+    this._functionName = functionName === undefined ? new Uint8Array(0) : copyBytes(functionName);
+    this._customization = customization === undefined ? new Uint8Array(0) : copyBytes(customization);
     this._algorithm = algorithm;
     this._xofLen = xofLen === undefined ? -1 : xofLen;
     this._chunks = [];
@@ -543,13 +560,13 @@ class Hash {
     // state. The common createHash().update().digest() sequence can then
     // use one native one-shot call at digest().
     this._digestID = validStreamingDigest(algorithm);
-    if (this._xofLen >= 0 && this._digestID < 17 &&
+    if (this._xofLen >= 0 && fixedDigestSizes[this._digestID] !== 0 &&
         this._xofLen !== fixedDigestSizes[this._digestID]) throw invalidXOFLengthError();
   }
 
   _materialize() {
     if (this._id !== 0) return;
-    const result = natives(2, this._algorithm, this._xofLen);
+    const result = natives(2, this._algorithm, this._xofLen, this._functionName, this._customization);
     if (!result[0]) throw makeNativeError(result[2]) || invalidDigest(this._algorithm);
     this._id = registerHandle(this, result[1]);
     if (this._length !== 0) {
@@ -578,7 +595,8 @@ class Hash {
       const input = joinedBytes(this._chunks, this._length);
       this._chunks = null;
       const result = directNativeResult(natives(6, this._digestID, input, this._xofLen,
-        encoding === undefined ? 0 : digestEncodingID(encoding)));
+        encoding === undefined ? 0 : digestEncodingID(encoding),
+        this._functionName, this._customization));
       return encodedNativeOutput(result, encoding);
     }
     const out = directNativeResult(natives(5, this._id, encoding === undefined ? 0 : digestEncodingID(encoding)));
@@ -598,6 +616,8 @@ class Hmac {
   init(algorithm, key) {
     const material = key instanceof KeyObjectHandle ? keyMaterial(key) : copyBytes(key);
     this._digestID = validStreamingDigest(algorithm);
+    if (fixedDigestSizes[this._digestID] === 0)
+      throw new Error('error:00000000:lib(0)::reason(0)');
     this._algorithm = algorithm;
     this._key = material;
     this._chunks = [];
@@ -646,12 +666,14 @@ class Hmac {
   }
 }
 
-function oneShotDigest(algorithm, algorithmId, cache, input, outputEncoding, encodingValue, outputLength) {
+function oneShotDigest(algorithm, algorithmId, cache, input, outputEncoding, encodingValue, outputLength, functionName, customization) {
   const encoding = outputEncoding === 'buffer' ? undefined : outputEncoding;
   const digestID = validStreamingDigest(algorithm);
   const bytes = copyBytes(input);
   const result = directNativeResult(natives(6, digestID, bytes, outputLength === undefined ? -1 : outputLength,
-    encoding === undefined ? 0 : digestEncodingID(encoding)));
+    encoding === undefined ? 0 : digestEncodingID(encoding),
+    functionName === undefined ? new Uint8Array(0) : copyBytes(functionName),
+    customization === undefined ? new Uint8Array(0) : copyBytes(customization)));
   return encodedNativeOutput(result, encoding);
 }
 
@@ -994,24 +1016,26 @@ function getCipherInfo(nameOrNid, keyLength, ivLength) {
 }
 
 
+// Ramune does not implement X509Certificate: constructing one throws Node's
+// error for a feature that is unavailable on the platform.
+function x509Unavailable() {
+  return new ERR_FEATURE_UNAVAILABLE_ON_PLATFORM('crypto.X509Certificate');
+}
+
 function createX509CertificateClass(callback) {
-  class NativeX509Certificate {}
+  class NativeX509Certificate {
+    constructor() {
+      throw x509Unavailable();
+    }
+  }
   return callback(NativeX509Certificate);
 }
 function getX509CertificateSnapshot() { return undefined; }
 function isX509Certificate() { return false; }
 function parseX509Snapshot() {
-  throw new Error('crypto X509 certificates are not implemented yet (part 2)');
+  throw x509Unavailable();
 }
 
-
-function unimplementedJobClass(name) {
-  return class {
-    constructor() {
-      throw new Error(`crypto ${name} is not implemented yet (asymmetric keys are part 2)`);
-    }
-  };
-}
 function generatedKeyHandle(tuple, type) {
   const handle = new KeyObjectHandle();
   canonicalKeyHandle(handle, type, tuple[0], tuple[1],
@@ -1180,6 +1204,44 @@ function signatureNativeArgs(data, format, type, passphrase, namedCurve, wantPri
     context === undefined ? new Uint8Array(0) : copyBytes(context),
     signature === undefined ? new Uint8Array(0) : copyBytes(signature),
     !!signing];
+}
+
+function kemNativeArgs(data, format, type, passphrase, namedCurve, wantPrivate) {
+  const handle = resolvedKeyHandle(data, format, type, passphrase, namedCurve, wantPrivate);
+  return nativeKeyTriple(handle);
+}
+
+class KEMEncapsulateJob extends CryptoJobBase {
+  constructor(mode, keyData, keyFormat, keyType, keyPassphrase, keyNamedCurve) {
+    super(mode);
+    this.keyArgs = [keyData, keyFormat, keyType, keyPassphrase, keyNamedCurve];
+  }
+  run() {
+    return this.submit('kemEncapsulateJob', [kemNativeArgs(...this.keyArgs, false)].flat());
+  }
+  convertResult(result) {
+    return [bufferOf(result[0]), bufferOf(result[1])];
+  }
+  complete(error, result) {
+    if (!error) result = this.convertResult(result);
+    super.complete(error, result);
+  }
+}
+
+class KEMDecapsulateJob extends CryptoJobBase {
+  constructor(mode, keyData, keyFormat, keyType, keyPassphrase, keyNamedCurve, ciphertext) {
+    super(mode);
+    this.keyArgs = [keyData, keyFormat, keyType, keyPassphrase, keyNamedCurve];
+    this.ciphertext = copyBytes(ciphertext);
+  }
+  run() {
+    return this.submit('kemDecapsulateJob', [[...kemNativeArgs(...this.keyArgs, true), this.ciphertext]].flat());
+  }
+  convertResult(result) { return bufferOf(result); }
+  complete(error, result) {
+    if (!error) result = this.convertResult(result);
+    super.complete(error, result);
+  }
 }
 
 class SignJob extends CryptoJobBase {
@@ -1537,7 +1599,7 @@ module.exports = {
   kTypeArgon2i: 2,
   kTypeArgon2id: 3,
 
-  parsePKCS12: part2('parsePKCS12'),
+  parsePKCS12: unavailable('crypto.parsePKCS12'),
   Sign,
   SignJob,
   Verify,
@@ -1571,14 +1633,14 @@ module.exports = {
   X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS: 8,
   X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS: 16,
   X509_CHECK_FLAG_SINGLE_LABEL_SUBDOMAINS: 32,
-  X509Certificate: part2('X509Certificate'),
+  X509Certificate: undefined,
   Certificate: { __proto__: null },
-  KEMEncapsulateJob: part2('KEMEncapsulateJob'),
-  KEMDecapsulateJob: part2('KEMDecapsulateJob'),
+  KEMEncapsulateJob,
+  KEMDecapsulateJob,
   privateDecrypt,
   privateEncrypt,
   publicDecrypt,
   publicEncrypt,
-  exportEncryptionKey: part2('exportEncryptionKey'),
-  importEncryptionKey: part2('importEncryptionKey'),
+  exportEncryptionKey: unavailable('crypto.exportEncryptionKey'),
+  importEncryptionKey: unavailable('crypto.importEncryptionKey'),
 };

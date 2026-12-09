@@ -10,7 +10,7 @@ import (
 	"math/big"
 	"sync"
 
-	"golang.org/x/crypto/argon2"
+	"github.com/i2y/ramune/internal/argon2"
 	"golang.org/x/crypto/scrypt"
 )
 
@@ -370,7 +370,7 @@ func (m *cryptoNodeManager) call(op string, a []any) (any, error) {
 	case "hashID":
 		return float64(cryptoDigestID(cryptoString(a, 0))), nil
 	case "hashNew":
-		h, err := newNodeHash(cryptoDigestArg(cryptoArg(a, 0)), cryptoInt(a, 1))
+		h, err := newNodeHash(cryptoDigestArg(cryptoArg(a, 0)), cryptoInt(a, 1), cryptoBytes(a, 2), cryptoBytes(a, 3))
 		if err != nil {
 			return cryptoBad(err), nil
 		}
@@ -408,7 +408,7 @@ func (m *cryptoNodeManager) call(op string, a []any) (any, error) {
 		}
 		return cryptoOutputBytes(out, cryptoArg(a, 1)), nil
 	case "hashOneShot":
-		out, err := cryptoOneShotHash(cryptoDigestArg(cryptoArg(a, 0)), cryptoBytes(a, 1), cryptoInt(a, 2))
+		out, err := cryptoOneShotHash(cryptoDigestArg(cryptoArg(a, 0)), cryptoBytes(a, 1), cryptoInt(a, 2), cryptoBytes(a, 4), cryptoBytes(a, 5))
 		if err != nil {
 			return cryptoBad(err), nil
 		}
@@ -608,6 +608,10 @@ func (m *cryptoNodeManager) call(op string, a []any) (any, error) {
 		return cryptoECDHConvertNative(a)
 	case "dhBitsJob":
 		return m.cryptoDHBitsJobNative(a)
+	case "kemEncapsulateJob":
+		return m.cryptoKEMEncapsulateJobNative(a)
+	case "kemDecapsulateJob":
+		return m.cryptoKEMDecapsulateJobNative(a)
 	case "cipherInfo":
 		return cryptoOK(cryptoCipherInfo(cryptoString(a, 0))), nil
 	case "lists":
@@ -632,20 +636,20 @@ func cryptoScrypt(password, salt []byte, n, r, p, maxmem, keylen int) ([]byte, e
 	return scrypt.Key(password, salt, n, r, p, keylen)
 }
 
+// cryptoArgon2 derives Node's crypto.argon2 key. lib/internal/crypto/argon2.js
+// has validated the parameters (parallelism up to 2^24-1, memory at least
+// eight KiB per lane), so internal/argon2 only derives.
 func cryptoArgon2(alg int, message, nonce []byte, parallelism, taglen, memory, passes int, secret, associated []byte) ([]byte, error) {
-	// The pure-Go argon2 package implements the password form: no secret or
-	// associated data inputs. Node exposes them for OpenSSL's EVP_KDF; they
-	// fail plainly rather than deriving a different value.
-	if len(secret) != 0 || len(associated) != 0 {
-		return nil, cryptoErr("argon2 secret and associatedData are not implemented", "ERR_CRYPTO_ARGON2_NOT_SUPPORTED", "", "")
-	}
+	var mode argon2.Mode
 	switch alg {
 	case 1:
-		return nil, cryptoErr("argon2d is not supported by golang.org/x/crypto/argon2", "ERR_CRYPTO_ARGON2_NOT_SUPPORTED", "", "")
+		mode = argon2.ModeD
 	case 2:
-		return argon2.Key(message, nonce, uint32(passes), uint32(memory), uint8(parallelism), uint32(taglen)), nil
+		mode = argon2.ModeI
 	case 3:
-		return argon2.IDKey(message, nonce, uint32(passes), uint32(memory), uint8(parallelism), uint32(taglen)), nil
+		mode = argon2.ModeID
+	default:
+		return nil, cryptoErr("invalid argon2 type", "ERR_CRYPTO_ARGON2_NOT_SUPPORTED", "", "")
 	}
-	return nil, cryptoErr("invalid argon2 type", "ERR_CRYPTO_ARGON2_NOT_SUPPORTED", "", "")
+	return argon2.Derive(mode, message, nonce, secret, associated, uint32(passes), uint32(memory), uint32(parallelism), uint32(taglen)), nil
 }

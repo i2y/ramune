@@ -76,6 +76,11 @@ func rsaHashDigest(name string, data []byte) (crypto.Hash, []byte, error) {
 		h = crypto.SHA3_384
 	case "sha3-512":
 		h = crypto.SHA3_512
+	case "sm3":
+		// crypto.Hash has no SM3 value. rsaHashDigest still returns the
+		// digest; the PKCS #1 v1.5 caller supplies OpenSSL's DigestInfo
+		// prefix itself.
+		h = 0
 	default:
 		return 0, nil, cryptoErr("Invalid digest: "+name, "ERR_CRYPTO_INVALID_DIGEST", "", "")
 	}
@@ -86,6 +91,25 @@ func rsaHashDigest(name string, data []byte) (crypto.Hash, []byte, error) {
 	hh := factory.newFn()
 	hh.Write(data)
 	return h, hh.Sum(nil), nil
+}
+
+var rsaSM3DigestInfoPrefix = []byte{
+	0x30, 0x30, 0x30, 0x0c, 0x06, 0x08, 0x2a, 0x81, 0x1c, 0xcf,
+	0x55, 0x01, 0x83, 0x11, 0x05, 0x00, 0x04, 0x20,
+}
+
+func rsaSignPKCS1v15Named(random io.Reader, priv *rsa.PrivateKey, algorithm string, h crypto.Hash, digest []byte) ([]byte, error) {
+	if canonicalDigestName(algorithm) == "sm3" {
+		return rsaSignPKCS1v15(random, priv, 0, append(append([]byte(nil), rsaSM3DigestInfoPrefix...), digest...))
+	}
+	return rsaSignPKCS1v15(random, priv, h, digest)
+}
+
+func rsaVerifyPKCS1v15Named(pub *rsa.PublicKey, algorithm string, h crypto.Hash, digest, sig []byte) error {
+	if canonicalDigestName(algorithm) == "sm3" {
+		return rsaVerifyPKCS1v15(pub, 0, append(append([]byte(nil), rsaSM3DigestInfoPrefix...), digest...), sig)
+	}
+	return rsaVerifyPKCS1v15(pub, h, digest, sig)
 }
 
 func digestBytes(name string, data []byte) ([]byte, error) {
@@ -634,6 +658,9 @@ func nodeSignOrVerify(signing bool, k *nodeAsymKey, data, sig []byte, algorithm 
 				pub = &priv.PublicKey
 			}
 		}
+		if padding == 6 && canonicalDigestName(algorithm) == "sm3" {
+			return nil, providerRSAError("1C8000AE", "ERR_OSSL_DIGEST_NOT_ALLOWED", "digest not allowed")
+		}
 		if signing {
 			if priv == nil {
 				return nil, keyOperationError("The key is not a private key")
@@ -649,7 +676,7 @@ func nodeSignOrVerify(signing bool, k *nodeAsymKey, data, sig []byte, algorithm 
 				}
 				return sig, nil
 			}
-			sig, err := rsaSignPKCS1v15(crand.Reader, priv, h, digest)
+			sig, err := rsaSignPKCS1v15Named(crand.Reader, priv, algorithm, h, digest)
 			if errors.Is(err, rsact.ErrMessageTooLong) {
 				return nil, rsaOpenSSLError("02000070", "ERR_OSSL_RSA_DIGEST_TOO_BIG_FOR_RSA_KEY", "digest too big for rsa key")
 			}
@@ -665,7 +692,7 @@ func nodeSignOrVerify(signing bool, k *nodeAsymKey, data, sig []byte, algorithm 
 			}
 			return rsaVerifyPSS(pub, h, digest, sig, salt) == nil, nil
 		}
-		return rsaVerifyPKCS1v15(pub, h, digest, sig) == nil, nil
+		return rsaVerifyPKCS1v15Named(pub, algorithm, h, digest, sig) == nil, nil
 	case "ec":
 		var priv *ecdsa.PrivateKey
 		var pub *ecdsa.PublicKey
