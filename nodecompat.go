@@ -2246,6 +2246,13 @@ func nodeCompatJSSource() string {
 			stream.columns = size.columns;
 			stream.rows = size.rows;
 			stream.getWindowSize = function() { return [this.columns, this.rows]; };
+			stream.getColorDepth = function getColorDepth() {
+				var tty = ramuneUtilBridge.requireNode('internal/tty');
+				return reflectApply(tty.getColorDepth, null, arguments);
+			};
+			stream.hasColors = function hasColors(count, env) {
+				return ramuneUtilBridge.requireNode('internal/tty').hasColors(count, env);
+			};
 		} else {
 			stream._type = 'fs';
 		}
@@ -2363,7 +2370,55 @@ func nodeCompatJSSource() string {
 			error: exports.channel('console.error'),
 		};
 	});
-	ramuneUtilBridge.setConsoleSinks(consoleWrite, consolePublish, consoleClear);
+	// stdioColorFacts is what Node's color decisions read of process's stream
+	// which ('stdout' or 'stderr') before the stream is made: the terminal
+	// facts it will have. Making it would load the stream and inspect
+	// modules only to answer whether a number is yellow.
+	function stdioColorFacts(which) {
+		return {
+			__proto__: null,
+			isTTY: __go_tty_isatty(which === 'stderr' ? 2 : 1),
+			getColorDepth: function getColorDepth() {
+				var tty = ramuneUtilBridge.requireNode('internal/tty');
+				return reflectApply(tty.getColorDepth, null, arguments);
+			}
+		};
+	}
+	// stdioColorStream is the stream which of process that Node's color
+	// decisions read (process.stderr in internal/util/colors.js's refresh):
+	// the stream once made, or the value a script gave the property, and
+	// until then its color facts.
+	function stdioColorStream(which) {
+		var descriptor = reflectGetOwnPropertyDescriptor(p, which);
+		if (descriptor === undefined || descriptor.get !== stdioGetters[which]) return p[which];
+		var stream = stdioStreams[which];
+		return stream !== undefined ? stream : stdioColorFacts(which);
+	}
+	ramuneUtilBridge.provideNodeModule('internal/ramune/stdio_colors', function() {
+		return {
+			__proto__: null,
+			stdout: function() { return stdioColorStream('stdout'); },
+			stderr: function() { return stdioColorStream('stderr'); }
+		};
+	});
+	// The global console's color decision is Node's shouldColorize of the
+	// stream it writes to. Once the stdio stream exists that is the object the
+	// console uses; before then its color facts are enough.
+	function consoleShouldColorize(which) {
+		var stream = consoleStream(which);
+		if (stream === undefined && consoleStreams[which] === stdioStreamBinding) stream = stdioColorFacts(which);
+		return ramuneUtilBridge.requireNode('internal/util/colors').shouldColorize(stream);
+	}
+	// FORCE_COLOR's warning is a side effect even when nothing in the output
+	// is inspected. Check it cheaply first, so strings do not load the color
+	// modules in the ordinary case; shouldColorize makes the warning itself.
+	function consoleFormattingWarning() {
+		var force = safeGetenv('FORCE_COLOR');
+		if (force !== '' && force !== '1' && force !== 'true' && force !== '2' && force !== '3') return;
+		if (!safeGetenv('NO_COLOR') && !safeGetenv('NODE_DISABLE_COLORS')) return;
+		ramuneUtilBridge.requireNode('internal/util/colors').shouldColorize(undefined);
+	}
+	ramuneUtilBridge.setConsoleSinks(consoleWrite, consolePublish, consoleClear, consoleShouldColorize, consoleFormattingWarning);
 
 	// --- Read handles: process.stdin and tty.ReadStream ---
 	// A read handle reads a file descriptor as libuv's stream handles do
@@ -3292,6 +3347,22 @@ func nodeCompatJSSource() string {
 		__proto__: null, value: loadBuiltinModule, writable: false, enumerable: false, configurable: false
 	});
 
+	function TTYWriteStream(fd) {
+		this.fd = fd;
+		this.isTTY = __go_tty_isatty(fd);
+		var size = JSON.parse(__go_tty_getsize(fd));
+		this.columns = size.columns;
+		this.rows = size.rows;
+		this.getWindowSize = function() { return [this.columns, this.rows]; };
+	}
+	TTYWriteStream.prototype.getColorDepth = function getColorDepth() {
+		var tty = ramuneUtilBridge.requireNode('internal/tty');
+		return reflectApply(tty.getColorDepth, null, arguments);
+	};
+	TTYWriteStream.prototype.hasColors = function hasColors(count, env) {
+		return ramuneUtilBridge.requireNode('internal/tty').hasColors(count, env);
+	};
+
 	var _modules = {
 		'async_hooks': async_hooks,
 		'child_process': child_process,
@@ -3299,14 +3370,7 @@ func nodeCompatJSSource() string {
 		'tty': {
 			isatty: ttyIsatty,
 			ReadStream: TTYReadStream,
-			WriteStream: function(fd) {
-				this.fd = fd;
-				this.isTTY = __go_tty_isatty(fd);
-				var size = JSON.parse(__go_tty_getsize(fd));
-				this.columns = size.columns;
-				this.rows = size.rows;
-				this.getWindowSize = function() { return [this.columns, this.rows]; };
-			}
+			WriteStream: TTYWriteStream
 		}
 	};
 	if (!nodeFsPorted) _modules.fs = fsPolyfill();

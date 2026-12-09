@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -350,5 +352,51 @@ func TestIsTestFile(t *testing.T) {
 		if got := isTestFile(name); got != want {
 			t.Errorf("isTestFile(%q) = %v, want %v", name, got, want)
 		}
+	}
+}
+
+// ramune test's marks and summary color only when stderr's color depth is
+// greater than two. In particular a pipe stays plain, while FORCE_COLOR=1
+// colors even a pipe, as Node's test runner decides for its reporter.
+func TestTestCmdColorOutputToPipe(t *testing.T) {
+	if os.Getenv("RAMUNE_TESTCMD_COLOR_HELPER") == "1" {
+		testCmd([]string{os.Getenv("RAMUNE_TESTCMD_COLOR_DIR")})
+		os.Exit(0)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "passing.test.js"), []byte("test('passes', () => {});\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		extraEnv  []string
+		wantColor bool
+	}{
+		{"pipe", nil, false},
+		{"force color", []string{"FORCE_COLOR=1"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestTestCmdColorOutputToPipe$")
+			env := []string{
+				"RAMUNE_TESTCMD_COLOR_HELPER=1",
+				"RAMUNE_TESTCMD_COLOR_DIR=" + dir,
+				"HOME=" + os.Getenv("HOME"),
+				"PATH=" + os.Getenv("PATH"),
+			}
+			cmd.Env = append(env, tc.extraEnv...)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("helper: %v\nstderr:\n%s", err, stderr.String())
+			}
+			hasColor := strings.Contains(stderr.String(), "\x1b[")
+			if hasColor != tc.wantColor {
+				t.Fatalf("escape codes present = %v, want %v; stderr %q", hasColor, tc.wantColor, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "1 passed") {
+				t.Fatalf("summary missing: %q", stderr.String())
+			}
+		})
 	}
 }

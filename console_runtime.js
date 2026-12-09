@@ -83,6 +83,7 @@ var setForEach = uncurryThis(setForEachRaw);
 var goStdoutRaw = globalThis.__go_stdout_raw;
 var goStderrRaw = globalThis.__go_stderr_raw;
 var goTTYIsatty = globalThis.__go_tty_isatty;
+var goConsoleShouldColor = globalThis.__go_console_should_color;
 var goConsoleNow = globalThis.__go_console_now;
 
 // With Node.js compatibility, the sinks of Node's global console, which
@@ -95,11 +96,15 @@ var goConsoleNow = globalThis.__go_console_now;
 var nodeWrite = null;
 var nodePublish = null;
 var nodeClear = null;
+var nodeShouldColorize = null;
+var nodeFormattingWarning = null;
 objectDefineProperty(utilBridge, 'setConsoleSinks', {
-	value: function setConsoleSinks(write, publish, clear) {
+	value: function setConsoleSinks(write, publish, clear, shouldColorize, formattingWarning) {
 		nodeWrite = write;
 		nodePublish = publish;
 		nodeClear = clear;
+		nodeShouldColorize = shouldColorize;
+		nodeFormattingWarning = formattingWarning;
 	},
 	writable: false,
 	enumerable: false,
@@ -123,13 +128,24 @@ function spaces(n) { return arrayJoin(arrayCtor(n + 1), ' '); }
 // Console Standard Formatter. Unlike util.format, the standard has no %j
 // conversion. https://console.spec.whatwg.org/#formatter
 function consoleFormat(args, stream) {
-	var useColors = consoleColors(stream === 'stderr' ? 'stderr' : 'stdout');
+	var colorStream = stream === 'stderr' ? 'stderr' : 'stdout';
+	// Colors are decided once per call, as Node's console decides its inspect
+	// options for each write, but only when a value is inspected: not for
+	// output made only of strings and numeric conversions. Besides keeping
+	// process.env unread there, this keeps Node's color modules out of plain
+	// string output.
+	var useColors;
+	function inspectColored(value, options) {
+		if (useColors === undefined) useColors = consoleColors(colorStream);
+		options.colors = useColors;
+		return inspect(value, options);
+	}
 	if (!args.length) return '';
 	if (args.length === 1 || typeof args[0] !== 'string') {
 		var plain = '';
 		for (var p = 0; p < args.length; p++) {
 			if (p) plain += ' ';
-			plain += typeof args[p] === 'string' ? args[p] : inspect(args[p], { colors: useColors });
+			plain += typeof args[p] === 'string' ? args[p] : inspectColored(args[p], {});
 		}
 		return plain;
 	}
@@ -142,13 +158,13 @@ function consoleFormat(args, stream) {
 		var arg = args[argIndex];
 		if (spec === 's') {
 			try { output += stringCtor(arg); }
-			catch (e) { output += inspect(arg, { colors: useColors }); }
+			catch (e) { output += inspectColored(arg, {}); }
 			argIndex++;
 		}
 		else if (spec === 'd' || spec === 'i') { output += typeof arg === 'symbol' ? 'NaN' : stringCtor(parseIntFn(arg, 10)); argIndex++; }
 		else if (spec === 'f') { output += typeof arg === 'symbol' ? 'NaN' : stringCtor(parseFloatFn(arg)); argIndex++; }
-		else if (spec === 'o') { output += inspect(arg, { showHidden: true, showProxy: true, depth: 4, colors: useColors }); argIndex++; }
-		else if (spec === 'O') { output += inspect(arg, { colors: useColors }); argIndex++; }
+		else if (spec === 'o') { output += inspectColored(arg, { showHidden: true, showProxy: true, depth: 4 }); argIndex++; }
+		else if (spec === 'O') { output += inspectColored(arg, {}); argIndex++; }
 		else if (spec === 'c') { argIndex++; }
 		else if (spec === '%') { output += '%'; }
 		else output += '%' + spec;
@@ -157,34 +173,28 @@ function consoleFormat(args, stream) {
 	// when it is empty, so a space precedes every remaining one.
 	for (; argIndex < args.length; argIndex++) {
 		output += ' ';
-		output += typeof args[argIndex] === 'string' ? args[argIndex] : inspect(args[argIndex], { colors: useColors });
+		output += typeof args[argIndex] === 'string' ? args[argIndex] : inspectColored(args[argIndex], {});
 	}
 	return output;
 }
 function consoleInspectOptions(stderrStream) {
 	return { colors: consoleColors(stderrStream ? 'stderr' : 'stdout') };
 }
-var cachedStreamTTY = {};
-function streamIsTTY(which) {
-	if (cachedStreamTTY[which] !== undefined) return cachedStreamTTY[which];
-	var tty = false;
-	try { tty = !!goTTYIsatty(which === 'stderr' ? 2 : 1); } catch (e) {}
-	cachedStreamTTY[which] = tty;
-	return tty;
-}
 function consoleColors(which) {
-	var p = globalThis.process;
-	var tty = streamIsTTY(which);
-	if (!p || !p.env) return tty;
-	// Every read of process.env asks the runtime (env.go), so FORCE_COLOR is
-	// read once, and NODE_DISABLE_COLORS and NO_COLOR only where they decide.
-	var env = p.env;
-	var force = env.FORCE_COLOR;
-	if (!tty && force === undefined) return false;
-	if (env.NODE_DISABLE_COLORS || env.NO_COLOR) return false;
-	if (force !== undefined && force !== '0' && force !== 'false') return true;
-	if (force === '0' || force === 'false') return false;
-	return tty;
+	// NodeCompat decides through Node's internal/util/colors on the stream the
+	// console writes to. A bare runtime uses the same rules translated in
+	// internal/nodecolor over the Go process's environment.
+	if (nodeShouldColorize !== null) return !!nodeShouldColorize(which);
+	return typeof goConsoleShouldColor === 'function' && !!goConsoleShouldColor(which === 'stderr' ? 2 : 1);
+}
+// Node's log, info, debug, warn and error format with options except for a
+// single string. That distinction decides where FORCE_COLOR's warning can
+// appear; formatting itself may still take the runtime's fast path.
+function formatsWithOptions(args) {
+	return !(args.length === 1 && typeof args[0] === 'string');
+}
+function noteFormattingWithOptions(stream, args) {
+	if (nodeFormattingWarning !== null && formatsWithOptions(args)) nodeFormattingWarning(stream);
 }
 function writeLine(stream, text) {
 	if (nodeWrite !== null && nodeWrite(stream, text + '\n')) return;
@@ -318,7 +328,7 @@ function makeTable(data, properties) {
 	function addColumn(name) {
 		if (arrayIndexOf(columnNames, name) === -1 && (!properties || arrayIndexOf(properties, name) !== -1)) arrayPush(columnNames, name);
 	}
-	function inspectCell(v) { return inspect(v, { depth: 1 }); }
+	function inspectCell(v) { return inspect(v, { depth: 1, colors: consoleColors('stdout') }); }
 	var indexName = '(index)';
 	if (inspectTypes.isMap(data) || inspectTypes.isSet(data)) {
 		indexName = '(iteration index)';
@@ -373,13 +383,29 @@ function makeTable(data, properties) {
 	for (var ci = 0; ci < columnNames.length; ci++) widths[columnNames[ci]] = columnNames[ci].length;
 	for (var wi = 0; wi < rows.length; wi++) {
 		var r = rows[wi];
-		widths['(index)'] = mathMax(widths['(index)'], stringCtor(r['(index)'] || '').length);
+		widths['(index)'] = mathMax(widths['(index)'], visibleLength(stringCtor(r['(index)'] || '')));
 		for (var cj = 0; cj < columnNames.length; cj++) {
 			var cn2 = columnNames[cj];
-			widths[cn2] = mathMax(widths[cn2], stringCtor(r[cn2] || '').length);
+			widths[cn2] = mathMax(widths[cn2], visibleLength(stringCtor(r[cn2] || '')));
 		}
 	}
-	function cell(text, width) { return text + spaces(width - text.length); }
+	// Escape sequences style a cell but do not occupy its columns.
+	function visibleLength(text) {
+		var length = 0;
+		for (var i = 0; i < text.length; i++) {
+			if (stringCharAt(text, i) === '\u001b' && stringCharAt(text, i + 1) === '[') {
+				var end = i + 2;
+				while (end < text.length && stringCharAt(text, end) !== 'm') end++;
+				if (end < text.length) {
+					i = end;
+					continue;
+				}
+			}
+			length++;
+		}
+		return length;
+	}
+	function cell(text, width) { return text + spaces(width - visibleLength(text)); }
 	function border(left, mid, right) {
 		var cols = [widths['(index)'] + 2];
 		for (var bi = 0; bi < columnNames.length; bi++) arrayPush(cols, widths[columnNames[bi]] + 2);
@@ -428,6 +454,7 @@ var assertOp = (...args) => {
 	else if (typeof data[0] === 'string') data[0] = 'Assertion failed: ' + data[0];
 	else arrayUnshift(data, 'Assertion failed');
 	publish('warn', data);
+	noteFormattingWithOptions('stderr', data);
 	printer('stderr', data, true);
 };
 var clearOp = () => {
@@ -485,19 +512,20 @@ function fastLog(stream, args) {
 	writeLine(stream, text);
 	return true;
 }
-var debugOp = (...args) => { publish('debug', args); if (!fastLog('stdout', args)) logger('stdout', args); };
+var debugOp = (...args) => { publish('debug', args); noteFormattingWithOptions('stdout', args); if (!fastLog('stdout', args)) logger('stdout', args); };
 var dirOp = (...args) => {
 	var item = args[0], options = args[1];
 	var opts = { customInspect: false, colors: consoleColors('stdout'), ...options };
 	// Printed as the Printer prints, indented by the group stack.
 	printer('stdout', [inspect(item, opts)], true);
 };
-var dirxmlOp = (...args) => { publish('log', args); logger('stdout', args); };
-var errorOp = (...args) => { publish('error', args); if (!fastLog('stderr', args)) logger('stderr', args); };
+var dirxmlOp = (...args) => { publish('log', args); noteFormattingWithOptions('stdout', args); logger('stdout', args); };
+var errorOp = (...args) => { publish('error', args); noteFormattingWithOptions('stderr', args); if (!fastLog('stderr', args)) logger('stderr', args); };
 var groupOp = (...args) => {
 	// Console Standard grouping. https://console.spec.whatwg.org/#grouping
 	if (args.length) {
 		publish('log', args);
+		noteFormattingWithOptions('stdout', args);
 		printer('stdout', args, true);
 	}
 	arrayPush(groupStack, consoleFormat(args));
@@ -505,13 +533,14 @@ var groupOp = (...args) => {
 var groupCollapsedOp = (...args) => {
 	if (args.length) {
 		publish('log', args);
+		noteFormattingWithOptions('stdout', args);
 		printer('stdout', args, true);
 	}
 	arrayPush(groupStack, consoleFormat(args));
 };
 var groupEndOp = () => { arrayPop(groupStack); };
-var infoOp = (...args) => { publish('info', args); if (!fastLog('stdout', args)) logger('stdout', args); };
-var logOp = (...args) => { publish('log', args); if (!fastLog('stdout', args)) logger('stdout', args); };
+var infoOp = (...args) => { publish('info', args); noteFormattingWithOptions('stdout', args); if (!fastLog('stdout', args)) logger('stdout', args); };
+var logOp = (...args) => { publish('log', args); noteFormattingWithOptions('stdout', args); if (!fastLog('stdout', args)) logger('stdout', args); };
 var tableOp = (...args) => {
 	var data = args[0];
 	var text = makeTable(data, args[1]);
@@ -535,6 +564,7 @@ var timeLogOp = (...args) => {
 	}
 	var elapsed = formatDuration(now() - mapGet(timerTable, label));
 	publish('log', arrayConcat(['%s: %s', label, elapsed], data));
+	noteFormattingWithOptions('stdout', arrayConcat(['%s: %s', label, elapsed], data));
 	printer('stdout', arrayConcat([label + ': ' + elapsed], data), true);
 };
 var timeEndOp = (...args) => {
@@ -547,10 +577,12 @@ var timeEndOp = (...args) => {
 	mapDelete(timerTable, label);
 	var elapsed = formatDuration(now() - start);
 	publish('log', ['%s: %s', label, elapsed]);
+	noteFormattingWithOptions('stdout', ['%s: %s', label, elapsed]);
 	printer('stdout', [label + ': ' + elapsed], true);
 };
 var traceOp = (...args) => {
-	var message = args.length ? consoleFormat(args) : 'Trace';
+	noteFormattingWithOptions('stderr', args);
+	var message = args.length ? consoleFormat(args, 'stderr') : 'Trace';
 	if (args.length) message = 'Trace: ' + message;
 	var e;
 	try { throw new errorCtor(''); } catch (err) { e = err; }
@@ -559,7 +591,7 @@ var traceOp = (...args) => {
 	publish('error', line);
 	printer('stderr', line, true);
 };
-var warnOp = (...args) => { publish('warn', args); if (!fastLog('stderr', args)) logger('stderr', args); };
+var warnOp = (...args) => { publish('warn', args); noteFormattingWithOptions('stderr', args); if (!fastLog('stderr', args)) logger('stderr', args); };
 // The profile, profileEnd and timeStamp that browsers and Node.js have
 // besides the standard's operations report to a profiler, which the runtime
 // does not have. As V8's do, they convert their first argument to a string.

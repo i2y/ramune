@@ -40,6 +40,7 @@ import (
 	"github.com/i2y/ramune/internal/cliflag"
 	"github.com/i2y/ramune/internal/importcall"
 	"github.com/i2y/ramune/internal/modformat"
+	"github.com/i2y/ramune/internal/nodecolor"
 	"github.com/i2y/ramune/internal/registry"
 	"github.com/i2y/ramune/internal/runmain"
 	"github.com/i2y/ramune/internal/tsgo/core"
@@ -1214,6 +1215,13 @@ func testCmd(args []string) {
 	totalFail := 0
 	totalSkip := 0
 	startTime := time.Now()
+	useColor := nodecolor.ShouldColorizeFD(2)
+	color := func(code, text string) string {
+		if !useColor {
+			return text
+		}
+		return "\033[" + code + "m" + text + "\033[0m"
+	}
 
 	for _, file := range testFiles {
 		fmt.Fprintf(os.Stderr, " %s\n", file)
@@ -1232,17 +1240,17 @@ func testCmd(args []string) {
 		for _, r := range results {
 			if r.Skipped {
 				totalSkip++
-				fmt.Fprintf(os.Stderr, "  \033[33m○\033[0m %s (skipped)\n", r.Name)
+				fmt.Fprintf(os.Stderr, "  %s %s (skipped)\n", color("33", "○"), r.Name)
 			} else if r.Todo {
 				totalSkip++
-				fmt.Fprintf(os.Stderr, "  \033[35m◌\033[0m %s (todo)\n", r.Name)
+				fmt.Fprintf(os.Stderr, "  %s %s (todo)\n", color("35", "◌"), r.Name)
 			} else if r.Pass {
 				totalPass++
-				fmt.Fprintf(os.Stderr, "  \033[32m✓\033[0m %s (%dms)\n", r.Name, r.MS)
+				fmt.Fprintf(os.Stderr, "  %s %s (%dms)\n", color("32", "✓"), r.Name, r.MS)
 			} else {
 				totalFail++
-				fmt.Fprintf(os.Stderr, "  \033[31m✗\033[0m %s (%dms)\n", r.Name, r.MS)
-				fmt.Fprintf(os.Stderr, "    \033[31m%s\033[0m\n", r.Error)
+				fmt.Fprintf(os.Stderr, "  %s %s (%dms)\n", color("31", "✗"), r.Name, r.MS)
+				fmt.Fprintf(os.Stderr, "    %s\n", color("31", r.Error))
 			}
 		}
 	}
@@ -1251,13 +1259,13 @@ func testCmd(args []string) {
 	fmt.Fprintln(os.Stderr)
 	skipStr := ""
 	if totalSkip > 0 {
-		skipStr = fmt.Sprintf(", \033[33m%d skipped\033[0m", totalSkip)
+		skipStr = fmt.Sprintf(", %s", color("33", fmt.Sprintf("%d skipped", totalSkip)))
 	}
 	if totalFail > 0 {
-		fmt.Fprintf(os.Stderr, " \033[32m%d passed\033[0m, \033[31m%d failed\033[0m%s (%v)\n", totalPass, totalFail, skipStr, elapsed.Round(time.Millisecond))
+		fmt.Fprintf(os.Stderr, " %s, %s%s (%v)\n", color("32", fmt.Sprintf("%d passed", totalPass)), color("31", fmt.Sprintf("%d failed", totalFail)), skipStr, elapsed.Round(time.Millisecond))
 		os.Exit(1)
 	}
-	fmt.Fprintf(os.Stderr, " \033[32m%d passed\033[0m%s (%v)\n", totalPass, skipStr, elapsed.Round(time.Millisecond))
+	fmt.Fprintf(os.Stderr, " %s%s (%v)\n", color("32", fmt.Sprintf("%d passed", totalPass)), skipStr, elapsed.Round(time.Millisecond))
 }
 
 func setupJITCmd() {

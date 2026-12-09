@@ -480,6 +480,9 @@ func TestConsoleTrace(t *testing.T) {
 // console.log reads process.env, which asks the runtime on every read, only
 // where colors change the output: not for strings, and for a stream that is
 // not a terminal only FORCE_COLOR. FORCE_COLOR colors the other primitives.
+// The first decision loads Node's internal/util/colors, whose refresh reads
+// FORCE_COLOR as it does when Node loads it (node reads it twice on its first
+// console.log too, and once on each later one, strings included).
 func TestConsoleColorsReadEnvOnlyWhereTheyMatter(t *testing.T) {
 	r, stdout, _ := consoleCaptureRuntime(t, true)
 	v, err := r.Eval(`(function() {
@@ -499,7 +502,7 @@ func TestConsoleColorsReadEnvOnlyWhereTheyMatter(t *testing.T) {
 		t.Fatalf("Eval: %v", err)
 	}
 	defer v.Close()
-	if got := v.String(); got != `[0,["FORCE_COLOR"]]` {
+	if got := v.String(); got != `[0,["FORCE_COLOR","FORCE_COLOR"]]` {
 		t.Fatalf("env reads = %s", got)
 	}
 	if err := r.Exec(`process.env.FORCE_COLOR = '1'; console.log('a', 1, 'b'); console.log('plain', 'strings');

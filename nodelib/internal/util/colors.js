@@ -49,7 +49,10 @@ module.exports = {
         stream.getColorDepth() > 2 : true);
   },
   refresh() {
-    if (module.exports.shouldColorize(process.stderr)) {
+    // Ramune: process.stderr is made when it is first read, and loads the
+    // stream and inspect modules; until then its color facts are those it
+    // will have (internal/ramune/stdio_colors).
+    if (module.exports.shouldColorize(require('internal/ramune/stdio_colors').stderr())) {
       module.exports.blue = '\u001b[34m';
       module.exports.green = '\u001b[32m';
       module.exports.white = '\u001b[39m';

@@ -5,6 +5,7 @@
 const { Writable } = require('stream');
 const util = require('util');
 const diagnosticsChannel = require('diagnostics_channel');
+const tty = require('tty');
 
 function sinks(lines) {
   const sink = (name) => new Writable({ write(chunk, encoding, callback) { lines.push(name + ':' + chunk.toString()); callback(); } });
@@ -17,6 +18,82 @@ function capture(options) {
   const c = new Console({ ...sinks(lines), colorMode: false, ...options });
   return { c, lines };
 }
+
+// The variables Node's getColorDepth reads. A probe clears them all first:
+// the process running the corpus may itself be a CI worker with CI set.
+const colorEnvNames = [
+  'FORCE_COLOR', 'NO_COLOR', 'NODE_DISABLE_COLORS', 'TERM', 'COLORTERM', 'TMUX',
+  'TF_BUILD', 'AGENT_NAME', 'CI', 'CI_NAME', 'APPVEYOR', 'BUILDKITE', 'CIRCLECI',
+  'DRONE', 'GITEA_ACTIONS', 'GITHUB_ACTIONS', 'GITLAB_CI', 'TRAVIS',
+  'TEAMCITY_VERSION', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION',
+];
+function clearColorEnv() {
+  const saved = [];
+  for (const name of colorEnvNames) {
+    saved.push([name, process.env[name]]);
+    delete process.env[name];
+  }
+  return saved;
+}
+function restoreColorEnv(saved) {
+  for (const [name, value] of saved) {
+    delete process.env[name];
+    if (value !== undefined) process.env[name] = value;
+  }
+}
+function applyColorEnv(vars) {
+  for (const name of Object.keys(vars)) {
+    if (vars[name] === undefined) delete process.env[name];
+    else process.env[name] = vars[name];
+  }
+}
+function withColorEnv(vars, run) {
+  const saved = clearColorEnv();
+  try {
+    applyColorEnv(vars);
+    return run();
+  } finally {
+    restoreColorEnv(saved);
+  }
+}
+async function withColorEnvAsync(vars, run) {
+  const saved = clearColorEnv();
+  try {
+    applyColorEnv(vars);
+    return await run();
+  } finally {
+    restoreColorEnv(saved);
+  }
+}
+// A stream with the terminal facts tty.WriteStream exposes. colorMode: 'auto'
+// asks its getColorDepth(), as the global console asks process.stdout's.
+function fakeTTY(lines, name) {
+  const stream = new Writable({ write(chunk, encoding, callback) { lines.push(name + ':' + chunk.toString()); callback(); } });
+  stream.isTTY = true;
+  stream.getColorDepth = tty.WriteStream.prototype.getColorDepth;
+  stream.hasColors = tty.WriteStream.prototype.hasColors;
+  return stream;
+}
+function fakeColorConsole(lines) {
+  const { Console } = require('console');
+  return new Console({ stdout: fakeTTY(lines, 'out'), stderr: fakeTTY(lines, 'err'), colorMode: 'auto' });
+}
+function colorProbe(vars) {
+  return withColorEnv(vars, () => {
+    const lines = [];
+    const c = fakeColorConsole(lines);
+    c.log({ a: 1 });
+    c.error([2]);
+    return lines;
+  });
+}
+function coloredProbe(vars) {
+  return colorProbe(vars).map((line) => line.includes('\u001b'));
+}
+function colorDepth(vars) {
+  return withColorEnv(vars, () => fakeTTY([], 'out').getColorDepth());
+}
+
 function errorOf(f) {
   try { f(); return 'no error'; } catch (e) { return [e.name, e.code === undefined ? null : e.code, e.message]; }
 }
@@ -440,4 +517,103 @@ module.exports = [
   },
   // 33: the global console's non-enumerable string keys.
   () => Reflect.ownKeys(console).filter((k) => typeof k === 'string' && !Object.getOwnPropertyDescriptor(console, k).enumerable),
+  // 34: FORCE_COLOR decides before the terminal variables, and only Node's
+  // documented values enable colors.
+  () => {
+    const values = [
+      ['unset', undefined], ['empty', ''], ['1', '1'], ['true', 'true'], ['2', '2'], ['3', '3'],
+      ['0', '0'], ['false', 'false'], ['yes', 'yes'], ['4', '4'],
+    ];
+    return values.map(([name, force]) => [name, colorProbe({ TERM: 'dumb', FORCE_COLOR: force })]);
+  },
+  // 35: NO_COLOR and NODE_DISABLE_COLORS disable a color terminal when they
+  // are not empty (Node v26.14.0's internal/tty.js tests the empty string).
+  () => [
+    ['no-color-empty', colorProbe({ TERM: 'xterm', NO_COLOR: '' })],
+    ['no-color-0', colorProbe({ TERM: 'xterm', NO_COLOR: '0' })],
+    ['node-disable-empty', colorProbe({ TERM: 'xterm', NODE_DISABLE_COLORS: '' })],
+    ['node-disable-0', colorProbe({ TERM: 'xterm', NODE_DISABLE_COLORS: '0' })],
+  ],
+  // 36: on a terminal, the environment decides whether there are colors.
+  () => [
+    ['unset', coloredProbe({})],
+    ['term-dumb', coloredProbe({ TERM: 'dumb' })],
+    ['term-xterm', coloredProbe({ TERM: 'xterm' })],
+    ['term-xterm-256color', coloredProbe({ TERM: 'xterm-256color' })],
+    ['term-unknown', coloredProbe({ TERM: 'unknown' })],
+    ['colorterm-truecolor', coloredProbe({ COLORTERM: 'truecolor' })],
+    ['colorterm-yes', coloredProbe({ COLORTERM: 'yes' })],
+    ['tmux', coloredProbe({ TMUX: '/tmp/tmux-1000/default,1,0' })],
+    ['ci', coloredProbe({ CI: 'true' })],
+    ['ci-github', coloredProbe({ CI: 'true', GITHUB_ACTIONS: 'true' })],
+    ['teamcity', coloredProbe({ TEAMCITY_VERSION: '2020.2' })],
+    ['term-program', coloredProbe({ TERM_PROGRAM: 'Apple_Terminal' })],
+  ],
+  // 37: the environment is read for every call.
+  () => withColorEnv({ TERM: 'xterm' }, () => {
+    const lines = [];
+    const c = fakeColorConsole(lines);
+    c.log({ n: 1 });
+    process.env.TERM = 'dumb';
+    c.log({ n: 2 });
+    delete process.env.TERM;
+    c.log({ n: 3 });
+    process.env.FORCE_COLOR = '1';
+    c.log({ n: 4 });
+    process.env.FORCE_COLOR = 'yes';
+    c.log({ n: 5 });
+    process.env.FORCE_COLOR = '2';
+    c.log({ n: 6 });
+    return lines;
+  }),
+  // 38: stdout and stderr each decide through their own stream.
+  () => withColorEnv({ TERM: 'xterm' }, () => {
+    const lines = [];
+    const plain = sinks(lines);
+    const { Console } = require('console');
+    const first = new Console({ stdout: fakeTTY(lines, 'ttyout'), stderr: plain.stderr, colorMode: 'auto' });
+    first.log({ a: 1 });
+    first.error({ b: 2 });
+    const second = new Console({ stdout: plain.stdout, stderr: fakeTTY(lines, 'ttyerr'), colorMode: 'auto' });
+    second.log({ c: 3 });
+    second.error({ d: 4 });
+    return lines;
+  }),
+  // 39: getColorDepth's levels, through the same tty.WriteStream method a
+  // terminal stream exposes.
+  () => [
+    ['unset', colorDepth({})],
+    ['term-xterm', colorDepth({ TERM: 'xterm' })],
+    ['term-xterm-256color', colorDepth({ TERM: 'xterm-256color' })],
+    ['colorterm-truecolor', colorDepth({ COLORTERM: 'truecolor' })],
+    ['tmux', colorDepth({ TMUX: '1' })],
+    ['ci', colorDepth({ CI: 'true' })],
+    ['ci-github', colorDepth({ CI: 'true', GITHUB_ACTIONS: 'true' })],
+    ['force-2', colorDepth({ FORCE_COLOR: '2' })],
+    ['force-invalid', colorDepth({ FORCE_COLOR: 'yes' })],
+    ['teamcity-old', colorDepth({ TEAMCITY_VERSION: '9.0.1' })],
+  ],
+  // 40: FORCE_COLOR's warning for a deactivated NO_COLOR or
+  // NODE_DISABLE_COLORS comes from the first call that formats with options,
+  // even when the arguments are all strings, and only once. This case is last:
+  // Node warns once per process.
+  async () => withColorEnvAsync({ FORCE_COLOR: '1', NO_COLOR: '1', NODE_DISABLE_COLORS: '1', TERM: 'xterm' }, async () => {
+    const lines = [];
+    const c = fakeColorConsole(lines);
+    const warnings = [];
+    const record = (warning) => warnings.push([warning.name, warning.message]);
+    process.on('warning', record);
+    try {
+      c.log('single');
+      c.count('unformatted');
+      c.log('two', 'strings');
+      await new Promise((resolve) => setImmediate(resolve));
+      c.log(1);
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      process.removeListener('warning', record);
+    }
+    return [lines, warnings];
+  }),
+
 ];

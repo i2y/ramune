@@ -5,6 +5,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/i2y/ramune/internal/nodecolor"
 	"github.com/i2y/ramune/internal/nodeconst"
 )
 
@@ -25,6 +26,18 @@ func (r *Runtime) installConsole() error {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_tty_isatty", goTTYIsatty); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_console_should_color", func(args []any) (any, error) {
+		if len(args) == 0 {
+			return false, nil
+		}
+		fd, ok := args[0].(float64)
+		if !ok {
+			return false, nil
+		}
+		return nodecolor.ShouldColorizeFD(int(fd)), nil
+	}); err != nil {
 		return err
 	}
 	if err := r.registerFuncLocked("__go_console_now", func(args []any) (any, error) {
