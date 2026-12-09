@@ -6,7 +6,7 @@ build:
 	go build ./... 2>&1 | grep -v 'no non-test Go files' || true
 	go build -tags jsc . ./cmd/ramune
 
-VERSION ?= 0.28.0
+VERSION ?= 0.29.0
 
 # The CLI runs on Ekuma, the default backend: a JavaScript engine written in
 # Go, with no JavaScriptCore library and no cgo, so it builds for every Go
