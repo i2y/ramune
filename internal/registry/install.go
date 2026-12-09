@@ -31,6 +31,11 @@ type Options struct {
 	// KeepExtraneous leaves the packages of node_modules that the
 	// dependencies do not need, which npm removes.
 	KeepExtraneous bool
+
+	// npmrc is the npm configuration to fetch with, instead of the one of
+	// Dir (ExecBin installs into its cache with the configuration of the
+	// directory it runs from, as npm exec does).
+	npmrc *npmConfig
 }
 
 // Result reports what Install did.
@@ -106,7 +111,16 @@ func Install(ctx context.Context, opts Options) (*Result, error) {
 		pins = p
 	}
 
-	c := newClient(ctx)
+	cfg := opts.npmrc
+	if cfg == nil {
+		if cfg, err = loadNPMConfig(dir); err != nil {
+			return nil, err
+		}
+	}
+	c, err := newClient(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
 	b := &builder{ctx: ctx, c: c, t: t, platform: currentPlatform(), pins: pins, explicit: explicit, warned: map[string]bool{}}
 	if err := b.build(); err != nil {
 		return nil, err

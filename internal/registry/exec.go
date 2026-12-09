@@ -38,6 +38,14 @@ func ExecBin(ctx context.Context, dir, cacheDir, arg string) (bin string, res *R
 		return "", nil, err
 	}
 	bare := name == arg
+	cfg, err := loadNPMConfig(dir)
+	if err != nil {
+		return "", nil, err
+	}
+	c, err := newClient(ctx, cfg)
+	if err != nil {
+		return "", nil, err
+	}
 	if bare {
 		if bin, ok := ownBin(dir, arg); ok {
 			return bin, nil, nil
@@ -49,7 +57,7 @@ func ExecBin(ctx context.Context, dir, cacheDir, arg string) (bin string, res *R
 
 	installSpec := spec
 	if ds.typ == specTag {
-		p, err := newClient(ctx).packument(ctx, ds.pkgName)
+		p, err := c.packument(ctx, ds.pkgName)
 		if err != nil {
 			return "", nil, err
 		}
@@ -70,7 +78,7 @@ func ExecBin(ctx context.Context, dir, cacheDir, arg string) (bin string, res *R
 		return bin, nil, err
 	}
 	if bare {
-		p, err := newClient(ctx).packument(ctx, name)
+		p, err := c.packument(ctx, name)
 		if err != nil {
 			return "", nil, err
 		}
@@ -94,7 +102,7 @@ func ExecBin(ctx context.Context, dir, cacheDir, arg string) (bin string, res *R
 			return "", nil, err
 		}
 	}
-	res, err = Install(ctx, Options{Dir: installDir})
+	res, err = Install(ctx, Options{Dir: installDir, npmrc: cfg})
 	if err != nil {
 		return "", nil, err
 	}

@@ -1,0 +1,658 @@
+package registry
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// npmrcFixture is testdata/npmrc/npmrc.json, what npm's own modules answer
+// for the cases of cases.json (gen.js).
+type npmrcFixture struct {
+	Ini []struct {
+		Src string
+		Top any // the keys outside sections, or "error"
+	}
+	EnvReplace []struct {
+		S   string
+		Env map[string]string
+		Out string
+	}
+	NerfDart []struct{ URL, Out string }
+	Auth     []struct{ URI, Spec, Name, Header string }
+	Config   []struct {
+		Name   string
+		Files  map[string]string
+		Env    map[string]string
+		Cwd    string
+		Names  []string
+		Auth   []struct{ URI, Spec, Name string }
+		Ramune string // "error" where Ramune fails and npm goes on
+		Result map[string]any
+	}
+}
+
+func readNPMRCFixture(t *testing.T) (fx npmrcFixture, authConfig map[string]any) {
+	t.Helper()
+	for file, v := range map[string]any{"npmrc.json": &fx, "cases.json": &struct{ AuthConfig *map[string]any }{&authConfig}} {
+		b, err := os.ReadFile(filepath.Join("testdata", "npmrc", file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(b, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return fx, authConfig
+}
+
+// TestNPMRCAsNpm checks the ports of ini's decode, @npmcli/config's
+// env-replace and nerf-dart and npm-registry-fetch's getAuth against npm's
+// own modules.
+func TestNPMRCAsNpm(t *testing.T) {
+	fx, authConfig := readNPMRCFixture(t)
+	for _, c := range fx.Ini {
+		var got any = "error"
+		if entries, err := iniDecode(c.Src); err == nil {
+			top := map[string]any{}
+			for _, e := range entries {
+				top[e.key] = e.value
+			}
+			got = top
+		}
+		if !reflect.DeepEqual(got, c.Top) {
+			t.Errorf("iniDecode(%q)\n got  %v\n want %v", c.Src, got, c.Top)
+		}
+	}
+	for _, c := range fx.EnvReplace {
+		lookup := func(k string) (string, bool) { v, ok := c.Env[k]; return v, ok }
+		if got := envReplace(c.S, lookup); got != c.Out {
+			t.Errorf("envReplace(%q) = %q, want %q", c.S, got, c.Out)
+		}
+	}
+	for _, c := range fx.NerfDart {
+		if got := nerfDart(c.URL); got != c.Out {
+			t.Errorf("nerfDart(%q) = %q, want %q", c.URL, got, c.Out)
+		}
+	}
+	cfg := &npmConfig{layers: []npmrcLayer{{where: "user", data: authConfig}}, defaults: map[string]any{"registry": npmRegistryURL}}
+	for _, c := range fx.Auth {
+		a, err := cfg.authFor(c.URI, c.Name)
+		got := a.header
+		if err != nil {
+			got = "error"
+		}
+		if got != c.Header {
+			t.Errorf("authFor(%s, %s) = %q, want %q (npm's spec %s)", c.URI, c.Name, got, c.Header, c.Spec)
+		}
+	}
+}
+
+// TestNPMConfigAsNpm loads whole configurations (builtin, global, user and
+// project files, the environment) as npm does, against what npm's
+// @npmcli/config, its flat options and npm-registry-fetch make of them.
+func TestNPMConfigAsNpm(t *testing.T) {
+	fx, _ := readNPMRCFixture(t)
+	for _, c := range fx.Config {
+		t.Run(c.Name, func(t *testing.T) {
+			// gen.js runs npm in a directory without symbolic links.
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub := func(s string) string { return strings.ReplaceAll(s, "{root}", root) }
+			for f, text := range c.Files {
+				writeNpmrc(t, filepath.Join(root, filepath.FromSlash(f)), sub(text))
+			}
+			cli := filepath.Join(root, "npm", "bin", "npm-cli.js")
+			writeNpmrc(t, cli, "")
+			dir := filepath.Join(root, filepath.FromSlash(c.Cwd))
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			environ := []string{"HOME=" + filepath.Join(root, "home")}
+			for k, v := range c.Env {
+				environ = append(environ, k+"="+sub(v))
+			}
+			lookPath := func(name string) (string, error) {
+				switch name {
+				case "node":
+					return filepath.Join(root, "prefix", "bin", "node"), nil
+				case "npm":
+					return cli, nil
+				}
+				return "", exec.ErrNotFound
+			}
+			cfg, err := loadNPMConfigFrom(dir, environ, lookPath)
+			if _, npmFailed := c.Result["error"]; npmFailed || c.Ramune == "error" {
+				if err == nil {
+					t.Fatalf("loaded the configuration; npm: %v", c.Result)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			cas, caSet, err := cfg.caList()
+			if err != nil {
+				t.Fatal(err)
+			}
+			orNull := func(s string) any {
+				if s == "" {
+					return nil
+				}
+				return s
+			}
+			got := map[string]any{
+				"registry":            cfg.registry(),
+				"rejectUnauthorized":  cfg.strictSSL(),
+				"ca":                  nil,
+				"cert":                cfg.get("cert"),
+				"key":                 cfg.get("key"),
+				"proxy":               orNull(cfg.configuredProxy()),
+				"noProxy":             orNull(cfg.noProxyConfig()),
+				"replaceRegistryHost": cfg.get("replace-registry-host"),
+				"registries":          []string{},
+				"auth":                []string{},
+			}
+			if caSet {
+				got["ca"] = cas
+			}
+			for _, name := range c.Names {
+				got["registries"] = append(got["registries"].([]string), cfg.pickRegistry(name))
+			}
+			for _, a := range c.Auth {
+				h := "error"
+				if auth, err := cfg.authFor(a.URI, a.Name); err == nil {
+					h = auth.header
+				}
+				got["auth"] = append(got["auth"].([]string), h)
+			}
+			b, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var gotJSON map[string]any
+			if err := json.Unmarshal(b, &gotJSON); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(gotJSON, c.Result) {
+				t.Errorf("\n got  %v\n want %v", gotJSON, c.Result)
+			}
+		})
+	}
+}
+
+func noLookPath(string) (string, error) { return "", exec.ErrNotFound }
+
+// TestNPMConfigRealDirectory checks that the project is looked for from
+// the directory's real path, as npm looks from process.cwd(): from a link
+// to a directory below a project, that project's .npmrc applies.
+func TestNPMConfigRealDirectory(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeNpmrc(t, filepath.Join(root, "real", "package.json"), "{}")
+	writeNpmrc(t, filepath.Join(root, "real", ".npmrc"), "@r:registry=https://r.example/\n")
+	if err := os.MkdirAll(filepath.Join(root, "real", "app"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "real", "app"), filepath.Join(root, "link")); err != nil {
+		t.Skip("no symbolic links:", err)
+	}
+	cfg, err := loadNPMConfigFrom(filepath.Join(root, "link"), []string{"HOME=" + filepath.Join(root, "home")}, noLookPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.pickRegistry("@r/x"); got != "https://r.example/" {
+		t.Errorf("registry of @r/x from the link: %s, want the project's https://r.example/", got)
+	}
+}
+
+func writeNpmrc(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNPMConfigValues(t *testing.T) {
+	for s, want := range map[string]string{
+		"a\xffb":           "a�b",
+		"\xe2\x82A":        "�A",
+		"\xed\xa0\x80":     "���",
+		"\xf0\x9f\x98":     "�",
+		"\xf4\x90\x80\x80": "����",
+		"ok ü":             "ok ü",
+	} {
+		if got := decodeUTF8(s); got != want {
+			t.Errorf("decodeUTF8(%q) = %q, want %q", s, got, want)
+		}
+	}
+	for s, want := range map[string][2]bool{
+		"": {true, true}, " 0 ": {true, true}, "-0.0e5": {true, true}, ".0": {true, true}, "0x00": {true, true},
+		"1": {true, false}, "0b10": {true, false}, "1e-400": {true, false}, "Infinity": {true, false},
+		"-0x1": {false, false}, "1_0": {false, false}, "no": {false, false}, "0x": {false, false}, ".": {false, false},
+	} {
+		if numeric, zero := jsNumericString(s); numeric != want[0] || zero != want[1] {
+			t.Errorf("jsNumericString(%q) = %v, %v, want %v, %v", s, numeric, zero, want[0], want[1])
+		}
+	}
+	for v, want := range map[any]string{nil: "null", true: "true", 1e21: "1e+21", 0.1: "0.1", 1.5e-7: "1.5e-7"} {
+		if got := jsString(v); got != want {
+			t.Errorf("jsString(%v) = %q, want %q", v, got, want)
+		}
+	}
+	if got := jsString([]any{"a", nil, 1.0}); got != "a,,1" {
+		t.Errorf("jsString of an array = %q", got)
+	}
+}
+
+// TestNPMConfigTarballURL checks the move of tarball URLs to the registry
+// by arborist's #registryResolved and pacote's RemoteFetcher.
+func TestNPMConfigTarballURL(t *testing.T) {
+	const npmjs = "https://registry.npmjs.org/a/-/a-1.0.0.tgz"
+	for _, c := range []struct {
+		rrh, registry, resolved, want string
+	}{
+		// The registry's path is kept (arborist), the npm registry's host
+		// moved by default.
+		{"", "https://mirror.example/npm/", npmjs, "https://mirror.example/npm/a/-/a-1.0.0.tgz"},
+		{"npmjs", "http://127.0.0.1:4873", npmjs, "http://127.0.0.1:4873/a/-/a-1.0.0.tgz"},
+		{"", "https://mirror.example/npm/", "https://other.example/a/-/a.tgz", "https://other.example/a/-/a.tgz"},
+		// On the npm registry, pacote's new URL(pathname, registry) drops
+		// the query.
+		{"", npmRegistryURL, npmjs + "?x=1", npmjs},
+		{"never", "https://mirror.example/", npmjs, npmjs},
+		{"always", "https://mirror.example/", "https://other.example/a/-/a.tgz?x=1", "https://mirror.example/a/-/a.tgz"},
+		{"always", "https://mirror.example/npm/", "https://mirror.example/npm/a/-/a.tgz", "https://mirror.example/npm/a/-/a.tgz"},
+		// A host name matches whatever the port; the registry's port is
+		// the URL's.
+		{"other.example", "https://mirror.example/", "https://other.example:8443/a.tgz?x=1", "https://mirror.example/a.tgz?x=1"},
+		{"other.example", "https://mirror.example/", npmjs, npmjs},
+		// A URL names a host and a path prefix, which the registry's path
+		// replaces.
+		{"https://old.example/prefix/", "https://mirror.example/npm/", "https://old.example/prefix/a/-/a.tgz", "https://mirror.example/npm/a/-/a.tgz"},
+		{"https://old.example/prefix/", "https://mirror.example/npm/", "https://old.example/other/a.tgz", "https://old.example/other/a.tgz"},
+		{"https://old.example/", "https://mirror.example/npm/", "https://old.example/a.tgz", "https://mirror.example/npm/a.tgz"},
+		// A host with a port parses as a URL of the scheme "localhost"
+		// without a host name, which arborist's host names never match,
+		// but pacote compares it with the URL's host and port.
+		{"localhost:8080", "https://mirror.example/npm/", "http://localhost:8080/a.tgz?x=1", "https://mirror.example/a.tgz"},
+		{"localhost:8080", "https://mirror.example/", "http://localhost:8081/a.tgz", "http://localhost:8081/a.tgz"},
+	} {
+		data := map[string]any{"registry": c.registry}
+		if c.rrh != "" {
+			data["replace-registry-host"] = c.rrh
+		}
+		cfg := &npmConfig{layers: []npmrcLayer{{where: "user", data: data}}, defaults: map[string]any{}}
+		got, err := cfg.tarballURL(c.resolved)
+		if err != nil || got != c.want {
+			t.Errorf("replace-registry-host=%q registry=%s: %s became %s (%v), want %s", c.rrh, c.registry, c.resolved, got, err, c.want)
+		}
+	}
+}
+
+// TestNPMConfigProxy checks @npmcli/agent's choice of proxy.
+func TestNPMConfigProxy(t *testing.T) {
+	for _, c := range []struct {
+		config    map[string]any
+		env       map[string]string
+		url, want string
+	}{
+		{map[string]any{"https-proxy": "http://hp.example:1/", "proxy": "http://p.example:2/"}, nil, "http://r.example/", "http://hp.example:1/"},
+		{map[string]any{"proxy": "http://p.example:2/"}, map[string]string{"https_proxy": "http://e.example:1"}, "https://r.example/", "http://p.example:2/"},
+		{nil, map[string]string{"https_proxy": "http://e1.example:1", "http_proxy": "http://e2.example:2"}, "http://r.example/", "http://e1.example:1"},
+		{nil, map[string]string{"http_proxy": "http://e2.example:2"}, "https://r.example/", ""},
+		{nil, map[string]string{"http_proxy": "http://e2.example:2"}, "http://r.example/", "http://e2.example:2"},
+		{nil, map[string]string{"proxy": "http://e3.example:3"}, "http://r.example/", "http://e3.example:3"},
+		// Loopback addresses go through the proxy too, unless no_proxy
+		// names them.
+		{nil, map[string]string{"https_proxy": "http://e.example:1"}, "https://127.0.0.1:8443/", "http://e.example:1"},
+		{nil, map[string]string{"https_proxy": "http://e.example:1", "no_proxy": "r.example"}, "https://a.r.example/", ""},
+		{nil, map[string]string{"https_proxy": "http://e.example:1", "no_proxy": "x.example, .r.example."}, "https://r.example/", ""},
+		{nil, map[string]string{"https_proxy": "http://e.example:1", "no_proxy": "r.example"}, "https://notr.example/", "http://e.example:1"},
+		{nil, map[string]string{"https_proxy": "http://e.example:1", "no_proxy": "*"}, "https://r.example/", "http://e.example:1"},
+		{map[string]any{"noproxy": []any{"a.example", "r.example"}}, map[string]string{"https_proxy": "http://e.example:1", "no_proxy": "zzz"}, "https://r.example/", ""},
+		{map[string]any{"proxy": "socks://s.example:1080"}, nil, "https://r.example/", "socks5://s.example:1080"},
+	} {
+		cfg := &npmConfig{layers: []npmrcLayer{{where: "user", data: c.config}}, defaults: map[string]any{}, proxyEnv: c.env}
+		u, _ := url.Parse(c.url)
+		p, err := cfg.proxyFor(u)
+		got := ""
+		if p != nil {
+			got = p.String()
+		}
+		if err != nil || got != c.want {
+			t.Errorf("%v %v: proxy for %s = %q (%v), want %q", c.config, c.env, c.url, got, err, c.want)
+		}
+	}
+	for _, proxy := range []string{"proxy.example:8080", "ftp://p.example/", "socks4://p.example/"} {
+		cfg := &npmConfig{layers: []npmrcLayer{{where: "user", data: map[string]any{"proxy": proxy}}}, defaults: map[string]any{}}
+		u, _ := url.Parse("https://r.example/")
+		if _, err := cfg.proxyFor(u); err == nil {
+			t.Errorf("proxy %s was accepted", proxy)
+		}
+	}
+}
+
+// TestNPMConfigLegacyAuth checks npm's refusal of credentials that are not
+// scoped to a registry, and its order of the problems.
+func TestNPMConfigLegacyAuth(t *testing.T) {
+	home := t.TempDir()
+	proj := t.TempDir()
+	writeNpmrc(t, filepath.Join(proj, "package.json"), "{}")
+	writeNpmrc(t, filepath.Join(proj, ".npmrc"), "registry=https://r.example/x/\n_auth=abc\n")
+	writeNpmrc(t, filepath.Join(home, ".npmrc"), "username=u\n_authtoken=t\n")
+	_, err := loadNPMConfigFrom(proj, []string{"HOME=" + home}, noLookPath)
+	want := "invalid auth configuration found: `_authtoken` is not allowed in user config, `username` is not allowed in user config, `_auth` must be renamed to `//r.example/x/:_auth` in project config"
+	if err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("error %v, want %q", err, want)
+	}
+}
+
+// TestRedirectDropsAuthorization checks make-fetch-happen's rule: a
+// redirect to another host name drops the authorization header for the
+// rest of the redirects; one to another port keeps it.
+func TestRedirectDropsAuthorization(t *testing.T) {
+	var got []string
+	var final, other *httptest.Server
+	final = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, "final "+r.Header.Get("Authorization"))
+		w.Write([]byte("{}"))
+	}))
+	defer final.Close()
+	other = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, "other "+r.Header.Get("Authorization"))
+		if r.URL.Path == "/to-localhost" {
+			http.Redirect(w, r, strings.Replace(final.URL, "127.0.0.1", "localhost", 1)+"/back", http.StatusFound)
+			return
+		}
+		http.Redirect(w, r, final.URL+"/same-host", http.StatusFound)
+	}))
+	defer other.Close()
+	start := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, "start "+r.Header.Get("Authorization"))
+		http.Redirect(w, r, other.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer start.Close()
+	u, _ := url.Parse(start.URL)
+	cfg := &npmConfig{
+		layers:   []npmrcLayer{{where: "user", data: map[string]any{"//" + u.Host + "/:_authToken": "tok", "registry": start.URL + "/"}}},
+		defaults: map[string]any{"strict-ssl": true},
+	}
+	c, err := newClient(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string][]string{
+		"/same-host":    {"start Bearer tok", "other Bearer tok", "final Bearer tok"},
+		"/to-localhost": {"start Bearer tok", "other Bearer tok", "final "},
+	} {
+		got = nil
+		if _, err := c.get(context.Background(), start.URL+path, "application/json", "p"); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", path, got, want)
+		}
+	}
+}
+
+// TestClientCertificate fetches from a registry that requires a client
+// certificate, trusting only the cafile's authority.
+func TestClientCertificate(t *testing.T) {
+	dir := t.TempDir()
+	newKey := func() *ecdsa.PrivateKey {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	caKey := newKey()
+	caTmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test ca"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue := func(serial int64, usage x509.ExtKeyUsage) (certPEM, keyPEM []byte) {
+		k := newKey()
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: "test"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+			ExtKeyUsage: []x509.ExtKeyUsage{usage}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &k.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb, err := x509.MarshalECPrivateKey(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: kb})
+	}
+	serverCert, serverKey := issue(2, x509.ExtKeyUsageServerAuth)
+	clientCert, clientKey := issue(3, x509.ExtKeyUsageClientAuth)
+	pair, err := tls.X509KeyPair(serverCert, serverKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(caCert)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"ok":true}`)) }))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{pair}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool}
+	srv.StartTLS()
+	defer srv.Close()
+	caFile := filepath.Join(dir, "ca.pem")
+	writeNpmrc(t, caFile, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})))
+	writeNpmrc(t, filepath.Join(dir, "client.pem"), string(clientCert))
+	writeNpmrc(t, filepath.Join(dir, "client-key.pem"), string(clientKey))
+	u, _ := url.Parse(srv.URL)
+	nerf := "//" + u.Host + "/"
+	fetch := func(data map[string]any) error {
+		cfg := &npmConfig{layers: []npmrcLayer{{where: "user", data: data}}, defaults: map[string]any{"strict-ssl": true}}
+		c, err := newClient(context.Background(), cfg)
+		if err != nil {
+			return err
+		}
+		_, err = c.get(context.Background(), srv.URL+"/p", "application/json", "p")
+		return err
+	}
+	withCert := map[string]any{"cafile": caFile, nerf + ":certfile": filepath.Join(dir, "client.pem"), nerf + ":keyfile": filepath.Join(dir, "client-key.pem")}
+	if err := fetch(withCert); err != nil {
+		t.Errorf("with the client certificate: %v", err)
+	}
+	if err := fetch(map[string]any{"cafile": caFile}); err == nil {
+		t.Errorf("without a client certificate: no error")
+	}
+	// The cert and key configs are the certificate for every registry.
+	if err := fetch(map[string]any{"cafile": caFile, "cert": string(clientCert), "key": string(clientKey)}); err != nil {
+		t.Errorf("with the cert and key configs: %v", err)
+	}
+	// Without the cafile the system's authorities do not know the server.
+	delete(withCert, "cafile")
+	if err := fetch(withCert); err == nil {
+		t.Errorf("without the cafile: no error")
+	}
+	withCert["strict-ssl"] = false
+	if err := fetch(withCert); err != nil {
+		t.Errorf("with strict-ssl=false: %v", err)
+	}
+}
+
+// npmrcScenario is a project whose .npmrc maps @corp to a private
+// registry that needs a token, while the public registry (the configured
+// one) has a package of the same name. The private registry's tarballs
+// are on another host name of the same server, which gets no credentials.
+func npmrcScenario(t *testing.T) (pub, priv *fakeRegistry, dir string) {
+	pub = newFakeRegistry(t)
+	priv = newFakeRegistryServer(t)
+	priv.token = "s3cret"
+	u, err := url.Parse(priv.srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv.tarballBase = "http://localhost:" + u.Port()
+	pub.add("left-pad", "1.0.0", &fakePkg{})
+	pub.add("@corp/util", "9.9.9", &fakePkg{})
+	priv.add("@corp/util", "1.0.0", &fakePkg{deps: map[string]string{"left-pad": "^1.0.0"}})
+	dir = writeProject(t, `{"name":"app","version":"1.0.0","dependencies":{"@corp/util":"*"}}`)
+	writeNpmrc(t, filepath.Join(dir, ".npmrc"), "@corp:registry="+priv.srv.URL+"/\n//"+u.Host+"/:_authToken=${CORP_TOKEN}\n")
+	t.Setenv("CORP_TOKEN", "s3cret")
+	return pub, priv, dir
+}
+
+// TestInstallUsesNpmrc installs the scenario: @corp/util comes from the
+// private registry with the token, which no other request carries.
+func TestInstallUsesNpmrc(t *testing.T) {
+	pub, priv, dir := npmrcScenario(t)
+	if _, err := Install(context.Background(), Options{Dir: dir}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "node_modules", "@corp", "util", "package.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m struct{ Version string }
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	if m.Version != "1.0.0" {
+		t.Errorf("@corp/util %s installed, want the private registry's 1.0.0", m.Version)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "node_modules", "left-pad")); err != nil {
+		t.Errorf("left-pad from the public registry: %v", err)
+	}
+	u, _ := url.Parse(priv.srv.URL)
+	want := []string{
+		u.Host + " @corp%2futil Bearer s3cret",
+		"localhost:" + u.Port() + " @corp%2futil/-/util-1.0.0.tgz ",
+	}
+	if got := slices.Sorted(slices.Values(priv.seen)); !reflect.DeepEqual(got, want) {
+		t.Errorf("private registry requests:\n got  %q\n want %q", got, want)
+	}
+	for _, s := range pub.seen {
+		if strings.Contains(s, "@corp") || strings.HasSuffix(s, "s3cret") {
+			t.Errorf("public registry request %q", s)
+		}
+	}
+
+	// Without the token, the private registry refuses, and nothing comes
+	// from the public registry in its place.
+	t.Setenv("CORP_TOKEN", "")
+	os.RemoveAll(filepath.Join(dir, "node_modules"))
+	os.Remove(filepath.Join(dir, LockfileName))
+	_, err = Install(context.Background(), Options{Dir: dir})
+	if err == nil || !strings.Contains(err.Error(), "401") {
+		t.Errorf("install without the token: %v", err)
+	}
+}
+
+// replaceHostScenario is a registry below a path, whose packuments give
+// tarball URLs on the host name localhost, outside that path, and an
+// .npmrc with replace-registry-host and a token for the registry's path.
+func replaceHostScenario(t *testing.T, rrh string) (regs map[string]*fakeRegistry, dir string) {
+	r := newFakeRegistry(t)
+	r.prefixes = []string{"npm/"}
+	u, err := url.Parse(r.srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.tarballBase = "http://localhost:" + u.Port()
+	t.Setenv("npm_config_registry", r.srv.URL+"/npm/")
+	t.Setenv("NPM_CONFIG_REGISTRY", r.srv.URL+"/npm/")
+	r.add("x", "1.0.0", &fakePkg{})
+	dir = writeProject(t, `{"name":"app","version":"1.0.0","dependencies":{"x":"1.0.0"}}`)
+	writeNpmrc(t, filepath.Join(dir, ".npmrc"), "replace-registry-host="+strings.ReplaceAll(rrh, "PORT", u.Port())+"\n//"+u.Host+"/npm/:_authToken=tok\n")
+	return map[string]*fakeRegistry{"reg": r}, dir
+}
+
+// TestInstallNpmrcAsNpm runs the scenarios through npm (RAMUNE_NPM) and
+// compares the requests, with their authorization, to Ramune's.
+func TestInstallNpmrcAsNpm(t *testing.T) {
+	npm := os.Getenv("RAMUNE_NPM")
+	if npm == "" {
+		t.Skip("RAMUNE_NPM is not set")
+	}
+	scenarios := map[string]func(t *testing.T) (map[string]*fakeRegistry, string){
+		"scoped registry": func(t *testing.T) (map[string]*fakeRegistry, string) {
+			pub, priv, dir := npmrcScenario(t)
+			return map[string]*fakeRegistry{"pub": pub, "priv": priv}, dir
+		},
+	}
+	for _, rrh := range []string{"npmjs", "localhost", "localhost:PORT", "always", "never", "http://localhost:PORT/"} {
+		scenarios["replace-registry-host="+rrh] = func(t *testing.T) (map[string]*fakeRegistry, string) {
+			return replaceHostScenario(t, rrh)
+		}
+	}
+	for name, scenario := range scenarios {
+		t.Run(name, func(t *testing.T) {
+			requests := func(install func(dir string)) map[string][]string {
+				regs, dir := scenario(t)
+				install(dir)
+				out := map[string][]string{}
+				for name, r := range regs {
+					port := r.srv.URL[strings.LastIndexByte(r.srv.URL, ':')+1:]
+					var seen []string
+					for _, s := range r.seen {
+						s = strings.ReplaceAll(s, port, "PORT")
+						if !slices.Contains(seen, s) {
+							seen = append(seen, s)
+						}
+					}
+					slices.Sort(seen)
+					out[name] = seen
+				}
+				return out
+			}
+			ramune := requests(func(dir string) {
+				if _, err := Install(context.Background(), Options{Dir: dir}); err != nil {
+					t.Fatal(err)
+				}
+			})
+			npmSeen := requests(func(dir string) {
+				cmd := exec.Command(npm, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--no-update-notifier",
+					"--cache", filepath.Join(t.TempDir(), "cache"))
+				cmd.Dir = dir
+				cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "CORP_TOKEN=s3cret"}
+				for _, k := range []string{"npm_config_registry", "npm_config_userconfig", "npm_config_globalconfig"} {
+					cmd.Env = append(cmd.Env, k+"="+os.Getenv(k))
+				}
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("npm install: %v\n%s", err, out)
+				}
+			})
+			if !reflect.DeepEqual(ramune, npmSeen) {
+				t.Errorf("requests differ:\n ramune %q\n npm    %q", ramune, npmSeen)
+			}
+			t.Logf("requests: %q", ramune)
+		})
+	}
+}

@@ -101,7 +101,15 @@ removed 1 package in 36ms
 
 このファイルをコミットしておけば、どのマシンでも、どの CI の実行でも、同じツリーがインストールされます。`package.json` を変えたときは、記録したバージョンのうち、まだ `package.json` を満たすものはそのまま使い、残りを解決します。Ramune の以前の形式（`"version": 1`）の `ramune.lock` は、バージョンの固定として読み込み、この形式で書き直します。
 
-パッケージは npm のレジストリから取得します。環境変数 `npm_config_registry` があれば、npm や Bun と同じく、そこに書かれたレジストリから取得します。`.npmrc` は読みません。
+パッケージは、npm の設定が指定するレジストリから取得します。設定は npm 11 と同じように読みます。読むのは、プロジェクトの `.npmrc`（`package.json` か `node_modules` がある、上方向でいちばん近いディレクトリのもの）、ユーザーの `~/.npmrc`（`userconfig` で別のファイルを指定できます）、npm のプレフィックスの `etc/npmrc`（`globalconfig` で指定できます）、npm 自身の `npmrc`、そして `npm_config_*` 環境変数です。環境変数がいちばん優先されます。値の中の `${VAR}` は環境変数の値に置き換えます。`ramune x` は、`npx` と同じく、実行したディレクトリの設定を読みます。使う設定は次のとおりです。
+
+- `registry`。スコープのパッケージには `@scope:registry`。
+- レジストリの URL ごとの認証情報。`//host/path/:_authToken`、`:_auth`、`:username` と `:_password`、クライアント証明書の `:certfile` と `:keyfile` です。リクエストには、その URL が前方一致するレジストリの URL のうち最も長いものの認証情報を付けます。レジストリと同じホストにある tarball には、そのレジストリの認証情報を付けます。それ以外のリクエストには付けず、別のホスト名へリダイレクトしたときも外します。
+- `ca`、`cafile`、`cert`、`key`、`strict-ssl`。
+- `https-proxy`、`proxy`、`noproxy`。設定がなければ、環境変数 `https_proxy`、`http_proxy`、`proxy`、`no_proxy` を npm と同じように読みます。使えるプロキシは http、https、socks5 です。
+- `replace-registry-host`。tarball の URL を、npm と同じように、設定したレジストリへ移します。既定で移すのは `registry.npmjs.org` の URL です。
+
+レジストリを指定しない認証情報（単独の `_authToken`、`_auth`、`username`、`_password`）は、npm と同じく拒否します。読めないファイルや受け付けない値について npm は警告を出して無視しますが、Ramune はエラーで止まります。
 
 ## ramune x でパッケージのコマンドを実行する {#run-a-packages-command-with-ramune-x}
 

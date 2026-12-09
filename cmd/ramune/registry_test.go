@@ -84,6 +84,22 @@ func newFakeRegistry(t *testing.T, packages map[string]fakePackage) *fakeRegistr
 	// variable, whose names are case-insensitive.
 	t.Setenv("NPM_CONFIG_REGISTRY", f.server.URL)
 	t.Setenv("npm_config_registry", f.server.URL)
+	// The developer's npm configuration must not reach the tests: npm
+	// reads empty npm_config_* variables as unset.
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); len(k) > 11 && strings.EqualFold(k[:11], "npm_config_") && !strings.EqualFold(k, "npm_config_registry") {
+			t.Setenv(k, "")
+		}
+	}
+	npmrcDir := t.TempDir()
+	for _, k := range []string{"npm_config_userconfig", "npm_config_globalconfig"} {
+		t.Setenv(k, filepath.Join(npmrcDir, k))
+		t.Setenv(strings.ToUpper(k), filepath.Join(npmrcDir, k))
+	}
+	for _, k := range []string{"https_proxy", "http_proxy", "proxy", "no_proxy"} {
+		t.Setenv(k, "")
+		t.Setenv(strings.ToUpper(k), "")
+	}
 	return f
 }
 

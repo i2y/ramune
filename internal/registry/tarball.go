@@ -95,7 +95,10 @@ func extractPackage(ctx context.Context, c *client, n *node, dst string) error {
 	if err != nil {
 		return fmt.Errorf("%s@%s: %w", n.pkgName(), n.version(), err)
 	}
-	body, err := c.openTarball(ctx, n.resolved)
+	// arborist extracts name@resolved, name being the directory's: that
+	// name's scope picks the registry whose credentials the tarball's host
+	// may get.
+	body, err := c.openTarball(ctx, n.resolved, n.name)
 	if err != nil {
 		return fmt.Errorf("%s@%s: %w", n.pkgName(), n.version(), err)
 	}

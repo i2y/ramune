@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -41,17 +42,58 @@ type fakeRegistry struct {
 	pkgs     map[string]map[string]*fakePkg
 	tags     map[string]map[string]string
 	requests map[string]int
+	// seen is each request as "host path authorization".
+	seen []string
+	// token, when set, is the bearer token packument requests need.
+	token string
+	// tarballBase, when set, replaces the server's URL in tarball URLs.
+	tarballBase string
+	// prefixes are path prefixes the server serves below as well.
+	prefixes []string
 }
 
-func newFakeRegistry(t *testing.T) *fakeRegistry {
+// newFakeRegistryServer starts a fake registry without making it the
+// configured one.
+func newFakeRegistryServer(t *testing.T) *fakeRegistry {
 	r := &fakeRegistry{t: t, pkgs: map[string]map[string]*fakePkg{}, tags: map[string]map[string]string{}, requests: map[string]int{}}
 	r.srv = httptest.NewServer(http.HandlerFunc(r.serve))
 	t.Cleanup(r.srv.Close)
+	return r
+}
+
+func newFakeRegistry(t *testing.T) *fakeRegistry {
+	r := newFakeRegistryServer(t)
 	// Both spellings, as the client reads either; on Windows they are one
 	// variable, whose names are case-insensitive.
 	t.Setenv("NPM_CONFIG_REGISTRY", r.srv.URL)
 	t.Setenv("npm_config_registry", r.srv.URL)
+	isolateNPMConfig(t)
 	return r
+}
+
+// isolateNPMConfig keeps the developer's npm configuration from the
+// tests: npm_config_* variables (npm sets them for scripts) are emptied,
+// which npm reads as unset, the user's and global npmrc files are files
+// that do not exist, no builtin npmrc is found, and no proxy is set.
+func isolateNPMConfig(t *testing.T) {
+	t.Helper()
+	for _, kv := range os.Environ() {
+		if k, _, _ := strings.Cut(kv, "="); len(k) > 11 && strings.EqualFold(k[:11], "npm_config_") && !strings.EqualFold(k, "npm_config_registry") {
+			t.Setenv(k, "")
+		}
+	}
+	dir := t.TempDir()
+	for _, k := range []string{"npm_config_userconfig", "npm_config_globalconfig"} {
+		t.Setenv(k, filepath.Join(dir, k))
+		t.Setenv(strings.ToUpper(k), filepath.Join(dir, k))
+	}
+	for _, k := range []string{"https_proxy", "http_proxy", "proxy", "no_proxy"} {
+		t.Setenv(k, "")
+		t.Setenv(strings.ToUpper(k), "")
+	}
+	lookPath := npmLookPath
+	npmLookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+	t.Cleanup(func() { npmLookPath = lookPath })
 }
 
 func (r *fakeRegistry) add(name, version string, p *fakePkg) {
@@ -151,6 +193,13 @@ func (r *fakeRegistry) serve(w http.ResponseWriter, req *http.Request) {
 	defer r.mu.Unlock()
 	path := strings.TrimPrefix(req.URL.EscapedPath(), "/")
 	r.requests[path]++
+	r.seen = append(r.seen, req.Host+" "+path+" "+req.Header.Get("Authorization"))
+	for _, p := range r.prefixes {
+		if rest, ok := strings.CutPrefix(path, p); ok {
+			path = rest
+			break
+		}
+	}
 	if name, file, ok := strings.Cut(path, "/-/"); ok {
 		name = strings.Replace(name, "%2f", "/", 1)
 		for version, p := range r.pkgs[name] {
@@ -164,6 +213,10 @@ func (r *fakeRegistry) serve(w http.ResponseWriter, req *http.Request) {
 			}
 		}
 		http.NotFound(w, req)
+		return
+	}
+	if r.token != "" && req.Header.Get("Authorization") != "Bearer "+r.token {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 	name := strings.Replace(path, "%2f", "/", 1)
@@ -180,7 +233,7 @@ func (r *fakeRegistry) serve(w http.ResponseWriter, req *http.Request) {
 		data := r.tarball(name, version, p)
 		sum := sha512.Sum512(data)
 		m["dist"] = map[string]string{
-			"tarball":   r.srv.URL + "/" + strings.Replace(name, "/", "%2f", 1) + "/-/" + tarballName(name, version),
+			"tarball":   r.tarballURL() + "/" + strings.Replace(name, "/", "%2f", 1) + "/-/" + tarballName(name, version),
 			"integrity": "sha512-" + base64.StdEncoding.EncodeToString(sum[:]),
 		}
 		if p.deprecated != "" {
@@ -202,6 +255,13 @@ func (r *fakeRegistry) serve(w http.ResponseWriter, req *http.Request) {
 	doc["versions"] = vs
 	w.Header().Set("Content-Type", "application/vnd.npm.install-v1+json")
 	json.NewEncoder(w).Encode(doc)
+}
+
+func (r *fakeRegistry) tarballURL() string {
+	if r.tarballBase != "" {
+		return r.tarballBase
+	}
+	return r.srv.URL
 }
 
 func writeProject(t *testing.T, pkg string) string {

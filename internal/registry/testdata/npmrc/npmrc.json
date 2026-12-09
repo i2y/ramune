@@ -1,0 +1,1509 @@
+{
+ "ini": [
+  {
+   "src": "; comment\n# comment\nregistry = https://r.example/\n  @scope:registry=https://s.example/npm/  \nkey1=\"quoted ; value\"\nkey2='single # value'\nkey3=value ; inline comment\nkey4=value \\; not a comment\nkey5=esc\\\\ape\nkey5b=back\\slash\nkey6\nkey7=true\nkey8=null\nkey9='123'\nkey10=\"true\"\narr[]=a\narr[]=b\ndup=1\ndup=2\n__proto__=x\n//host/:_authToken=${TOKEN}\nempty=\n=noname\n[section]\ninner=1\nafter=2\n",
+   "top": {
+    "registry": "https://r.example/",
+    "@scope:registry": "https://s.example/npm/",
+    "key1": "quoted ; value",
+    "key2": "single # value",
+    "key3": "value",
+    "key4": "value ; not a comment",
+    "key5": "esc\\ape",
+    "key5b": "back\\slash",
+    "key6": true,
+    "key7": true,
+    "key8": null,
+    "key9": 123,
+    "key10": true,
+    "arr": [
+     "a",
+     "b"
+    ],
+    "dup": "2",
+    "//host/:_authToken": "${TOKEN}",
+    "empty": ""
+   }
+  },
+  {
+   "src": "﻿bom=1\r\nwin=crlf\r\n\r\n  spaced key  =  spaced value  \nmixed[]=1\nmixed=2\nplain=3\nplain[]=4\n",
+   "top": {
+    "bom": "1",
+    "win": "crlf",
+    "spaced key": "spaced value",
+    "mixed": [
+     "1",
+     "2"
+    ],
+    "plain": [
+     "3",
+     "4"
+    ]
+   }
+  },
+  {
+   "src": "[]\nnotTop=1\n",
+   "top": {}
+  },
+  {
+   "src": "a=b=c\n'q'=v\n\"dq\"=v2\n",
+   "top": {
+    "a": "b=c",
+    "q": "v",
+    "dq": "v2"
+   }
+  },
+  {
+   "src": "u2028=a b\nnbsp=x\n[section] \nafter=1\n",
+   "top": {
+    "nbsp": "x"
+   }
+  },
+  {
+   "src": "﻿[bom]\nstill=top\n",
+   "top": {
+    "[bom]": true,
+    "still": "top"
+   }
+  },
+  {
+   "src": "num='1.50'\nexp='1e3'\nneg='-0'\nbig='12345678901234567890'\narr='[1,\"a\",null]'\nobj='{\"a\":1}'\nstr=\"x\\ty\"\nbad='{'\nq='\nqq=\"\n",
+   "top": {
+    "num": 1.5,
+    "exp": 1000,
+    "neg": 0,
+    "big": 12345678901234567000,
+    "arr": [
+     1,
+     "a",
+     null
+    ],
+    "obj": {
+     "a": 1
+    },
+    "str": "x\ty",
+    "bad": "{",
+    "q": "",
+    "qq": "\""
+   }
+  },
+  {
+   "src": "'null'=x\n",
+   "top": "error"
+  },
+  {
+   "src": "'123'=num\n'true'=bool\n'[1,2]'=arr\n",
+   "top": {
+    "123": "num",
+    "true": "bool",
+    "1,2": "arr"
+   }
+  }
+ ],
+ "envReplace": [
+  {
+   "s": "${A}",
+   "env": {
+    "A": "1"
+   },
+   "out": "1"
+  },
+  {
+   "s": "${UNSET}",
+   "env": {},
+   "out": "${UNSET}"
+  },
+  {
+   "s": "${UNSET?}",
+   "env": {},
+   "out": ""
+  },
+  {
+   "s": "${A?}",
+   "env": {
+    "A": "x"
+   },
+   "out": "x"
+  },
+  {
+   "s": "\\${A}",
+   "env": {
+    "A": "1"
+   },
+   "out": "${A}"
+  },
+  {
+   "s": "\\\\${A}",
+   "env": {
+    "A": "1"
+   },
+   "out": "\\1"
+  },
+  {
+   "s": "\\\\\\${A}",
+   "env": {
+    "A": "1"
+   },
+   "out": "\\${A}"
+  },
+  {
+   "s": "x${A}y${B}z",
+   "env": {
+    "A": "1",
+    "B": "2"
+   },
+   "out": "x1y2z"
+  },
+  {
+   "s": "${A}${A}",
+   "env": {
+    "A": ""
+   },
+   "out": ""
+  },
+  {
+   "s": "$A ${ A } ${}",
+   "env": {
+    "A": "1",
+    " A ": "s"
+   },
+   "out": "$A s ${}"
+  },
+  {
+   "s": "//${HOST}/:_authToken",
+   "env": {
+    "HOST": "r.example"
+   },
+   "out": "//r.example/:_authToken"
+  }
+ ],
+ "nerfDart": [
+  {
+   "url": "https://registry.npmjs.org/",
+   "out": "//registry.npmjs.org/"
+  },
+  {
+   "url": "https://r.example/npm/repo",
+   "out": "//r.example/npm/"
+  },
+  {
+   "url": "https://R.Example:443/a/b/",
+   "out": "//r.example/a/b/"
+  },
+  {
+   "url": "http://h.example:8080",
+   "out": "//h.example:8080/"
+  },
+  {
+   "url": "http://h.example:80/x/",
+   "out": "//h.example/x/"
+  },
+  {
+   "url": "https://r.example/npm/repo/?q=1#f",
+   "out": "//r.example/npm/repo/"
+  }
+ ],
+ "auth": [
+  {
+   "uri": "https://registry.npmjs.org/lodash",
+   "spec": "lodash",
+   "name": "lodash",
+   "header": "Bearer T0"
+  },
+  {
+   "uri": "https://registry.npmjs.org:443/lodash",
+   "spec": "lodash",
+   "name": "lodash",
+   "header": "Bearer T0"
+  },
+  {
+   "uri": "https://npm.corp.example/repo/@corp%2futil",
+   "spec": "@corp/util",
+   "name": "@corp/util",
+   "header": "Bearer T1"
+  },
+  {
+   "uri": "https://npm.corp.example/repo/@corp/util/-/util-1.0.0.tgz",
+   "spec": "@corp/util",
+   "name": "@corp/util",
+   "header": "Bearer T1"
+  },
+  {
+   "uri": "https://npm.corp.example/other/util-1.0.0.tgz",
+   "spec": "@corp/util",
+   "name": "@corp/util",
+   "header": "Bearer T1"
+  },
+  {
+   "uri": "https://cdn.corp.example/util-1.0.0.tgz",
+   "spec": "@corp/util",
+   "name": "@corp/util",
+   "header": ""
+  },
+  {
+   "uri": "https://npm.corp.example/other/x.tgz",
+   "spec": "x",
+   "name": "x",
+   "header": ""
+  },
+  {
+   "uri": "https://other.example/pkg",
+   "spec": "pkg",
+   "name": "pkg",
+   "header": "Basic dTpwQHNz"
+  },
+  {
+   "uri": "https://auth.example/pkg",
+   "spec": "pkg",
+   "name": "pkg",
+   "header": "Basic dXNlcjpwYXNz"
+  },
+  {
+   "uri": "https://evil.example/registry.npmjs.org/lodash",
+   "spec": "lodash",
+   "name": "lodash",
+   "header": ""
+  },
+  {
+   "uri": "https://deep.example/a/b/c/d.tgz",
+   "spec": "d",
+   "name": "d",
+   "header": "Bearer TD"
+  },
+  {
+   "uri": "https://deep.example/a/bc",
+   "spec": "d",
+   "name": "d",
+   "header": ""
+  },
+  {
+   "uri": "https://deep.example/a/b",
+   "spec": "d",
+   "name": "d",
+   "header": ""
+  },
+  {
+   "uri": "https://partial.example/pkg",
+   "spec": "pkg",
+   "name": "pkg",
+   "header": ""
+  },
+  {
+   "uri": "http://registry.npmjs.org/lodash",
+   "spec": "lodash",
+   "name": "lodash",
+   "header": "Bearer T0"
+  },
+  {
+   "uri": "https://REGISTRY.npmjs.org/lodash",
+   "spec": "lodash",
+   "name": "lodash",
+   "header": "Bearer T0"
+  },
+  {
+   "uri": "https://num.example/p",
+   "spec": "p",
+   "name": "p",
+   "header": "Bearer 12345"
+  },
+  {
+   "uri": "https://float.example/p",
+   "spec": "p",
+   "name": "p",
+   "header": "Bearer 1.5e-7"
+  },
+  {
+   "uri": "https://arr.example/p",
+   "spec": "p",
+   "name": "p",
+   "header": "Bearer a,b"
+  },
+  {
+   "uri": "https://true.example/p",
+   "spec": "p",
+   "name": "p",
+   "header": "Bearer true"
+  },
+  {
+   "uri": "https://zero.example/p",
+   "spec": "p",
+   "name": "p",
+   "header": ""
+  },
+  {
+   "uri": "https://pwnum.example/p",
+   "spec": "p",
+   "name": "p",
+   "header": "error"
+  },
+  {
+   "uri": "https://utf.example/p",
+   "spec": "p",
+   "name": "p",
+   "header": "Basic w7w677+977+9QQ=="
+  },
+  {
+   "uri": "https://npm.corp.example/other/x.tgz",
+   "spec": "foo@npm:@corp/util@1",
+   "name": "@corp/util",
+   "header": "Bearer T1"
+  },
+  {
+   "uri": "https://npm.corp.example/other/x.tgz",
+   "spec": "foo@https://npm.corp.example/other/x.tgz",
+   "name": "foo",
+   "header": ""
+  }
+ ],
+ "config": [
+  {
+   "name": "layers",
+   "files": {
+    "project/package.json": "{}",
+    "npm/npmrc": "@b:registry=https://b.example/\n@g:registry=https://wrong-b.example/\n",
+    "prefix/etc/npmrc": "registry=https://global.example/\n@g:registry=https://g.example/\n@p:registry=https://wrong-g.example/\n",
+    "home/.npmrc": "@u:registry=https://u.example/\n@p:registry=https://wrong-u.example/\n",
+    "project/.npmrc": "@p:registry=https://p.example/\n@e:registry=https://wrong-p.example/\n"
+   },
+   "env": {
+    "npm_config_@e:registry": "https://e.example/"
+   },
+   "cwd": "project/src/deep",
+   "names": [
+    "@e/x",
+    "@p/x",
+    "@u/x",
+    "@g/x",
+    "@b/x",
+    "plain"
+   ],
+   "result": {
+    "registry": "https://global.example/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [
+     "https://e.example/",
+     "https://p.example/",
+     "https://u.example/",
+     "https://g.example/",
+     "https://b.example/",
+     "https://global.example/"
+    ],
+    "auth": []
+   }
+  },
+  {
+   "name": "userconfig-is-project",
+   "files": {
+    "project/package.json": "{}",
+    "home/.npmrc": "@u:registry=https://u.example/\n",
+    "project/.npmrc": "@p:registry=https://p.example/\n"
+   },
+   "env": {
+    "NPM_CONFIG_USERCONFIG": "{root}/project/.npmrc"
+   },
+   "cwd": "project",
+   "names": [
+    "@p/x",
+    "@u/x"
+   ],
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [
+     "https://p.example/",
+     "https://registry.npmjs.org/"
+    ],
+    "auth": []
+   }
+  },
+  {
+   "name": "globalconfig-from-user",
+   "files": {
+    "project/package.json": "{}",
+    "home/.npmrc": "globalconfig={root}/elsewhere/npmrc\n",
+    "elsewhere/npmrc": "@x:registry=https://x.example/\n",
+    "prefix/etc/npmrc": "@y:registry=https://y.example/\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "names": [
+    "@x/a",
+    "@y/a"
+   ],
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [
+     "https://x.example/",
+     "https://registry.npmjs.org/"
+    ],
+    "auth": []
+   }
+  },
+  {
+   "name": "prefix-from-user",
+   "files": {
+    "project/package.json": "{}",
+    "home/.npmrc": "prefix={root}/custom\n",
+    "custom/etc/npmrc": "@c:registry=https://c.example/\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "names": [
+    "@c/a"
+   ],
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [
+     "https://c.example/"
+    ],
+    "auth": []
+   }
+  },
+  {
+   "name": "prefix-from-builtin",
+   "files": {
+    "project/package.json": "{}",
+    "npm/npmrc": "prefix={root}/bprefix\n",
+    "bprefix/etc/npmrc": "@bp:registry=https://bp.example/\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "names": [
+    "@bp/x"
+   ],
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [
+     "https://bp.example/"
+    ],
+    "auth": []
+   }
+  },
+  {
+   "name": "home-is-project",
+   "files": {
+    "project/package.json": "{}",
+    "home/node_modules/.keep": "",
+    "home/.npmrc": "@h:registry=https://h.example/\n"
+   },
+   "env": {},
+   "cwd": "home",
+   "names": [
+    "@h/x"
+   ],
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [
+     "https://h.example/"
+    ],
+    "auth": []
+   }
+  },
+  {
+   "name": "node-modules-marks-project",
+   "files": {
+    "nm/node_modules/.keep": "",
+    "nm/.npmrc": "@n:registry=https://n.example/\n"
+   },
+   "env": {},
+   "cwd": "nm/sub",
+   "names": [
+    "@n/x"
+   ],
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [
+     "https://n.example/"
+    ],
+    "auth": []
+   }
+  },
+  {
+   "name": "double-loading",
+   "files": {
+    "project/package.json": "{}",
+    "home/.npmrc": "globalconfig={root}/home/.npmrc\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "error": "error"
+   }
+  },
+  {
+   "name": "scope-config",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "scope=corp\n@corp:registry=https://corp.example/\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "names": [
+    "lodash",
+    "@other/x",
+    "@corp/x"
+   ],
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [
+     "https://corp.example/",
+     "https://corp.example/",
+     "https://corp.example/"
+    ],
+    "auth": []
+   }
+  },
+  {
+   "name": "sections",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "@a:registry=https://a.example/\n[section]\n@b:registry=https://b.example/\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "names": [
+    "@a/x",
+    "@b/x"
+   ],
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [
+     "https://a.example/",
+     "https://registry.npmjs.org/"
+    ],
+    "auth": []
+   }
+  },
+  {
+   "name": "env-names",
+   "files": {
+    "project/package.json": "{}"
+   },
+   "env": {
+    "NPM_CONFIG_@F:REGISTRY": "https://f.example/",
+    "Npm_Config_Registry": "https://mixed.example/",
+    "npm_config_@g:registry": "",
+    "npm_config_//E2.example/:_authToken": "x",
+    "npm_config_//e.example/:_authToken": "envtok"
+   },
+   "cwd": "project",
+   "names": [
+    "@f/x",
+    "@g/x",
+    "plain"
+   ],
+   "auth": [
+    {
+     "uri": "https://e2.example/p",
+     "spec": "p",
+     "name": "p"
+    },
+    {
+     "uri": "https://e.example/p",
+     "spec": "p",
+     "name": "p"
+    }
+   ],
+   "result": {
+    "registry": "https://mixed.example/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [
+     "https://f.example/",
+     "https://mixed.example/",
+     "https://mixed.example/"
+    ],
+    "auth": [
+     "",
+     "Bearer envtok"
+    ]
+   }
+  },
+  {
+   "name": "legacy-token",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "_authToken=abc\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "error": "ERR_INVALID_AUTH"
+   }
+  },
+  {
+   "name": "legacy-username",
+   "files": {
+    "project/package.json": "{}",
+    "home/.npmrc": "username=u\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "error": "ERR_INVALID_AUTH"
+   }
+  },
+  {
+   "name": "legacy-global",
+   "files": {
+    "project/package.json": "{}",
+    "prefix/etc/npmrc": "_auth=abc\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "error": "ERR_INVALID_AUTH"
+   }
+  },
+  {
+   "name": "legacy-in-env",
+   "files": {
+    "project/package.json": "{}"
+   },
+   "env": {
+    "npm_config__authToken": "abc",
+    "npm_config__auth": "x"
+   },
+   "cwd": "project",
+   "names": [
+    "plain"
+   ],
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [
+     "https://registry.npmjs.org/"
+    ],
+    "auth": []
+   }
+  },
+  {
+   "name": "invalid-registry",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "registry=not a url\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "error": "ERR_INVALID_URL"
+   }
+  },
+  {
+   "name": "empty-registry",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "registry=${UNSET?}\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "error": "ERR_INVALID_URL"
+   }
+  },
+  {
+   "name": "cafile-true",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "cafile\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "ramune": "error",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "strict-ssl-0",
+   "files": {
+    "project/package.json": "{}"
+   },
+   "env": {
+    "npm_config_strict_ssl": "0"
+   },
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": false,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "strict-ssl-no",
+   "files": {
+    "project/package.json": "{}"
+   },
+   "env": {
+    "npm_config_strict_ssl": "no"
+   },
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "strict-ssl-null",
+   "files": {
+    "project/package.json": "{}"
+   },
+   "env": {
+    "npm_config_strict_ssl": "null"
+   },
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": false,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "strict-ssl-false",
+   "files": {
+    "project/package.json": "{}"
+   },
+   "env": {
+    "npm_config_strict_ssl": "false"
+   },
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": false,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "strict-ssl-empty",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "strict-ssl=\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "strict-ssl-quoted-0",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "strict-ssl='0'\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": false,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "strict-ssl-hex-0",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "strict-ssl=0x0\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": false,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "strict-ssl-builtin-0",
+   "files": {
+    "project/package.json": "{}",
+    "npm/npmrc": "strict-ssl=0\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "strict-ssl-builtin-null",
+   "files": {
+    "project/package.json": "{}",
+    "npm/npmrc": "strict-ssl=null\n"
+   },
+   "env": {
+    "NODE_TLS_REJECT_UNAUTHORIZED": "0"
+   },
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": false,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "ca-empty",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "ca=\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": [
+     ""
+    ],
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "ca-array",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "ca[]=AAA\nca[]=BBB\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": [
+     "AAA",
+     "BBB"
+    ],
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "ca-env",
+   "files": {
+    "project/package.json": "{}"
+   },
+   "env": {
+    "npm_config_ca": "AAA\n\nBBB"
+   },
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": [
+     "AAA",
+     "BBB"
+    ],
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "ca-json",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "ca=\"-----BEGIN CERTIFICATE-----\\nXX\\n-----END CERTIFICATE-----\"\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": [
+     "-----BEGIN CERTIFICATE-----\nXX\n-----END CERTIFICATE-----"
+    ],
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "ca-null",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "ca=null\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "cafile",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "ca=IGNORED\ncafile={root}/ca.pem\n",
+    "ca.pem": "-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----\r\n\n  -----BEGIN CERTIFICATE-----\nBB\n-----END CERTIFICATE-----\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": [
+     "-----BEGIN CERTIFICATE-----\nAA\n-----END CERTIFICATE-----",
+     "-----BEGIN CERTIFICATE-----\nBB\n-----END CERTIFICATE-----"
+    ],
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "cafile-missing",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "ca=KEPT\ncafile={root}/missing.pem\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": [
+     "KEPT"
+    ],
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "cafile-empty",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "ca=KEPT\ncafile={root}/empty.pem\n",
+    "empty.pem": ""
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": [
+     "KEPT"
+    ],
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "cafile-blank",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "ca=KEPT\ncafile={root}/blank.pem\n",
+    "blank.pem": "  \n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": [],
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "cafile-home",
+   "files": {
+    "project/package.json": "{}",
+    "home/.npmrc": "cafile=~/certs/ca.pem\n",
+    "home/certs/ca.pem": "X-----END CERTIFICATE-----"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": [
+     "X-----END CERTIFICATE-----"
+    ],
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "cert-key",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "cert=\"-----BEGIN CERTIFICATE-----\\nC\\n-----END CERTIFICATE-----\"\nkey=K\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": "-----BEGIN CERTIFICATE-----\nC\n-----END CERTIFICATE-----",
+    "key": "K",
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "cert-true",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "cert\nkey=null\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": "true",
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "proxies",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "https-proxy=http://HP.example:8080\nproxy=http://p.example:3128\nnoproxy[]=a.example\nnoproxy[]=b.example\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": "http://hp.example:8080/",
+    "noProxy": "a.example,b.example",
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "proxy-only",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "proxy=socks5://user:pw@s.example\nnoproxy=a.example, b.example\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": "socks5://user:pw@s.example",
+    "noProxy": "a.example, b.example",
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "proxy-false",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "proxy=false\nhttps-proxy=${UNSET?}\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "rrh-always",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "replace-registry-host=always\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "always",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "rrh-url",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "replace-registry-host=https://old.example/npm/\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "https://old.example/npm/",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "rrh-true",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "replace-registry-host\n"
+   },
+   "env": {},
+   "cwd": "project",
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "true",
+    "registries": [],
+    "auth": []
+   }
+  },
+  {
+   "name": "auth-forms",
+   "files": {
+    "project/package.json": "{}",
+    "project/.npmrc": "//r.example/:_authToken=${TOKEN}\n//s.example/:_authToken=${MISSING}\n//t.example/:_authToken=${MISSING?}\n//esc.example/:_authToken=\\${TOKEN}\n//q.example/:_authToken='12345'\n//b.example/:username=user\n//b.example/:_password=cGFzcw==\n//a.example/:_auth=dXNlcjpwYXNz\n//n.example/:_authToken=${NULLTOKEN}\n//sp.example/:_authToken=${SPACED}\n//${HOSTVAR}/:_authToken=fromvar\n@corp:registry=https://npm.corp.example/repo/\n//npm.corp.example/repo/:_authToken=corptok\n"
+   },
+   "env": {
+    "TOKEN": "tok",
+    "NULLTOKEN": "null",
+    "SPACED": "  spaced  ",
+    "HOSTVAR": "v.example"
+   },
+   "cwd": "project",
+   "auth": [
+    {
+     "uri": "https://r.example/p",
+     "spec": "p",
+     "name": "p"
+    },
+    {
+     "uri": "https://s.example/p",
+     "spec": "p",
+     "name": "p"
+    },
+    {
+     "uri": "https://t.example/p",
+     "spec": "p",
+     "name": "p"
+    },
+    {
+     "uri": "https://esc.example/p",
+     "spec": "p",
+     "name": "p"
+    },
+    {
+     "uri": "https://q.example/p",
+     "spec": "p",
+     "name": "p"
+    },
+    {
+     "uri": "https://b.example/p",
+     "spec": "p",
+     "name": "p"
+    },
+    {
+     "uri": "https://a.example/p",
+     "spec": "p",
+     "name": "p"
+    },
+    {
+     "uri": "https://n.example/p",
+     "spec": "p",
+     "name": "p"
+    },
+    {
+     "uri": "https://sp.example/p",
+     "spec": "p",
+     "name": "p"
+    },
+    {
+     "uri": "https://v.example/p",
+     "spec": "p",
+     "name": "p"
+    },
+    {
+     "uri": "https://npm.corp.example/repo/@corp%2futil",
+     "spec": "@corp/util@^1",
+     "name": "@corp/util"
+    },
+    {
+     "uri": "https://npm.corp.example/tarballs/util-1.0.0.tgz",
+     "spec": "@corp/util@https://npm.corp.example/tarballs/util-1.0.0.tgz",
+     "name": "@corp/util"
+    },
+    {
+     "uri": "https://npm.corp.example/tarballs/util-1.0.0.tgz",
+     "spec": "alias@https://npm.corp.example/tarballs/util-1.0.0.tgz",
+     "name": "alias"
+    },
+    {
+     "uri": "https://registry.npmjs.org/p",
+     "spec": "p",
+     "name": "p"
+    }
+   ],
+   "result": {
+    "registry": "https://registry.npmjs.org/",
+    "rejectUnauthorized": true,
+    "ca": null,
+    "cert": null,
+    "key": null,
+    "proxy": null,
+    "noProxy": null,
+    "replaceRegistryHost": "npmjs",
+    "registries": [],
+    "auth": [
+     "Bearer tok",
+     "Bearer ${MISSING}",
+     "",
+     "Bearer ${TOKEN}",
+     "Bearer 12345",
+     "Basic dXNlcjpwYXNz",
+     "Basic dXNlcjpwYXNz",
+     "",
+     "Bearer spaced",
+     "Bearer fromvar",
+     "Bearer corptok",
+     "Bearer corptok",
+     "",
+     ""
+    ]
+   }
+  }
+ ]
+}

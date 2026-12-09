@@ -2,13 +2,14 @@ package registry
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"os"
+	neturl "net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,17 +21,6 @@ const npmRegistryURL = "https://registry.npmjs.org/"
 // corgiAccept is the Accept header npm sends for packuments: the
 // abbreviated metadata, which has what installing needs.
 const corgiAccept = "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*"
-
-// registryBaseURL is the npm registry's URL, or npm_config_registry's when
-// that is set (npm reads it in any case), with a trailing slash.
-func registryBaseURL() string {
-	for _, key := range []string{"npm_config_registry", "NPM_CONFIG_REGISTRY"} {
-		if u := os.Getenv(key); u != "" {
-			return strings.TrimRight(u, "/") + "/"
-		}
-	}
-	return npmRegistryURL
-}
 
 // packument is a package's registry document: its dist-tags and its
 // versions, each decoded when it is first used.
@@ -74,13 +64,16 @@ func (p *packument) manifest(version string) *manifest {
 // are fetched once per client; prefetch starts fetches in the background,
 // at most fetchConcurrency at a time.
 type client struct {
-	ctx      context.Context
-	registry string
-	http     *http.Client
+	ctx  context.Context
+	cfg  *npmConfig
+	http *http.Client
 
 	mu         sync.Mutex
 	packuments map[string]*packumentFetch
 	sem        chan struct{}
+	// certClients are the HTTP clients that present a client
+	// certificate, by its certificate and key.
+	certClients map[[2]string]*http.Client
 }
 
 type packumentFetch struct {
@@ -91,22 +84,105 @@ type packumentFetch struct {
 
 const fetchConcurrency = 16
 
-func newClient(ctx context.Context) *client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConnsPerHost = fetchConcurrency
-	return &client{
-		ctx:        ctx,
-		registry:   registryBaseURL(),
-		http:       &http.Client{Transport: transport, Timeout: 5 * time.Minute},
-		packuments: map[string]*packumentFetch{},
-		sem:        make(chan struct{}, fetchConcurrency),
+func newClient(ctx context.Context, cfg *npmConfig) (*client, error) {
+	c := &client{
+		ctx:         ctx,
+		cfg:         cfg,
+		packuments:  map[string]*packumentFetch{},
+		sem:         make(chan struct{}, fetchConcurrency),
+		certClients: map[[2]string]*http.Client{},
 	}
+	var err error
+	if c.http, err = c.newHTTPClient(nil); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
-// packumentURL is the packument's URL: a scoped name's slash is escaped,
-// as npm escapes it.
+// newHTTPClient is an HTTP client with npm's TLS settings, proxies and
+// redirects, presenting cert when it is not nil.
+func (c *client) newHTTPClient(cert *tls.Certificate) (*http.Client, error) {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConnsPerHost = fetchConcurrency
+	transport.Proxy = func(req *http.Request) (*neturl.URL, error) { return c.cfg.proxyFor(req.URL) }
+	tc, err := c.cfg.tlsConfig()
+	if err != nil {
+		return nil, err
+	}
+	if cert != nil {
+		if tc == nil {
+			tc = &tls.Config{}
+		}
+		tc.Certificates = []tls.Certificate{*cert}
+	}
+	if tc != nil {
+		transport.TLSClientConfig = tc
+	}
+	return &http.Client{Transport: transport, Timeout: 5 * time.Minute, CheckRedirect: checkRedirect}, nil
+}
+
+// checkRedirect is make-fetch-happen's redirects: at most 20, and no
+// authorization header from a redirect to another host name on.
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > 20 {
+		return fmt.Errorf("maximum redirect reached at: %s", via[len(via)-1].URL)
+	}
+	for i, prev := range via {
+		next := req
+		if i+1 < len(via) {
+			next = via[i+1]
+		}
+		if whatwgHostname(prev.URL) != whatwgHostname(next.URL) {
+			req.Header.Del("Authorization")
+			break
+		}
+	}
+	return nil
+}
+
+// prepare is what a request to url for the package name carries, as npm
+// sends it: npm-registry-fetch's authorization header, and the HTTP client
+// that presents the client certificate.
+func (c *client) prepare(url, name string) (*http.Client, string, error) {
+	auth, err := c.cfg.authFor(url, name)
+	if err != nil {
+		return nil, "", err
+	}
+	cert, key, err := c.cfg.clientCert(auth)
+	if err != nil {
+		return nil, "", err
+	}
+	if cert == "" {
+		return c.http, auth.header, nil
+	}
+	hc, err := c.certClient(cert, key)
+	return hc, auth.header, err
+}
+
+// certClient is the HTTP client that presents a client certificate.
+func (c *client) certClient(certPEM, keyPEM string) (*http.Client, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := [2]string{certPEM, keyPEM}
+	if hc, ok := c.certClients[k]; ok {
+		return hc, nil
+	}
+	cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+	if err != nil {
+		return nil, fmt.Errorf("npm config client certificate: %w", err)
+	}
+	hc, err := c.newHTTPClient(&cert)
+	if err != nil {
+		return nil, err
+	}
+	c.certClients[k] = hc
+	return hc, nil
+}
+
+// packumentURL is pacote's packument URL: the package's registry, then the
+// name with a scoped name's slash escaped.
 func (c *client) packumentURL(name string) string {
-	return c.registry + strings.Replace(name, "/", "%2f", 1)
+	return strings.TrimRight(c.cfg.pickRegistry(name), "/") + "/" + strings.Replace(name, "/", "%2f", 1)
 }
 
 // prefetch starts fetching the packuments of names.
@@ -158,12 +234,12 @@ func (e *notFoundError) Error() string {
 
 func (c *client) fetchPackument(ctx context.Context, name string) (*packument, error) {
 	url := c.packumentURL(name)
-	body, err := c.get(ctx, url, corgiAccept)
+	body, err := c.get(ctx, url, corgiAccept, name)
 	var nf *notFoundError
 	if errors.As(err, &nf) {
 		// A registry without abbreviated metadata may answer 404 for
 		// them; npm then asks for the full document.
-		body, err = c.get(ctx, url, "application/json")
+		body, err = c.get(ctx, url, "application/json", name)
 	}
 	if errors.As(err, &nf) {
 		nf.name = name
@@ -190,9 +266,13 @@ func (c *client) fetchPackument(ctx context.Context, name string) (*packument, e
 	return p, nil
 }
 
-// get fetches url, retrying network errors and the statuses npm retries
-// (408, 420, 429 and 5xx) twice.
-func (c *client) get(ctx context.Context, url, accept string) ([]byte, error) {
+// get fetches url for the package name, retrying network errors and the
+// statuses npm retries (408, 420, 429 and 5xx) twice.
+func (c *client) get(ctx context.Context, url, accept, name string) ([]byte, error) {
+	hc, authz, err := c.prepare(url, name)
+	if err != nil {
+		return nil, err
+	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
@@ -207,7 +287,7 @@ func (c *client) get(ctx context.Context, url, accept string) ([]byte, error) {
 				return nil, ctx.Err()
 			}
 		}
-		body, err, retry := c.getOnce(ctx, url, accept)
+		body, err, retry := c.getOnce(ctx, hc, authz, url, accept)
 		if err == nil {
 			return body, nil
 		}
@@ -229,14 +309,17 @@ func (e *retryAfterError) Error() string {
 	return fmt.Sprintf("%d %s - GET %s", e.status, http.StatusText(e.status), e.url)
 }
 
-func (c *client) getOnce(ctx context.Context, url, accept string) ([]byte, error, bool) {
+func (c *client) getOnce(ctx context.Context, hc *http.Client, authz, url, accept string) ([]byte, error, bool) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err, false
 	}
 	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", "ramune")
-	resp, err := c.http.Do(req)
+	if authz != "" {
+		req.Header.Set("Authorization", authz)
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		var ne net.Error
 		return nil, fmt.Errorf("GET %s: %w", url, err), ctx.Err() == nil && (errors.As(err, &ne) || errors.Is(err, io.ErrUnexpectedEOF))
@@ -261,20 +344,17 @@ func (c *client) getOnce(ctx context.Context, url, accept string) ([]byte, error
 	return nil, fmt.Errorf("%d %s - GET %s", resp.StatusCode, http.StatusText(resp.StatusCode), url), false
 }
 
-// tarballURL is the URL a package's tarball is fetched from: npm's
-// replace-registry-host default moves the npm registry's tarballs to the
-// configured registry.
-func (c *client) tarballURL(resolved string) string {
-	if c.registry != npmRegistryURL && strings.HasPrefix(resolved, npmRegistryURL) {
-		return c.registry + strings.TrimPrefix(resolved, npmRegistryURL)
+// openTarball starts downloading a resolved tarball URL, for the package
+// of the directory name, retrying as get does until the response starts.
+func (c *client) openTarball(ctx context.Context, resolved, name string) (io.ReadCloser, error) {
+	url, err := c.cfg.tarballURL(resolved)
+	if err != nil {
+		return nil, err
 	}
-	return resolved
-}
-
-// openTarball starts downloading a tarball, retrying as get does until the
-// response starts.
-func (c *client) openTarball(ctx context.Context, resolved string) (io.ReadCloser, error) {
-	url := c.tarballURL(resolved)
+	hc, authz, err := c.prepare(url, name)
+	if err != nil {
+		return nil, err
+	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
@@ -289,7 +369,10 @@ func (c *client) openTarball(ctx context.Context, resolved string) (io.ReadClose
 			return nil, err
 		}
 		req.Header.Set("User-Agent", "ramune")
-		resp, err := c.http.Do(req)
+		if authz != "" {
+			req.Header.Set("Authorization", authz)
+		}
+		resp, err := hc.Do(req)
 		if err != nil {
 			lastErr = fmt.Errorf("GET %s: %w", url, err)
 			if ctx.Err() != nil {

@@ -385,7 +385,7 @@ ramune remove lodash
 ramune install [-D|-O|-P] [-E] [package...]
 ```
 
-Installs the dependencies of `package.json` into `node_modules` in npm's layout, applying its `overrides` as npm does, keeping the versions `ramune.lock` records while they still meet `package.json`, resolving the rest against the npm registry (or the one `npm_config_registry` names), removing packages the tree no longer has, and writing `ramune.lock` in the form of the `packages` of npm's `package-lock.json`. Package scripts never run. With packages, it is `ramune add`. `ramune i` is the same command.
+Installs the dependencies of `package.json` into `node_modules` in npm's layout, applying its `overrides` as npm does, keeping the versions `ramune.lock` records while they still meet `package.json`, resolving the rest against the registries npm's configuration names (`.npmrc` files and `npm_config_*` variables, with their credentials, certificates and proxies), removing packages the tree no longer has, and writing `ramune.lock` in the form of the `packages` of npm's `package-lock.json`. Package scripts never run. With packages, it is `ramune add`. `ramune i` is the same command.
 
 ```bash
 ramune install
