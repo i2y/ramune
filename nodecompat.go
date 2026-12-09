@@ -201,6 +201,21 @@ func (r *Runtime) installNodeCompat() error {
 	if err := r.registerFuncLocked("__go_compile_function", r.goCompileFunctionFunc()); err != nil {
 		return err
 	}
+	// The source positions of the frames of the scripts the runtime
+	// compiled (sourcemap_runtime.go): the trace with them, and the text a
+	// script's frames are positions in.
+	if err := r.registerFuncLocked("__go_source_positions", func(args []any) (any, error) {
+		trace, _ := goFuncArg(args, 0).(string)
+		return r.sourceMaps.mapTrace(trace), nil
+	}); err != nil {
+		return err
+	}
+	if err := r.registerFuncLocked("__go_source_text", func(args []any) (any, error) {
+		name, _ := goFuncArg(args, 0).(string)
+		return r.sourceMaps.sourceText(name), nil
+	}); err != nil {
+		return err
+	}
 
 	if err := r.execLocked(nodeCompatJSSource()); err != nil {
 		return err
@@ -3788,6 +3803,17 @@ func nodeCompatJSSource() string {
 	delete globalThis.__go_module_compile;
 	var statNative = function(path) { return fsNativeResult(__go_stat(path)); };
 	var compileFunctionNative = __go_compile_function;
+	// On Ekuma, whose stack trace API is the runtime's (stacktrace_ekuma.js),
+	// the frames of the scripts the runtime compiled show their sources'
+	// positions, and error arrows show the sources' lines (scriptSource).
+	var sourceTextNative;
+	var stackTraceHooks = globalThis.__ramuneStackTrace;
+	if (stackTraceHooks !== undefined && typeof stackTraceHooks.setPositionMapper === 'function') {
+		stackTraceHooks.setPositionMapper(__go_source_positions);
+		sourceTextNative = __go_source_text;
+	}
+	delete globalThis.__go_source_positions;
+	delete globalThis.__go_source_text;
 	delete globalThis.__go_compile_function;
 	var cjsParseNative = __go_cjs_parse;
 	delete globalThis.__go_cjs_parse;
@@ -4635,7 +4661,10 @@ func nodeCompatJSSource() string {
 		var body = 'return ' + (async ? 'async ' : '') + 'function (exports, require, module, __filename, __dirname) {' + code + '\n};';
 		var moduleURL = url !== undefined ? url : moduleURLOf(filename);
 		var scriptName = esm === true ? moduleURL : filename;
-		var outer = compileFunctionNative('(function (__IMPORT_BINDING__, __IMPORT_META_BINDING__, __ramuneAwaitMark) { ' + body + ' })', scriptName);
+		// The code starts on the script's first line, after the wrapper's
+		// text, whose length maps its frames' columns there.
+		var prefix = '(function (__IMPORT_BINDING__, __IMPORT_META_BINDING__, __ramuneAwaitMark) { return ' + (async ? 'async ' : '') + 'function (exports, require, module, __filename, __dirname) {';
+		var outer = compileFunctionNative(prefix + code + '\n}; })', scriptName, prefix.length);
 		if (typeof outer !== 'function') {
 			// It does not compile as a script: the Function constructor
 			// throws its SyntaxError.
@@ -4652,11 +4681,18 @@ func nodeCompatJSSource() string {
 	// script's but for the parentheses around it, or the text of the script
 	// that runs the code a replaced Module.wrap made. A name keeps its
 	// latest script, as the module cache keeps a file's latest module.
+	// On Ekuma, frames show the positions of the source a script was
+	// compiled from (sourcemap_runtime.go): its text is that source, or for
+	// a module that runs its source as it is, the script's without the
+	// wrapper's text before the code on its first line.
 	var compiledScripts = new Map();
 	function scriptSource(name) {
+		var text = sourceTextNative !== undefined ? sourceTextNative(name) : null;
+		if (typeof text === 'string') return text;
 		var script = mapGet(compiledScripts, name);
-		if (typeof script === 'function') return '(' + reflectApply(functionToString, script, []) + ')';
-		return script;
+		if (typeof script !== 'function') return script;
+		script = '(' + reflectApply(functionToString, script, []) + ')';
+		return typeof text === 'number' ? stringSlice(script, text) : script;
 	}
 	// stripBOM is internal/modules/helpers': the source without its byte
 	// order mark.
@@ -5001,7 +5037,7 @@ func nodeCompatJSSource() string {
 		var key = url !== undefined ? url : filename;
 		var linked = mapGet(linkedCompiles, key);
 		if (linked !== undefined && linked[0] === content && linked[1] === format) return linked[2];
-		var compiled = moduleCompileNative(content, filename, format);
+		var compiled = moduleCompileNative(content, filename, format, url !== undefined ? url : moduleURLOf(filename));
 		if (compiled[1] === 'syntax-error') throw moduleSyntaxError(compiled, filename, content, url);
 		mapSet(moduleSources, key, content);
 		if (compiled[3] !== undefined) mapSet(moduleAwaitPoints, key, compiled[3]);
@@ -5091,7 +5127,9 @@ func nodeCompatJSSource() string {
 		var dirname = path.dirname(filename);
 		var require = esm ? makeImportRequire(module) : makeRequireFunction(module);
 		var exports = module.exports;
-		var thisValue = exports;
+		// An ES module's code runs with this undefined (ECMA-262's
+		// ModuleEnvironment), a CommonJS module's with its exports.
+		var thisValue = esm ? undefined : exports;
 		function run() {
 			if (requireDepth === 0) statCache = new resolutionMapConstructor();
 			module[kIsExecuting] = true;
@@ -5237,7 +5275,7 @@ func nodeCompatJSSource() string {
 		if (existing !== undefined) return weakMapGet(moduleFormats, existing) === 'module-async';
 		if (mapGet(linkedModules, key) !== undefined) return mapGet(linkedAsync, key) === true;
 		source = request.kind === 'data' ? dataModuleSource(request) : moduleReadNative(referrer);
-		var compiled = moduleCompileNative(source, referrer, format);
+		var compiled = moduleCompileNative(source, referrer, format, url !== undefined ? url : moduleURLOf(referrer));
 		if (compiled[1] === 'syntax-error') throw moduleSyntaxError(compiled, referrer, source, url);
 		mapSet(linkedCompiles, key, [source, format, compiled]);
 		if (compiled[1] !== 'module' && compiled[1] !== 'module-async') {
@@ -5345,8 +5383,8 @@ func nodeCompatJSSource() string {
 		if (arrow !== undefined) return arrow;
 		// A runtime error has no private arrow as one V8 parses has. Make
 		// Node's report shape from its first frame in one of the loader's
-		// scripts. Positions are the compiled module's until source maps map
-		// them back; the file and line shape are Node's.
+		// scripts, whose positions are in the text scriptSource gives: the
+		// source's on Ekuma, the compiled script's on JavaScriptCore.
 		var stack = error.stack;
 		if (typeof stack !== 'string') return undefined;
 		var stackLines = stringSplit(stack, '\n');

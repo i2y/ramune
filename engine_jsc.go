@@ -44,6 +44,10 @@ type Runtime struct {
 	wakeCh   chan struct{} // wakes event loop when async events arrive (buffered 1)
 	jscGID   atomic.Int64  // goroutine ID of the dedicated JSC goroutine (0 = not set)
 
+	// sourceMaps stays nil: JavaScriptCore formats its own stack traces,
+	// whose frames show the positions of the code it runs.
+	sourceMaps *sourceMapStore
+
 	// --- Context ---
 	jsContextGroupCreate         func() uintptr
 	jsContextGroupRelease        func(uintptr)

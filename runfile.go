@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/i2y/ramune/internal/importcall"
+	"github.com/i2y/ramune/internal/sourcemap"
 	"github.com/i2y/ramune/internal/tsgo/core"
 	"github.com/i2y/ramune/tsgotranspile"
 )
@@ -71,7 +72,7 @@ func RunFile(rt *Runtime, path string, opts RunFileOptions) error {
 	if err != nil {
 		return err
 	}
-	_, uncaught, err := rt.runProgram(context.Background(), run.start, run.name, run.entry, run.shape)
+	_, uncaught, err := rt.runProgram(context.Background(), run.start, run.name, run.entry, run.shape, run.positions)
 	if err != nil {
 		return err
 	}
@@ -110,7 +111,7 @@ func RunProgram(rt *Runtime, path string, opts RunFileOptions) (exitCode int, er
 	if err != nil {
 		return 1, err
 	}
-	return rt.runProcessProgram(run.start, run.name, run.entry, run.shape)
+	return rt.runProcessProgram(run.start, run.name, run.entry, run.shape, run.positions)
 }
 
 // fileProgram is a program whose entry is a file, ready to run
@@ -120,6 +121,8 @@ type fileProgram struct {
 	start        func(*Value) error
 	name         string
 	entry, shape string
+	// positions maps the entry's code back to its source, or is nil.
+	positions *entryPositions
 }
 
 // prepareRunFile prepares the program whose entry is the file at path, of
@@ -165,7 +168,7 @@ func prepareRunFile(rt *Runtime, path string, opts RunFileOptions, caller string
 		return fileProgram{start: start, name: name, entry: string(source), shape: entryScript}, nil
 	}
 	entry, shape := entrySource(code, asyncEntry)
-	return fileProgram{start: startProgramAs("main", name), name: name, entry: entry, shape: shape}, nil
+	return fileProgram{start: startProgramAs("main", name), name: name, entry: entry, shape: shape, positions: commonJSEntryPositions(name, string(source), code)}, nil
 }
 
 // compileRunFile turns the source of the file at abs into the code that
@@ -175,24 +178,68 @@ func prepareRunFile(rt *Runtime, path string, opts RunFileOptions, caller string
 // call the entry's import function (internal/importcall).
 func compileRunFile(abs string, source []byte) (code string, asyncEntry, esm bool, err error) {
 	text := string(source)
-	if isTypeScriptFile(abs) {
-		if isTypeScriptModule(abs, text) {
-			// The loader compiles TypeScript's module formats itself.
-			return text, false, true, nil
-		}
-		// Before tsgo, whose CommonJS emit would make import() calls
-		// require() calls.
-		rewritten := importcall.Rewrite(text, abs)
-		compiled, err := transformTypeScriptForRun(abs, []byte(rewritten))
-		if err != nil {
-			return "", false, false, err
-		}
-		return string(compiled), tsgotranspile.HasTopLevelAwait(text, abs), false, nil
-	}
-	if isESMSource(abs, text) {
+	if isTypeScriptFile(abs) && isTypeScriptModule(abs, text) || !isTypeScriptFile(abs) && isESMSource(abs, text) {
+		// The loader compiles ES modules, TypeScript's included, itself.
 		return text, false, true, nil
 	}
-	return importcall.Rewrite(text, abs), tsgotranspile.HasTopLevelAwait(text, abs), false, nil
+	code, asyncEntry, _, err = compileCommonJSEntry(abs, text, false)
+	return code, asyncEntry, false, err
+}
+
+// compileCommonJSEntry compiles text, the source of the CommonJS entry
+// abs: TypeScript is transpiled, and import() calls call the entry's
+// import function (internal/importcall). With positions, it also maps the
+// code's positions back to the source's; the code is the same either way.
+func compileCommonJSEntry(abs, text string, positions bool) (code string, asyncEntry bool, m *positionMap, err error) {
+	// Before tsgo, whose CommonJS emit would make import() calls require()
+	// calls.
+	rewritten, edits := importcall.RewriteWithEdits(text, abs)
+	var undo []*sourcemap.EditMap
+	if positions && len(edits) != 0 {
+		undo = append(undo, sourcemap.NewEditMap(text, rewritten, edits))
+	}
+	asyncEntry = tsgotranspile.HasTopLevelAwait(text, abs)
+	if !isTypeScriptFile(abs) {
+		code = hashbangToComment(rewritten)
+		if positions && len(edits) != 0 {
+			m = newPositionMap(text, code, "", undo)
+		}
+		return code, asyncEntry, m, nil
+	}
+	js, sourceMap, err := transpileTypeScriptForRun(abs, rewritten, positions)
+	if err != nil {
+		return "", false, nil, err
+	}
+	code = hashbangToComment(js)
+	if positions {
+		m = newPositionMap(text, code, sourceMap, undo)
+	}
+	return code, asyncEntry, m, nil
+}
+
+// entryPositions is what a program's entry needs for its frames to show
+// the positions of its source: the source, the code compiled from it, and
+// how to compile it again with the map of the code's positions (nil when
+// the code is the source).
+type entryPositions struct {
+	source, code string
+	transform    func() (string, *positionMap)
+}
+
+// commonJSEntryPositions returns the entryPositions of the CommonJS entry
+// abs, whose code compileCommonJSEntry made from source. When the code is
+// the source, only the wrapper's columns move (transform nil).
+func commonJSEntryPositions(abs, source, code string) *entryPositions {
+	if code == hashbangToComment(source) {
+		return &entryPositions{code: code}
+	}
+	return &entryPositions{source: source, code: code, transform: func() (string, *positionMap) {
+		again, _, m, err := compileCommonJSEntry(abs, source, true)
+		if err != nil {
+			return "", nil
+		}
+		return again, m
+	}}
 }
 
 // hashbangToComment turns the hashbang comment that begins code, if any,
@@ -213,12 +260,21 @@ func hashbangToComment(code string) string {
 // Promise. The functions keep the code's declarations out of the global
 // scope, and the first line is the code's, so line numbers stay the code's.
 func entrySource(code string, async bool) (entry, shape string) {
-	code = hashbangToComment(code)
-	function, shape := "function () {", entryFunction
+	shape = entryFunction
 	if async {
-		function, shape = "async function () {", entryAsync
+		shape = entryAsync
 	}
-	return "(function (" + importcall.Binding + ", " + importcall.MetaBinding + ") { return " + function + code + "\n}; })", shape
+	return entryPrefix(async) + hashbangToComment(code) + "\n}; })", shape
+}
+
+// entryPrefix is the text of an entry script (entrySource) before the
+// code, all of it on the code's first line.
+func entryPrefix(async bool) string {
+	function := "function () {"
+	if async {
+		function = "async function () {"
+	}
+	return "(function (" + importcall.Binding + ", " + importcall.MetaBinding + ") { return " + function
 }
 
 // isTypeScriptModule reports whether the TypeScript file filename, of
@@ -260,11 +316,19 @@ func isTypeScriptFile(name string) bool {
 }
 
 func transformTypeScriptForRun(filename string, code []byte) ([]byte, error) {
+	js, _, err := transpileTypeScriptForRun(filename, string(code), false)
+	return []byte(js), err
+}
+
+// transpileTypeScriptForRun is transformTypeScriptForRun, and returns the
+// source map of the JavaScript when sourceMap is true.
+func transpileTypeScriptForRun(filename, code string, sourceMap bool) (js, jsSourceMap string, err error) {
 	opts := tsgotranspile.Options{
 		FileName:               filepath.Base(filename),
 		Target:                 tsgoTarget(),
 		Module:                 core.ModuleKindCommonJS,
 		ExperimentalDecorators: true,
+		SourceMap:              sourceMap,
 	}
 	if filepath.Ext(filename) == ".tsx" {
 		// .tsx defaults to the Ramune.tui JSX runtime: <Box>foo</Box>
@@ -275,12 +339,12 @@ func transformTypeScriptForRun(filename string, code []byte) ([]byte, error) {
 		opts.JsxFactory = "Ramune.tui.h"
 		opts.JsxFragmentFactory = "Ramune.tui.Fragment"
 	}
-	r, err := tsgotranspile.Transpile(string(code), opts)
+	r, err := tsgotranspile.Transpile(code, opts)
 	if err != nil {
-		return nil, fmt.Errorf("ramune: TypeScript %s: %w", filepath.Base(filename), err)
+		return "", "", fmt.Errorf("ramune: TypeScript %s: %w", filepath.Base(filename), err)
 	}
 	if e := tsgotranspile.FirstError(r.Diagnostics); e != nil {
-		return nil, fmt.Errorf("ramune: TypeScript %s: %w", filepath.Base(filename), e)
+		return "", "", fmt.Errorf("ramune: TypeScript %s: %w", filepath.Base(filename), e)
 	}
-	return []byte(r.JS), nil
+	return r.JS, r.SourceMap, nil
 }

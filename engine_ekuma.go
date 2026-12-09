@@ -50,8 +50,9 @@ type Runtime struct {
 	wakeCh    chan struct{}
 	engineGID atomic.Int64
 
-	scripts  scriptCache
-	builtins ekumaBuiltins
+	scripts    scriptCache
+	builtins   ekumaBuiltins
+	sourceMaps *sourceMapStore
 
 	nativeMethodSeq    int
 	nativeReg          *nativeTypeRegistry
@@ -228,6 +229,7 @@ func newRuntime(opts []Option) (*Runtime, error) {
 		stopCh:       make(chan struct{}),
 		doneCh:       make(chan struct{}),
 		wakeCh:       make(chan struct{}, 1),
+		sourceMaps:   newSourceMapStore(),
 	}
 	if limits := cfg.resourceLimits; limits != nil && limits.MaxExecutionTime > 0 {
 		r.jsCtx, r.jsCancel = context.WithTimeout(context.Background(), limits.MaxExecutionTime)

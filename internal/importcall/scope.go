@@ -58,8 +58,8 @@ func freshNames(source string) map[string]string {
 // keeps that name. An exported declaration of a renamed name loses its
 // export keyword, and an export declaration appended to the module exports
 // its names under the names it declared.
-func scopeEdits(file *ast.SourceFile, source string, fresh map[string]string) []edit {
-	var edits []edit
+func scopeEdits(file *ast.SourceFile, source string, fresh map[string]string) []Edit {
+	var edits []Edit
 	var exported []string
 	rename := func(node *ast.Node, text func(name, renamed string) string) {
 		renamed, ok := fresh[node.Text()]
@@ -71,7 +71,7 @@ func scopeEdits(file *ast.SourceFile, source string, fresh map[string]string) []
 		if start < 0 || start > end || end > len(source) {
 			return
 		}
-		edits = append(edits, edit{start, end, text(node.Text(), renamed)})
+		edits = append(edits, Edit{Start: start, End: end, Text: text(node.Text(), renamed)})
 	}
 	plain := func(_, renamed string) string { return renamed }
 
@@ -125,7 +125,7 @@ func scopeEdits(file *ast.SourceFile, source string, fresh map[string]string) []
 						if modifier.Kind == ast.KindExportKeyword {
 							start := scanner.GetTokenPosOfNode(modifier, file, false)
 							if start >= 0 && start <= modifier.End() && modifier.End() <= len(source) {
-								edits = append(edits, edit{start, modifier.End(), ""})
+								edits = append(edits, Edit{Start: start, End: modifier.End(), Text: ""})
 								exported = append(exported, names...)
 							}
 							break
@@ -139,7 +139,7 @@ func scopeEdits(file *ast.SourceFile, source string, fresh map[string]string) []
 	visitChildren(file.AsNode(), nil)
 
 	if len(exported) > 0 {
-		edits = append(edits, edit{len(source), len(source), "\nexport { " + strings.Join(exported, ", ") + " };\n"})
+		edits = append(edits, Edit{Start: len(source), End: len(source), Text: "\nexport { " + strings.Join(exported, ", ") + " };\n"})
 	}
 	return edits
 }

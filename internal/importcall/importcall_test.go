@@ -1,6 +1,9 @@
 package importcall
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestRewrite(t *testing.T) {
 	tests := []struct {
@@ -251,5 +254,39 @@ func TestRewriteModuleCommonJSNames(t *testing.T) {
 				t.Fatalf("RewriteModule(%q) =\n%q\nwant\n%q", tt.source, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestRewriteModuleWithEditsReportsEdits(t *testing.T) {
+	source := "const u = import.meta.url; const p = require('x');\nthrow new Error('x');\n"
+	rewritten, edits := RewriteModuleWithEdits(source, "m.mjs", "")
+	if rewritten != RewriteModule(source, "m.mjs", "") {
+		t.Fatalf("RewriteModuleWithEdits rewrote differently:\n%s", rewritten)
+	}
+	if len(edits) != 2 {
+		t.Fatalf("RewriteModuleWithEdits reported %d edits, want 2: %#v", len(edits), edits)
+	}
+	metaStart := strings.Index(source, "import.meta")
+	if edits[0].Start != metaStart || edits[0].End != metaStart+len("import.meta") || !strings.HasPrefix(edits[0].Text, MetaBinding+"(") {
+		t.Errorf("import.meta edit = %#v", edits[0])
+	}
+	requireStart := strings.Index(source, "require")
+	if edits[1].Start != requireStart || edits[1].End != requireStart+len("require") || edits[1].Text != "require$" {
+		t.Errorf("require edit = %#v", edits[1])
+	}
+}
+
+func TestRewriteWithEditsReportsEdits(t *testing.T) {
+	source := "const p = import('x'); throw new Error('x');\n"
+	rewritten, edits := RewriteWithEdits(source, "m.cjs")
+	if rewritten != Rewrite(source, "m.cjs") {
+		t.Fatalf("RewriteWithEdits rewrote differently:\n%s", rewritten)
+	}
+	if len(edits) != 1 {
+		t.Fatalf("RewriteWithEdits reported %d edits, want 1: %#v", len(edits), edits)
+	}
+	start := strings.Index(source, "import(")
+	if edits[0].Start != start || edits[0].End != start+len("import") || edits[0].Text != Binding {
+		t.Errorf("import() edit = %#v", edits[0])
 	}
 }

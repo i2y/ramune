@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/i2y/ramune/internal/sourcemap"
 	"github.com/i2y/ramune/internal/tsgo/ast"
 	"github.com/i2y/ramune/internal/tsgo/core"
 	"github.com/i2y/ramune/internal/tsgo/parser"
@@ -55,8 +56,16 @@ var metaCandidate = regexp.MustCompile(`\bimport\s*(?:\.|/[/*])`)
 // argument, more than two, or a spread argument), which the engine then
 // reports as a SyntaxError, as it does without Ramune.
 func Rewrite(source, fileName string) string {
+	rewritten, _ := RewriteWithEdits(source, fileName)
+	return rewritten
+}
+
+// RewriteWithEdits is Rewrite and reports the edits it made, in increasing
+// order of offset, for mapping positions in the rewritten source back to
+// the source.
+func RewriteWithEdits(source, fileName string) (string, []Edit) {
 	if !candidate.MatchString(source) {
-		return source
+		return source, nil
 	}
 	return rewrite(source, fileName, true, false, false, "")
 }
@@ -71,9 +80,16 @@ func Rewrite(source, fileName string) string {
 // import.meta, and one that has Binding in it its import() calls; one that
 // does not parse is returned as it is.
 func RewriteModule(source, fileName, metaArguments string) string {
+	rewritten, _ := RewriteModuleWithEdits(source, fileName, metaArguments)
+	return rewritten
+}
+
+// RewriteModuleWithEdits is RewriteModule and reports its edits, as
+// RewriteWithEdits does.
+func RewriteModuleWithEdits(source, fileName, metaArguments string) (string, []Edit) {
 	calls, meta, scope := candidate.MatchString(source), metaCandidate.MatchString(source), commonJSCandidate.MatchString(source)
 	if !calls && !meta && !scope {
-		return source
+		return source, nil
 	}
 	return rewrite(source, fileName, calls, meta, scope, metaArguments)
 }
@@ -86,7 +102,8 @@ func RewriteMeta(source, fileName, metaArguments string) string {
 	if !metaCandidate.MatchString(source) {
 		return source
 	}
-	return rewrite(source, fileName, false, true, false, metaArguments)
+	rewritten, _ := rewrite(source, fileName, false, true, false, metaArguments)
+	return rewritten
 }
 
 // UsesImportMeta reports whether source, the source of the file fileName,
@@ -114,18 +131,16 @@ func UsesImportMeta(source, fileName string) bool {
 	return found
 }
 
-// edit replaces source[start:end] with text.
-type edit struct {
-	start, end int
-	text       string
-}
+// Edit replaces source[Start:End] with Text. The offsets are byte offsets
+// in the source the rewrite was given.
+type Edit = sourcemap.Edit
 
 // rewrite returns source with the keyword of each import() call replaced
 // by Binding, when calls is true, each import.meta by a call of MetaBinding
 // with metaArguments, when meta is true, and the module's own uses of the
 // CommonJS names renamed, when scope is true; a binding's name in source
 // turns its replacements off.
-func rewrite(source, fileName string, calls, meta, scope bool, metaArguments string) string {
+func rewrite(source, fileName string, calls, meta, scope bool, metaArguments string) (string, []Edit) {
 	calls = calls && !strings.Contains(source, Binding)
 	meta = meta && !strings.Contains(source, MetaBinding)
 	var fresh map[string]string
@@ -133,22 +148,22 @@ func rewrite(source, fileName string, calls, meta, scope bool, metaArguments str
 		fresh = freshNames(source)
 	}
 	if !calls && !meta && fresh == nil {
-		return source
+		return source, nil
 	}
 	edits := findEdits(source, fileName, calls, meta, MetaBinding+"("+metaArguments+")", fresh)
 	if len(edits) == 0 {
-		return source
+		return source, nil
 	}
 	var b strings.Builder
 	b.Grow(len(source) + len(edits)*len(MetaBinding))
 	last := 0
 	for _, e := range edits {
-		b.WriteString(source[last:e.start])
-		b.WriteString(e.text)
-		last = e.end
+		b.WriteString(source[last:e.Start])
+		b.WriteString(e.Text)
+		last = e.End
 	}
 	b.WriteString(source[last:])
-	return b.String()
+	return b.String(), edits
 }
 
 // parse parses source, the source of the file fileName, or returns nil
@@ -182,12 +197,12 @@ func parse(source, fileName string) *ast.SourceFile {
 // import.meta with metaCall, when meta is true, and of the module's own
 // uses of the CommonJS names that fresh renames (scopeEdits); none when
 // source does not parse.
-func findEdits(source, fileName string, calls, meta bool, metaCall string, fresh map[string]string) []edit {
+func findEdits(source, fileName string, calls, meta bool, metaCall string, fresh map[string]string) []Edit {
 	file := parse(source, fileName)
 	if file == nil {
 		return nil
 	}
-	var edits []edit
+	var edits []Edit
 	if fresh != nil {
 		edits = scopeEdits(file, source, fresh)
 	}
@@ -197,14 +212,14 @@ func findEdits(source, fileName string, calls, meta bool, metaCall string, fresh
 		case calls && node.Kind == ast.KindCallExpression && node.Expression().Kind == ast.KindImportKeyword && validArguments(node.Arguments()):
 			offset := scanner.GetTokenPosOfNode(node.Expression(), file, false)
 			if offset >= 0 && offset+len(keyword) <= len(source) && source[offset:offset+len(keyword)] == keyword {
-				edits = append(edits, edit{offset, offset + len(keyword), Binding})
+				edits = append(edits, Edit{Start: offset, End: offset + len(keyword), Text: Binding})
 			}
 		case meta && isImportMeta(node):
 			// The keyword, the dot, the name, and what is between them.
 			offset := scanner.GetTokenPosOfNode(node, file, false)
 			end := node.End()
 			if offset >= 0 && offset+len(keyword) <= end && end <= len(source) && source[offset:offset+len(keyword)] == keyword {
-				edits = append(edits, edit{offset, end, metaCall})
+				edits = append(edits, Edit{Start: offset, End: end, Text: metaCall})
 			}
 			return false
 		}
@@ -212,7 +227,7 @@ func findEdits(source, fileName string, calls, meta bool, metaCall string, fresh
 		return false
 	}
 	file.AsNode().ForEachChild(visit)
-	slices.SortFunc(edits, func(a, b edit) int { return a.start - b.start })
+	slices.SortFunc(edits, func(a, b Edit) int { return a.Start - b.Start })
 	return edits
 }
 

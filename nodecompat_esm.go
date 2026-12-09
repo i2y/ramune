@@ -12,6 +12,7 @@ import (
 
 	"github.com/i2y/ramune/internal/cjslexer"
 	"github.com/i2y/ramune/internal/importcall"
+	"github.com/i2y/ramune/internal/sourcemap"
 	"github.com/i2y/ramune/internal/tsgo/core"
 	"github.com/i2y/ramune/tsgotranspile"
 )
@@ -54,14 +55,15 @@ func isESMSource(filename, source string) bool {
 // calls require() calls, so a caller that wants Node's import() rewrites
 // them first (internal/importcall).
 func transformSource(filename, source string, commonJS bool) (string, error) {
-	code, _, err := transformSourceResult(filename, source, commonJS)
+	code, _, err := transformSourceResult(filename, source, commonJS, false)
 	return code, err
 }
 
 // transformSourceResult is transformSource and keeps tsgo's result, whose
-// parsed source file the module compiler reuses.
-func transformSourceResult(filename, source string, commonJS bool) (string, tsgotranspile.Result, error) {
-	r, err := transpileSource(filename, source, commonJS)
+// parsed source file the module compiler reuses, and, when sourceMap is
+// true, whose SourceMap maps the code back to source.
+func transformSourceResult(filename, source string, commonJS, sourceMap bool) (string, tsgotranspile.Result, error) {
+	r, err := transpileSource(filename, source, commonJS, sourceMap)
 	if err != nil {
 		return "", r, fmt.Errorf("transform %s: %w", filepath.Base(filename), err)
 	}
@@ -73,7 +75,7 @@ func transformSourceResult(filename, source string, commonJS bool) (string, tsgo
 
 // transpileSource runs transformSource's tsgo emit, and returns its result
 // with the diagnostics.
-func transpileSource(filename, source string, commonJS bool) (tsgotranspile.Result, error) {
+func transpileSource(filename, source string, commonJS, sourceMap bool) (tsgotranspile.Result, error) {
 	module := core.ModuleKindPreserve
 	feedName := filepath.Base(filename)
 	if core.GetScriptKindFromFileName(feedName) == core.ScriptKindUnknown {
@@ -97,6 +99,7 @@ func transpileSource(filename, source string, commonJS bool) (tsgotranspile.Resu
 		Target:                 tsgoTarget(),
 		Module:                 module,
 		ExperimentalDecorators: true,
+		SourceMap:              sourceMap,
 	})
 }
 
@@ -112,7 +115,7 @@ type sourceSyntaxError struct {
 // file filename, does not parse, as transformSource transpiles it, if it
 // does not.
 func findSyntaxError(filename, source string) (sourceSyntaxError, bool) {
-	r, err := transpileSource(filename, source, true)
+	r, err := transpileSource(filename, source, true, false)
 	if err != nil {
 		return sourceSyntaxError{}, false
 	}
@@ -214,81 +217,35 @@ func (r *Runtime) goModuleCompileFunc() GoFunc {
 		if len(args) > 2 {
 			format, _ = args[2].(string)
 		}
-		// The module of a data: URL, whose file is its URL (nodecompat.go's
-		// dataModule), is JavaScript, an ES module, as its MIME type says:
-		// tsgo parses it under the name of such a file.
-		if strings.HasPrefix(filename, "data:") {
-			filename = "data.mjs"
+		c, err := compileModule(source, filename, format, false)
+		if err != nil {
+			return nil, err
 		}
-		isTS := false
-		var isESM bool
-		switch format {
-		case "commonjs":
-		case "module":
-			isESM = true
-		case "module-typescript":
-			isTS, isESM = true, true
-		case "commonjs-typescript":
-			isTS = true
-		case "typescript":
-			isTS = true
-			isESM = esmImportRe.MatchString(source) || importcall.UsesImportMeta(source, filename)
-		default:
-			isESM = esmImportRe.MatchString(source) || importcall.UsesImportMeta(source, filename)
+		if found := c.syntaxError; found != nil {
+			return []any{found.message, "syntax-error", found.line, found.startColumn, found.endColumn, c.esm}, nil
 		}
-		outFormat := "commonjs"
-		awaitLine, awaitColumn, hasAwait := 0, 0, false
-		if isESM {
-			outFormat = "module"
-			awaitLine, awaitColumn, hasAwait = tsgotranspile.TopLevelAwaitLocation(source, filename)
-			if hasAwait {
-				outFormat = "module-async"
-			}
+		// The wrapper's script is named by the module's URL, for an ES
+		// module (args[3]), or by its file (compileModuleFunction).
+		scriptName := filename
+		if c.esm && len(args) > 3 {
+			scriptName, _ = args[3].(string)
 		}
-
-		// import() calls are rewritten before tsgo, whose CommonJS emit would
-		// make them require() calls, and so is an ES module's import.meta,
-		// which the module's wrapper binds (compileModuleFunction).
-		var code string
-		if isESM {
-			marked := source
-			if hasAwait {
-				marked = tsgotranspile.MarkTopLevelAwaits(source, filename, "__ramuneAwaitMark")
-			}
-			code = importcall.RewriteModule(marked, filename, "")
-		} else {
-			code = importcall.Rewrite(source, filename)
-		}
-		// One tsgo pass covers both TS type-stripping and ESM->CJS conversion.
-		var transpiled tsgotranspile.Result
-		if isTS || isESM {
-			var err error
-			transformInput := code
-			if isESM {
-				// A module whose only module syntax is top-level await has no
-				// import or export declaration for tsgo's external-module
-				// detection. The empty export only makes that detection
-				// explicit; it exports no name.
-				transformInput += "\nexport {};"
-			}
-			code, transpiled, err = transformSourceResult(filename, transformInput, true)
-			if err != nil {
-				// A source that does not parse is a SyntaxError, as the
-				// engine's for a CommonJS module, where it is in the source.
-				if found, ok := findSyntaxError(filename, source); ok {
-					return []any{found.message, "syntax-error", found.line, found.startColumn, found.endColumn, isESM}, nil
+		var transform func() (string, *positionMap)
+		if c.transformed {
+			transform = func() (string, *positionMap) {
+				again, err := compileModule(source, filename, format, true)
+				if err != nil || again.syntaxError != nil {
+					return "", nil
 				}
-				return nil, err
+				return again.code, again.positions
 			}
 		}
-
-		// The code is a function body in the module wrapper, where a
-		// hashbang is not valid syntax.
-		result := []any{hashbangToComment(code), outFormat}
-		if isESM {
+		r.sourceMaps.register(scriptName, source, c.code, -1, transform)
+		result := []any{c.code, c.format}
+		if c.esm {
 			// The module requests, which the loader links and evaluates
 			// before the module (linkModuleGraph in nodecompat.go).
-			requests := importcall.ModuleRequestsFromSourceFile(transpiled.SourceFile)
+			requests := importcall.ModuleRequestsFromSourceFile(c.transpiled.SourceFile)
 			if requests == nil {
 				requests = importcall.ModuleRequests(source, filename)
 			}
@@ -297,12 +254,128 @@ func (r *Runtime) goModuleCompileFunc() GoFunc {
 				list[i] = []any{request.Specifier, request.Attributes}
 			}
 			result = append(result, list)
-			if hasAwait {
-				result = append(result, []any{awaitLine, awaitColumn})
+			if c.format == "module-async" {
+				result = append(result, []any{c.awaitLine, c.awaitColumn})
 			}
 		}
 		return result, nil
 	}
+}
+
+// compiledModule is the source of a module compiled for the module
+// wrapper (compileModule).
+type compiledModule struct {
+	// code is the wrapper's body, and format "commonjs", "module" or
+	// "module-async" (an ES module with top-level await, whose first
+	// await is at awaitLine and awaitColumn).
+	code                   string
+	format                 string
+	esm                    bool
+	awaitLine, awaitColumn int
+	// transpiled is tsgo's result, when tsgo ran.
+	transpiled tsgotranspile.Result
+	// transformed reports whether code is not the source as it is, and
+	// positions, which compileModule makes when asked, maps it back.
+	transformed bool
+	positions   *positionMap
+	// syntaxError is where a source that does not parse fails.
+	syntaxError *sourceSyntaxError
+}
+
+// compileModule compiles source, the source of a module of the file
+// filename, in format, the format of Node's loader ('commonjs', 'module',
+// 'commonjs-typescript', 'module-typescript', 'typescript', or empty, which
+// the source tells), for the module wrapper (compileModuleFunction in
+// nodecompat.go). With positions, it also maps the code's positions back
+// to the source's; the code is the same either way.
+func compileModule(source, filename, format string, positions bool) (compiledModule, error) {
+	// The module of a data: URL, whose file is its URL (nodecompat.go's
+	// dataModule), is JavaScript, an ES module, as its MIME type says:
+	// tsgo parses it under the name of such a file.
+	if strings.HasPrefix(filename, "data:") {
+		filename = "data.mjs"
+	}
+	var c compiledModule
+	isTS := false
+	switch format {
+	case "commonjs":
+	case "module":
+		c.esm = true
+	case "module-typescript":
+		isTS, c.esm = true, true
+	case "commonjs-typescript":
+		isTS = true
+	case "typescript":
+		isTS = true
+		c.esm = esmImportRe.MatchString(source) || importcall.UsesImportMeta(source, filename)
+	default:
+		c.esm = esmImportRe.MatchString(source) || importcall.UsesImportMeta(source, filename)
+	}
+	c.format = "commonjs"
+	hasAwait := false
+	if c.esm {
+		c.format = "module"
+		c.awaitLine, c.awaitColumn, hasAwait = tsgotranspile.TopLevelAwaitLocation(source, filename)
+		if hasAwait {
+			c.format = "module-async"
+		}
+	}
+
+	// import() calls are rewritten before tsgo, whose CommonJS emit would
+	// make them require() calls, and so is an ES module's import.meta,
+	// which the module's wrapper binds (compileModuleFunction). Each
+	// rewrite reports its edits, which map positions back.
+	marked := source
+	var markEdits, rewriteEdits []sourcemap.Edit
+	if hasAwait {
+		marked, markEdits = tsgotranspile.MarkTopLevelAwaitsWithEdits(source, filename, "__ramuneAwaitMark")
+	}
+	var rewritten string
+	if c.esm {
+		rewritten, rewriteEdits = importcall.RewriteModuleWithEdits(marked, filename, "")
+	} else {
+		rewritten, rewriteEdits = importcall.RewriteWithEdits(marked, filename)
+	}
+	// One tsgo pass covers both TS type-stripping and ESM->CJS conversion.
+	code := rewritten
+	if isTS || c.esm {
+		transformInput := rewritten
+		if c.esm {
+			// A module whose only module syntax is top-level await has no
+			// import or export declaration for tsgo's external-module
+			// detection. The empty export only makes that detection
+			// explicit; it exports no name.
+			transformInput += "\nexport {};"
+		}
+		var err error
+		code, c.transpiled, err = transformSourceResult(filename, transformInput, true, positions)
+		if err != nil {
+			// A source that does not parse is a SyntaxError, as the
+			// engine's for a CommonJS module, where it is in the source.
+			if found, ok := findSyntaxError(filename, source); ok {
+				c.syntaxError = &found
+				return c, nil
+			}
+			return c, err
+		}
+	}
+
+	// The code is a function body in the module wrapper, where a hashbang
+	// is not valid syntax. The comment it becomes has the hashbang's
+	// length, so it moves no position.
+	c.code = hashbangToComment(code)
+	c.transformed = isTS || c.esm || len(rewriteEdits) != 0 || len(markEdits) != 0
+	if positions && c.transformed {
+		var undo []*sourcemap.EditMap
+		if len(rewriteEdits) != 0 {
+			undo = append(undo, sourcemap.NewEditMap(marked, rewritten, rewriteEdits))
+		}
+		if len(markEdits) != 0 {
+			undo = append(undo, sourcemap.NewEditMap(source, marked, markEdits))
+		}
+		c.positions = newPositionMap(source, c.code, c.transpiled.SourceMap, undo)
+	}
+	return c, nil
 }
 
 // goCJSParseFunc returns __go_cjs_parse(path, imported), which reads the file

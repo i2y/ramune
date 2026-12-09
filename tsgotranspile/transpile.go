@@ -28,14 +28,17 @@ import (
 // Options controls a single Transpile call. Every caller in Ramune picks
 // Target / Module deliberately per backend, so there is no default.
 type Options struct {
-	FileName               string            // defaults to "input.ts"
-	Target                 core.ScriptTarget // ScriptTargetESNext / ES2017 / ...
-	Module                 core.ModuleKind   // usually ModuleKindCommonJS
-	JSX                    core.JsxEmit      // JsxEmitPreserve / JsxEmitReact / ...
-	JsxFactory             string            // e.g. "__jsx"; paired with JsxEmitReact
-	JsxFragmentFactory     string            // e.g. "__Fragment"; paired with JsxEmitReact
-	RemoveComments         bool
-	InlineSourceMap        bool
+	FileName           string            // defaults to "input.ts"
+	Target             core.ScriptTarget // ScriptTargetESNext / ES2017 / ...
+	Module             core.ModuleKind   // usually ModuleKindCommonJS
+	JSX                core.JsxEmit      // JsxEmitPreserve / JsxEmitReact / ...
+	JsxFactory         string            // e.g. "__jsx"; paired with JsxEmitReact
+	JsxFragmentFactory string            // e.g. "__Fragment"; paired with JsxEmitReact
+	RemoveComments     bool
+	InlineSourceMap    bool
+	// SourceMap makes Transpile return the output's source map in
+	// Result.SourceMap, without the sourceMappingURL comment in Result.JS.
+	SourceMap              bool
 	ExperimentalDecorators bool
 	EmitDecoratorMetadata  bool
 }
@@ -44,7 +47,10 @@ type Options struct {
 // errors and emitter diagnostics; semantic (type-check) diagnostics are
 // intentionally omitted - use `ramune check` for that.
 type Result struct {
-	JS          string
+	JS string
+	// SourceMap is the source map of JS, as JSON, when Options.SourceMap is
+	// true. It is empty otherwise.
+	SourceMap   string
 	Diagnostics []*ast.Diagnostic
 	// SourceFile is the parsed input. Callers that need module syntax facts
 	// can read them from this parse instead of parsing the source again.
@@ -142,6 +148,9 @@ func (t *Transpiler) Transpile(source string, opts Options) (Result, error) {
 		co.InlineSourceMap = core.TSTrue
 		co.InlineSources = core.TSTrue
 	}
+	if opts.SourceMap {
+		co.SourceMap = core.TSTrue
+	}
 	if opts.ExperimentalDecorators {
 		co.ExperimentalDecorators = core.TSTrue
 	}
@@ -179,7 +188,13 @@ func (t *Transpiler) Transpile(source string, opts Options) (Result, error) {
 
 	var wmu sync.Mutex
 	outputs := map[string]string{}
-	writeFile := func(name string, text string, _ *compiler.WriteFileData) error {
+	writeFile := func(name string, text string, data *compiler.WriteFileData) error {
+		if data != nil && data.SourceMapUrlPos >= 0 && data.SourceMapUrlPos <= len(text) {
+			// The map goes to its own in-memory file. The comment would only
+			// tell a disk loader where that file is, and nothing follows it,
+			// so removing it moves no position the map describes.
+			text = text[:data.SourceMapUrlPos]
+		}
 		wmu.Lock()
 		outputs[name] = text
 		wmu.Unlock()
@@ -197,15 +212,17 @@ func (t *Transpiler) Transpile(source string, opts Options) (Result, error) {
 		diags = append(diags, emitResult.Diagnostics...)
 	}
 
-	var js string
+	var js, sourceMap string
 	for name, text := range outputs {
 		ext := strings.ToLower(filepath.Ext(name))
 		if ext == ".js" || ext == ".jsx" || ext == ".mjs" || ext == ".cjs" {
 			js = text
+		} else if ext == ".map" {
+			sourceMap = text
 		}
 	}
 
-	return Result{JS: js, Diagnostics: diags, SourceFile: target}, nil
+	return Result{JS: js, SourceMap: sourceMap, Diagnostics: diags, SourceFile: target}, nil
 }
 
 // defaultTranspiler is the singleton used by the package-level Transpile

@@ -71,8 +71,15 @@ function setFunctionName(fn, name) {
 
 // The trace Ekuma recorded for the error object error, as its stack getter
 // formats it (undefined for an object that is not an error).
+// positionMapper, which the runtime sets (setPositionMapper), maps the
+// frames of a trace in the scripts it compiled (modules, TypeScript, the
+// wrappers around them) back to their sources' lines and columns, which
+// V8's frames show (sourcemap_runtime.go).
+var positionMapper;
 function rawStack(error) {
-	return reflectApply(nativeStackGetter, error, []);
+	var trace = reflectApply(nativeStackGetter, error, []);
+	if (positionMapper !== undefined && typeof trace === 'string') trace = positionMapper(trace);
+	return trace;
 }
 
 // The beginning of the script names of the runtime's scripts that change a
@@ -465,8 +472,10 @@ objectDefineProperty(ErrorPrototype, 'stack', {
 
 if (exposeHooks) {
 	// For the runtime's own JavaScript, which takes them when it starts
-	// (inspect_shims.js, console_runtime.js): Ekuma's trace of an error, and
-	// Node's prepareStackTraceCallback (internalBinding('errors')).
+	// (inspect_shims.js, console_runtime.js, nodecompat.go): Ekuma's trace
+	// of an error, Node's prepareStackTraceCallback
+	// (internalBinding('errors')), and the mapper of transformed scripts'
+	// positions.
 	objectDefineProperty(global, '__ramuneStackTrace', {
 		__proto__: null,
 		value: {
@@ -474,6 +483,9 @@ if (exposeHooks) {
 			rawStack: rawStack,
 			setPrepareStackTraceCallback: function setPrepareStackTraceCallback(callback) {
 				prepareStackTraceCallback = typeof callback === 'function' ? callback : undefined;
+			},
+			setPositionMapper: function setPositionMapper(mapper) {
+				positionMapper = typeof mapper === 'function' ? mapper : undefined;
 			},
 		},
 		writable: true,

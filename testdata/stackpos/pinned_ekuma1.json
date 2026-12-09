@@ -1,0 +1,45 @@
+{
+  "1": {
+    "result": [
+      [
+        "at d (<url>/lib.mjs:1:38)",
+        "at <url>/entry.mjs:3:24"
+      ],
+      [
+        "at Object.f (<url>/lib.mjs:2:30)",
+        "at <url>/entry.mjs:3:32"
+      ],
+      [
+        "at f (<url>/lib.mjs:2:30)",
+        "at <url>/entry.mjs:3:37"
+      ],
+      [
+        "at f (<url>/lib.mjs:2:30)",
+        "at <url>/entry.mjs:4:11"
+      ]
+    ],
+    "reason": "Names and a parenthesized callee, not positions. V8 gives a module namespace object the type name Module, which its method frames show (at Module.f); the loader's namespaces are objects (at Object.f). For a callee in parentheses, (0, ns.f)(), V8's position is the arguments' opening parenthesis and Ekuma's the callee's closing one, in code that runs as it is too."
+  },
+  "6": {
+    "result": [
+      "at f (<dir>/entry.cts:4:10)",
+      "at Object.<anonymous> (<dir>/entry.cts:6:27)"
+    ],
+    "reason": "Node names the script of a TypeScript module by its file URL, which its type stripping appends as a sourceURL comment, so a CommonJS .cts module's frames show file:// URLs; Ramune names a CommonJS module's script by its path, as Node does a JavaScript one's."
+  },
+  "8": {
+    "result": [
+      [
+        "at <url>/entry.mjs:1:72"
+      ],
+      [
+        "at <url>/entry.mjs:2:54"
+      ],
+      [
+        "at <url>/entry.mjs:3:37",
+        "at <url>/entry.mjs:3:27"
+      ]
+    ],
+    "reason": "Node's timers call a callback as the _onTimeout method of its Timeout, whose frame V8 names Timeout._onTimeout; Ramune's call it as a function. The positions are Node's."
+  }
+}

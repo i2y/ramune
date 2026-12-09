@@ -528,14 +528,19 @@ func runCmd(args []string) {
 	}
 
 	// An ES module entry is the module loader's. TypeScript's module
-	// formats stay TypeScript for it (the loader compiles them); only
-	// TypeScript's CommonJS files are transpiled here.
-	esm := false
-	async := false
+	// formats stay TypeScript for it (the loader compiles them), and the
+	// runtime compiles a CommonJS file from its source (runmain.File).
+	// Only the code of the multi-worker server and of standard input is
+	// compiled here.
+	var esm bool
 	if isTypeScript(filename) {
-		if modformat.IsTypeScriptModule(filename, code) {
-			esm = true
-		} else {
+		esm = modformat.IsTypeScriptModule(filename, code)
+	} else {
+		esm = modformat.IsESM(filename, code)
+	}
+	async := false
+	if !esm && (workers > 0 || filename == "-") {
+		if isTypeScript(filename) {
 			rewritten := importcall.Rewrite(string(code), filename)
 			code, err = transformTypeScript(filename, []byte(rewritten))
 			if err != nil {
@@ -543,11 +548,6 @@ func runCmd(args []string) {
 				os.Exit(1)
 			}
 		}
-	}
-	if !esm {
-		esm = modformat.IsESM(filename, code)
-	}
-	if !esm {
 		code = []byte(importcall.Rewrite(string(code), filename))
 		async = tsgotranspile.HasTopLevelAwait(string(originalCode), filename)
 	}
@@ -631,7 +631,7 @@ func runCmd(args []string) {
 	// Single runtime execution: the program runs as Node.js runs a main
 	// script (process's beforeExit and exit events, process.exitCode, and
 	// an uncaught exception ending it with its exit code).
-	kind, name := runmain.Main, filename
+	kind, name, entry := runmain.Main, filename, code
 	if esm {
 		kind = runmain.Module
 		if filename == "-" {
@@ -639,8 +639,13 @@ func runCmd(args []string) {
 		}
 	} else if filename == "-" {
 		kind = runmain.Stdin
+	} else {
+		// The runtime compiles a file's CommonJS entry from its source, as
+		// RunFile does, so that its stack frames show the source's
+		// positions.
+		kind, entry = runmain.File, originalCode
 	}
-	exitCode, err := runmain.Run(rt, name, string(code), kind, async)
+	exitCode, err := runmain.Run(rt, name, string(entry), kind, async)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)

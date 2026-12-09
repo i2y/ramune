@@ -46,6 +46,17 @@ func init() {
 			return 1, fmt.Errorf("ramune: runmain: %T is not a *ramune.Runtime", rt)
 		}
 		entry, shape := entrySource(code, async)
+		var positions *entryPositions
+		if kind == runmain.File {
+			// The source of a CommonJS file, compiled as RunFile compiles
+			// one.
+			compiled, compiledAsync, _, err := compileCommonJSEntry(filename, code, false)
+			if err != nil {
+				return 1, err
+			}
+			entry, shape = entrySource(compiled, compiledAsync)
+			positions = commonJSEntryPositions(filename, code, compiled)
+		}
 		if kind == runmain.Module {
 			// An ES module entry is the loader's. The source is for an
 			// entry that has no file (standard input).
@@ -53,7 +64,7 @@ func init() {
 		}
 		var start func(*Value) error
 		switch kind {
-		case runmain.Main:
+		case runmain.Main, runmain.File:
 			start = startProgramAs("main", filename)
 		case runmain.Module:
 			start = startProgramAs("esm", filename)
@@ -67,19 +78,19 @@ func init() {
 		default:
 			return 1, fmt.Errorf("ramune: runmain: unknown kind %d", kind)
 		}
-		return r.runProcessProgram(start, filename, entry, shape)
+		return r.runProcessProgram(start, filename, entry, shape, positions)
 	}
 }
 
 // runProcessProgram runs a program in r as the process's program, as the
 // ramune command and RunProgram run one (runProgram's arguments), and
 // returns its exit code and an error it did not report on the console.
-func (r *Runtime) runProcessProgram(start func(*Value) error, name, entry, shape string) (int, error) {
+func (r *Runtime) runProcessProgram(start func(*Value) error, name, entry, shape string, positions *entryPositions) (int, error) {
 	// While the program runs, its process ends as Node's does on a signal
 	// no script listens for (SignalExit).
 	disarm := armSignalExit()
 	defer disarm()
-	exitCode, _, err := r.runProgram(context.Background(), start, name, entry, shape)
+	exitCode, _, err := r.runProgram(context.Background(), start, name, entry, shape, positions)
 	// The process exits once the program ends. As Node does when the
 	// process exits (ResetStdio), the terminal gets back its mode and
 	// standard input its blocking mode, after the program's read handles
@@ -150,7 +161,9 @@ var errProgramRunning = errors.New("ramune: a program is already running in this
 // program, with the exit code it decided, and runProgram returns it as
 // uncaught: it was reported on the console. A worker's program ends when
 // the worker stops, with the exit code the worker decides (worker.go).
-func (r *Runtime) runProgram(ctx context.Context, start func(api *Value) error, name, entry, shape string) (code int, uncaught *JSError, err error) {
+// positions, when the entry's code is not its source, maps the entry's
+// frames back to the source.
+func (r *Runtime) runProgram(ctx context.Context, start func(api *Value) error, name, entry, shape string, positions *entryPositions) (code int, uncaught *JSError, err error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	p := &program{cancel: cancel}
@@ -196,6 +209,9 @@ func (r *Runtime) runProgram(ctx context.Context, start func(api *Value) error, 
 		// entry reports its own exceptions, as uncaught.
 		var arg any = entry
 		if shape != entryScript {
+			if positions != nil {
+				r.sourceMaps.register(name, positions.source, positions.code, len(entryPrefix(shape == entryAsync)), positions.transform)
+			}
 			var fn *Value
 			r.dispatch(func() {
 				fn, _ = r.evalNamedLocked(entry, name)

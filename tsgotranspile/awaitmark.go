@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/i2y/ramune/internal/sourcemap"
 	"github.com/i2y/ramune/internal/tsgo/ast"
 	"github.com/i2y/ramune/internal/tsgo/core"
 	"github.com/i2y/ramune/internal/tsgo/parser"
@@ -19,8 +20,16 @@ import (
 // loader's pending-await recorder. A source containing binding already, or
 // one that does not parse, is returned unchanged.
 func MarkTopLevelAwaits(source, fileName, binding string) string {
+	marked, _ := MarkTopLevelAwaitsWithEdits(source, fileName, binding)
+	return marked
+}
+
+// MarkTopLevelAwaitsWithEdits is MarkTopLevelAwaits and reports its
+// insertions, in increasing order of offset, for mapping positions in the
+// marked source back to the source.
+func MarkTopLevelAwaitsWithEdits(source, fileName, binding string) (string, []sourcemap.Edit) {
 	if !strings.Contains(source, "await") || strings.Contains(source, binding) {
-		return source
+		return source, nil
 	}
 	scriptKind := core.GetScriptKindFromFileName(fileName)
 	if scriptKind == core.ScriptKindUnknown || scriptKind == core.ScriptKindJSON {
@@ -38,7 +47,7 @@ func MarkTopLevelAwaits(source, fileName, binding string) string {
 		},
 	}, source, scriptKind)
 	if len(file.Diagnostics()) != 0 {
-		return source
+		return source, nil
 	}
 
 	type awaitEdit struct {
@@ -100,7 +109,7 @@ func MarkTopLevelAwaits(source, fileName, binding string) string {
 	}
 	visit(file.AsNode())
 	if len(edits) == 0 {
-		return source
+		return source, nil
 	}
 
 	// Apply edits from the end so positions of earlier ones stay valid. The
@@ -113,9 +122,10 @@ func MarkTopLevelAwaits(source, fileName, binding string) string {
 		return edits[i].keywordEnd > edits[j].keywordEnd
 	})
 	out := source
+	positionEdits := make([]sourcemap.Edit, 0, len(edits)*2)
 	for _, edit := range edits {
 		if edit.keywordEnd > edit.exprStart || edit.exprStart > edit.exprEnd || edit.exprEnd > len(out) {
-			return source
+			return source, nil
 		}
 		open := " (" + binding + "(" + fmt.Sprintf("%d", edit.line) + "," + fmt.Sprintf("%d", edit.column) + "),"
 		// Positions are in the original source. Applying from the end means
@@ -124,6 +134,15 @@ func MarkTopLevelAwaits(source, fileName, binding string) string {
 		// before the outer insertion at the same end.
 		out = out[:edit.exprEnd] + ")" + out[edit.exprEnd:]
 		out = out[:edit.keywordEnd] + open + out[edit.keywordEnd:]
+		positionEdits = append(positionEdits,
+			sourcemap.Edit{Start: edit.keywordEnd, End: edit.keywordEnd, Text: open},
+			sourcemap.Edit{Start: edit.exprEnd, End: edit.exprEnd, Text: ")"})
 	}
-	return out
+	sort.Slice(positionEdits, func(i, j int) bool {
+		if positionEdits[i].Start != positionEdits[j].Start {
+			return positionEdits[i].Start < positionEdits[j].Start
+		}
+		return len(positionEdits[i].Text) > len(positionEdits[j].Text)
+	})
+	return out, positionEdits
 }

@@ -392,6 +392,7 @@ func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerO
 	// (internal/importcall).
 	kind, name, script, shape := "eval", "[worker eval]", importcall.Rewrite(opts.Code, ""), entryScript
 	argvName := name
+	var positions *entryPositions
 	if !opts.Eval {
 		// process.argv[1] is the file name the Worker was given, and the
 		// main module its real path, as in Node.
@@ -406,12 +407,12 @@ func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerO
 			}
 		} else if compiled, asyncEntry, esm, err := compileRunFile(name, source); err != nil {
 			fail(err.Error(), "")
+		} else if esm {
+			kind = "esm"
+			script, shape = string(source), entryScript
 		} else {
 			script, shape = entrySource(compiled, asyncEntry)
-			if esm {
-				kind = "esm"
-				script, shape = string(source), entryScript
-			}
+			positions = commonJSEntryPositions(name, string(source), compiled)
 		}
 	}
 	if !self.halted.Load() {
@@ -430,7 +431,7 @@ func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerO
 			}
 			return v.Close()
 		}
-		if exitCode, _, err := rt.runProgram(ctx, start, name, script, shape); err == nil && !self.halted.Load() {
+		if exitCode, _, err := rt.runProgram(ctx, start, name, script, shape, positions); err == nil && !self.halted.Load() {
 			self.decideExitCode(exitCode)
 		}
 	}

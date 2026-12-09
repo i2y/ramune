@@ -12,10 +12,15 @@ const (
 	// Stdin is a CommonJS script read from standard input, which runs as
 	// Node.js runs the script it reads from standard input.
 	Stdin
+	// File is the source of a CommonJS file, which becomes the main module.
+	// The runtime compiles it as RunFile compiles a CommonJS entry, and its
+	// stack frames show the source's positions.
+	File
 )
 
 // Run is set by package ramune. It runs code, the compiled code of a
-// CommonJS entry or the source of an ES module entry of the file filename,
+// CommonJS entry (Main), the source of a CommonJS file (File) or the
+// source of an ES module entry of the file filename,
 // in rt, a *ramune.Runtime made with NodeCompat, as Node.js runs a
 // main script, and returns the program's exit code. async reports whether
 // code has top-level await. err is an error Run did not report on the
