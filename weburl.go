@@ -649,6 +649,45 @@ func parseOpaqueHost(input string) (string, error) {
 	return percentEncodeString(input, urlEncodeC0), nil
 }
 
+// parseDomain is the URL Standard's domain parser with beStrict false. An
+// ASCII domain is returned ASCII-lowercased whatever UTS #46 says of it
+// (its strict ToASCII only reports a validation error), so the parser and
+// domain to Unicode roundtrip on input such as xn--8i7caa; any other
+// domain goes through UTS #46 ToASCII. The forbidden domain code points
+// fail either.
+func parseDomain(domain string) (string, error) {
+	var result string
+	if isASCIIString(domain) {
+		result = strings.ToLower(domain)
+	} else {
+		for _, label := range strings.Split(domain, ".") {
+			if len(label) >= 4 && strings.EqualFold(label[:4], "xn--") {
+				if unicodeLabel, err := idna.Punycode.ToUnicode(label); err == nil && len(unicodeLabel) >= 4 && strings.HasPrefix(unicodeLabel, "xn--") {
+					return "", fmt.Errorf("invalid A-label")
+				}
+			}
+		}
+		var err error
+		if result, err = urlIDNAProfile.ToASCII(domain); err != nil {
+			return "", err
+		}
+	}
+	if result == "" {
+		return "", fmt.Errorf("empty domain")
+	}
+	return result, nil
+}
+
+// isASCIIString reports whether s has only ASCII code points.
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 func parseHost(input string, special bool) (string, error) {
 	if strings.HasPrefix(input, "[") {
 		return parseIPv6Host(input)
@@ -660,18 +699,8 @@ func parseHost(input string, special bool) (string, error) {
 		return "", fmt.Errorf("empty special host")
 	}
 	decoded := percentDecodeUTF8(input)
-	for _, label := range strings.Split(decoded, ".") {
-		if len(label) >= 4 && strings.EqualFold(label[:4], "xn--") {
-			if unicodeLabel, err := idna.Punycode.ToUnicode(label); err == nil && len(unicodeLabel) >= 4 && strings.HasPrefix(unicodeLabel, "xn--") {
-				return "", fmt.Errorf("invalid A-label")
-			}
-		}
-	}
-	ascii, err := urlIDNAProfile.ToASCII(decoded)
-	if err != nil || ascii == "" {
-		if err == nil {
-			err = fmt.Errorf("empty domain")
-		}
+	ascii, err := parseDomain(decoded)
+	if err != nil {
 		return "", err
 	}
 	for _, r := range ascii {

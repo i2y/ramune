@@ -2126,8 +2126,9 @@ module.exports = [
       symbol: [symbol(() => url.domainToASCII(Symbol('s'))), symbol(() => url.domainToUnicode(Symbol('s')))],
     };
   },
-  // Labels that begin with xn-- but are not valid Punycode, which Node's URL
-  // parser takes as they are (pinned: the URL Standard rejects them).
+  // Labels that begin with xn-- but are not valid Punycode: the URL
+  // Standard's domain parser returns an ASCII domain lowercased whatever
+  // UTS #46 says of it, as Node's URL parser does.
   () => ['xn--abc', 'xn--abc.com', 'xn--', 'xn--a', 'xn--zn7c.com', 'xn--0.com', 'xn--a-yoc'].map((domain) => ({
     domain,
     ascii: attempt(() => url.domainToASCII(domain)),
