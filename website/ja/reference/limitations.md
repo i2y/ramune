@@ -28,6 +28,8 @@ N-API とネイティブアドオンには対応していません。`.node` の
 
 Windows には JSC のエンジンがありません。Windows のビルドは、既定のエンジンである Ekuma で動きます。
 
+システムのエラーには、Windows の Node.js と同じく、libuv が Windows で付けるコードが付きます。たとえば、ファイルがないときは `ENOENT` で、`errno` は -4058 です。`os.userInfo()` の `uid` と `gid` は -1、`shell` は `null` で、これも Windows の Node.js と同じです。
+
 ### JSC での複数ワーカーのスケーリング {#multi-worker-scaling-on-jsc}
 
 macOS では、JSC の JIT の競合と purego の FFI のオーバーヘッドのため、3〜4 ワーカーあたりでスケーリングが頭打ちになります。Linux（`libjavascriptcoregtk`）では違う結果になるかもしれません。
@@ -36,7 +38,6 @@ macOS では、JSC の JIT の競合と purego の FFI のオーバーヘッド�
 
 Ekuma には JIT がないので、CPU 負荷の高い JavaScript は JSC より遅くなります（「[性能](performance.md#ekuma-backend-no-jit-pure-go)」を参照）。ほかに次の制限があります。
 
-- `Intl` はありません。Ramune は、Ekuma のオプションの `intl` パッケージ（リンクすると約 9MB 増える）をリンクしていません。
 - `WebAssembly` は wazero のインタプリタで動き、JSC より数十倍遅くなります。
 - WebAssembly には、共有メモリも `Memory.prototype.toResizableBuffer()` もありません。どちらにも、モジュールのメモリを共有するバッファが必要ですが、Ekuma はそれを作れません。
 - `ResourceLimits` で効くのは `MaxExecutionTime` だけです。メモリ、スタック、GC の制限は無視されます。

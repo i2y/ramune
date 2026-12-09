@@ -15,10 +15,10 @@ Ramune は Node.js のコアモジュールの大部分を備えているので�
 | `path` | 100% | Node 自身の `lib/path.js`（`posix`、`win32`、`matchesGlob`） |
 | `zlib` | 90% | Node 自身の `lib/zlib.js` を、Go に翻訳した zlib 1.4 の上で動かす。Brotli はカスタム辞書なし。zstd と ZIP API はない |
 | `fs` | 95% | macOS と Linux では、Node 自身の `lib/fs.js` と `fs/promises` を、Go に翻訳した libuv のファイルシステムの上で動かす。`fs.watch` は kqueue か inotify を使う。`openAsBlob` はファイルを一度に読み込む。Windows の実装はこれより小さい |
-| `os` | 95% | Node 自身の `lib/os.js` を、Go に翻訳した libuv 1.52.1 のコードの上で動かす。macOS と Linux で、メモリ、CPU、ネットワークインターフェース、ロードアベレージ、ユーザーデータベース、優先度、並列度を扱える。`os.constants` は Node と同じ |
+| `os` | 95% | Node 自身の `lib/os.js` を、Go に翻訳した libuv 1.52.1 のコードの上で動かす。macOS と Linux で、メモリ、CPU、ネットワークインターフェース、ロードアベレージ、ユーザーデータベース、優先度、並列度を扱える。Windows でも `userInfo()`、`networkInterfaces()`、優先度は Node と同じ。`os.constants` は Node と同じ |
 | `child_process` | 90% | `exec`、`execFile`、`spawnSync`、`execSync`、`execFileSync` は Node のもの。`options.stdio` も Node と同じで、pipe、ignore、inherit、ディスクリプタ番号、ディスクリプタを持つストリームを指定できる。ただし `'ipc'` はなく（fork もない）、`spawn` の stdio で最初の 3 つより後ろはパイプにできない。環境変数（`options.env` か `process.env`）と、その `PATH` からコマンドを探す方法は Node と同じ。`kill` はシグナルを送り、`exit` と `close` のイベントはプロセスを終わらせたシグナルを伝える |
 | `events` | 95% | Node 自身の `lib/events.js` |
-| `crypto` | 85% | `crypto.subtle` を含む |
+| `crypto` | 90% | Node 自身の `lib/crypto.js` と `internal/crypto` を Go の上で動かす。ハッシュ、HMAC、乱数、鍵導出関数、共通鍵暗号と AEAD、`KeyObject`、鍵の生成、署名、RSA 暗号、Diffie-Hellman と ECDH を扱い、非同期のジョブは libuv と同じ形のスレッドプールで動く。`crypto.subtle` は Ramune 自身の WebCrypto。X.509 証明書、`parsePKCS12`、KEM のカプセル化はなく、Go が実装していないアルゴリズム（Ed448、X448、ML-KEM-512、SLH-DSA、secp256k1、brainpool 曲線）もない |
 | `url` | 95% | Node 自身の `lib/url.js` を、Ramune の WHATWG URL の上で動かす |
 | `stream` | 95% | Node 自身の `lib/stream.js` と内部のストリーム |
 | `Buffer` | 99% | Node 自身の `lib/buffer.js` と `string_decoder` |
@@ -38,11 +38,11 @@ Ramune は Node.js のコアモジュールの大部分を備えているので�
 | `process` | 92% | Node のスレッドごとの process メソッド：`hrtime`、`cpuUsage`、`threadCpuUsage`、`resourceUsage`、エンジンのヒープ統計を使う `memoryUsage`（JavaScriptCore はそのためにヒープのオブジェクトを数えるので、100 万オブジェクトあたり約 20 ms かかる。`memoryUsage.rss()` は軽いまま）、`execve`、`loadEnvFile`、`SIGABRT` による abort、`debugProcess`、`ppid`、`title`、資格情報、ワーカーでは使えない操作の扱い。stdin は Node と同じ方法で作られる。シグナルのイベントと `process.kill`、終了のイベント、`env`、`cwd`、`chdir`、`umask` は Node と同じ。`hrtime` は単調に増える。report、inspector、アドオンはない |
 | `dgram` | 70% | UDP |
 | `async_hooks` | 基本機能のみ | `AsyncLocalStorage` |
-| `tty` | 85% | `isatty`、`setRawMode` を持つ `ReadStream`（libuv の raw モードと io モードを使い、ストリームを閉じるかプログラムが終わると元に戻す）、`WriteStream` |
+| `tty` | 85% | `isatty`、`setRawMode` を持つ `ReadStream`（libuv の raw モードと io モードを使い、ストリームを閉じるかプログラムが終わると元に戻す）、Node と同じ `getColorDepth()` と `hasColors()` を持つ `WriteStream` |
 | `module` | | Node の `Module` クラスと CommonJS ローダー。`require` と `import()` は `Module._load`、`_resolveFilename`、`_extensions`、`wrap`、`_compile` を通して読み込むので、スクリプトがこれらを置き換えられる（pirates、module-alias、require-in-the-middle はそうしている）。`builtinModules`、`createRequire`、`findPackageJSON`、`require.main`。解決は Node のローダーと同じ（exports、imports、条件、パターン、シンボリックリンク）。`require` では ESM を CJS に変換する。`import()` で読み込む CommonJS モジュールの名前付きエクスポートは、Node の字句解析器（merve を Go に翻訳したもの）が見つけたものになる。`registerHooks` とソースマップの API はない |
 | `diagnostics_channel` | 95% | Node 自身の `lib/diagnostics_channel.js`。ネイティブのチャネルはない |
 | `punycode` | 100% | Node 自身の `lib/punycode.js` |
-| `console` | 95% | Node 自身の `Console` クラス。グローバルの console は Console Standard のとおりに書式を整え、Node と同じく `process.stdout` を通して書き出し、診断チャネルに発行する。Map や Set のイテレータを `console.table` に渡しても、要素は表に出ない |
+| `console` | 95% | Node 自身の `Console` クラス。グローバルの console は Console Standard のとおりに書式を整え、Node と同じく `process.stdout` を通して書き出し、診断チャネルに発行し、色を付けるかどうかを決める。Map や Set のイテレータを `console.table` に渡しても、要素は表に出ない |
 
 ## ストリームのクラスを使う {#use-stream-classes}
 
@@ -99,7 +99,9 @@ const utils = require('./utils.ts');        // TypeScript の型を除去
 const pkg = require('some-package');        // node_modules から解決
 ```
 
-ESM かどうかは、拡張子 `.mjs`、`package.json` の `"type": "module"`、`import`/`export` のキーワード、`import.meta` のいずれかで判定します。`.cjs` と `.cts` のファイルは CommonJS です。ESM で書いた TypeScript のファイル（`import`/`export` のある `.ts`）は、tsgo が 1 回の出力で、型の除去と ESM から CommonJS への変換をまとめて行います。モジュールは解決後の絶対パスをキーにキャッシュされます。ただし Node と同じく、クエリかフラグメントの付いた URL で import した ES モジュール（``import(`./mod.mjs?t=${Date.now()}`)``）は、別のモジュールになります。`require` 関数はモジュールごとにあるので、入れ子になった import でも相対パスを正しく解決できます。
+ESM かどうかは、拡張子 `.mjs`、`package.json` の `"type": "module"`、`import`/`export` のキーワード、`import.meta` のいずれかで判定します。`.cjs` と `.cts` のファイルは CommonJS です。ESM で書いた TypeScript のファイル（`import`/`export` のある `.ts`）は、tsgo が 1 回の出力で、型の除去と ESM から CommonJS への変換をまとめて行います。モジュールは解決後の絶対パスをキーにキャッシュされます。ただし Node と同じく、クエリかフラグメントの付いた URL で import した ES モジュール（``import(`./mod.mjs?t=${Date.now()}`)``）は、別のモジュールになります。CommonJS のモジュールはそれぞれ自分の `require` を持ち、相対パスをそのモジュールのディレクトリから解決します。
+
+Node.js と同じく、ES モジュールには `require`、`module`、`exports`、`__filename`、`__dirname` がありません。`typeof require` は `"undefined"` で、`require()` を呼ぶと `ReferenceError` になります。これらの名前の変数を、モジュールが自分で宣言することはできます。代わりに `import.meta.filename` と `import.meta.dirname` を使うか、`require` が要るなら `module.createRequire(import.meta.url)` で作ります。
 
 モジュールの解決は Node.js と同じです。`require` と `require.resolve` は Node の CommonJS ローダーに従います（`"main"`、条件とパターンを含む `"exports"` と `"imports"`、自己参照、実パスに解決するシンボリックリンク、`NODE_PATH` とグローバルフォルダ、`require.resolve` の `paths` オプション）。`import()` は Node 自身の ESM リゾルバを動かします。Ramune はアドオンを読み込めません。Node の `--no-addons` と同じく `node-addons` の条件はオフで、`.node` ファイルは `ERR_DLOPEN_DISABLED` で失敗します。Node の ESM の解決でファイルが見つからないとき、`import()` と静的な import は、`require` が試すもの、つまり拡張子の補完とディレクトリのインデックスも試します。
 
@@ -107,7 +109,7 @@ ESM かどうかは、拡張子 `.mjs`、`package.json` の `"type": "module"`�
 
 ES モジュールの `import.meta` は、Node が与えるのと同じオブジェクトで、`url`、`filename`、`dirname`、`main`（プログラムのエントリでは true）、`resolve()` を持ちます。`import()` と静的な import は、Node のローダーと同じく `data:` URL のモジュール（JavaScript と JSON）も読み込みます。
 
-`import()` と `require` が読み込む ES モジュールは、Node と同じ手順でリンクされます。どのモジュールを実行するよりも前に、import されるモジュールを深さに関係なくすべて解決し、import 属性を確かめ（JSON モジュールには `with { type: 'json' }` が必要）、ソースを解析します。そのあと各モジュールは、自分が import するモジュールの後に、順番どおり実行されます。トップレベル await を持つモジュールが待たせるのは、それを import するモジュールだけです。`require` では、import のグラフのどこかにトップレベル await を含む ES モジュールは読み込めません（`ERR_REQUIRE_ASYNC_MODULE`）。
+プログラムのエントリである ES モジュールと、`import()` と `require` が読み込む ES モジュールは、Node と同じ手順でリンクされます。どのモジュールを実行するよりも前に、import されるモジュールを深さに関係なくすべて解決し、import 属性を確かめ（JSON モジュールには `with { type: 'json' }` が必要）、ソースを解析します。そのあと各モジュールは、自分が import するモジュールの後に、順番どおり実行されます。トップレベル await を持つモジュールが待たせるのは、それを import するモジュールだけです。`require` では、import のグラフのどこかにトップレベル await を含む ES モジュールは読み込めません（`ERR_REQUIRE_ASYNC_MODULE`）。
 
 ## 次のステップ {#next-steps}
 

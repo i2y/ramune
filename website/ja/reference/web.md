@@ -34,6 +34,7 @@ Ramune が実装する [WinterTC Minimum Common Web API](https://min-common-api.
 | `URL` / `URLSearchParams` / `URLPattern` | 対応 |
 | `location` / `WorkerLocation` | `WithLocation(url)` か `--location <url>` を使うと対応。どちらもランタイムに URL とオリジンを与える（後述） |
 | `WebSocket` / `CloseEvent` | 対応（WHATWG のクライアント。サーバー側は Ramune.serve を使う） |
+| `connect`（WinterTC の Sockets API） | Node.js 互換を有効にすると対応。`ramune:sockets` か `cloudflare:sockets`（同じモジュール）から、`require`、`import()`、静的な import で読み込む。TCP をバイトストリームとして扱う。`secureTransport` は `"off"`、`"on"`、`"starttls"` で、`"starttls"` なら `startTls()` で接続を TLS に切り替えられる。`sni`、`alpn`、`allowHalfOpen` も指定できる。`opened` は、実際のリモートとローカルのアドレスと、ネゴシエートされた ALPN のプロトコルで解決する |
 | `Performance` / `performance.now` | 対応（mark、measure、getEntries、PerformanceObserver、timeOrigin、Server-Timing を含む `fetch()` のリソースタイミング） |
 | `SharedArrayBuffer` / `Atomics` | 対応（ワーカースレッドと共有できる。`Atomics.wait`、`notify`、`waitAsync` がある。growable にできるのは Ekuma だけ） |
 | `structuredClone` | 対応（HTML の構造化シリアライズ。ArrayBuffer と MessagePort を転送できる） |

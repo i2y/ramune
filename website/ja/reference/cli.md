@@ -26,7 +26,7 @@ JavaScript か TypeScript のファイルを実行します。ファイルを直
 
 ファイルを指定しないと、`run` は `package.json` を探し、`main` フィールド、`scripts.start`、`index.ts`、`index.js`、`main.ts`、`main.js` の順に、実行するものを決めます。そのパッケージが依存するパッケージも使えるようにします。最初の引数が既存のファイルでなく、パスの区切り文字も含まないときは、代わりに `package.json` の `scripts` からその名前を探します（「[package.json のスクリプト](#packagejson-scripts)」を参照）。
 
-TypeScript は実行の前にトランスパイルされます。ES モジュールは、必要に応じてバンドルまたは変換されます。ランタイムには、Node.js 互換、`fetch`、Docker モジュール、`Ramune.tui` が組み込まれます。
+TypeScript は実行の前にトランスパイルされます。ES モジュールはバンドルせずに、Node.js と同じくモジュールローダーで読み込みます。ランタイムには、Node.js 互換、`fetch`、Docker モジュール、`Ramune.tui` が組み込まれます。
 
 | フラグ | 引数 | 既定値 | 意味 |
 |--------|------|--------|------|
@@ -456,6 +456,9 @@ CLI と付属のツールチェーンは、次の名前や接頭辞の環境変�
 | `RAMUNE_EXECUTABLE` | `ramune-toolchain lint` | JavaScript か TypeScript で書いた rslint の設定を評価する `ramune` バイナリのパス。`ramune` がツールチェーンにコマンドを引き渡すとき、自動で設定する |
 | `RAMUNE_SECRET_*` | `ramune serve` | この接頭辞を持つ変数が `env.SECRETS` に入る。別の接頭辞にするには `--secrets-prefix` を使う |
 | `NODE_PATH` | Node 互換のモジュール解決 | `require` と `require.resolve` で、Node の CommonJS の解決規則が探す場所の 1 つ |
+| `FORCE_COLOR` | `console`、`ramune test` | 出力先がターミナルでなくても色を付ける。空、`1`、`true` なら 16 色、`2` なら 256 色、`3` なら 1600 万色。それ以外の値なら色を付けない |
+| `NO_COLOR`、`NODE_DISABLE_COLORS` | `console`、`ramune test` | 空でない値なら色を付けない。ただし `FORCE_COLOR` があれば、そちらに従う |
+| `TERM` | `console`、`ramune test` | `dumb` なら色を付けない。それ以外の値は、`COLORTERM`、`TERM_PROGRAM`、`TMUX`、CI サービスの変数とあわせて、Node.js と同じくターミナルの色数を決める。色を付けるのは、2 色より多く使えるターミナルに出力するときだけ |
 
 ## package.json のスクリプト {#packagejson-scripts}
 

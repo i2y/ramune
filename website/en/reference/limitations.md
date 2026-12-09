@@ -28,6 +28,8 @@ N-API and native addons are not supported. Packages that require `.node` native 
 
 There is no JSC backend on Windows. Windows builds run on Ekuma, the default backend.
 
+System errors carry the codes libuv gives them on Windows, as in Node.js there: a missing file is `ENOENT` with the `errno` -4058. `os.userInfo()` has a `uid` and `gid` of -1 and a `shell` of `null`, as in Node.js on Windows.
+
 ### Multi-worker scaling on JSC
 
 Scaling flattens around 3-4 workers on macOS because of JSC JIT contention and purego FFI overhead. Linux (`libjavascriptcoregtk`) may differ.
@@ -36,7 +38,6 @@ Scaling flattens around 3-4 workers on macOS because of JSC JIT contention and p
 
 Ekuma has no JIT, so CPU-bound JavaScript is slower than on JSC (see [Performance](performance.md#ekuma-backend-no-jit-pure-go)). It also has these limits:
 
-- No `Intl`: Ramune does not link Ekuma's optional `intl` package, which adds about 9MB.
 - `WebAssembly` runs on wazero's interpreter, tens of times slower than on JSC.
 - WebAssembly has neither shared memories nor `Memory.prototype.toResizableBuffer()`, which need buffers that share the module's memory and Ekuma cannot make.
 - `ResourceLimits` enforces `MaxExecutionTime` only; memory, stack and GC limits are ignored.

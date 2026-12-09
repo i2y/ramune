@@ -26,7 +26,7 @@ Runs a JavaScript or TypeScript file. The direct-file shorthand recognizes `.js`
 
 With no file, `run` looks for `package.json`: first its `main` field, then `scripts.start`, then `index.ts`, `index.js`, `main.ts`, or `main.js`. It also makes the package's dependencies available. If the first argument is not an existing file and contains no path separator, `run` looks it up in `package.json` `scripts` instead (see [package.json scripts](#packagejson-scripts)).
 
-TypeScript is transpiled before execution. ES modules are bundled or transformed as needed. Node.js compatibility, `fetch`, the Docker module, and `Ramune.tui` are installed in the runtime.
+TypeScript is transpiled before execution, and ES modules load through the module loader, as Node.js loads them, without bundling. Node.js compatibility, `fetch`, the Docker module, and `Ramune.tui` are installed in the runtime.
 
 | Flag | Argument | Default | Meaning |
 |------|----------|---------|---------|
@@ -456,6 +456,9 @@ The CLI and its companion toolchain also read these names or prefixes:
 | `RAMUNE_EXECUTABLE` | `ramune-toolchain lint` | Path to the `ramune` binary used to evaluate JavaScript or TypeScript rslint configs. `ramune` sets this automatically when it dispatches to the toolchain. |
 | `RAMUNE_SECRET_*` | `ramune serve` | Variables with this prefix are exposed in `env.SECRETS`. Use `--secrets-prefix` to choose another prefix. |
 | `NODE_PATH` | Node-compatible module resolution | One of the locations used by Node's CommonJS resolution rules for `require` and `require.resolve`. |
+| `FORCE_COLOR` | `console`, `ramune test` | Colors output even when it does not go to a terminal: empty, `1` or `true` for 16 colors, `2` for 256, `3` for 16 million. Any other value turns colors off. |
+| `NO_COLOR`, `NODE_DISABLE_COLORS` | `console`, `ramune test` | A non-empty value turns colors off, unless `FORCE_COLOR` is set. |
+| `TERM` | `console`, `ramune test` | `dumb` turns colors off. Otherwise it gives the terminal's color depth as in Node.js, together with `COLORTERM`, `TERM_PROGRAM`, `TMUX` and the variables of CI services; output is colored only on a terminal with more than two colors. |
 
 ## package.json scripts
 

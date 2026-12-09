@@ -15,10 +15,10 @@ This is why the notes matter. "95%" is not a promise that every edge case is pre
 | `path` | 100% | Node's own `lib/path.js`: `posix`, `win32`, `matchesGlob`. |
 | `zlib` | 90% | Node's own `lib/zlib.js` over a Go translation of zlib 1.4; Brotli without custom dictionaries; no zstd, no ZIP API. |
 | `fs` | 95% | Node's own `lib/fs.js` and `fs/promises` over a Go translation of libuv's file system on macOS and Linux; `fs.watch` over kqueue or inotify; `openAsBlob` reads the file at once; Windows has a smaller implementation. |
-| `os` | 95% | Node's own `lib/os.js` over translations of libuv 1.52.1: memory, CPUs, interfaces, load average, user database, priorities and parallelism on macOS and Linux; `os.constants` as Node's. |
+| `os` | 95% | Node's own `lib/os.js` over translations of libuv 1.52.1: memory, CPUs, interfaces, load average, user database, priorities and parallelism on macOS and Linux; on Windows, `userInfo()`, `networkInterfaces()` and priorities as Node's; `os.constants` as Node's. |
 | `child_process` | 90% | `exec`, `execFile`, `spawnSync`, `execSync` and `execFileSync` are Node's; `options.stdio` is Node's: pipe, ignore, inherit, descriptor numbers and streams with a descriptor, but no `'ipc'` (no fork), and `spawn` has no pipe past the first three; the environment, `options.env` or `process.env`, and the lookup of a command in its `PATH` are Node's; `kill` sends a signal, and `exit` and `close` report the one that ended the process. |
 | `events` | 95% | Node's own `lib/events.js`. |
-| `crypto` | 85% | Includes `crypto.subtle`. |
+| `crypto` | 90% | Node's own `lib/crypto.js` and `internal/crypto` over Go: hashes, HMAC, randomness, KDFs, symmetric ciphers and AEAD, `KeyObject`s, key generation, signatures, RSA encryption, Diffie-Hellman and ECDH, with asynchronous jobs on a libuv-style thread pool; `crypto.subtle` is Ramune's own WebCrypto. No X.509 certificates, `parsePKCS12` or KEM encapsulation, and none of the algorithms Go does not implement: Ed448, X448, ML-KEM-512, SLH-DSA, secp256k1, brainpool curves. |
 | `url` | 95% | Node's own `lib/url.js` over Ramune's WHATWG URL. |
 | `stream` | 95% | Node's own `lib/stream.js` and internal streams. |
 | `Buffer` | 99% | Node's own `lib/buffer.js` and `string_decoder`. |
@@ -38,11 +38,11 @@ This is why the notes matter. "95%" is not a promise that every edge case is pre
 | `process` | 92% | Node's per-thread process methods: `hrtime`, `cpuUsage`, `threadCpuUsage`, `resourceUsage`, `memoryUsage` over the engines' heap statistics (JavaScriptCore counts its heap's objects for them: about 20 ms per million objects, while `memoryUsage.rss()` stays cheap), `execve`, `loadEnvFile`, abort by `SIGABRT`, `debugProcess`, `ppid`, `title`, credentials and worker-only unavailable operations; stdin as Node makes it, signal events and `process.kill`, exit events, `env`, `cwd`, `chdir` and `umask` as Node's, monotonic `hrtime`; no report, inspector or addons. |
 | `dgram` | 70% | UDP. |
 | `async_hooks` | basic | `AsyncLocalStorage`. |
-| `tty` | 85% | `isatty`; `ReadStream` with `setRawMode`, in libuv's raw and io modes, restored when the stream closes or the program ends; `WriteStream`. |
+| `tty` | 85% | `isatty`; `ReadStream` with `setRawMode`, in libuv's raw and io modes, restored when the stream closes or the program ends; `WriteStream` with Node's `getColorDepth()` and `hasColors()`. |
 | `module` | | Node's `Module` class and CommonJS loader: `require` and `import()` load through `Module._load`, `_resolveFilename`, `_extensions`, `wrap` and `_compile`, which scripts can replace (as pirates, module-alias and require-in-the-middle do); `builtinModules`, `createRequire`, `findPackageJSON`, `require.main`; resolution as Node's loaders do it (exports, imports, conditions, patterns, symbolic links); ESM-to-CJS for `require`; `import()` names a CommonJS module's exports as Node's lexer (merve, translated to Go) finds them; no `registerHooks` or source map API. |
 | `diagnostics_channel` | 95% | Node's own `lib/diagnostics_channel.js`; no native channels. |
 | `punycode` | 100% | Node's own `lib/punycode.js`. |
-| `console` | 95% | Node's own `Console` class; the global console formats as the Console Standard says, and writes through `process.stdout` and publishes to diagnostics channels as Node's; `console.table` of a Map or Set iterator does not list its entries. |
+| `console` | 95% | Node's own `Console` class; the global console formats as the Console Standard says, and writes through `process.stdout`, publishes to diagnostics channels and decides on colors as Node's; `console.table` of a Map or Set iterator does not list its entries. |
 
 ## Use stream classes
 
@@ -99,7 +99,9 @@ const utils = require('./utils.ts');        // TypeScript stripping
 const pkg = require('some-package');        // node_modules resolution
 ```
 
-ESM detection uses the `.mjs` extension, `package.json` `"type": "module"`, `import`/`export` keywords, or `import.meta`; `.cjs` and `.cts` files are CommonJS. TypeScript ESM files (`.ts` with `import`/`export`) are processed in a single tsgo emit pass that strips types and converts ESM to CommonJS in one shot. Modules are cached by resolved absolute path, except that, as in Node, an ES module imported by a URL with a query or a fragment (``import(`./mod.mjs?t=${Date.now()}`)``) is a module of its own. Per-module `require` functions ensure correct relative path resolution in nested imports.
+ESM detection uses the `.mjs` extension, `package.json` `"type": "module"`, `import`/`export` keywords, or `import.meta`; `.cjs` and `.cts` files are CommonJS. TypeScript ESM files (`.ts` with `import`/`export`) are processed in a single tsgo emit pass that strips types and converts ESM to CommonJS in one shot. Modules are cached by resolved absolute path, except that, as in Node, an ES module imported by a URL with a query or a fragment (``import(`./mod.mjs?t=${Date.now()}`)``) is a module of its own. Each CommonJS module has its own `require`, which resolves relative paths from the module's directory.
+
+As in Node.js, an ES module has no `require`, `module`, `exports`, `__filename` or `__dirname`: `typeof require` is `"undefined"`, and calling `require()` throws a `ReferenceError`. A module may declare variables of these names itself. Use `import.meta.filename` and `import.meta.dirname`, or `module.createRequire(import.meta.url)` for a `require`.
 
 Modules resolve as in Node.js: `require` and `require.resolve` follow Node's CommonJS loader (`"main"`, `"exports"` and `"imports"` with their conditions and patterns, self-references, symbolic links resolved to real paths, `NODE_PATH` and the global folders, `require.resolve`'s `paths` option), and `import()` runs Node's own ESM resolver. Ramune cannot load addons: as with Node's `--no-addons`, the `node-addons` condition is off and a `.node` file fails with `ERR_DLOPEN_DISABLED`. Where Node's ESM resolution finds no file, `import()` and static imports also try what `require` tries: extensions and directory indexes.
 
@@ -107,7 +109,7 @@ Modules resolve as in Node.js: `require` and `require.resolve` follow Node's Com
 
 An ES module's `import.meta` is the object Node gives it: `url`, `filename`, `dirname`, `main` (true for the program's entry) and `resolve()`. `import()` and static imports also load the modules of `data:` URLs (JavaScript and JSON), as Node's loader does.
 
-The ES modules that `import()` and `require` load link as Node links them: the modules they import, at any depth, are resolved, their import attributes checked (a JSON module needs `with { type: 'json' }`) and their sources parsed before any of them runs. Then each module runs after the modules it imports, in order, and a module with top-level await holds up only the modules that import it. `require` does not take an ES module with top-level await anywhere in its graph (`ERR_REQUIRE_ASYNC_MODULE`).
+The program's ES module entry and the ES modules that `import()` and `require` load link as Node links them: the modules they import, at any depth, are resolved, their import attributes checked (a JSON module needs `with { type: 'json' }`) and their sources parsed before any of them runs. Then each module runs after the modules it imports, in order, and a module with top-level await holds up only the modules that import it. `require` does not take an ES module with top-level await anywhere in its graph (`ERR_REQUIRE_ASYNC_MODULE`).
 
 ## Next steps
 
