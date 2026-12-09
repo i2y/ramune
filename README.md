@@ -459,8 +459,8 @@ the CLI wires it up.
 
 **Scope.** Three categories so you know what's on the critical path:
 
-- **Ships today:** `fetch`, `env.KV`, `env.SECRETS`, `ctx.waitUntil`, `scheduled`, cron, WinterCG basics, plus `env.DB` (D1-style API subset: `prepare` / `bind` / `all` / `first` / `run` / `exec`).
-- **Partial / API shape only:** `env.DB` `.batch` and `.raw` not yet implemented, `.all()` meta fields not populated. "D1-style" and "Workers-KV-like" describe the handler-side API shape only — the defaults are a single-node local SQLite file, not Cloudflare's edge-replicated D1 or globally eventually-consistent Workers KV. Swap in Postgres / Planetscale / Redis / DynamoDB via `DBBackend` / `KVBackend` when you need distributed scaling.
+- **Ships today:** `fetch`, `env.KV`, `env.SECRETS`, `ctx.waitUntil`, `scheduled`, cron, WinterCG basics, plus `env.DB` (D1-style API subset: `prepare` / `bind` / `all` / `first` / `raw` / `run` / `exec`).
+- **Partial / API shape only:** `env.DB` `.batch` not yet implemented, `.all()` meta fields not populated. "D1-style" and "Workers-KV-like" describe the handler-side API shape only — the defaults are a single-node local SQLite file, not Cloudflare's edge-replicated D1 or globally eventually-consistent Workers KV. Swap in Postgres / Planetscale / Redis / DynamoDB via `DBBackend` / `KVBackend` when you need distributed scaling.
 - **User-supplied `env.*` bindings (not core):** Durable Objects, Queues, R2, AI Gateway, Service Bindings, Hyperdrive. Implement them as Go callbacks + tiny JS facades — walkthrough in [`workers/BINDINGS.md`](workers/BINDINGS.md). The core stays small so you aren't blocked waiting on us to ship a Cloudflare-equivalent.
 
 ```ts
@@ -763,11 +763,17 @@ Redis, Postgres, DynamoDB, or an in-memory map:
 ```go
 // type KVBackend interface { Get/Put/Delete/List ... }
 // type DBBackend interface { Query/Exec ... }
+// type DBRowsBackend interface { DBBackend; QueryRows ... } // optional
 workers.Register(rt, "w.ts", src,
     workers.WithKVBackend(myRedisKV),
     workers.WithDBBackend(myPostgres),
 )
 ```
+
+A `DBBackend` that also has `QueryRows` (`DBRowsBackend`, as the SQLite
+one does) returns each read's columns in order, so env.DB's rows keep
+the order of the SELECT, as D1's do, and `raw()` works. With `Query`
+alone a row's keys come sorted, and `raw()` throws.
 
 **Invent your own bindings.** Anything a CF Workers binding does —
 `env.QUEUE.send`, `env.EMAIL.send`, `env.R2.put`, `env.AI.run`,

@@ -230,40 +230,54 @@ func (k *sqliteKV) List(ns, prefix, cursor string, limit int) ([]string, string,
 	return keys, nextCursor, nil
 }
 
-// sqliteSQLBackend is the DBBackend over database/sql + SQLite. Column
-// values are normalized to JS-friendly types here so Exec/Query can
-// reuse the same coerceRow that user backends get for free.
+// sqliteSQLBackend is the DBBackend over database/sql + SQLite. It is a
+// DBRowsBackend, so env.DB's rows keep the order of their columns; the
+// values cross with the coercion every backend's get (coerceValue).
 type sqliteSQLBackend struct {
 	db *sql.DB
 }
 
-func (s *sqliteSQLBackend) Query(sqlStr string, params []any) ([]map[string]any, error) {
+var _ DBRowsBackend = (*sqliteSQLBackend)(nil)
+
+func (s *sqliteSQLBackend) QueryRows(sqlStr string, params []any) ([]string, [][]any, error) {
 	rows, err := s.db.Query(sqlStr, params...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 	cols, err := rows.Columns()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	out := make([]map[string]any, 0)
+	out := make([][]any, 0)
 	for rows.Next() {
-		scanDest := make([]any, len(cols))
+		values := make([]any, len(cols))
 		ptrs := make([]any, len(cols))
-		for i := range scanDest {
-			ptrs[i] = &scanDest[i]
+		for i := range values {
+			ptrs[i] = &values[i]
 		}
 		if err := rows.Scan(ptrs...); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		row := make(map[string]any, len(cols))
-		for i, name := range cols {
-			row[name] = scanDest[i]
-		}
-		out = append(out, row)
+		out = append(out, values)
 	}
-	return out, rows.Err()
+	return cols, out, rows.Err()
+}
+
+func (s *sqliteSQLBackend) Query(sqlStr string, params []any) ([]map[string]any, error) {
+	cols, rows, err := s.QueryRows(sqlStr, params)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]map[string]any, len(rows))
+	for i, values := range rows {
+		row := make(map[string]any, len(cols))
+		for j, name := range cols {
+			row[name] = values[j]
+		}
+		out[i] = row
+	}
+	return out, nil
 }
 
 func (s *sqliteSQLBackend) Exec(sqlStr string, params []any) (int64, int64, error) {

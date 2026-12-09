@@ -219,6 +219,79 @@ export default {
 	}
 }
 
+// rowsDB is a DBRowsBackend whose reads give fixed columns and rows.
+type rowsDB struct {
+	*inMemoryDB
+	columns []string
+	rows    [][]any
+}
+
+func (d *rowsDB) QueryRows(string, []any) ([]string, [][]any, error) {
+	return d.columns, d.rows, nil
+}
+
+// A DBRowsBackend's reads keep the order of their columns, and raw()
+// works; a backend with Query alone keeps working, its rows' keys
+// sorted, and raw() says what it needs. A row whose values do not match
+// the columns is an error.
+func TestDBRowsBackend(t *testing.T) {
+	const module = `
+export default {
+  async fetch(_req, env) {
+    let all, raw;
+    try { all = env.DB.prepare("SELECT zeta, alpha, mid FROM t").all().results; }
+    catch (e) { all = String(e); }
+    try { raw = env.DB.prepare("SELECT zeta, alpha, mid FROM t").raw({ columnNames: true }); }
+    catch (e) { raw = e instanceof Error ? e.message : String(e); }
+    return Response.json({ keys: Array.isArray(all) ? Object.keys(all[0]) : null, all, raw });
+  },
+};
+`
+	for _, tc := range []struct {
+		name    string
+		backend workers.DBBackend
+		want    string
+	}{
+		{
+			"rows",
+			&rowsDB{&inMemoryDB{}, []string{"zeta", "alpha", "mid"}, [][]any{{int64(1), []byte("a"), nil}}},
+			`{"keys":["zeta","alpha","mid"],"all":[{"zeta":1,"alpha":"a","mid":null}],"raw":[["zeta","alpha","mid"],[1,"a",null]]}`,
+		},
+		{
+			"query",
+			&inMemoryDB{rows: []map[string]any{{"zeta": 1.0, "alpha": "a", "mid": nil}}},
+			`{"keys":["alpha","mid","zeta"],"all":[{"alpha":"a","mid":null,"zeta":1}],` +
+				`"raw":"env.DB: raw() needs the order of the columns, which this DBBackend does not give (implement workers.DBRowsBackend)"}`,
+		},
+		{
+			"mismatch",
+			&rowsDB{&inMemoryDB{}, []string{"zeta", "alpha"}, [][]any{{int64(1)}}},
+			`{"keys":null,"all":"workers: QueryRows returned a row of 1 values for 2 columns",` +
+				`"raw":"workers: QueryRows returned a row of 1 values for 2 columns"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := newTestRuntime(t)
+			handler, err := workers.Register(rt, "rows.ts", module, workers.WithDBBackend(tc.backend))
+			if err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+			srv := httptest.NewServer(handler)
+			t.Cleanup(srv.Close)
+
+			resp, err := http.Get(srv.URL + "/")
+			if err != nil {
+				t.Fatalf("GET: %v", err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if got := string(body); got != tc.want {
+				t.Errorf("body =\n%s\nwant\n%s", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestKVListCursorPagination(t *testing.T) {
 	rt := newTestRuntime(t)
 	kv := newInMemoryKV()

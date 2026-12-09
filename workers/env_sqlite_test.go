@@ -218,3 +218,60 @@ export default {
 		t.Fatalf("body = %s, want %s", got, want)
 	}
 }
+
+// A row's keys come in the order of the statement's columns, as D1's do,
+// a column named __proto__ included, and raw() gives the values in that
+// order, the columns' names first with { columnNames: true }.
+func TestEnvDBKeepsColumnOrder(t *testing.T) {
+	rt := newTestRuntime(t)
+	db := filepath.Join(t.TempDir(), "wk.db")
+
+	const module = `
+export default {
+  async fetch(_req, env) {
+    env.DB.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)");
+    env.DB.prepare("INSERT INTO users (name, age) VALUES (?, ?)").bind("Ada", 36).run();
+    env.DB.prepare("INSERT INTO users (name, age) VALUES (?, ?)").bind("Bob", 41).run();
+    const sql = "SELECT name, id, age AS __proto__, age AS zeta, 'x' AS alpha FROM users ORDER BY id";
+    const all = env.DB.prepare(sql).all().results;
+    const first = env.DB.prepare(sql).first();
+    return Response.json({
+      keys: Object.keys(all[0]),
+      all,
+      first,
+      proto: Object.getPrototypeOf(first) === Object.prototype,
+      raw: env.DB.prepare(sql).raw(),
+      named: env.DB.prepare(sql).raw({ columnNames: true }),
+      empty: env.DB.prepare("SELECT name, id FROM users WHERE id = 0").raw({ columnNames: true }),
+      dupRaw: env.DB.prepare("SELECT name AS a, id AS a FROM users ORDER BY id").raw(),
+      dupAll: env.DB.prepare("SELECT name AS a, id AS a FROM users ORDER BY id").all().results,
+    });
+  },
+};
+`
+	handler, err := workers.Register(rt, "order.ts", module, workers.WithSQLite(db))
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	resp, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	want := `{"keys":["name","id","__proto__","zeta","alpha"],` +
+		`"all":[{"name":"Ada","id":1,"__proto__":36,"zeta":36,"alpha":"x"},{"name":"Bob","id":2,"__proto__":41,"zeta":41,"alpha":"x"}],` +
+		`"first":{"name":"Ada","id":1,"__proto__":36,"zeta":36,"alpha":"x"},` +
+		`"proto":true,` +
+		`"raw":[["Ada",1,36,36,"x"],["Bob",2,41,41,"x"]],` +
+		`"named":[["name","id","__proto__","zeta","alpha"],["Ada",1,36,36,"x"],["Bob",2,41,41,"x"]],` +
+		`"empty":[["name","id"]],` +
+		`"dupRaw":[["Ada",1],["Bob",2]],` +
+		`"dupAll":[{"a":1},{"a":2}]}`
+	if got := string(body); got != want {
+		t.Fatalf("body =\n%s\nwant\n%s", got, want)
+	}
+}

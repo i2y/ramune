@@ -56,6 +56,21 @@ type DBBackend interface {
 	Exec(sql string, params []any) (changes, lastInsertID int64, err error)
 }
 
+// DBRowsBackend is a [DBBackend] that also gives a read statement's
+// columns in the statement's order. env.DB reads through QueryRows when
+// its backend has it, so a row's keys come in the order of the SELECT,
+// as D1's do, and prepare(sql).raw() works. With Query alone a row's
+// keys come in sorted order (a map has none) and raw() throws.
+//
+// The SQLite backend ([WithSQLite], [OpenSQLiteDB]) is one.
+type DBRowsBackend interface {
+	DBBackend
+	// QueryRows runs a read statement and returns the names of its
+	// columns in order and every row as the values of those columns,
+	// one per column, of the types Query's values have.
+	QueryRows(sql string, params []any) (columns []string, rows [][]any, err error)
+}
+
 // BlobBackend is the contract for env.<bucket> object-storage bindings.
 //
 // JS API surface (env.BUCKET.get / put / delete / list) matches the
@@ -399,6 +414,9 @@ func installDBBackend(rt *ramune.Runtime, b DBBackend) error {
 			}
 		}
 		if isQuery {
+			if rb, ok := b.(DBRowsBackend); ok {
+				return queryRows(rb, sqlStr, params)
+			}
 			rows, err := b.Query(sqlStr, params)
 			if err != nil {
 				return nil, err
@@ -429,22 +447,56 @@ func installDBBackend(rt *ramune.Runtime, b DBBackend) error {
 	return rt.Exec(dbBuilderJS)
 }
 
+// queryRows runs a read through a DBRowsBackend. The columns and the
+// rows cross as arrays, which keep their order (an object made in Go
+// crosses as JSON with its keys sorted), and the facade makes each row's
+// object in the order of the columns.
+func queryRows(b DBRowsBackend, sqlStr string, params []any) (any, error) {
+	cols, rows, err := b.QueryRows(sqlStr, params)
+	if err != nil {
+		return nil, err
+	}
+	if cols == nil {
+		cols = []string{}
+	}
+	values := make([]any, len(rows))
+	for i, row := range rows {
+		if len(row) != len(cols) {
+			return nil, fmt.Errorf("workers: QueryRows returned a row of %d values for %d columns", len(row), len(cols))
+		}
+		out := make([]any, len(row))
+		for j, v := range row {
+			out[j] = coerceValue(v)
+		}
+		values[i] = out
+	}
+	return map[string]any{
+		"columns": cols,
+		"rows":    values,
+	}, nil
+}
+
 // coerceRow normalizes a row's values so they cross the Ramune boundary
-// as JS-friendly types. []byte becomes string (SQLite TEXT round-trip),
-// int64 becomes float64. Other types pass through.
+// as JS-friendly types (coerceValue).
 func coerceRow(row map[string]any) map[string]any {
 	out := make(map[string]any, len(row))
 	for k, v := range row {
-		switch t := v.(type) {
-		case []byte:
-			out[k] = string(t)
-		case int64:
-			out[k] = float64(t)
-		default:
-			out[k] = v
-		}
+		out[k] = coerceValue(v)
 	}
 	return out
+}
+
+// coerceValue normalizes a value of a row so it crosses the Ramune
+// boundary as a JS-friendly type: []byte becomes string (SQLite TEXT
+// round-trip), int64 becomes float64. Other types pass through.
+func coerceValue(v any) any {
+	switch t := v.(type) {
+	case []byte:
+		return string(t)
+	case int64:
+		return float64(t)
+	}
+	return v
 }
 
 // kvBuilderJS replaces the env.KV stub with a facade that delegates to
@@ -561,6 +613,29 @@ const blobBuilderJS = `
 // dbBuilderJS replaces the env.DB stub with a D1-compatible facade.
 const dbBuilderJS = `
 (function() {
+	var defineProperty = Object.defineProperty;
+	// A row as D1 gives it: an object whose keys are the statement's
+	// columns in their order. Defining the keys makes a column named
+	// __proto__ a key like any other.
+	function rowObject(columns, values) {
+		var row = {};
+		for (var i = 0; i < columns.length; i++) {
+			defineProperty(row, columns[i], {
+				__proto__: null, value: values[i],
+				writable: true, enumerable: true, configurable: true
+			});
+		}
+		return row;
+	}
+	// The rows of a read: made from its columns and values when the
+	// backend gives them (DBRowsBackend), else Query's objects, whose
+	// keys come sorted.
+	function resultRows(r) {
+		if (!r.columns) return r.results;
+		var out = new Array(r.rows.length);
+		for (var i = 0; i < r.rows.length; i++) out[i] = rowObject(r.columns, r.rows[i]);
+		return out;
+	}
 	globalThis.__buildEnvDB = function() {
 		return {
 			prepare: function(sql) {
@@ -572,7 +647,7 @@ const dbBuilderJS = `
 						return this;
 					},
 					all: function() {
-						return __env_db_exec(_sql, _params, true);
+						return { results: resultRows(__env_db_exec(_sql, _params, true)), success: true };
 					},
 					// D1's first() runs the statement as written (a
 					// LIMIT 1 appended would break one with its own
@@ -580,9 +655,26 @@ const dbBuilderJS = `
 					// the first row.
 					first: function(colName) {
 						var r = __env_db_exec(_sql, _params, true);
-						var row = r && r.results && r.results[0];
-						if (!row) return null;
+						var row;
+						if (r.columns) {
+							if (r.rows.length === 0) return null;
+							row = rowObject(r.columns, r.rows[0]);
+						} else {
+							row = r.results && r.results[0];
+							if (!row) return null;
+						}
 						return colName ? row[colName] : row;
+					},
+					// D1's raw(): every row as the array of its values in
+					// the order of the columns, and with
+					// { columnNames: true } the array of the columns'
+					// names first.
+					raw: function(options) {
+						var r = __env_db_exec(_sql, _params, true);
+						if (!r.columns) {
+							throw new Error("env.DB: raw() needs the order of the columns, which this DBBackend does not give (implement workers.DBRowsBackend)");
+						}
+						return options && options.columnNames ? [r.columns].concat(r.rows) : r.rows;
 					},
 					run: function() {
 						return __env_db_exec(_sql, _params, false);

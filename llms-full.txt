@@ -361,6 +361,7 @@ for i := 0; i < 4; i++ {
 // Pluggable backends (Redis, Postgres, in-memory ...)
 // type KVBackend interface { Get/Put/Delete/List }
 // type DBBackend interface { Query/Exec }  // ? placeholders
+// type DBRowsBackend interface { DBBackend; QueryRows }  // optional: rows keep the SELECT's column order, raw() works
 workers.Register(rt, "w.ts", src,
     workers.WithKVBackend(myRedisKV),
     workers.WithDBBackend(myPostgres),
@@ -369,7 +370,7 @@ workers.Register(rt, "w.ts", src,
 
 - `ctx.waitUntil(p)` keeps the executor alive post-response until `p` settles or `WithWaitUntilTimeout` fires.
 - `env.SECRETS` is a frozen map of env vars matching `WithSecretsPrefix` (default `RAMUNE_SECRET_`).
-- `WithSQLite` is a convenience — `sqliteKV` / `sqliteSQLBackend` satisfy the same `KVBackend` / `DBBackend` interfaces as user-supplied backends.
+- `WithSQLite` is a convenience — `sqliteKV` / `sqliteSQLBackend` satisfy the same `KVBackend` / `DBBackend` interfaces as user-supplied backends (`sqliteSQLBackend` is also a `DBRowsBackend`).
 - `workers.LoadRamuneTOML(path)` + `workers.ApplyRamuneTOML(toml)` parse the same `[dependencies]` / `[permissions]` / `[[kv_namespaces]]` schema the CLI uses.
 - `workers.ExtractModuleConfig(rt)` inspects the default export's `route` / `cron` / `fetch` / `scheduled` fields (skips framework methods like Hono's `.route()`).
 - TypeScript declarations live in `workers/workers.d.ts` (`Env`, `WorkersHandler`, `ExecutionContext`, `D1Database`, `KVNamespace`, `Secrets`, `ScheduledEvent`).

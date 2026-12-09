@@ -46,6 +46,14 @@ interface D1PreparedStatement {
    * from a SELECT query, or null if no rows match.
    */
   first<T = unknown>(colName?: string): T | null;
+  /**
+   * Returns every row as the array of its values in the order of the
+   * columns, after the array of the columns' names with
+   * `{ columnNames: true }`. Needs a backend that gives the columns'
+   * order (`workers.DBRowsBackend`), as the SQLite one does.
+   */
+  raw<T = unknown[]>(options: { columnNames: true }): [string[], ...T[]];
+  raw<T = unknown[]>(options?: { columnNames?: false }): T[];
   /** Executes an INSERT / UPDATE / DELETE statement. */
   run(): D1RunResult;
 }
