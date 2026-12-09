@@ -1,6 +1,7 @@
 package ramune_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -27,8 +28,12 @@ func TestBunFileReadWrite(t *testing.T) {
 	defer v.Close()
 
 	s, _ := v.GoString()
-	if s != `{"name":"ramune_bun_test.txt","exists":true}` {
-		t.Fatalf("got %s", s)
+	want, _ := json.Marshal(struct {
+		Name   string `json:"name"`
+		Exists bool   `json:"exists"`
+	}{file, true})
+	if s != string(want) {
+		t.Fatalf("got %s, want %s", s, want)
 	}
 
 	r.Exec(`require('fs').rmSync(` + quoted + `)`)

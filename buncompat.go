@@ -967,7 +967,8 @@ func bunCompatJSSource() string {
 				text: function() { return Promise.resolve(readText()); },
 				json: function() { return Promise.resolve(JSON.parse(readText())); },
 				size: (function() { try { return __go_bun_file_size(path); } catch(e) { return 0; } })(),
-				name: path.split('/').pop(),
+				// The path as given, as Bun's BunFile.name is.
+				name: path,
 				exists: function() { try { __go_bun_file_size(path); return true; } catch(e) { return false; } }
 			};
 		},
