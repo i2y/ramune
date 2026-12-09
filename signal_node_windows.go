@@ -132,15 +132,14 @@ func signalChild(p *os.Process, sig int) int {
 		}
 		return 0
 	case 0:
-		// Whether the process runs: os.Process keeps its handle to itself,
-		// and one opened by the pid of a child not yet waited for is the
-		// child's.
-		h, err := windows.OpenProcess(windows.PROCESS_QUERY_INFORMATION|windows.SYNCHRONIZE, false, uint32(p.Pid))
-		if err != nil {
+		// Whether the process runs, through the handle os.Process keeps,
+		// which refers to the child until f returns (a pid could be another
+		// process's by then). A child that Wait reaped has none: it is gone.
+		code := uvNamedCode("ESRCH")
+		if err := p.WithHandle(func(h uintptr) { code = uvKillProcess(windows.Handle(h), 0) }); err != nil {
 			return uvNamedCode("ESRCH")
 		}
-		defer windows.CloseHandle(h)
-		return uvKillProcess(h, 0)
+		return code
 	}
 	return uvNamedCode("ENOSYS")
 }
