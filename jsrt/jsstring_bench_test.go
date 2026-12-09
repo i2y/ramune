@@ -82,32 +82,34 @@ func BenchmarkCharCodeAtLoopNonASCII_Old(b *testing.B) {
 	benchLoop(b, benchSmallNonASCII, naiveCharCodeAt)
 }
 
-// TestCharCodeAtLoopScalesLinearly fails if doubling the input length
-// more than triples the loop time — a quadratic implementation squares.
-// Wall-clock measurement noise is absorbed by the generous factor and by
-// taking the best of several repetitions.
+// TestCharCodeAtLoopScalesLinearly fails if quadrupling the input length
+// multiplies the loop time by more than 8, the geometric mean of the
+// linear factor (4) and the quadratic one (16). A string's cache slot
+// sets the cost of each call (lookups probe the slots in order: 1.9 ns in
+// the first slot and 4.4 ns in the last on an M4 Max), so each timing
+// starts with the string alone in the cache, in the same slot. The two
+// strings' repetitions alternate, so a slow phase of the machine (a
+// loaded CI runner) slows both, and the best of them counts.
 func TestCharCodeAtLoopScalesLinearly(t *testing.T) {
 	if testing.Short() {
 		t.Skip("scaling test needs stable timing")
 	}
 	measure := func(s string) float64 {
-		n := StrLen(s)
-		best := 1e18
-		for rep := 0; rep < 5; rep++ {
-			start := nowNanos()
-			sum := 0.0
-			for i := 0; i < n; i++ {
-				sum += CharCodeAt(s, i)
-			}
-			el := float64(nowNanos() - start)
-			if sum < 0 {
-				t.Fatal("impossible")
-			}
-			if el < best {
-				best = el
-			}
+		for i := range u16cache {
+			u16cache[i].Store(nil)
 		}
-		return best
+		u16cacheNext.Store(0)
+		n := StrLen(s) // decodes s into the cache
+		start := nowNanos()
+		sum := 0.0
+		for i := 0; i < n; i++ {
+			sum += CharCodeAt(s, i)
+		}
+		el := float64(nowNanos() - start)
+		if sum < 0 {
+			t.Fatal("impossible")
+		}
+		return el
 	}
 	for _, gen := range []struct {
 		name string
@@ -116,16 +118,16 @@ func TestCharCodeAtLoopScalesLinearly(t *testing.T) {
 		{"ascii", "abcdefghij"},
 		{"nonascii", "日本語のテキストです。"},
 	} {
-		half := strings.Repeat(gen.unit, 8*1024)
-		full := half + half
-		// Warm both strings into the cache before timing.
-		measure(half)
-		measure(full)
-		th := measure(half)
-		tf := measure(full)
-		if tf > 3*th {
-			t.Errorf("%s: doubling length %d -> %d multiplied time %.0fns -> %.0fns (%.1fx, want <= 3x)",
-				gen.name, len(half), len(full), th, tf, tf/th)
+		short := strings.Repeat(gen.unit, 4*1024)
+		long := strings.Repeat(short, 4)
+		ts, tl := 1e18, 1e18
+		for rep := 0; rep < 7; rep++ {
+			ts = min(ts, measure(short))
+			tl = min(tl, measure(long))
+		}
+		if tl > 8*ts {
+			t.Errorf("%s: quadrupling length %d -> %d multiplied time %.0fns -> %.0fns (%.1fx, want <= 8x)",
+				gen.name, len(short), len(long), ts, tl, tl/ts)
 		}
 	}
 }

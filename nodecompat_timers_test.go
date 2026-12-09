@@ -252,20 +252,22 @@ func TestNodeTimeoutRefreshDelaysCallbackAndKeepsID(t *testing.T) {
 	r := newNodeTimerRuntime(t)
 	defer r.Close()
 
+	// Without the refresh the target would run before the probe. There is no
+	// deadline after the probe: on a slow machine the refresh runs late and
+	// moves the target with it.
 	if err := r.Exec(`
 		globalThis.timeoutRefreshOrder = [];
 		var target = setTimeout(function() { timeoutRefreshOrder.push('target'); }, 40);
 		globalThis.timeoutRefreshID = +target;
 		setTimeout(function() { timeoutRefreshOrder.push('refresh'); target.refresh(); }, 20);
 		setTimeout(function() { timeoutRefreshOrder.push('probe'); }, 50);
-		setTimeout(function() { timeoutRefreshOrder.push('end'); }, 90);
 	`); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.RunEventLoop(); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustEvalString(t, r, "JSON.stringify(timeoutRefreshOrder)"); got != `["refresh","probe","target","end"]` {
+	if got := mustEvalString(t, r, "JSON.stringify(timeoutRefreshOrder)"); got != `["refresh","probe","target"]` {
 		t.Fatalf("refresh order = %s", got)
 	}
 	if got := mustEvalString(t, r, "String(typeof timeoutRefreshID === 'number' && timeoutRefreshID > 0)"); got != "true" {
@@ -277,19 +279,20 @@ func TestNodeIntervalRefreshMovesNextRun(t *testing.T) {
 	r := newNodeTimerRuntime(t)
 	defer r.Close()
 
+	// As in TestNodeTimeoutRefreshDelaysCallbackAndKeepsID; the interval
+	// stops after its first run.
 	if err := r.Exec(`
 		globalThis.intervalRefreshOrder = [];
-		var target = setInterval(function() { intervalRefreshOrder.push('target'); }, 40);
+		var target = setInterval(function() { intervalRefreshOrder.push('target'); clearInterval(target); }, 40);
 		setTimeout(function() { intervalRefreshOrder.push('refresh'); target.refresh(); }, 20);
 		setTimeout(function() { intervalRefreshOrder.push('probe'); }, 50);
-		setTimeout(function() { intervalRefreshOrder.push('end'); clearInterval(target); }, 90);
 	`); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.RunEventLoop(); err != nil {
 		t.Fatal(err)
 	}
-	if got := mustEvalString(t, r, "JSON.stringify(intervalRefreshOrder)"); got != `["refresh","probe","target","end"]` {
+	if got := mustEvalString(t, r, "JSON.stringify(intervalRefreshOrder)"); got != `["refresh","probe","target"]` {
 		t.Fatalf("interval refresh order = %s", got)
 	}
 }
