@@ -55,33 +55,35 @@ The reason codes you are most likely to meet:
 
 | Code | What the picker found | What you can do |
 |---|---|---|
-| `object-type` | An inline object type (`{ n: number }`), a nested array, or an empty `[]` literal, whose element type is lost | Name the type with an `interface`; fill a typed local with `push` |
+| `object-type` | An inline object type (`{ n: number }`), a nested array, an empty `[]` literal, whose element type is lost, an object result, or a `Map` or `Set` parameter, result or field | Name the type with an `interface`; fill a typed local with `push`; keep functions that return objects or take collections in JavaScript |
 | `any-type`, `unknown-type` | A value typed `any` or `unknown` | Give it a concrete type |
 | `wide-union` | A union such as `string | number` | Split it into separately typed functions |
 | `generic-type-param`, `generic-func` | Type parameters | Wrap it in a non-generic function for the type you use |
 | `closure-capture` | A variable from outside the function (other than an extracted constant) | Pass the value in as a parameter |
 | `mutates-parameter` | An assignment to a parameter | Copy the parameter into a local first |
-| `builtin-call` | A call the picker has no rule for, such as `console.log` | Keep I/O in a JavaScript caller |
+| `builtin-call` | A call the picker has no rule for, such as `console.log`, or a call to a function that stays JavaScript | Keep I/O in a JavaScript caller |
 | `inline-function-literal` | An arrow function or function expression in the body | Make it a top-level function and pass it by name |
 | `try-catch`, `throw-statement` | Exceptions | Return a status value instead |
 | `regex-literal` | A regular expression | Keep the function in JavaScript |
-| `class-heritage`, `class-accessor`, `class-private`, `class-decorator`, `class-static` | `extends`, getters and setters, `#private` fields, decorators, static fields | Keep the class in JavaScript, or flatten it |
-| `unhandled-ast-kind` | Syntax with no rule, such as destructuring in `for...of` | Rewrite it with plain statements |
+| `class-heritage`, `class-accessor`, `class-private`, `class-decorator`, `class-static` | `extends` (the class extends another, or another class extends it), getters and setters, `#private` fields, decorators, static fields | Keep the class in JavaScript, or flatten it |
+| `unhandled-ast-kind` | Syntax with no rule, such as destructuring in `for...of`, or an array element read outside an index loop (see below) | Rewrite it with plain statements |
+| `lone-surrogate-literal` | A string literal with a lone surrogate, which a Go string cannot hold | Keep the function in JavaScript |
 
 ## What moves to Go
 
 The picker accepts a function or class when everything in it is on this list:
 
-- **Parameters and results:** `number`, `string`, `boolean`, arrays of them, `Promise` of them (async functions), named `interface`s whose fields are of these types (nested interfaces and string literal unions such as `"user" | "guest"` included), and function-typed parameters (callbacks), which the body may call or pass to an array method.
-- **Statements and operators:** `if`, `switch`, `for`, `while`, `for...of`, local `let` and `const`, arithmetic and comparison, template literals, `await` on extracted calls, array spread (`[head, ...rest]`).
-- **Built-ins:** `Math` functions and constants, `Number.isNaN`, `Number.isFinite`, `Number.isInteger`, `Number.isSafeInteger`, `Number.parseFloat` and the `Number` constants, global `parseFloat`, `isNaN` and `isFinite`.
+- **Parameters:** `number`, `string`, `boolean`, arrays of them, named `interface`s whose fields are of these types (nested interfaces and string literal unions such as `"user" | "guest"` included), `number`, `string` and `boolean` with `| null` or `| undefined`, optional parameters of these types (`x?: number`), and function-typed parameters (callbacks), which the body may call or pass to an array method.
+- **Results:** `number`, `string`, `boolean`, arrays of them, and `Promise` of them (async functions). A function that returns an object stays JavaScript.
+- **Statements and operators:** `if`, `switch`, `for`, `while`, `for...of`, local `let` and `const`, arithmetic and comparison, template literals, `await` on extracted calls, array spread (`[head, ...rest]`). An element read `xs[i]` only inside `for (let i = 0; i < xs.length; i++)`, in a body that changes neither `i` nor `xs`.
+- **Built-ins:** `Math` functions and constants, `Number.isNaN`, `Number.isFinite`, `Number.isInteger`, `Number.isSafeInteger`, `Number.parseFloat` and the `Number` constants, global `parseFloat`, `isNaN` and `isFinite`, `String.fromCharCode` and `String.fromCodePoint`.
 - **String methods:** `toUpperCase`, `toLowerCase`, `trim`, `trimStart`, `trimEnd`, `includes`, `startsWith`, `endsWith`, `indexOf`, `lastIndexOf`, `split`, `repeat`, `replaceAll`, `slice`, `substring`, `padStart`, `padEnd`, `charAt`, `charCodeAt`.
 - **Array methods:** `includes`, `indexOf`, `lastIndexOf`, `join`, `slice`, `concat`, `reverse`; `push` on an array the function created; `map`, `filter`, `forEach`, `some`, `every`, `find`, `findIndex` and `reduce` with a callback that is a parameter (not an inline arrow).
-- **Collections:** `Map<string, V>` and `Set<T>` of primitive values (`get`, `set`, `add`, `has`, `delete`, `size`, `clear`).
-- **Classes** with primitive fields assigned in the constructor, methods that use `this`, and `static` methods, also called from other files.
+- **Collections:** `Map<string, V>` and `Set<T>` of primitive values (`get`, `set`, `add`, `has`, `delete`, `size`, `clear`) that the function makes and uses itself. They cannot cross between Go and JavaScript, so a function with a `Map` or `Set` parameter or result stays JavaScript.
+- **Classes** with primitive fields, set by field initializers (`value: number = 10`) or in the constructor, methods that use `this`, and `static` methods, also called from other files.
 - **Module-scope constants** whose value the picker accepts, such as `const SCALE = 2`.
 
-Everything else stays JavaScript: `Date`, regular expressions, `try`/`catch`/`throw`, generators, generics, closures over outer variables, inline arrow functions, class inheritance, getters and setters, `#private` fields and decorators.
+Everything else stays JavaScript: `Date`, regular expressions, `try`/`catch`/`throw`, generators, generics, closures over outer variables, inline arrow functions, class inheritance, getters and setters, `#private` fields and decorators. A function that calls one that stays JavaScript stays JavaScript too.
 
 ## How it works
 
@@ -98,6 +100,8 @@ flowchart LR
 Ramune type-checks your files with its built-in TypeScript compiler (tsgo, the Go port of TypeScript). The picker then walks each top-level function and class. It checks the signature with the type checker and every node of the body against its rules. The gate is conservative by design: when it has no rule for something, the function stays JavaScript.
 
 The accepted declarations become one Go package, which `go build` links into the binary as a native module. A short shim at the start of your bundle points your top-level names at the Go versions before any of your code runs, so calls from the top level and from functions that stayed JavaScript reach the native code. A function that stays JavaScript is your original code, unchanged.
+
+The Go code follows JavaScript's semantics for numbers, strings and arrays: strings are UTF-16, as in JavaScript, and numbers print as JavaScript prints them. The shim also keeps your JavaScript version of each extracted function and runs it instead of the Go one for a call whose arguments do not fit the TypeScript signature, a call that passes a string with a lone surrogate, and a call whose native version fails.
 
 ??? info "Details"
     - The native module is named `native:__hybrid_<entry name>__`, for example `native:__hybrid_app__` for `app.ts`.
@@ -151,14 +155,7 @@ Compute only, the hybrid binary is 1.5× faster than the same source on JavaScri
     ```
 
 !!! warning "Test the hybrid binary, not only the script"
-    The picker checks types and syntax. In this release a few accepted constructs still behave differently in Go, or fail to build:
-
-    - Extracted string code works on UTF-8 bytes, so `length`, `charAt`, `charCodeAt`, `slice` and `indexOf` give JavaScript's results only for ASCII text, and `toUpperCase` differs for some letters (`"straße"`).
-    - `padStart` returns different strings, ASCII included: `"5".padStart(4, "ab")` gives `"abab"` (JavaScript: `"aba5"`), and a string longer than the target length gets cut.
-    - Some numbers become different strings: `"n=" + 1234567` gives `n=1.234567e+06`, and `-0` prints as `-0`. `Math.round(-2.5)` gives `-3` where JavaScript gives `-2`.
-    - A string index past the end throws instead of returning `NaN` or `""`.
-    - Parameters typed `T | null`, `T | undefined` or `x?: T` are extracted, but a call that passes a value fails with `unsupported pointer type`.
-    - Some accepted code fails the Go build, which stops the compile: `%` between two `number` parameters, `xs[i]` with a `number` index, and a call from an extracted function to one that stays JavaScript.
+    One difference from JavaScript remains: a field of an extracted class holds only its declared type. Assigning a value of another type to it throws a `TypeError` (`cannot assign to Counter.value: ...`), where JavaScript would store the value.
 
     Run your tests against the compiled binary, and read `--hybrid-report` to see which functions moved.
 

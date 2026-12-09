@@ -192,7 +192,6 @@ $ ramune check main.ts go.d.ts
 
 - デコレータ、ジェネレータ（`yield`）、動的な `import()`、`Symbol`、`Proxy` には対応していません。
 - `number` はすべて `float64` ですが、ループのカウンタ、`.length`、Go の関数が返す整数は `int` です。両者を混ぜた算術は、ビルドに失敗することがあります（`mismatched types float64 and int`）。
-- フィールドの初期化子（`count: number = 10`）は、現在のリリースでは引き継がれません。初期値はコンストラクタで代入してください。
 - 別のファイルの interface で型を付けたオブジェクトリテラルは `map[string]any` になり、構造体が必要な場所でビルドに失敗します。
 
 `--compile` を付けなければ、出力先のディレクトリで自分で `go build` を実行し、エラーを生成されたファイルと照らし合わせて、その場で直せます。

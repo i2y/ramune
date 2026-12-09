@@ -133,7 +133,7 @@ console.log(c.count); // 101
 ```
 
 - Do not declare your own `newCounter`: the generated factory has that name already.
-- Assign initial values in the constructor. A field initializer such as `count: number = 10` is not carried over in this release, so the field starts at Go's zero value (`0`, `""` or `false`).
+- A field initializer such as `count: number = 10` runs in the generated constructor before the constructor's body, as in JavaScript.
 
 ## Return Promises
 

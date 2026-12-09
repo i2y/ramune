@@ -192,7 +192,6 @@ Translations that need runtime support (`console.log`, Promises and some array a
 
 - No decorators, generators (`yield`), dynamic `import()`, `Symbol` or `Proxy`.
 - Every `number` is a `float64`, but loop counters, `.length` and integers that Go functions return are `int`. Arithmetic that mixes them can fail to build (`mismatched types float64 and int`).
-- Field initializers (`count: number = 10`) are not carried over in this release; assign initial values in the constructor.
 - An object literal typed with an interface from another file becomes a `map[string]any`, which fails to build where the struct is expected.
 
 Without `--compile`, you can run `go build` in the output directory yourself, read the errors against the generated files and fix them there.

@@ -55,33 +55,35 @@ fib(30) = 832040
 
 | コード | ピッカーが見つけたもの | 対処 |
 |---|---|---|
-| `object-type` | インラインのオブジェクト型（`{ n: number }`）、入れ子の配列、要素の型がわからなくなる空の `[]` リテラル | 型に `interface` で名前を付ける。配列は、型を付けたローカル変数に `push` で要素を入れる |
+| `object-type` | インラインのオブジェクト型（`{ n: number }`）、入れ子の配列、要素の型がわからなくなる空の `[]` リテラル、オブジェクトの戻り値、`Map` か `Set` の引数、戻り値、フィールド | 型に `interface` で名前を付ける。配列は、型を付けたローカル変数に `push` で要素を入れる。オブジェクトを返す関数やコレクションを受け取る関数は JavaScript に残す |
 | `any-type`、`unknown-type` | `any` か `unknown` の型を持つ値 | 具体的な型を付ける |
 | `wide-union` | `string | number` のような union | 型ごとに別々の関数に分ける |
 | `generic-type-param`、`generic-func` | 型パラメータ | 使う型に合わせた、ジェネリックでない関数で包む |
 | `closure-capture` | 関数の外にある変数（抽出された定数を除く） | 値を引数で渡す |
 | `mutates-parameter` | 引数への代入 | 先に引数をローカル変数にコピーする |
-| `builtin-call` | `console.log` のように、ピッカーに規則のない呼び出し | 入出力は、呼び出し元の JavaScript の関数で行う |
+| `builtin-call` | `console.log` のように、ピッカーに規則のない呼び出しや、JavaScript に残る関数の呼び出し | 入出力は、呼び出し元の JavaScript の関数で行う |
 | `inline-function-literal` | 本体の中のアロー関数や関数式 | トップレベルの関数にして、名前で渡す |
 | `try-catch`、`throw-statement` | 例外 | 代わりに、状態を表す値を返す |
 | `regex-literal` | 正規表現 | その関数は JavaScript に残す |
-| `class-heritage`、`class-accessor`、`class-private`、`class-decorator`、`class-static` | `extends`、ゲッターとセッター、`#private` フィールド、デコレータ、static フィールド | クラスを JavaScript に残すか、これらを使わない単純なクラスに書き直す |
-| `unhandled-ast-kind` | `for...of` の中の分割代入のように、規則のない構文 | 単純な文で書き直す |
+| `class-heritage`、`class-accessor`、`class-private`、`class-decorator`、`class-static` | `extends`（そのクラスがほかのクラスを継承するか、ほかのクラスがそのクラスを継承する）、ゲッターとセッター、`#private` フィールド、デコレータ、static フィールド | クラスを JavaScript に残すか、これらを使わない単純なクラスに書き直す |
+| `unhandled-ast-kind` | `for...of` の中の分割代入のように、規則のない構文や、インデックスのループの外での配列の要素の読み出し（後で説明） | 単純な文で書き直す |
+| `lone-surrogate-literal` | Go の文字列では表せない、対になっていないサロゲートを含む文字列リテラル | その関数は JavaScript に残す |
 
 ## Go に移るもの {#what-moves-to-go}
 
 ピッカーは、関数やクラスの中身がすべて次の一覧に収まるとき、それを受け付けます。
 
-- **引数と戻り値**：`number`、`string`、`boolean`、それらの配列、それらの `Promise`（async 関数）、フィールドがこれらの型である名前付きの `interface`（入れ子の interface と、`"user" | "guest"` のような文字列リテラルの union を含む）、関数型の引数（コールバック）。コールバックは、本体で呼び出すことも、配列のメソッドに渡すこともできます。
-- **文と演算子**：`if`、`switch`、`for`、`while`、`for...of`、ローカルの `let` と `const`、算術演算と比較、テンプレートリテラル、抽出された関数の呼び出しに対する `await`、配列のスプレッド（`[head, ...rest]`）。
-- **組み込み**：`Math` の関数と定数、`Number.isNaN`、`Number.isFinite`、`Number.isInteger`、`Number.isSafeInteger`、`Number.parseFloat` と `Number` の定数、グローバルの `parseFloat`、`isNaN`、`isFinite`。
+- **引数**：`number`、`string`、`boolean`、それらの配列、フィールドがこれらの型である名前付きの `interface`（入れ子の interface と、`"user" | "guest"` のような文字列リテラルの union を含む）、`| null` か `| undefined` を付けた `number`、`string`、`boolean` と、これらの型の省略可能な引数（`x?: number`）、関数型の引数（コールバック）。コールバックは、本体で呼び出すことも、配列のメソッドに渡すこともできます。
+- **戻り値**：`number`、`string`、`boolean`、それらの配列、それらの `Promise`（async 関数）。オブジェクトを返す関数は JavaScript に残ります。
+- **文と演算子**：`if`、`switch`、`for`、`while`、`for...of`、ローカルの `let` と `const`、算術演算と比較、テンプレートリテラル、抽出された関数の呼び出しに対する `await`、配列のスプレッド（`[head, ...rest]`）。要素の読み出し `xs[i]` は、`for (let i = 0; i < xs.length; i++)` の中で、本体が `i` も `xs` も変えないときに限ります。
+- **組み込み**：`Math` の関数と定数、`Number.isNaN`、`Number.isFinite`、`Number.isInteger`、`Number.isSafeInteger`、`Number.parseFloat` と `Number` の定数、グローバルの `parseFloat`、`isNaN`、`isFinite`、`String.fromCharCode` と `String.fromCodePoint`。
 - **文字列のメソッド**：`toUpperCase`、`toLowerCase`、`trim`、`trimStart`、`trimEnd`、`includes`、`startsWith`、`endsWith`、`indexOf`、`lastIndexOf`、`split`、`repeat`、`replaceAll`、`slice`、`substring`、`padStart`、`padEnd`、`charAt`、`charCodeAt`。
 - **配列のメソッド**：`includes`、`indexOf`、`lastIndexOf`、`join`、`slice`、`concat`、`reverse`。関数の中で作った配列への `push`。コールバックが引数で受け取った関数である（インラインのアロー関数でない）場合の `map`、`filter`、`forEach`、`some`、`every`、`find`、`findIndex`、`reduce`。
-- **コレクション**：値がプリミティブの `Map<string, V>` と `Set<T>`（`get`、`set`、`add`、`has`、`delete`、`size`、`clear`）。
-- **クラス**：プリミティブ型のフィールドをコンストラクタで代入し、`this` を使うメソッドや `static` メソッドを持つもの。ほかのファイルから呼び出す場合も含みます。
+- **コレクション**：値がプリミティブの `Map<string, V>` と `Set<T>`（`get`、`set`、`add`、`has`、`delete`、`size`、`clear`）を、関数の中で作って使う場合。Go と JavaScript のあいだは渡せないので、`Map` や `Set` を引数や戻り値に持つ関数は JavaScript に残ります。
+- **クラス**：プリミティブ型のフィールドをフィールドの初期化子（`value: number = 10`）かコンストラクタで設定し、`this` を使うメソッドや `static` メソッドを持つもの。ほかのファイルから呼び出す場合も含みます。
 - **モジュールスコープの定数**：`const SCALE = 2` のように、ピッカーが値を受け付けるもの。
 
-これ以外はすべて JavaScript のまま残ります。たとえば `Date`、正規表現、`try`/`catch`/`throw`、ジェネレータ、ジェネリクス、外側の変数を捕まえるクロージャ、インラインのアロー関数、クラスの継承、ゲッターとセッター、`#private` フィールド、デコレータです。
+これ以外はすべて JavaScript のまま残ります。たとえば `Date`、正規表現、`try`/`catch`/`throw`、ジェネレータ、ジェネリクス、外側の変数を捕まえるクロージャ、インラインのアロー関数、クラスの継承、ゲッターとセッター、`#private` フィールド、デコレータです。JavaScript に残る関数を呼び出す関数も、JavaScript に残ります。
 
 ## 仕組み {#how-it-works}
 
@@ -98,6 +100,8 @@ flowchart LR
 Ramune は、組み込みの TypeScript コンパイラ（TypeScript を Go に移植した tsgo）でファイルを型検査します。次にピッカーが、トップレベルの関数とクラスを 1 つずつ調べます。シグネチャは型検査器で確かめ、本体はすべてのノードを規則と照らし合わせます。この判定は、意図して保守的にしてあります。規則のないものがあれば、その関数は JavaScript のまま残ります。
 
 受け付けた宣言は 1 つの Go のパッケージになり、`go build` がそれをネイティブモジュールとしてバイナリにリンクします。バンドルの先頭には短いシム（差し替えのためのコード）が入り、自分のコードが動く前に、トップレベルの名前を Go 版に向け直します。そのため、トップレベルからの呼び出しも、JavaScript に残った関数からの呼び出しも、ネイティブコードに届きます。JavaScript に残る関数は、元のコードのままです。
+
+Go のコードは、数値、文字列、配列について JavaScript と同じ意味で動きます。文字列は JavaScript と同じく UTF-16 で扱い、数値は JavaScript と同じ形で文字列になります。また、シムは抽出した関数ごとに元の JavaScript 版を残しておき、引数が TypeScript のシグネチャに合わない呼び出し、対になっていないサロゲートを含む文字列を渡す呼び出し、ネイティブ版が失敗した呼び出しでは、Go 版の代わりに JavaScript 版を実行します。
 
 ??? info "仕組みの詳細"
     - ネイティブモジュールの名前は `native:__hybrid_<entry name>__` です。たとえば `app.ts` なら `native:__hybrid_app__` です。
@@ -151,14 +155,7 @@ JIT を使う JavaScriptCore の場合、再帰のフィボナッチ計算では
     ```
 
 !!! warning "スクリプトだけでなく、ハイブリッドのバイナリもテストする"
-    ピッカーが確かめるのは型と構文です。現在のリリースでは、受け付けた構文の一部が、Go では違う動きをしたり、ビルドに失敗したりします。
-
-    - 抽出した文字列の処理は UTF-8 のバイト単位で動きます。そのため `length`、`charAt`、`charCodeAt`、`slice`、`indexOf` が JavaScript と同じ結果を返すのは ASCII の文字列だけです。`toUpperCase` も、一部の文字で結果が変わります（`"straße"`）。
-    - `padStart` は、ASCII の文字列でも違う文字列を返します。`"5".padStart(4, "ab")` は `"abab"` になり（JavaScript では `"aba5"`）、目標の長さより長い文字列は切り詰められます。
-    - 一部の数値は、JavaScript とは違う文字列になります。`"n=" + 1234567` は `n=1.234567e+06` になり、`-0` は `-0` と表示されます。`Math.round(-2.5)` は、JavaScript では `-2` ですが、`-3` になります。
-    - 文字列の末尾を越えたインデックスで読むと、`NaN` や `""` を返さずに例外を投げます。
-    - 引数の型が `T | null`、`T | undefined`、`x?: T` の関数も抽出されますが、その引数に値を渡して呼ぶと `unsupported pointer type` で失敗します。
-    - 受け付けられても Go のビルドに失敗し、コンパイルが止まるコードがあります。2 つの `number` 型の引数どうしの `%`、`number` 型のインデックスを使う `xs[i]`、抽出した関数から JavaScript に残った関数への呼び出しです。
+    JavaScript との違いが 1 つ残っています。抽出したクラスのフィールドは、宣言した型の値しか持てません。ほかの型の値を代入すると、JavaScript ならその値が入るところで、`TypeError`（`cannot assign to Counter.value: ...`）が投げられます。
 
     テストはコンパイルしたバイナリに対して実行し、どの関数が移ったかは `--hybrid-report` で確かめてください。
 
