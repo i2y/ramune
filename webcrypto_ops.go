@@ -702,15 +702,15 @@ func secretKeyResult(raw []byte, length int) map[string]any {
 func importSecretKey(alg string, raw []byte, hmacLen int) (map[string]any, error) {
 	if alg == "KMAC128" || alg == "KMAC256" {
 		l := len(raw) * 8
-		if l == 0 {
-			return nil, wcDataError("the KMAC key data is empty")
-		}
 		if hmacLen >= 0 {
 			if hmacLen > l || hmacLen <= l-8 {
 				return nil, wcDataError("the KMAC length does not match the key data")
 			}
-			l = hmacLen
-			raw = truncateHMACKey(raw, l)
+			// This byte-oriented KMAC rejects a partial byte with a
+			// NotSupportedError, as the draft has it.
+			if hmacLen%8 != 0 {
+				return nil, fmt.Errorf("NotSupportedError: the KMAC key length must be a multiple of 8")
+			}
 		}
 		return secretKeyResult(raw, l), nil
 	}
@@ -1377,8 +1377,8 @@ func webcryptoGoCallbacks(r *Runtime) error {
 			}
 		}
 		var secretValue, associatedData []byte
-		parallelism, memory, passes, version := 0, 0, 0, 0
-		if len(a) > 13 {
+		parallelism, memory, passes, version := 0, 0, 0, -1
+		if len(a) > 14 {
 			secretValue, _ = wcBytes(a[9])
 			associatedData, _ = wcBytes(a[10])
 			parallelism, memory, passes, version = int(wcNumber(a[11])), int(wcNumber(a[12])), int(wcNumber(a[13])), int(wcNumber(a[14]))

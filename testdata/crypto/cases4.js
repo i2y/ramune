@@ -265,7 +265,7 @@ add(() => new Promise((resolve) => {
     (error, key) => resolve([error, error ? null : hex(key)]));
 }));
 
-// 38-40: keyObject.toCryptoKey makes the CryptoKey importKey makes from the
+// 38-39: keyObject.toCryptoKey makes the CryptoKey importKey makes from the
 // key, which KeyObject.from turns back into the same key. Errors compare by
 // name and DOMException code: Ramune's WebCrypto has messages of its own.
 function cryptoKeyShape(k) {
@@ -349,7 +349,58 @@ add(() => {
     failure(() => crypto.KeyObject.prototype.toCryptoKey.call({}, 'AES-GCM', true, ['encrypt'])),
   ];
 });
-// ML-KEM keys, which Ramune's WebCrypto does not have yet.
+// 40-42: ML-KEM and ML-DSA keys. keyObject.toCryptoKey and KeyObject.from
+// go between KeyObjects and CryptoKeys, which export the keys' PKCS #8 and
+// SubjectPublicKeyInfo encodings; node's ciphertexts decapsulate to node's
+// shared keys through WebCrypto too. A hybrid KEM CryptoKey is two keys
+// (ML-KEM and elliptic curve), which KeyObject.from refuses to make one
+// KeyObject of, and whose handle is the ML-KEM key's.
 add(() => failure(() => crypto.createPrivateKey(kemfix.mlkem768.priv).toCryptoKey('ML-KEM-768', true, ['decapsulateBits'])));
+add(async () => {
+  const out = [];
+  for (const [name, algorithm, privateUsages, publicUsages] of [
+    ['mlkem768', 'ML-KEM-768', ['decapsulateBits'], ['encapsulateBits']],
+    ['mlkem1024', 'ML-KEM-1024', ['decapsulateKey'], ['encapsulateKey']],
+  ]) {
+    const f = kemfix[name];
+    const priv = crypto.createPrivateKey(f.priv);
+    const pub = crypto.createPublicKey(f.pub);
+    const cryptoPriv = priv.toCryptoKey(algorithm, true, privateUsages);
+    const cryptoPub = pub.toCryptoKey(algorithm, true, publicUsages);
+    const ciphertext = Buffer.from(f.ciphertext, 'base64');
+    const shared = privateUsages[0] === 'decapsulateBits' ?
+      await crypto.subtle.decapsulateBits(algorithm, cryptoPriv, ciphertext) :
+      await crypto.subtle.exportKey('raw-secret', await crypto.subtle.decapsulateKey(algorithm, cryptoPriv, ciphertext,
+        { name: 'HMAC', hash: 'SHA-256' }, true, ['sign']));
+    out.push([name, cryptoKeyShape(cryptoPriv), cryptoKeyShape(cryptoPub), require('util').types.isCryptoKey(cryptoPriv),
+      crypto.KeyObject.from(cryptoPriv).equals(priv), crypto.KeyObject.from(cryptoPub).equals(pub),
+      hex(await crypto.subtle.exportKey('pkcs8', cryptoPriv)) === hex(priv.export({ type: 'pkcs8', format: 'der' })),
+      hex(await crypto.subtle.exportKey('spki', cryptoPub)) === hex(pub.export({ type: 'spki', format: 'der' })),
+      hex(shared) === f.shared]);
+  }
+  return out;
+});
+add(async () => {
+  const out = [];
+  for (const [algorithm, usages] of [['ML-DSA-44', ['sign', 'verify']], ['ML-DSA-87', ['sign', 'verify']],
+    ['ML-KEM-768', ['encapsulateBits', 'decapsulateBits']], ['MLKEM768-X25519', ['encapsulateBits', 'decapsulateBits']],
+    ['MLKEM768-P256', ['encapsulateBits', 'decapsulateBits']], ['MLKEM1024-P384', ['encapsulateBits', 'decapsulateBits']]]) {
+    const pair = await crypto.subtle.generateKey(algorithm, true, usages);
+    const row = [algorithm, require('util').types.isCryptoKey(pair.privateKey), require('util').types.isCryptoKey(pair.publicKey)];
+    for (const key of [pair.privateKey, pair.publicKey]) {
+      try {
+        const k = crypto.KeyObject.from(key);
+        const format = k.type === 'private' ? 'pkcs8' : 'spki';
+        row.push([k.type, k.asymmetricKeyType, hex(k.export({ type: format, format: 'der' })) === hex(await crypto.subtle.exportKey(format, key))]);
+      } catch (e) {
+        row.push([e.name, e.code]);
+      }
+    }
+    const fromCryptoKey = crypto.createPublicKey(pair.privateKey);
+    row.push(fromCryptoKey.asymmetricKeyType, fromCryptoKey.export({ type: 'spki', format: 'der' }).length);
+    out.push(row);
+  }
+  return out;
+});
 
 module.exports = cases;

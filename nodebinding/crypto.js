@@ -400,12 +400,24 @@ function webCryptoSlots(key) {
   const type = slots.type === 'secret' ? kKeyTypeSecret :
     slots.type === 'public' ? kKeyTypePublic : kKeyTypePrivate;
   const handle = new KeyObjectHandle();
+  let secondaryHandle;
+  const name = slots.algorithm.name;
   if (type === kKeyTypeSecret) {
     keyHandleData.set(handle, {
       __proto__: null,
       type,
       material: copyBytes(Buffer.from(slots.material, 'base64')),
     });
+  } else if (name === 'MLKEM768-P256' || name === 'MLKEM768-X25519' || name === 'MLKEM1024-P384') {
+    // A hybrid KEM key is two keys, as Node's CryptoKey holds it: the ML-KEM
+    // key and the elliptic curve key, which KeyObject.from refuses to make
+    // one KeyObject of.
+    const keys = unwrap(natives('webcryptoHybridKeys', type === kKeyTypePrivate, name,
+      Buffer.from(slots.material, 'base64')));
+    const encoding = type === kKeyTypePublic ? kKeyEncodingSPKI : kKeyEncodingPKCS8;
+    handle.init(type, keys[0], kKeyFormatDER, encoding);
+    secondaryHandle = new KeyObjectHandle();
+    secondaryHandle.init(type, keys[1], kKeyFormatDER, encoding);
   } else {
     // The material of an asymmetric CryptoKey is its key's PKCS #8 (private)
     // or SubjectPublicKeyInfo (public) encoding, so its KeyObject is the key
@@ -419,7 +431,7 @@ function webCryptoSlots(key) {
     slots.algorithm,
     usageMask(slots.usages),
     handle,
-    undefined,
+    secondaryHandle,
     undefined,
   ];
 }

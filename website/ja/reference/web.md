@@ -20,7 +20,7 @@ Ramune が実装する [WinterTC Minimum Common Web API](https://min-common-api.
 | `CompressionStream` / `DecompressionStream` | 対応（gzip、deflate、deflate-raw、brotli） |
 | `TextEncoder` / `TextDecoder` | 対応（エンコードは UTF-8。デコードは Encoding Standard のすべてのエンコーディング） |
 | `TextEncoderStream` / `TextDecoderStream` | 対応 |
-| `crypto.subtle` | 対応（digest、sign/verify、encrypt/decrypt、importKey/exportKey、deriveBits/deriveKey） |
+| `crypto.subtle` | 対応（digest、sign/verify、encrypt/decrypt、importKey/exportKey、deriveBits/deriveKey、wrapKey/unwrapKey）。[Modern Algorithms](https://wicg.github.io/webcrypto-modern-algos/) ドラフトの encapsulate/decapsulate、getPublicKey とアルゴリズム（ML-KEM-768 と ML-KEM-1024、ML-DSA、ハイブリッド KEM、AES-OCB、ChaCha20-Poly1305、SHA-3、cSHAKE、TurboSHAKE、KangarooTwelve、KMAC、Argon2）にも対応する。Go が実装していない ML-KEM-512、Ed448、X448 と、`SubtleCrypto.supports()` は未対応 |
 | `crypto.getRandomValues` / `randomUUID` | 対応 |
 | `Blob` / `File` / `FormData` | 対応（stream、bytes、slice、MIME タイプの正規化） |
 | `URL.createObjectURL` / `revokeObjectURL` | 対応（`blob:` URL。fetch するときは `Range` も使える） |

@@ -472,6 +472,14 @@ func (m *cryptoNodeManager) call(op string, a []any) (any, error) {
 		return m.runJob(mode, func() (any, error) {
 			return cryptoArgon2(alg, msg, nonce, parallelism, taglen, memory, passes, secret, associated)
 		})
+	case "webcryptoHybridKeys":
+		// The two keys of a hybrid KEM CryptoKey of Ramune's WebCrypto, for
+		// its handles (nodebinding/crypto.js's webCryptoSlots).
+		a, b, err := hybridKEMComponentKeys(cryptoBool(a, 0), cryptoString(a, 1), cryptoBytes(a, 2))
+		if err != nil {
+			return cryptoBad(err), nil
+		}
+		return cryptoOK(jsArray{a, b}), nil
 	case "timingSafeEqual":
 		x, y := cryptoBytes(a, 0), cryptoBytes(a, 1)
 		if len(x) != len(y) {

@@ -49,49 +49,144 @@ func mldsaParameters(alg string) mldsa.Parameters {
 type modernPublic struct{ raw []byte }
 type modernPrivate struct{ seed []byte }
 
+// modernWebcryptoMaterial returns the material of a key of the draft's
+// algorithms (see webcryptoMaterial): a secret key's bytes, and as for the
+// other asymmetric keys, the SubjectPublicKeyInfo or PKCS #8 encoding of an
+// ML-DSA or ML-KEM key, which KeyObject.from reads. A hybrid KEM key has no
+// such encoding: its material is its public key or its seed (see
+// hybridKEMComponentKeys for its KeyObject handles).
 func modernWebcryptoMaterial(typ, alg string, k *webcryptoKey) ([]byte, error) {
 	if typ == "secret" {
 		return append([]byte(nil), k.secret...), nil
 	}
-	if isMLDSA(alg) || isKEM(alg) {
-		switch x := k.modern.(type) {
-		case modernPublic:
-			return append([]byte{'P'}, x.raw...), nil
-		case modernPrivate:
-			return append([]byte{'S'}, x.seed...), nil
+	switch x := k.modern.(type) {
+	case modernPublic:
+		if isHybridKEM(alg) {
+			return append([]byte(nil), x.raw...), nil
 		}
+		return modernSPKI(alg, x.raw)
+	case modernPrivate:
+		if isHybridKEM(alg) {
+			return append([]byte(nil), x.seed...), nil
+		}
+		return modernPKCS8(alg, x.seed)
 	}
 	return nil, wcOpError("the key cannot be represented")
 }
 
+// parseModernWebcryptoMaterial is the key of material that
+// modernWebcryptoMaterial returned.
 func parseModernWebcryptoMaterial(typ, alg string, material []byte) (*webcryptoKey, error) {
-	if len(material) == 0 {
-		return nil, wcOpError("the key material is not valid")
-	}
 	if typ == "secret" {
 		return &webcryptoKey{secret: append([]byte(nil), material...)}, nil
 	}
-	want := byte('P')
+	if isHybridKEM(alg) {
+		body := append([]byte(nil), material...)
+		if typ == "public" {
+			return &webcryptoKey{modern: modernPublic{raw: body}}, nil
+		}
+		return &webcryptoKey{modern: modernPrivate{seed: body}}, nil
+	}
+	format := "spki"
 	if typ == "private" {
-		want = 'S'
+		format = "pkcs8"
 	}
-	if material[0] != want {
-		return nil, wcOpError("the key material is not valid")
+	res, _, err := importModern(format, material, alg)
+	if err != nil {
+		return nil, err
 	}
-	body := append([]byte(nil), material[1:]...)
-	if typ == "public" {
-		return &webcryptoKey{modern: modernPublic{raw: body}}, nil
+	return res["key"].(*webcryptoKey), nil
+}
+
+// modernSPKI is the SubjectPublicKeyInfo of an ML-DSA or ML-KEM public key.
+func modernSPKI(alg string, raw []byte) ([]byte, error) {
+	if isMLDSA(alg) {
+		p, err := mldsa.NewPublicKey(mldsaParameters(alg), raw)
+		if err != nil {
+			return nil, wcOpError(err.Error())
+		}
+		return x509.MarshalPKIXPublicKey(p)
 	}
-	return &webcryptoKey{modern: modernPrivate{seed: body}}, nil
+	return marshalMLKEMSPKI(alg, raw)
+}
+
+// modernPKCS8 is the PKCS #8 PrivateKeyInfo of an ML-DSA or ML-KEM private
+// key, in the seed form the draft exports.
+func modernPKCS8(alg string, seed []byte) ([]byte, error) {
+	if isMLDSA(alg) {
+		p, err := mldsa.NewPrivateKey(mldsaParameters(alg), seed)
+		if err != nil {
+			return nil, wcOpError(err.Error())
+		}
+		return x509.MarshalPKCS8PrivateKey(p)
+	}
+	return marshalMLKEMPKCS8(alg, seed)
+}
+
+// hybridKEMComponentKeys returns the DER encodings of the two keys a hybrid
+// KEM key is made of, as Node's CryptoKey of such a key holds them in its
+// handle and its secondary handle: the ML-KEM key, then the elliptic curve
+// key (PKCS #8 for a private key, SubjectPublicKeyInfo for a public one).
+// material is the key's (see modernWebcryptoMaterial).
+func hybridKEMComponentKeys(private bool, alg string, material []byte) ([]byte, []byte, error) {
+	pqAlg := "ML-KEM-768"
+	if hybridParams(alg).mlkem1024 {
+		pqAlg = "ML-KEM-1024"
+	}
+	if private {
+		pq, t, err := hybridKeysFromSeed(alg, material)
+		if err != nil {
+			return nil, nil, err
+		}
+		var seed []byte
+		switch k := pq.(type) {
+		case *mlkem.DecapsulationKey768:
+			seed = k.Bytes()
+		case *mlkem.DecapsulationKey1024:
+			seed = k.Bytes()
+		}
+		a, err := marshalMLKEMPKCS8(pqAlg, seed)
+		if err != nil {
+			return nil, nil, err
+		}
+		b, err := x509.MarshalPKCS8PrivateKey(t)
+		return a, b, err
+	}
+	pq, t, err := hybridPublic(alg, material)
+	if err != nil {
+		return nil, nil, err
+	}
+	var raw []byte
+	switch k := pq.(type) {
+	case *mlkem.EncapsulationKey768:
+		raw = k.Bytes()
+	case *mlkem.EncapsulationKey1024:
+		raw = k.Bytes()
+	}
+	a, err := marshalMLKEMSPKI(pqAlg, raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	b, err := x509.MarshalPKIXPublicKey(t)
+	return a, b, err
 }
 
 func encodeWebcryptoMaterial(b []byte) string { return b64uEncode(b) }
 
 func modernDigest(alg string, data, functionName, customization []byte, outputLength, domain int) ([]byte, bool, error) {
-	if outputLength%8 != 0 {
-		return nil, true, wcOpError("outputLength must be a multiple of 8")
-	}
 	n := outputLength / 8
+	switch alg {
+	case "cSHAKE128", "cSHAKE256":
+		// Go's cSHAKE is byte-oriented: the draft has such an
+		// implementation reject a partial byte with a NotSupportedError.
+		if outputLength%8 != 0 {
+			return nil, true, fmt.Errorf("NotSupportedError: the cSHAKE outputLength must be a multiple of 8")
+		}
+	case "TurboSHAKE128", "TurboSHAKE256", "KT128", "KT256":
+		if outputLength == 0 || outputLength%8 != 0 {
+			return nil, true, wcOpError("outputLength must be a positive multiple of 8")
+		}
+	}
 	switch alg {
 	case "SHA3-256":
 		x := sha3.Sum256(data)
@@ -183,17 +278,23 @@ func kmac(alg string, key, data, custom []byte, bits int) []byte {
 func generateModernKey(alg string, length int) (map[string]any, bool, error) {
 	switch {
 	case alg == "KMAC128" || alg == "KMAC256":
+		// The draft's recommended lengths. A key may be empty (SP 800-185
+		// allows a key of any length); this byte-oriented KMAC rejects a
+		// partial byte with a NotSupportedError, as the draft has it.
 		if length < 0 {
-			length = 256
+			length = 128
+			if alg == "KMAC256" {
+				length = 256
+			}
 		}
-		if length == 0 {
-			return nil, true, wcOpError("KMAC key length must not be zero")
+		if length%8 != 0 {
+			return nil, true, fmt.Errorf("NotSupportedError: the KMAC key length must be a multiple of 8")
 		}
-		b := make([]byte, (length+7)/8)
+		b := make([]byte, length/8)
 		if _, e := rand.Read(b); e != nil {
 			return nil, true, e
 		}
-		return map[string]any{"type": "secret", "key": &webcryptoKey{secret: truncateHMACKey(b, length)}, "length": float64(length)}, true, nil
+		return map[string]any{"type": "secret", "key": &webcryptoKey{secret: b}, "length": float64(length)}, true, nil
 	case alg == "AES-OCB":
 		if length != 128 && length != 192 && length != 256 {
 			return nil, true, wcOpError("AES key length must be 128, 192 or 256")
@@ -379,7 +480,7 @@ func hybridDecap(alg string, seed, ct []byte) ([]byte, error) {
 func signModern(k *webcryptoKey, alg string, data, custom, context []byte, outlen int) ([]byte, bool, error) {
 	if alg == "KMAC128" || alg == "KMAC256" {
 		if outlen%8 != 0 {
-			return nil, true, wcOpError("outputLength must be a multiple of 8")
+			return nil, true, fmt.Errorf("NotSupportedError: the KMAC outputLength must be a multiple of 8")
 		}
 		return kmac(alg, k.secret, data, custom, outlen), true, nil
 	}
@@ -402,11 +503,10 @@ func signModern(k *webcryptoKey, alg string, data, custom, context []byte, outle
 }
 func verifyModern(k *webcryptoKey, alg string, sig, data, custom, context []byte, outlen int) (bool, bool, error) {
 	if alg == "KMAC128" || alg == "KMAC256" {
-		want, e1, e2 := signModern(k, alg, data, custom, context, outlen)
-		if e2 != nil {
-			return false, true, e2
+		want, _, err := signModern(k, alg, data, custom, context, outlen)
+		if err != nil {
+			return false, true, err
 		}
-		_ = e1
 		return subtle.ConstantTimeCompare(sig, want) == 1, true, nil
 	}
 	if isMLDSA(alg) {
@@ -589,7 +689,7 @@ func importModern(format string, data any, alg string) (map[string]any, bool, er
 	}
 	raw = b
 	switch format {
-	case "raw-public", "raw":
+	case "raw-public":
 		return importModernRaw(alg, raw, nil, false)
 	case "raw-seed":
 		return importModernRaw(alg, nil, raw, true)
@@ -607,7 +707,7 @@ func importModern(format string, data any, alg string) (map[string]any, bool, er
 		}
 		if isMLKEM(alg) {
 			var s wcSPKI
-			if _, e := asn1.Unmarshal(raw, &s); e != nil || !s.Algo.Algorithm.Equal(mlkemOID(alg)) || len(s.PublicKey.Bytes) == 0 {
+			if rest, e := asn1.Unmarshal(raw, &s); e != nil || len(rest) != 0 || !s.Algo.Algorithm.Equal(mlkemOID(alg)) || len(s.PublicKey.Bytes) == 0 {
 				return nil, true, wcDataError("invalid SubjectPublicKeyInfo")
 			}
 			return importModernRaw(alg, s.PublicKey.Bytes, nil, false)
@@ -626,7 +726,7 @@ func importModern(format string, data any, alg string) (map[string]any, bool, er
 		}
 		if isMLKEM(alg) {
 			var p wcPKCS8
-			if _, e := asn1.Unmarshal(raw, &p); e != nil || !p.Algo.Algorithm.Equal(mlkemOID(alg)) || len(p.PrivateKey) != 66 || p.PrivateKey[0] != 0x80 {
+			if rest, e := asn1.Unmarshal(raw, &p); e != nil || len(rest) != 0 || !p.Algo.Algorithm.Equal(mlkemOID(alg)) || len(p.PrivateKey) != 66 || p.PrivateKey[0] != 0x80 || p.PrivateKey[1] != 64 {
 				return nil, true, wcDataError("invalid PKCS8 private key")
 			}
 			return importModernRaw(alg, nil, p.PrivateKey[2:], true)
@@ -713,19 +813,11 @@ func exportModern(typ string, k *webcryptoKey, format, alg, usages string) (any,
 	}
 	switch x := k.modern.(type) {
 	case modernPublic:
-		if format == "raw-public" || format == "raw" {
+		if format == "raw-public" {
 			return append([]byte(nil), x.raw...), true, nil
 		}
-		if format == "spki" && isMLDSA(alg) {
-			p, e := mldsa.NewPublicKey(mldsaParameters(alg), x.raw)
-			if e != nil {
-				return nil, true, wcOpError(e.Error())
-			}
-			out, e := x509.MarshalPKIXPublicKey(p)
-			return out, true, e
-		}
-		if format == "spki" && isMLKEM(alg) {
-			out, e := marshalMLKEMSPKI(alg, x.raw)
+		if format == "spki" && !isHybridKEM(alg) {
+			out, e := modernSPKI(alg, x.raw)
 			return out, true, e
 		}
 		if format == "jwk" {
@@ -735,16 +827,8 @@ func exportModern(typ string, k *webcryptoKey, format, alg, usages string) (any,
 		if format == "raw-seed" {
 			return append([]byte(nil), x.seed...), true, nil
 		}
-		if format == "pkcs8" && isMLDSA(alg) {
-			p, e := mldsa.NewPrivateKey(mldsaParameters(alg), x.seed)
-			if e != nil {
-				return nil, true, wcOpError(e.Error())
-			}
-			out, e := x509.MarshalPKCS8PrivateKey(p)
-			return out, true, e
-		}
-		if format == "pkcs8" && isMLKEM(alg) {
-			out, e := marshalMLKEMPKCS8(alg, x.seed)
+		if format == "pkcs8" && !isHybridKEM(alg) {
+			out, e := modernPKCS8(alg, x.seed)
 			return out, true, e
 		}
 		if format == "jwk" {
@@ -788,18 +872,25 @@ func publicRawModern(alg string, seed []byte) ([]byte, error) {
 	}
 	return nil, wcOpError("not a modern private key")
 }
-func deriveArgon(alg string, password, nonce, secret, data []byte, bits, parallel, memory, passes, version int) ([]byte, error) {
-	if bits <= 0 || bits%8 != 0 {
-		return nil, wcOpError("invalid length")
+
+// deriveArgon is the derive bits operation of Argon2d, Argon2i and Argon2id
+// (the Modern Algorithms draft, over RFC 9106). version is -1 when the
+// parameters have none.
+func deriveArgon(alg string, password, nonce, secret, data []byte, bits, parallelism, memory, passes, version int) ([]byte, error) {
+	if bits < 32 || bits%8 != 0 {
+		return nil, wcOpError("the length must be a multiple of 8 of at least 32")
 	}
-	if parallel <= 0 || memory <= 0 || passes <= 0 {
-		return nil, wcOpError("parallelism, memory and passes must be positive")
+	if version != -1 && version != 0x13 {
+		return nil, wcOpError("the Argon2 version must be 19 (0x13)")
 	}
-	if len(nonce) == 0 {
-		return nil, wcOpError("nonce must not be empty")
+	if parallelism == 0 || parallelism > 1<<24-1 {
+		return nil, wcOpError("the parallelism must be from 1 to 16777215")
 	}
-	if version != 0 && version != 19 {
-		return nil, wcOpError("unsupported Argon2 version")
+	if memory < 8*parallelism {
+		return nil, wcOpError("the memory must be at least 8 times the parallelism")
+	}
+	if passes == 0 {
+		return nil, wcOpError("the passes must not be zero")
 	}
 	mode := argon2.ModeD
 	if alg == "Argon2i" {
@@ -807,5 +898,5 @@ func deriveArgon(alg string, password, nonce, secret, data []byte, bits, paralle
 	} else if alg == "Argon2id" {
 		mode = argon2.ModeID
 	}
-	return argon2.Derive(mode, password, nonce, secret, data, uint32(passes), uint32(memory), uint32(parallel), uint32(bits/8)), nil
+	return argon2.Derive(mode, password, nonce, secret, data, uint32(passes), uint32(memory), uint32(parallelism), uint32(bits/8)), nil
 }

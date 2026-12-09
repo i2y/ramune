@@ -530,7 +530,10 @@ var supportedAlgorithms = {
 		'AES-OCB': 'AesDerivedKeyParams',
 		'ChaCha20-Poly1305': 'Algorithm',
 		'KMAC128': 'KmacImportParams',
-		'KMAC256': 'KmacImportParams'
+		'KMAC256': 'KmacImportParams',
+		'Argon2d': 'Algorithm',
+		'Argon2i': 'Algorithm',
+		'Argon2id': 'Algorithm'
 	},
 	wrapKey: { 'AES-KW': 'Algorithm', 'AES-OCB': 'AeadParams', 'ChaCha20-Poly1305': 'AeadParams' },
 	unwrapKey: { 'AES-KW': 'Algorithm', 'AES-OCB': 'AeadParams', 'ChaCha20-Poly1305': 'AeadParams' },
@@ -776,13 +779,15 @@ var importFormats = {
 	'ECDH': curveFormats,
 	'Ed25519': curveFormats,
 	'X25519': curveFormats,
-	'AES-OCB': ['raw', 'raw-secret', 'jwk'],
-	'ChaCha20-Poly1305': ['raw', 'raw-secret', 'jwk'],
-	'KMAC128': ['raw', 'raw-secret', 'jwk'],
-	'KMAC256': ['raw', 'raw-secret', 'jwk'],
-	'Argon2d': ['raw', 'raw-secret'],
-	'Argon2i': ['raw', 'raw-secret'],
-	'Argon2id': ['raw', 'raw-secret'],
+	// The Modern Algorithms draft's secret keys have no "raw" format: it
+	// is an alias of "raw-secret" only for the algorithms before it.
+	'AES-OCB': ['raw-secret', 'jwk'],
+	'ChaCha20-Poly1305': ['raw-secret', 'jwk'],
+	'KMAC128': ['raw-secret', 'jwk'],
+	'KMAC256': ['raw-secret', 'jwk'],
+	'Argon2d': ['raw-secret'],
+	'Argon2i': ['raw-secret'],
+	'Argon2id': ['raw-secret'],
 	'ML-DSA-44': ['spki', 'pkcs8', 'jwk', 'raw-public', 'raw-seed'],
 	'ML-DSA-65': ['spki', 'pkcs8', 'jwk', 'raw-public', 'raw-seed'],
 	'ML-DSA-87': ['spki', 'pkcs8', 'jwk', 'raw-public', 'raw-seed'],
@@ -796,6 +801,7 @@ var importFormats = {
 // The formats each algorithm exports keys to, with the type of key a format
 // holds (null: any).
 var secretExport = { raw: 'secret', 'raw-secret': 'secret', jwk: 'secret' };
+var modernSecretExport = { 'raw-secret': 'secret', jwk: 'secret' };
 var rsaExport = { spki: 'public', pkcs8: 'private', jwk: null };
 var curveExport = { spki: 'public', pkcs8: 'private', jwk: null, raw: 'public', 'raw-public': 'public' };
 var modernMLExport = { spki: 'public', pkcs8: 'private', jwk: null, 'raw-public': 'public', 'raw-seed': 'private' };
@@ -813,10 +819,10 @@ var exportFormats = {
 	'ECDH': curveExport,
 	'Ed25519': curveExport,
 	'X25519': curveExport,
-	'AES-OCB': secretExport,
-	'ChaCha20-Poly1305': secretExport,
-	'KMAC128': secretExport,
-	'KMAC256': secretExport,
+	'AES-OCB': modernSecretExport,
+	'ChaCha20-Poly1305': modernSecretExport,
+	'KMAC128': modernSecretExport,
+	'KMAC256': modernSecretExport,
 	'ML-DSA-44': modernMLExport,
 	'ML-DSA-65': modernMLExport,
 	'ML-DSA-87': modernMLExport,
@@ -1037,11 +1043,11 @@ function deriveBits(normalized, slots, length) {
 	return go.deriveBits(name, slots.type, slots.material, length === null ? -1 : length, hash,
 		normalized.salt || normalized.nonce || emptyBytes, normalized.info || emptyBytes, normalized.iterations || 0, publicMaterial,
 		normalized.secretValue || emptyBytes, normalized.associatedData || emptyBytes, normalized.parallelism || 0,
-		normalized.memory || 0, normalized.passes || 0, normalized.version || 0);
+		normalized.memory || 0, normalized.passes || 0, normalized.version === undefined ? -1 : normalized.version);
 }
 
-// The get key length operation of a derived key's algorithm: null for HKDF
-// and PBKDF2, whose keys take what the derivation gives.
+// The get key length operation of a derived key's algorithm: null for HKDF,
+// PBKDF2 and Argon2, whose keys take what the derivation gives.
 function keyLength(normalized) {
 	switch (normalized.name) {
 	case 'AES-CTR':
@@ -1056,10 +1062,9 @@ function keyLength(normalized) {
 	case 'ChaCha20-Poly1305':
 		return 256;
 	case 'KMAC128':
+		return normalized.length === undefined ? 128 : normalized.length;
 	case 'KMAC256':
-		if (normalized.length === undefined) return null;
-		if (normalized.length === 0) throw typeError('The KMAC key length must not be zero');
-		return normalized.length;
+		return normalized.length === undefined ? 256 : normalized.length;
 	case 'HMAC':
 		if (normalized.length === undefined) {
 			var hash = normalized.hash.name;
@@ -1306,7 +1311,7 @@ subtleMethod('deriveKey', 5, function(algorithm, baseKey, derivedKeyType, extrac
 	var lengthAlgorithm = normalizeAlgorithm('get key length', derivedKeyType);
 	var slots = checkKeyFor(baseKey, normalized, 'deriveKey');
 	var secret = deriveBits(normalized, slots, keyLength(lengthAlgorithm));
-	return importKey('raw', secret, importAlgorithm, extractable, usages);
+	return importKey('raw-secret', secret, importAlgorithm, extractable, usages);
 });
 
 // https://w3c.github.io/webcrypto/#SubtleCrypto-method-deriveBits
@@ -1425,7 +1430,7 @@ subtleMethod('encapsulateKey', 5, function(algorithm, encapsulationKey, sharedKe
 	var slots = checkKeyFor(encapsulationKey, normalized, 'encapsulateKey');
 	checkKeyType(slots, 'public');
 	var result = go.encapsulate(normalized.name, slots.type, slots.material);
-	return { sharedKey: importKey('raw', result[0], shared, extractable, usageValues), ciphertext: arrayBuffer(result[1]) };
+	return { sharedKey: importKey('raw-secret', result[0], shared, extractable, usageValues), ciphertext: arrayBuffer(result[1]) };
 });
 
 subtleMethod('decapsulateKey', 6, function(algorithm, decapsulationKey, ciphertext, sharedKeyAlgorithm, extractable, usageValues) {
@@ -1441,7 +1446,7 @@ subtleMethod('decapsulateKey', 6, function(algorithm, decapsulationKey, cipherte
 	var slots = checkKeyFor(decapsulationKey, normalized, 'decapsulateKey');
 	checkKeyType(slots, 'private');
 	var secret = go.decapsulate(normalized.name, slots.type, slots.material, bytes);
-	return importKey('raw', secret, shared, extractable, usageValues);
+	return importKey('raw-secret', secret, shared, extractable, usageValues);
 });
 
 subtleMethod('getPublicKey', 2, function(key, usageValues) {
