@@ -63,6 +63,12 @@ type Candidate struct {
 type Result struct {
 	File       string
 	Candidates []Candidate
+	// ParamInfos holds the accepted functions' and class constructors'
+	// parameter guard rows, keyed by declared name. The composer consumes
+	// this when generating the shim's per-function type guards.
+	ParamInfos map[string][]ParamInfo
+	// ClassMethods holds each accepted class's instance-method names.
+	ClassMethods map[string][]string
 }
 
 // Registry bundles the symbol tables threaded through every body
@@ -76,6 +82,17 @@ type Registry struct {
 	Funcs   map[string]struct{}
 	Statics map[string]map[string]bool
 	Consts  map[string]struct{}
+	// ParamInfos collects, for every accepted function (keyed by its
+	// declared name) and every accepted class constructor (keyed by the
+	// class name), the per-parameter guard rows the composer needs to
+	// generate the shim's type guards. Entries for candidates later
+	// un-extracted by the callee fixed point are harmless — the composer
+	// reads only the names it actually installs.
+	ParamInfos map[string][]ParamInfo
+	// ClassMethods collects the accepted classes' instance-method names in
+	// declaration order, keyed by class name; the composer needs them to
+	// wrap each instance method with its type guard.
+	ClassMethods map[string][]string
 }
 
 // Options holds tuning knobs for Pick.
@@ -255,6 +272,15 @@ func Pick(sf *ast.SourceFile, ck *checker.Checker, opts Options) Result {
 			})
 		}
 	}
+	if opts.TopLevelFuncs == nil {
+		// Single-file mode: the callee-extraction fixed point is safe to
+		// enforce here because every candidate belongs to this file.
+		// Multi-file composers must enforce on the merged candidate set,
+		// after every file's extraction results are known.
+		EnforceExtractedCallees(r.Candidates, reg.Funcs)
+	}
+	r.ParamInfos = reg.ParamInfos
+	r.ClassMethods = reg.ClassMethods
 	return r
 }
 

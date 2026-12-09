@@ -243,6 +243,22 @@ func convertArg(arg any, target reflect.Type) (reflect.Value, error) {
 			ptr.Elem().Set(inner)
 			return ptr, nil
 		}
+		// Nullable primitives (the TypeScript `T | null` / optional-param
+		// lowering): convert to the element type and take its address.
+		// A null/undefined argument reaches the arg == nil branch above,
+		// yielding a nil pointer as expected.
+		switch target.Elem().Kind() {
+		case reflect.Float64, reflect.Float32, reflect.String, reflect.Bool,
+			reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+			inner, err := convertArg(arg, target.Elem())
+			if err != nil {
+				return reflect.Value{}, err
+			}
+			ptr := reflect.New(target.Elem())
+			ptr.Elem().Set(inner)
+			return ptr, nil
+		}
 		return reflect.Value{}, fmt.Errorf("unsupported pointer type %s", target)
 
 	default:

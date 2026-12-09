@@ -84,6 +84,15 @@ func (r *Runtime) ensureDispatcher() error {
 
 		jsVal, convErr := r.goToJS(result)
 		if convErr != nil {
+			// A result that cannot cross (NaN in a slice, an unsupported
+			// type) must throw, not silently become undefined: the hybrid
+			// shim's try/catch fallback depends on the error surfacing.
+			if exc != 0 {
+				errStr := r.jsStringCreate("ramune: result conversion: " + convErr.Error())
+				errVal := r.jsValueMakeString(r.ctx, errStr)
+				r.jsStringRelease(errStr)
+				*(*uintptr)(unsafe.Pointer(exc)) = errVal
+			}
 			return r.jsValueMakeUndefined(r.ctx)
 		}
 		return jsVal

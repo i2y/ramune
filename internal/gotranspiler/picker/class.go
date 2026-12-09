@@ -16,7 +16,7 @@ import (
 //   - no static fields and no static initialization blocks
 //   - no accessors (get/set) and no `#`-private identifiers
 //   - every property declaration is typed and extractable, no optional (`?`)
-//     fields, no initializers (constructor-initialised only)
+//     fields; initializers are allowed when body-extractable
 //   - constructor body is only `this.<field> = <expr>` statements; <expr> is
 //     body-extractable
 //   - every method (instance or static) has an extractable signature
@@ -142,7 +142,11 @@ func IsClassExtractable(node *ast.Node, ck *checker.Checker, reg *Registry) (boo
 		}
 	}
 
-	// Field check: typed and extractable, no `?`, no initializer.
+	// Field check: typed and extractable, no `?`. Initializers are
+	// accepted when their expressions are body-extractable: the emitter
+	// runs them inside the Go constructor in declaration order (after
+	// super() for derived classes, which the picker rejects anyway), so
+	// the JavaScript ordering is exact.
 	for _, f := range fields {
 		pd := f.AsPropertyDeclaration()
 		if pd == nil {
@@ -151,12 +155,27 @@ func IsClassExtractable(node *ast.Node, ck *checker.Checker, reg *Registry) (boo
 		if pd.PostfixToken != nil && pd.PostfixToken.Kind == ast.KindQuestionToken {
 			return false, Reason{Code: reasonUnhandledKind, Detail: "optional field `" + f.Name().AsIdentifier().Text + "`"}
 		}
-		if pd.Initializer != nil {
-			return false, Reason{Code: reasonUnhandledKind, Detail: "field `" + f.Name().AsIdentifier().Text + "` has initializer (use constructor assignment)"}
-		}
 		if ck != nil {
-			if r := isExtractableType(ck, ck.GetTypeAtLocation(f)); r != nil {
+			if r := isBridgeableType(ck, ck.GetTypeAtLocation(f)); r != nil {
 				return false, Reason{Code: r.Code, Detail: "field `" + f.Name().AsIdentifier().Text + "`: " + r.Detail}
+			}
+		}
+		if pd.Initializer != nil {
+			// Validate the initializer expression with the same allowlist
+			// as constructor RHS expressions. It may reference `this` and
+			// earlier fields, exactly as in JavaScript.
+			initCtx := &bodyCtx{
+				ck:             ck,
+				paramNames:     map[string]bool{},
+				topLevelFuncs:  reg.Funcs,
+				topLevelConsts: reg.Consts,
+				localNames:     map[string]bool{},
+				inMethod:       true,
+				thisFields:     thisFields,
+				thisMethods:    thisMethods,
+			}
+			if r := checkBody(pd.Initializer, initCtx); r != nil {
+				return false, Reason{Code: r.Code, Detail: "field `" + f.Name().AsIdentifier().Text + "` initializer: " + r.Detail}
 			}
 		}
 	}
@@ -168,12 +187,41 @@ func IsClassExtractable(node *ast.Node, ck *checker.Checker, reg *Registry) (boo
 		if r := checkConstructor(constructor, ck, reg, thisFields, thisMethods); r != nil {
 			return false, *r
 		}
+		if reg != nil {
+			cd := constructor.AsConstructorDeclaration()
+			if cd != nil {
+				if infos := collectParamInfo(ck, constructor, cd.Parameters); infos != nil {
+					if reg.ParamInfos == nil {
+						reg.ParamInfos = map[string][]ParamInfo{}
+					}
+					reg.ParamInfos[name.AsIdentifier().Text] = infos
+				}
+			}
+		}
 	}
 
-	// Method check: signature + body.
+	// Method check: signature + body. Accepted methods contribute their
+	// guard rows keyed `Class.method` so the shim can wrap instances'
+	// methods exactly as it wraps functions.
 	for _, m := range methods {
 		if r := checkClassMethod(m, ck, reg, thisFields, thisMethods, false); r != nil {
 			return false, *r
+		}
+		if reg != nil {
+			md := m.AsMethodDeclaration()
+			if md != nil && md.Name() != nil && md.Name().Kind == ast.KindIdentifier {
+				mname := md.Name().AsIdentifier().Text
+				if infos := collectParamInfo(ck, m, md.Parameters); infos != nil {
+					if reg.ParamInfos == nil {
+						reg.ParamInfos = map[string][]ParamInfo{}
+					}
+					reg.ParamInfos[name.AsIdentifier().Text+"."+mname] = infos
+					if reg.ClassMethods == nil {
+						reg.ClassMethods = map[string][]string{}
+					}
+					reg.ClassMethods[name.AsIdentifier().Text] = append(reg.ClassMethods[name.AsIdentifier().Text], mname)
+				}
+			}
 		}
 	}
 	for _, m := range statics {
@@ -200,8 +248,9 @@ func IsClassExtractable(node *ast.Node, ck *checker.Checker, reg *Registry) (boo
 }
 
 // checkConstructor validates a constructor's parameters and body. The body is
-// restricted to `this.<field> = <expr>` statements — all field initialisation
-// happens here (field initializers are rejected up in the field loop).
+// restricted to `this.<field> = <expr>` statements; declaration-site field
+// initializers are validated separately in the field loop and run first in
+// the emitted Go constructor.
 func checkConstructor(ctor *ast.Node, ck *checker.Checker, reg *Registry, thisFields, thisMethods map[string]bool) *Reason {
 	cd := ctor.AsConstructorDeclaration()
 	if cd == nil {
@@ -239,7 +288,7 @@ func checkConstructor(ctor *ast.Node, ck *checker.Checker, reg *Registry, thisFi
 			pname := pd.Name().AsIdentifier().Text
 			paramNames[pname] = true
 			if ck != nil {
-				if r := isExtractableType(ck, ck.GetTypeAtLocation(pd.Name())); r != nil {
+				if r := isBridgeableType(ck, ck.GetTypeAtLocation(pd.Name())); r != nil {
 					return &Reason{Code: r.Code, Detail: fmt.Sprintf("constructor param %d (%s): %s", i, pname, r.Detail)}
 				}
 			}

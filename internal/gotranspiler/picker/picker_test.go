@@ -618,8 +618,12 @@ export function sum(xs: number[]): number {
 func TestPicker_Accepts_StringArrayAndReadonlyArray(t *testing.T) {
 	src := `
 export function firstOrEmpty(xs: readonly string[]): string {
-  if (xs.length === 0) return "";
-  return xs[0];
+  let first = "";
+  for (let i = 0; i < xs.length; i++) {
+    first = xs[i];
+    break;
+  }
+  return first;
 }`
 	res := pickOne(t, src)
 	c, ok := byName(res, "firstOrEmpty")
@@ -998,6 +1002,10 @@ export function scale(x: number): number { return x * K2; }
 }
 
 func TestPicker_Accepts_ChainedArrayAccess(t *testing.T) {
+	// Chained element access like `split(" ")[0]` is not provably in range
+	// by the picker's loop-shape gate: JavaScript reads out of range yield
+	// undefined, which the typed Go lowering cannot represent. These now
+	// stay JavaScript; only the canonical in-range loop pattern extracts.
 	src := `
 export function firstWord(s: string): string { return s.split(" ")[0]; }
 export function pickFirst(a: number, b: number): number { return [a, b][0]; }
@@ -1005,8 +1013,8 @@ export function pickFirst(a: number, b: number): number { return [a, b][0]; }
 	res := pickOne(t, src)
 	for _, name := range []string{"firstWord", "pickFirst"} {
 		c, ok := byName(res, name)
-		if !ok || !c.Extracted {
-			t.Fatalf("expected `%s` extracted; got %+v", name, c.Reason)
+		if ok && c.Extracted {
+			t.Fatalf("expected `%s` rejected (unproven element index); got extracted", name)
 		}
 	}
 }
@@ -1475,5 +1483,122 @@ export function echo(x: any): any { return x; }
 	}
 	if !strings.Contains(out, "1 extracted, 1 skipped") {
 		t.Fatalf("report missing summary: %s", out)
+	}
+}
+
+func TestPicker_Rejects_LoneSurrogateStringLiteral(t *testing.T) {
+	src := "export function tag(): string { return \"\\uD800\"; }"
+	res := pickOne(t, src)
+	c, ok := byName(res, "tag")
+	if !ok {
+		t.Fatalf("candidate `tag` not found")
+	}
+	if c.Extracted {
+		t.Fatalf("expected rejection: a lone-surrogate literal cannot be a Go string")
+	}
+	if c.Reason.Code != "lone-surrogate-literal" {
+		t.Fatalf("reason = %+v, want code lone-surrogate-literal", c.Reason)
+	}
+}
+
+func TestPicker_Rejects_LoneSurrogateTemplateLiteral(t *testing.T) {
+	src := "export function tag(): string { return `a\\uDC00`; }"
+	res := pickOne(t, src)
+	c, _ := byName(res, "tag")
+	if c.Extracted {
+		t.Fatalf("expected rejection for no-substitution template with lone surrogate")
+	}
+	src2 := "export function tag2(x: number): string { return `a\\uD800${x}`; }"
+	res2 := pickOne(t, src2)
+	c2, _ := byName(res2, "tag2")
+	if c2.Extracted {
+		t.Fatalf("expected rejection for template head with lone surrogate")
+	}
+	src3 := "export function tag3(x: number): string { return `${x}\\uDC00`; }"
+	res3 := pickOne(t, src3)
+	c3, _ := byName(res3, "tag3")
+	if c3.Extracted {
+		t.Fatalf("expected rejection for template tail with lone surrogate")
+	}
+}
+
+func TestPicker_Accepts_SurrogatePairLiteral(t *testing.T) {
+	// A well-formed pair cooks to the scalar value and is a fine Go string.
+	src := "export function tag(): string { return \"\\uD800\\uDC00\"; }"
+	res := pickOne(t, src)
+	c, _ := byName(res, "tag")
+	if !c.Extracted {
+		t.Fatalf("a well-formed surrogate pair should stay extractable, got %+v", c.Reason)
+	}
+}
+
+func TestPicker_Rejects_FromCharCodeSpread(t *testing.T) {
+	src := `
+export function build(codes: number[]): string {
+  const out = "";
+  return String.fromCharCode(...codes);
+}`
+	res := pickOne(t, src)
+	c, _ := byName(res, "build")
+	if c.Extracted {
+		t.Fatalf("expected rejection: spread arguments in String.fromCharCode")
+	}
+}
+
+// TestPicker_Rejects_MapSetBridgePositions covers the Map/Set rejection
+// in parameter and return positions: no exact lowering exists across
+// the bridge.
+func TestPicker_Rejects_MapSetBridgePositions(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{"map param", "export function f(m: Map<string, number>): number { return m.get(\"a\") ?? 0; }"},
+		{"set param", "export function f(s: Set<string>): boolean { return s.has(\"a\"); }"},
+		{"map return", "export function f(): Map<string, number> { const m = new Map<string, number>(); m.set(\"a\", 1); return m; }"},
+		{"set return", "export function f(): Set<string> { const s = new Set<string>(); s.add(\"a\"); return s; }"},
+	}
+	for _, tc := range cases {
+		res := pickOne(t, tc.src)
+		c, ok := byName(res, "f")
+		if !ok {
+			t.Fatalf("%s: candidate f not found", tc.name)
+		}
+		if c.Extracted {
+			t.Errorf("%s: should be rejected (Map/Set cannot cross the bridge exactly)", tc.name)
+		}
+	}
+}
+
+// TestPicker_Accepts_LocalMapSet pins that Map/Set remain extractable in
+// local positions: they never cross the bridge.
+func TestPicker_Accepts_LocalMapSet(t *testing.T) {
+	src := `
+export function f(keys: string[]): number {
+  const counts = new Map<string, number>();
+  for (let i = 0; i < keys.length; i++) counts.set(keys[i], (counts.get(keys[i]) ?? 0) + 1);
+  return counts.size;
+}`
+	res := pickOne(t, src)
+	c, _ := byName(res, "f")
+	if !c.Extracted {
+		t.Fatalf("local Map use should stay extractable, got %+v", c.Reason)
+	}
+}
+
+// TestPicker_Rejects_ObjectReturn covers the object-return rejection:
+// struct conversion reorders keys and drops extra properties, so no
+// exact lowering exists.
+func TestPicker_Rejects_ObjectReturn(t *testing.T) {
+	src := `
+interface P { x: number; y: number }
+export function f(p: P): P { return p; }`
+	res := pickOne(t, src)
+	c, ok := byName(res, "f")
+	if !ok {
+		t.Fatalf("candidate f not found")
+	}
+	if c.Extracted {
+		t.Fatalf("object passthrough return should be rejected (key order and extras cannot cross)")
 	}
 }

@@ -158,7 +158,11 @@ func (reg *nativeTypeRegistry) registerType(r *Runtime, info *nativeTypeInfo, t 
 				return nil, nil
 			}
 			if err := setReflectValue(inst.Elem().Field(fInfo.index), args[1]); err != nil {
-				return nil, err
+				// A value the Go field cannot hold is refused, never
+				// converted: the field's setter (buildJSTemplate) throws
+				// this message, which names the type and the field, as a
+				// TypeError on either engine.
+				return fmt.Sprintf("cannot assign to %s.%s: %v", typeNameOfInstance(inst), fInfo.jsName, err), nil
 			}
 			return nil, nil
 		})
@@ -237,11 +241,11 @@ func (info *nativeTypeInfo) buildJSTemplate() {
 		sb.WriteString(info.prefix)
 		sb.WriteString("get_")
 		sb.WriteString(f.jsName)
-		sb.WriteString("(_id)},set:function(v){")
+		sb.WriteString("(_id)},set:function(v){var e=")
 		sb.WriteString(info.prefix)
 		sb.WriteString("set_")
 		sb.WriteString(f.jsName)
-		sb.WriteString("(_id,v)},enumerable:true,configurable:true});")
+		sb.WriteString("(_id,v);if(typeof e===\"string\")throw new TypeError(e)},enumerable:true,configurable:true});")
 	}
 
 	for _, m := range info.methods {
@@ -314,4 +318,20 @@ func (r *Runtime) installFinalizationRegistryHook() {
 	r.execLocked(`if(typeof FinalizationRegistry!=='undefined'){` +
 		`globalThis.__nativeInstanceRegistry=new FinalizationRegistry(function(id){__nativeRelease(id)})` +
 		`}`)
+}
+
+// typeNameOfInstance answers the instance's Go type name without the
+// package qualifier, for error messages that read like the class name.
+func typeNameOfInstance(inst reflect.Value) string {
+	t := inst.Type()
+	if t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	name := t.Name()
+	if name == "" {
+		name = t.String()
+	}
+	// Hybrid class factories mirror the TypeScript class name exactly;
+	// for hand-registered types the Go name is the closest there is.
+	return name
 }

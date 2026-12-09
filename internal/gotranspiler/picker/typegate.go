@@ -45,6 +45,7 @@ const (
 	reasonClassDecorator = "class-decorator"
 	reasonClassParamProp = "class-param-property"
 	reasonJSFuncSig      = "jsfunc-signature"
+	reasonLoneSurrogate  = "lone-surrogate-literal"
 )
 
 // isExtractableType returns nil when t is an extractable type, else a
@@ -460,4 +461,73 @@ func isJSFuncParamType(ck *checker.Checker, t *checker.Type) *Reason {
 		return &Reason{Code: r.Code, Detail: "callback return: " + r.Detail}
 	}
 	return nil
+}
+
+// hasLoneSurrogateBytes reports whether the cooked text of a string or
+// template literal holds a UTF-8-encoded surrogate code point (0xED
+// 0xA0-0xBF 0x80-0xBF). tsgo cooks a well-formed surrogate pair into the
+// pair's scalar value, so any surrogate byte pattern still present in
+// the cooked text is necessarily an unpaired surrogate, which no Go
+// string can carry across the bridge losslessly.
+func hasLoneSurrogateBytes(s string) bool {
+	for i := 0; i+2 < len(s); i++ {
+		if s[i] == 0xED && s[i+1] >= 0xA0 && s[i+1] <= 0xBF && s[i+2] >= 0x80 && s[i+2] <= 0xBF {
+			return true
+		}
+	}
+	return false
+}
+
+// isBridgeableType is isExtractableType plus the positions where the
+// type crosses the native bridge: Map and Set cannot cross exactly.
+// Typed maps have no bridge conversion at all today (convertArg accepts
+// only map[string]any), and a Go map's iteration order cannot reproduce
+// a JavaScript Map's insertion order on the way back, so no exact
+// lowering exists; the function stays JavaScript. Local Map/Set use is
+// unaffected: those values never cross and their iteration order is not
+// observable through the accepted method safelist.
+func isBridgeableType(ck *checker.Checker, t *checker.Type) *Reason {
+	if r := isBridgeableTypeWith(ck, t, nil); r != nil {
+		return r
+	}
+	return nil
+}
+
+func isBridgeableTypeWith(ck *checker.Checker, t *checker.Type, visited map[*checker.Type]bool) *Reason {
+	if t == nil {
+		return &Reason{Code: reasonAnyType, Detail: "nil type"}
+	}
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		if union := t.AsUnionType(); union != nil {
+			for _, u := range union.Types() {
+				if u == nil || u.Flags()&checker.TypeFlagsNullable != 0 {
+					continue
+				}
+				return isBridgeableTypeWith(ck, u, visited)
+			}
+		}
+	}
+	if t.Flags()&checker.TypeFlagsObject != 0 {
+		if k, v := mapKeyValueType(ck, t); k != nil && v != nil {
+			return &Reason{Code: reasonObjectType, Detail: "Map cannot cross the native bridge exactly (no typed-map conversion, and Go maps lose insertion order); the function stays JavaScript"}
+		}
+		if setElementType(ck, t) != nil {
+			return &Reason{Code: reasonObjectType, Detail: "Set cannot cross the native bridge exactly; the function stays JavaScript"}
+		}
+		// Object types: fields are bridge positions too, recursively.
+		if isExtractableObjectType(ck, t) {
+			if visited == nil {
+				visited = map[*checker.Type]bool{}
+			}
+			if !visited[t] {
+				visited[t] = true
+				for _, p := range ck.GetPropertiesOfType(t) {
+					if r := isBridgeableTypeWith(ck, ck.GetTypeOfSymbol(p), visited); r != nil {
+						return &Reason{Code: r.Code, Detail: "field " + p.Name + ": " + r.Detail}
+					}
+				}
+			}
+		}
+	}
+	return isExtractableType(ck, t)
 }

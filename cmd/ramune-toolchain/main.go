@@ -171,49 +171,6 @@ func (s *stringSliceFlag) Set(v string) error {
 	return nil
 }
 
-func findRamuneModPath() string {
-	if exe, err := os.Executable(); err == nil {
-		if dir := findRamuneModDir(filepath.Dir(exe)); dir != "" {
-			return dir
-		}
-	}
-	if cwd, err := os.Getwd(); err == nil {
-		return findRamuneModDir(cwd)
-	}
-	return ""
-}
-
-// findRamuneModDir returns dir or the nearest of its parents whose go.mod is
-// the module github.com/i2y/ramune, or "" if there is none.
-func findRamuneModDir(dir string) string {
-	for {
-		if data, err := os.ReadFile(filepath.Join(dir, "go.mod")); err == nil && goModulePath(data) == "github.com/i2y/ramune" {
-			return dir
-		}
-		// The root is its own parent: filepath.Dir of "/" is "/", and of
-		// a volume such as `C:\` that volume.
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return ""
-		}
-		dir = parent
-	}
-}
-
-// goModulePath returns the module path that the module directive of the
-// go.mod file data declares, or "" if it has none.
-func goModulePath(data []byte) string {
-	for _, line := range strings.Split(string(data), "\n") {
-		if f := strings.Fields(line); len(f) >= 2 && f[0] == "module" {
-			if p, err := strconv.Unquote(f[1]); err == nil {
-				return p
-			}
-			return f[1]
-		}
-	}
-	return ""
-}
-
 // collectFiles walks the given targets, skipping node_modules, and returns
 // all paths passing filter. If normalize is true, paths are returned as
 // tspath.NormalizePath(filepath.Abs(path)).
@@ -465,26 +422,26 @@ func transpileCmd(args []string) {
 
 	if len(files) == 1 {
 		fmt.Fprintf(os.Stderr, "transpiling %s → Go...\n", entryFile)
-		if err := gotranspiler.TranspileToDir(entryFile, outDir, "main"); err != nil {
+		if err := gotranspiler.TranspileToDir(entryFile, outDir, "main", version); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
 	} else if hasNodeModules {
 		fmt.Fprintf(os.Stderr, "transpiling %d files → Go project %s (with npm)...\n", len(files), moduleName)
-		if err := gotranspiler.TranspileProjectToDirWithNpm(files, entryFile, outDir, moduleName); err != nil {
+		if err := gotranspiler.TranspileProjectToDirWithNpm(files, entryFile, outDir, moduleName, version); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
 	} else {
 		fmt.Fprintf(os.Stderr, "transpiling %d files → Go project %s...\n", len(files), moduleName)
-		if err := gotranspiler.TranspileProjectToDir(files, entryFile, outDir, moduleName); err != nil {
+		if err := gotranspiler.TranspileProjectToDir(files, entryFile, outDir, moduleName, version); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n", err)
 			os.Exit(1)
 		}
 	}
 
 	if doCompile {
-		if ramuneModPath := findRamuneModPath(); ramuneModPath != "" {
+		if ramuneModPath := gotranspiler.FindRamuneModPath(); ramuneModPath != "" {
 			goModPath := filepath.Join(outDir, "go.mod")
 			goModData, _ := os.ReadFile(goModPath)
 			goModData = append(goModData, []byte(fmt.Sprintf("\nreplace github.com/i2y/ramune => %s\n", ramuneModPath))...)
@@ -545,32 +502,7 @@ func typegenCmd(args []string) {
 // toolchain. fallbackVer is used only when neither is detectable. Runs
 // `go mod tidy` so callers can immediately invoke the build tool.
 func writeRamuneModule(tmpDir, moduleName, fallbackVer string) error {
-	goVersion := "1.26"
-	if local := findRamuneModPath(); local != "" {
-		// The replace points at a checkout whose go.mod may require a
-		// newer Go than the default line: copy its go directive, or
-		// building the binary fails with "requires go >= ...".
-		if data, err := os.ReadFile(filepath.Join(local, "go.mod")); err == nil {
-			for _, line := range strings.Split(string(data), "\n") {
-				if strings.HasPrefix(line, "go ") {
-					goVersion = strings.TrimSpace(strings.TrimPrefix(line, "go "))
-					break
-				}
-			}
-		}
-	}
-	goMod := fmt.Sprintf("module %s\n\ngo %s\n", moduleName, goVersion)
-	if local := findRamuneModPath(); local != "" {
-		goMod += fmt.Sprintf("\nrequire github.com/i2y/ramune v0.0.0\n\nreplace github.com/i2y/ramune => %s\n", local)
-	} else {
-		ver := getVersion()
-		if ver == "" || ver == "dev" {
-			ver = fallbackVer
-		} else if !strings.HasPrefix(ver, "v") {
-			ver = "v" + ver
-		}
-		goMod += fmt.Sprintf("\nrequire github.com/i2y/ramune %s\n", ver)
-	}
+	goMod := gotranspiler.RamuneModuleFile(moduleName, fallbackVer, version)
 	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte(goMod), 0o644); err != nil {
 		return fmt.Errorf("writing go.mod: %w", err)
 	}

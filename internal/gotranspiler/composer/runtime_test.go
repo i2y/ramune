@@ -15,8 +15,50 @@ import (
 	"github.com/i2y/ramune"
 	"github.com/i2y/ramune/internal/gotranspiler"
 	"github.com/i2y/ramune/internal/gotranspiler/composer"
+	"github.com/i2y/ramune/internal/gotranspiler/picker"
+	gojsrt "github.com/i2y/ramune/jsrt"
 	"github.com/i2y/ramune/jsrt/promise"
 )
+
+// smokeGoMod returns a go.mod for the temp module that compiles emitted
+// Go in a subprocess. Emitted code may import github.com/i2y/ramune/jsrt
+// for exact-semantics helpers, so the module wires a replace directive
+// back to this repository's root.
+func smokeGoMod(module string) []byte {
+	root, err := filepath.Abs("../../..")
+	if err != nil {
+		panic(err)
+	}
+	return []byte("module " + module + "\n\ngo 1.27.1\n\nrequire github.com/i2y/ramune v0.0.0\n\nreplace github.com/i2y/ramune => " + root + "\n")
+}
+
+// writeSmokeModule writes the go.mod and go.sum for a smoke-build temp
+// module.
+func writeSmokeModule(t *testing.T, dir, module string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), smokeGoMod(module), 0o644); err != nil {
+		t.Fatalf("go.mod: %v", err)
+	}
+	writeSmokeGoSum(t, dir)
+}
+
+// writeSmokeGoSum copies the repository's go.sum into the temp module so
+// the subprocess build can verify ramune's transitive dependencies
+// offline through the local module cache.
+func writeSmokeGoSum(t *testing.T, dir string) {
+	t.Helper()
+	root, err := filepath.Abs("../../..")
+	if err != nil {
+		t.Fatalf("abs: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, "go.sum"))
+	if err != nil {
+		t.Fatalf("read go.sum: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.sum"), data, 0o644); err != nil {
+		t.Fatalf("write go.sum: %v", err)
+	}
+}
 
 // fib matches what the transpiler emits for
 //
@@ -253,7 +295,8 @@ export function shout(s: string): string { return s.toUpperCase().trim(); }
 	}
 
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module nativeapp_smoke\n\ngo 1.21\n"), 0o644); err != nil {
+	writeSmokeModule(t, dir, "nativeapp_smoke")
+	if err := error(nil); err != nil {
 		t.Fatalf("go.mod: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "native.go"), []byte(res.GoSource), 0o644); err != nil {
@@ -332,7 +375,8 @@ export function useMath(x: number, y: number): number {
 		t.Fatalf("picker skipped useMath - one of the safelisted methods is not extractable")
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module mathsmoke\n\ngo 1.21\n"), 0o644); err != nil {
+	writeSmokeModule(t, dir, "mathsmoke")
+	if err := error(nil); err != nil {
 		t.Fatalf("go.mod: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "m.go"), []byte(res.GoSource), 0o644); err != nil {
@@ -372,7 +416,8 @@ export function parseF(s: string): number { return parseFloat(s); }
 		t.Fatalf("picker skipped all three safe-global functions")
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module safeglobals\n\ngo 1.21\n"), 0o644); err != nil {
+	writeSmokeModule(t, dir, "safeglobals")
+	if err := error(nil); err != nil {
 		t.Fatalf("go.mod: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "g.go"), []byte(res.GoSource), 0o644); err != nil {
@@ -398,8 +443,10 @@ export function dist(x: number, y: number): number {
 	if err != nil {
 		t.Fatalf("compose: %v", err)
 	}
-	if !strings.Contains(res.GoSource, "math.Sqrt") || !strings.Contains(res.GoSource, "math.Pow") {
-		t.Fatalf("expected math.Sqrt/Pow in emitted Go:\n%s", res.GoSource)
+	// math.Pow has no JavaScript special cases (1 ** NaN is NaN in
+	// JavaScript, 1 in Go), so emission goes through the exact jsrt.Pow.
+	if !strings.Contains(res.GoSource, "math.Sqrt") || !strings.Contains(res.GoSource, "jsrt.Pow") {
+		t.Fatalf("expected math.Sqrt/jsrt.Pow in emitted Go:\n%s", res.GoSource)
 	}
 
 	mod := ramune.NativeModuleFromFuncs("native:mth", map[string]any{"dist": dist})
@@ -433,11 +480,11 @@ func TestHybrid_TemplateLiteral_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compose: %v", err)
 	}
-	if !strings.Contains(res.GoSource, "fmt.Sprintf") {
-		t.Fatalf("expected fmt.Sprintf in emitted Go:\n%s", res.GoSource)
+	if !strings.Contains(res.GoSource, "jsrt.FormatNumber") {
+		t.Fatalf("expected jsrt.FormatNumber in emitted Go:\n%s", res.GoSource)
 	}
 	fmtPair := func(a, b float64) string {
-		return "(" + strconv.FormatFloat(a, 'g', -1, 64) + ", " + strconv.FormatFloat(b, 'g', -1, 64) + ")"
+		return "(" + gojsrt.FormatNumber(a) + ", " + gojsrt.FormatNumber(b) + ")"
 	}
 	mod := ramune.NativeModuleFromFuncs("native:tpl", map[string]any{"fmtPair": fmtPair})
 	r := newRamune(t, ramune.NodeCompat(), ramune.WithModule(mod))
@@ -550,7 +597,8 @@ export function cmpLen(arr: number[], n: number): boolean { return arr.length > 
 		t.Fatalf("compose: %v", err)
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module soundsmoke\n\ngo 1.21\n"), 0o644); err != nil {
+	writeSmokeModule(t, dir, "soundsmoke")
+	if err := error(nil); err != nil {
 		t.Fatalf("go.mod: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "s.go"), []byte(res.GoSource), 0o644); err != nil {
@@ -590,13 +638,13 @@ export function modFive(n: number): number { return n % 5; }
 			t.Fatalf("emitted Go contains %q (float→int truncation):\n%s", bad, res.GoSource)
 		}
 	}
-	if !strings.Contains(res.GoSource, "math.Mod(") {
-		t.Fatalf("emitted Go missing math.Mod for mixed int/float %%:\n%s", res.GoSource)
+	if !strings.Contains(res.GoSource, "jsrt.Mod(") {
+		t.Fatalf("emitted Go missing jsrt.Mod for mixed int/float %%:\n%s", res.GoSource)
 	}
 
 	isNeg := func(n float64) bool { return n < 0 }
 	isZero := func(n float64) bool { return n == 0 }
-	modFive := func(n float64) float64 { return gomath.Mod(n, 5) }
+	modFive := func(n float64) float64 { return gojsrt.Mod(n, 5) }
 
 	mod := ramune.NativeModuleFromFuncs("native:sound", map[string]any{
 		"isNeg":   isNeg,
@@ -630,7 +678,7 @@ export function modFive(n: number): number { return n % 5; }
 		}
 	}
 
-	// eps tolerates the IEEE-754 rounding of math.Mod on non-exact floats
+	// eps tolerates the IEEE-754 rounding of jsrt.Mod on non-exact floats
 	// (e.g. 7.3 % 5 is not exactly representable); 1e-9 is well below any
 	// observed residual from the cases below.
 	const eps = 1e-9
@@ -704,11 +752,11 @@ export function countPrimes(limit: number): number {
 		if n == 2 {
 			return true
 		}
-		if gomath.Mod(n, 2) == 0 {
+		if gojsrt.Mod(n, 2) == 0 {
 			return false
 		}
 		for i := 3.0; i*i <= n; i += 2 {
-			if gomath.Mod(n, i) == 0 {
+			if gojsrt.Mod(n, i) == 0 {
 				return false
 			}
 		}
@@ -1015,8 +1063,8 @@ export function wordCount(s: string): number { return s.split(" ").length; }
 	if err != nil {
 		t.Fatalf("compose: %v", err)
 	}
-	if !strings.Contains(res.GoSource, "strings.Split") {
-		t.Fatalf("expected strings.Split in emitted Go:\n%s", res.GoSource)
+	if !strings.Contains(res.GoSource, "jsrt.Split") {
+		t.Fatalf("expected jsrt.Split in emitted Go (exact UTF-16 unit semantics):\n%s", res.GoSource)
 	}
 	wordCount := func(s string) float64 { return float64(len(gostrings.Split(s, " "))) }
 	mod := ramune.NativeModuleFromFuncs("native:split", map[string]any{
@@ -1050,8 +1098,8 @@ export function shout(s: string): string { return s.toUpperCase().trim(); }
 	if err != nil {
 		t.Fatalf("compose: %v", err)
 	}
-	if !strings.Contains(res.GoSource, "strings.ToUpper") || !strings.Contains(res.GoSource, "strings.TrimSpace") {
-		t.Fatalf("expected strings.ToUpper / strings.TrimSpace in emitted Go:\n%s", res.GoSource)
+	if !strings.Contains(res.GoSource, "jsrt.ToUpper") || !strings.Contains(res.GoSource, "jsrt.Trim") {
+		t.Fatalf("expected jsrt.ToUpper / jsrt.Trim in emitted Go (exact Unicode case mapping and the ECMAScript whitespace set):\n%s", res.GoSource)
 	}
 
 	mod := ramune.NativeModuleFromFuncs("native:str", map[string]any{"shout": shout})
@@ -1086,8 +1134,8 @@ func TestHybrid_ParseFloat_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compose: %v", err)
 	}
-	if !strings.Contains(res.GoSource, "strconv.ParseFloat") {
-		t.Fatalf("expected strconv.ParseFloat in emitted Go:\n%s", res.GoSource)
+	if !strings.Contains(res.GoSource, "jsrt.ParseFloat") {
+		t.Fatalf("expected jsrt.ParseFloat in emitted Go (exact prefix-parse semantics):\n%s", res.GoSource)
 	}
 	mod := ramune.NativeModuleFromFuncs("native:pf", map[string]any{"parseF": parseF})
 	r := newRamune(t, ramune.NodeCompat(), ramune.WithModule(mod))
@@ -1148,6 +1196,417 @@ export function sumArr(xs: number[]): number {
 }
 
 // Counter mirrors what the transpiler emits for the Counter class in
+// TestHybrid_DeepGuard_RoundTrip covers the deep argument guards: calls
+// whose array or object arguments cannot cross the JSON bridge exactly
+// must run the JavaScript implementation, while well-typed calls still
+// run natively (proven by the native-call counter, so a guard that
+// rejects everything cannot pass).
+func TestHybrid_DeepGuard_RoundTrip(t *testing.T) {
+	src := `
+interface Point { x: number; y: number }
+export function sumArr(xs: number[]): number { let t = 0; for (let i = 0; i < xs.length; i++) t += xs[i]; return t; }
+export function joinArr(xs: number[]): string { return xs.join(","); }
+export function sumPoint(p: Point): number { return p.x + p.y; }
+export function invArr(xs: number[]): number { let r = 1; for (let i = 0; i < xs.length; i++) r = 1 / xs[i]; return r; }
+`
+	sf, program, _ := setupProgram(t, src)
+	ck, done := program.GetTypeCheckerForFile(context.Background(), sf)
+	defer done()
+
+	const modName = "native:deepguard_rt"
+	res, err := composer.Compose(sf, ck, composer.Options{
+		PkgName:          "native_deepguard_rt",
+		NativeModuleName: modName,
+	})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	for _, c := range res.PickerResult.Candidates {
+		if !c.Extracted {
+			t.Fatalf("expected extraction, %s rejected: %+v", c.Name, c.Reason)
+		}
+	}
+
+	// The native stand-ins count their invocations; a call the guard
+	// rejects must leave the counter where it was.
+	calls := map[string]int{}
+	type point struct {
+		X float64 `json:"x"`
+		Y float64 `json:"y"`
+	}
+	sumArr := func(xs []float64) float64 {
+		calls["sumArr"]++
+		tot := 0.0
+		for _, x := range xs {
+			tot += x
+		}
+		return tot
+	}
+	joinArr := func(xs []float64) string {
+		calls["joinArr"]++
+		parts := make([]string, len(xs))
+		for i, x := range xs {
+			parts[i] = gojsrt.ToString(x)
+		}
+		return strings.Join(parts, ",")
+	}
+	sumPoint := func(p point) float64 {
+		calls["sumPoint"]++
+		return p.X + p.Y
+	}
+	invArr := func(xs []float64) float64 {
+		calls["invArr"]++
+		r := 1.0
+		for _, x := range xs {
+			r = 1 / x
+		}
+		return r
+	}
+	mod := ramune.NativeModuleFromFuncs(modName, map[string]any{
+		"sumArr":   sumArr,
+		"joinArr":  joinArr,
+		"sumPoint": sumPoint,
+		"invArr":   invArr,
+	})
+	r := newRamune(t, ramune.NodeCompat(), ramune.WithModule(mod))
+	defer r.Close()
+
+	prelude := `
+function sumArr(xs) { var t = 0; for (var i = 0; i < xs.length; i++) t += xs[i]; return t; }
+function joinArr(xs) { return xs.join(","); }
+function sumPoint(p) { return p.x + p.y; }
+function invArr(xs) { var r = 1; for (var i = 0; i < xs.length; i++) r = 1 / xs[i]; return r; }
+function Point() {}
+`
+	if err := r.Exec(prelude + res.ShimJS); err != nil {
+		t.Fatalf("shim exec: %v", err)
+	}
+
+	eval := func(expr string) string {
+		v, err := r.Eval(expr)
+		if err != nil {
+			t.Fatalf("eval %s: %v", expr, err)
+		}
+		return v.String()
+	}
+
+	// Well-typed calls run natively and exactly.
+	if got := eval(`sumArr([1, 2, 3])`); got != "6" {
+		t.Errorf("sumArr native = %s, want 6", got)
+	}
+	if calls["sumArr"] != 1 {
+		t.Fatalf("well-typed sumArr call should run natively once, ran %d times", calls["sumArr"])
+	}
+	if got := eval(`sumPoint({x: 3, y: 4})`); got != "7" {
+		t.Errorf("sumPoint native = %s, want 7", got)
+	}
+	if calls["sumPoint"] != 1 {
+		t.Fatalf("well-typed sumPoint call should run natively, ran %d times", calls["sumPoint"])
+	}
+
+	// NaN / Infinity inside an array serialize as null and would arrive
+	// as 0: fall back to JavaScript.
+	before := calls["sumArr"]
+	if got := eval(`String(sumArr([1, NaN, 3]))`); got != "NaN" {
+		t.Errorf("sumArr([1,NaN,3]) = %s, want NaN", got)
+	}
+	if calls["sumArr"] != before {
+		t.Errorf("NaN element should not reach the native implementation")
+	}
+	if got := eval(`String(sumArr([1, Infinity, 3]))`); got != "Infinity" {
+		t.Errorf("sumArr([1,Infinity,3]) = %s, want Infinity", got)
+	}
+
+	// Holes and undefined elements read as undefined in JavaScript, not 0.
+	if got := eval(`joinArr([1, , 3])`); got != "1,,3" {
+		t.Errorf(`joinArr hole = %s, want "1,,3" (JavaScript), not "1,0,3"`, got)
+	}
+	if calls["joinArr"] != 0 {
+		t.Errorf("holey array should never reach the native implementation")
+	}
+
+	// -0 inside an array: 1/x differs, and JSON would lose the sign.
+	if got := eval(`String(invArr([-0]))`); got != "-Infinity" {
+		t.Errorf("invArr([-0]) = %s, want -Infinity", got)
+	}
+	if calls["invArr"] != 0 {
+		t.Errorf("-0 element should not reach the native implementation")
+	}
+
+	// Missing fields read as undefined in JavaScript, not 0.
+	if got := eval(`String(sumPoint({x: 3}))`); got != "NaN" {
+		t.Errorf("sumPoint({x:3}) = %s, want NaN", got)
+	}
+	if calls["sumPoint"] != 1 {
+		t.Errorf("incomplete object should not reach the native implementation")
+	}
+
+	// An accessor property on the prototype does not serialize.
+	before = calls["sumPoint"]
+	// JavaScript reads y = 4 through the inherited accessor and answers
+	// 7; the JSON bridge would not serialize it and the native path would
+	// answer 3. The fallback must produce the JavaScript result.
+	if got := eval(`(function(){ var p = {}; Object.defineProperty(p, "x", {value: 3, enumerable: true}); Object.setPrototypeOf(p, Object.create(null, {y: {get: function(){return 4;}}})); return String(sumPoint(p)); })()`); got != "7" {
+		t.Errorf("prototype-accessor sumPoint = %s, want 7 (JavaScript reads the inherited getter)", got)
+	}
+	if calls["sumPoint"] != before {
+		t.Errorf("prototype-accessor object should not reach the native implementation")
+	}
+
+	// An object with toJSON serializes as whatever toJSON returns.
+	before = calls["sumPoint"]
+	if got := eval(`String(sumPoint({x: 3, y: 4, toJSON: function(){ return {x: 0, y: 0}; }}))`); got != "7" {
+		t.Errorf("toJSON sumPoint = %s, want 7 (JavaScript reads the fields directly)", got)
+	}
+	if calls["sumPoint"] != before {
+		t.Errorf("toJSON object should not reach the native implementation")
+	}
+}
+
+// TestHybrid_NaNArrayResult_RoundTrip covers results the JSON bridge
+// cannot represent: json.Marshal of a slice containing NaN or an
+// infinity fails, the error throws inside the shim's native call, and
+// the catch fallback runs the JavaScript implementation — exact because
+// extracted functions are pure.
+func TestHybrid_NaNArrayResult_RoundTrip(t *testing.T) {
+	src := `
+export function span(n: number): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) out.push(i);
+  return out;
+}
+export function withNaN(n: number): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) out.push(i);
+  out.push(n / 0 - n / 0);
+  return out;
+}
+`
+	sf, program, _ := setupProgram(t, src)
+	ck, done := program.GetTypeCheckerForFile(context.Background(), sf)
+	defer done()
+
+	const modName = "native:nanres_rt"
+	res, err := composer.Compose(sf, ck, composer.Options{
+		PkgName:          "native_nanres_rt",
+		NativeModuleName: modName,
+	})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	for _, c := range res.PickerResult.Candidates {
+		if !c.Extracted {
+			t.Fatalf("expected extraction, %s rejected: %+v", c.Name, c.Reason)
+		}
+	}
+
+	calls := 0
+	span := func(n float64) []float64 {
+		calls++
+		out := make([]float64, 0, int(n))
+		for i := 0; i < int(n); i++ {
+			out = append(out, float64(i))
+		}
+		return out
+	}
+	withNaN := func(n float64) []float64 {
+		calls++
+		out := make([]float64, 0, int(n)+1)
+		for i := 0; i < int(n); i++ {
+			out = append(out, float64(i))
+		}
+		out = append(out, n/0-n/0) // NaN: json.Marshal of the result fails
+		return out
+	}
+	mod := ramune.NativeModuleFromFuncs(modName, map[string]any{
+		"span":    span,
+		"withNaN": withNaN,
+	})
+	r := newRamune(t, ramune.NodeCompat(), ramune.WithModule(mod))
+	defer r.Close()
+
+	prelude := `
+function span(n) { var out = []; for (var i = 0; i < n; i++) out.push(i); return out; }
+function withNaN(n) { var out = []; for (var i = 0; i < n; i++) out.push(i); out.push(n / 0 - n / 0); return out; }
+`
+	if err := r.Exec(prelude + res.ShimJS); err != nil {
+		t.Fatalf("shim exec: %v", err)
+	}
+
+	// The finite result runs natively and exactly.
+	v, err := r.Eval(`span(3).join(",")`)
+	if err != nil {
+		t.Fatalf("span eval: %v", err)
+	}
+	if v.String() != "0,1,2" {
+		t.Errorf("span(3) = %s, want 0,1,2", v.String())
+	}
+	if calls != 1 {
+		t.Fatalf("span should have run natively once, ran %d", calls)
+	}
+
+	// The NaN-carrying result cannot marshal; the fallback answers the
+	// JavaScript result exactly. The native implementation may or may not
+	// have run (the marshal failure is past it); what matters is that the
+	// caller sees JavaScript's value.
+	v, err = r.Eval(`withNaN(2).map(function(x){ return String(x); }).join(",")`)
+	if err != nil {
+		t.Fatalf("withNaN eval: %v", err)
+	}
+	if v.String() != "0,1,NaN" {
+		t.Errorf("withNaN(2) = %s, want 0,1,NaN", v.String())
+	}
+}
+
+// TestHybrid_ClassInstance_RoundTrip covers what JavaScript outside an
+// extracted class can observe: prototype identity, key order, method
+// guards, and field-setter type errors.
+func TestHybrid_ClassInstance_RoundTrip(t *testing.T) {
+	src := `
+export class Counter {
+  value: number = 0;
+  constructor(initial: number) { this.value = initial; }
+  increment(): void { this.value = this.value + 1; }
+  add(n: number): void { this.value = this.value + n; }
+  total(x: number): number { return this.value + x; }
+}`
+	sf, program, _ := setupProgram(t, src)
+	ck, done := program.GetTypeCheckerForFile(context.Background(), sf)
+	defer done()
+
+	const modName = "native:classinst_rt"
+	res, err := composer.Compose(sf, ck, composer.Options{
+		PkgName:          "native_classinst_rt",
+		NativeModuleName: modName,
+	})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+
+	mod := ramune.NativeModuleFromFuncs(modName, map[string]any{
+		"newCounter": NewCounter,
+	})
+	r := newRamune(t, ramune.NodeCompat(), ramune.WithModule(mod))
+	defer r.Close()
+
+	// The JavaScript implementation the shim falls back to: same shape as
+	// the TypeScript class.
+	prelude := `
+function Counter(initial) { this.value = initial; }
+Counter.prototype.increment = function() { this.value = this.value + 1; };
+Counter.prototype.add = function(n) { this.value = this.value + n; };
+Counter.prototype.total = function(x) { return this.value + x; };
+Object.defineProperty(Counter.prototype, "value", {value: 0, writable: true, enumerable: true, configurable: true});
+`
+	if err := r.Exec(prelude + res.ShimJS); err != nil {
+		t.Fatalf("shim exec: %v", err)
+	}
+	eval := func(expr string) string {
+		v, err := r.Eval(expr)
+		if err != nil {
+			t.Fatalf("eval %s: %v", expr, err)
+		}
+		return v.String()
+	}
+
+	// Prototype identity: instanceof, getPrototypeOf, constructor.
+	if got := eval(`(new Counter(1)) instanceof Counter`); got != "true" {
+		t.Errorf("instanceof = %s, want true", got)
+	}
+	if got := eval(`Object.getPrototypeOf(new Counter(1)) === Counter.prototype`); got != "true" {
+		t.Errorf("getPrototypeOf === Counter.prototype = %s, want true", got)
+	}
+	if got := eval(`(new Counter(1)).constructor === Counter`); got != "true" {
+		t.Errorf("constructor === Counter = %s, want true", got)
+	}
+
+	// Key order and JSON shape match a JavaScript instance.
+	if got := eval(`JSON.stringify(new Counter(5))`); got != `{"value":5}` {
+		t.Errorf("JSON.stringify = %s, want {\"value\":5}", got)
+	}
+	if got := eval(`Object.keys(new Counter(5)).join(",")`); got != "value" {
+		t.Errorf("Object.keys = %s, want value", got)
+	}
+
+	// A constructor call outside its signature constructs through the
+	// JavaScript class, exactly as JavaScript would.
+	if got := eval(`(function(){ var c = new Counter("x"); return typeof c.value === "undefined" || isNaN(c.value) ? "fallback-or-nan" : "native"; })()`); got == "native" {
+		t.Errorf(`new Counter("x") ran the native constructor with a string`)
+	}
+	// A conforming constructor call still runs natively.
+	if got := eval(`(function(){ var c = new Counter(3); return c.total(0); })()`); got != "3" {
+		t.Errorf("new Counter(3).total(0) = %s, want 3", got)
+	}
+
+	// A method called inside its signature still runs natively.
+	if got := eval(`(function(){ var c = new Counter(5); c.increment(); return c.total(1); })()`); got != "7" {
+		t.Errorf("conforming method call = %s, want 7", got)
+	}
+
+	// A method called outside its signature runs the class's JavaScript
+	// method on the instance: undefined arithmetic makes the result NaN.
+	if got := eval(`(function(){ var c = new Counter(5); return String(c.total(undefined)); })()`); got != "NaN" {
+		t.Errorf("c.total(undefined) = %s, want NaN", got)
+	}
+
+	// c.add("5") is outside the signature, so the JavaScript method runs
+	// on the instance: value + "5" concatenates to a string, and the
+	// write into the number field throws the setter's TypeError. This is
+	// the remaining boundary: the JavaScript fallback's own semantics hit
+	// the native field representation.
+	_, terr := r.Eval(`(function(){ var c = new Counter(5); c.add("5"); })()`)
+	if terr == nil {
+		t.Errorf(`c.add("5") should throw the field setter's TypeError`)
+	} else if !strings.Contains(terr.Error(), "TypeError") {
+		t.Errorf(`c.add("5") error should be a TypeError, got: %v`, terr)
+	}
+	// A read-only method under the same violation needs no setter: the
+	// JavaScript fallback's result is exact as-is.
+	if got := eval(`(function(){ var c = new Counter(5); return c.total("5"); })()`); got != "55" {
+		t.Errorf(`c.total("5") = %s, want 55 (JavaScript concatenation)`, got)
+	}
+
+	// A field write whose value the Go type cannot hold throws a
+	// TypeError naming the class and field.
+	_, err = r.Eval(`(function(){ var c = new Counter(1); c.value = "abc"; })()`)
+	if err == nil {
+		t.Fatalf("c.value = \"abc\" should throw a TypeError")
+	}
+	if !strings.Contains(err.Error(), "TypeError") || !strings.Contains(err.Error(), "Counter") || !strings.Contains(err.Error(), "value") {
+		t.Errorf("setter error should be a TypeError naming class and field, got: %v", err)
+	}
+}
+
+// TestHybrid_ExtendedClass_RoundTrip covers classes other classes
+// extend: they must not be extracted, so super() never produces a
+// native object missing the subclass's methods.
+func TestHybrid_ExtendedClass(t *testing.T) {
+	src := `
+export class Base {
+  x: number = 1;
+  constructor() {}
+  get(): number { return this.x; }
+}
+export class Sub extends Base {
+  constructor() { super(); }
+  twice(): number { return this.get() * 2; }
+}
+export function use(): number { return 1; }
+`
+	sf, program, _ := setupProgram(t, src)
+	ck, done := program.GetTypeCheckerForFile(context.Background(), sf)
+	defer done()
+	res, err := composer.Compose(sf, ck, composer.Options{PkgName: "exttest"})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	for _, c := range res.PickerResult.Candidates {
+		if c.Kind == picker.KindClass && c.Name == "Base" && c.Extracted {
+			t.Errorf("Base is extended by Sub and must not be extracted")
+		}
+	}
+}
+
 // TestHybrid_Class_RoundTrip below.
 type Counter struct {
 	Value float64
@@ -1161,6 +1620,21 @@ func NewCounter(initial float64) *Counter {
 
 func (c *Counter) Increment()              { c.Value = c.Value + 1 }
 func (c *Counter) Total(x float64) float64 { return c.Value + x }
+func (c *Counter) Add(n float64)           { c.Value = c.Value + n }
+
+// counterAdd mirrors the class of TestHybrid_ClassInstance_RoundTrip.
+type counterAdd struct {
+	Value float64
+}
+
+func newCounterAdd(initial float64) *counterAdd {
+	c := &counterAdd{}
+	c.Value = initial
+	return c
+}
+
+func (c *counterAdd) Add(n float64)  { c.Value = c.Value + n }
+func (c *counterAdd) Total() float64 { return c.Value }
 
 func TestHybrid_Class_ShimBuildAndArtifacts(t *testing.T) {
 	src := `
@@ -1231,7 +1705,8 @@ export class Box {
 		t.Fatalf("compose: %v", err)
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module classsmoke\n\ngo 1.21\n"), 0o644); err != nil {
+	writeSmokeModule(t, dir, "classsmoke")
+	if err := error(nil); err != nil {
 		t.Fatalf("go.mod: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "c.go"), []byte(res.GoSource), 0o644); err != nil {
@@ -1241,6 +1716,244 @@ export class Box {
 	cmd.Dir = dir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build failed for class smoke:\n%s\nsource:\n%s", out, res.GoSource)
+	}
+}
+
+// TestHybrid_Class_FieldInitializers covers the field-initializer fix
+// for extracted classes: initial values must be assigned inside the Go
+// constructor in declaration order, before the constructor body.
+func TestHybrid_Class_FieldInitializers(t *testing.T) {
+	src := `
+export class Config {
+  retries: number = 3;
+  label: string = "cfg";
+  constructor() { this.retries = this.retries + 1; }
+  total(): number { return this.retries; }
+}`
+	sf, program, _ := setupProgram(t, src)
+	ck, done := program.GetTypeCheckerForFile(context.Background(), sf)
+	defer done()
+	res, err := composer.Compose(sf, ck, composer.Options{PkgName: "fieldinit"})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	initIdx := strings.Index(res.GoSource, "s.Retries = 3")
+	bodyIdx := strings.Index(res.GoSource, "s.Retries = s.Retries + float64(1)")
+	if initIdx < 0 {
+		t.Fatalf("field initializer missing in emitted Go:\n%s", res.GoSource)
+	}
+	if bodyIdx < 0 {
+		t.Fatalf("constructor body missing in emitted Go:\n%s", res.GoSource)
+	}
+	if initIdx > bodyIdx {
+		t.Fatalf("initializer emitted after constructor body:\n%s", res.GoSource)
+	}
+}
+
+// TestHybrid_TypeGuard_RoundTrip covers the shim's call-site type
+// guards: a call whose arguments do not fit the extracted function's
+// TypeScript signature must run the JavaScript implementation and give
+// exactly the JavaScript result, while conforming calls still run
+// native.
+func TestHybrid_TypeGuard_RoundTrip(t *testing.T) {
+	src := `
+export function addNums(a: number, b: number): number { return a + b; }
+export function shout(s: string): string { return s.toUpperCase(); }
+export function orDefault(x: number | null): number { return x === null ? 7 : x; }
+export function optOut(x?: number): number { return x === undefined ? 9 : x; }
+`
+	sf, program, _ := setupProgram(t, src)
+	ck, done := program.GetTypeCheckerForFile(context.Background(), sf)
+	defer done()
+
+	const modName = "native:guard_rt"
+	res, err := composer.Compose(sf, ck, composer.Options{
+		PkgName:          "native_guard_rt",
+		NativeModuleName: modName,
+	})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	// Every function should have been extracted, otherwise the shim's
+	// fallback is the only thing being tested.
+	for _, c := range res.PickerResult.Candidates {
+		if !c.Extracted {
+			t.Fatalf("expected extraction, %s rejected: %+v", c.Name, c.Reason)
+		}
+	}
+
+	addNums := func(a, b float64) float64 { return a + b }
+	shout := func(s string) string { return gojsrt.ToUpper(s) }
+	orDefault := func(x *float64) float64 {
+		if x == nil {
+			return 7
+		}
+		return *x
+	}
+	optOut := func(x *float64) float64 {
+		if x == nil {
+			return 9
+		}
+		return *x
+	}
+	mod := ramune.NativeModuleFromFuncs(modName, map[string]any{
+		"addNums":   addNums,
+		"shout":     shout,
+		"orDefault": orDefault,
+		"optOut":    optOut,
+	})
+	r := newRamune(t, ramune.NodeCompat(), ramune.WithModule(mod))
+	defer r.Close()
+
+	// Define the JavaScript implementations the shim falls back to — in
+	// the real pipeline these are the bundle's own hoisted functions.
+	prelude := `
+function addNums(a, b) { return a + b; }
+function shout(s) { return s.toUpperCase(); }
+function orDefault(x) { return x === null ? 7 : x; }
+function optOut(x) { return x === undefined ? 9 : x; }
+`
+	if err := r.Exec(prelude + res.ShimJS); err != nil {
+		t.Fatalf("shim exec: %v", err)
+	}
+
+	cases := []struct {
+		expr string
+		want string
+	}{
+		// conforming calls: exact either way
+		{`addNums(1, 2)`, "3"},
+		{`shout("abc")`, "ABC"},
+		{`orDefault(5)`, "5"},
+		{`orDefault(null)`, "7"}, // null admitted by T | null
+		{`optOut(3)`, "3"},
+		{`optOut(undefined)`, "9"}, // undefined admitted by x?: T
+		{`optOut()`, "9"},          // missing trailing optional
+		// violations: the JavaScript semantics, not a conversion error
+		{`addNums("1", 2)`, "12"}, // string for number: JS concatenates
+		{`addNums(null, 2)`, "2"}, // null for number: JS gives 0+2
+		{`addNums(undefined, 2)`, "NaN"},
+		{`addNums(1)`, "NaN"},                 // missing required argument
+		{`shout("x" + 5)`, "X5"},              // control: well-typed string
+		{`orDefault(undefined)`, "undefined"}, // undefined not admitted by T | null; JS returns undefined (native would wrongly give 7)
+		{`optOut(null)`, "null"},              // null not admitted by x?: number; JS returns null
+	}
+	for _, tc := range cases {
+		v, err := r.Eval(tc.expr)
+		if err != nil {
+			t.Fatalf("eval %s: %v", tc.expr, err)
+		}
+		got := v.String()
+		if got != tc.want {
+			t.Errorf("%s = %q, want %q", tc.expr, got, tc.want)
+		}
+	}
+
+	// shout(5) in JavaScript throws because (5).toUpperCase is not a
+	// function — the fallback must reproduce that exact failure rather
+	// than a bridge conversion error.
+	_, err = r.Eval(`shout(5)`)
+	if err == nil {
+		t.Fatalf("shout(5) should throw, as the JavaScript implementation does")
+	}
+	if !strings.Contains(err.Error(), "toUpperCase") {
+		t.Fatalf("shout(5) should throw the JavaScript TypeError, got: %v", err)
+	}
+}
+
+// TestHybrid_LoneSurrogate_RoundTrip covers the exactness of operations
+// whose result would contain a lone surrogate: the jsrt helper panics,
+// the bridge recovers, the shim runs the JavaScript implementation, and
+// the caller sees exactly the JavaScript result — code unit for code
+// unit.
+func TestHybrid_LoneSurrogate_RoundTrip(t *testing.T) {
+	src := `
+export function sliceHalf(s: string): string { return s.slice(0, 1); }
+export function charAtOne(s: string): string { return s.charAt(1); }
+export function fromCode(n: number): string { return String.fromCharCode(n); }
+export function subTwo(s: string): string { return s.substring(0, 2); }
+export function cutAndJoin(s: string): string { return s.slice(0, 1) + s.slice(1); }
+export function sliceWhole(s: string): string { return s.slice(0, 2); }
+`
+	sf, program, _ := setupProgram(t, src)
+	ck, done := program.GetTypeCheckerForFile(context.Background(), sf)
+	defer done()
+
+	const modName = "native:lone_rt"
+	res, err := composer.Compose(sf, ck, composer.Options{
+		PkgName:          "native_lone_rt",
+		NativeModuleName: modName,
+	})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	for _, c := range res.PickerResult.Candidates {
+		if !c.Extracted {
+			t.Fatalf("expected extraction, %s rejected: %+v", c.Name, c.Reason)
+		}
+	}
+
+	// Go stand-ins mirroring the emitted code, including the panics the
+	// jsrt helpers raise when the result would hold a lone surrogate.
+	sliceHalf := func(s string) string { return gojsrt.Slice(s, 0, 1, true) }
+	charAtOne := func(s string) string { return gojsrt.CharAt(s, 1) }
+	fromCode := func(n float64) string { return gojsrt.FromCharCode(n) }
+	subTwo := func(s string) string { return gojsrt.Substring(s, 0, 2, true) }
+	cutAndJoin := func(s string) string {
+		return gojsrt.Slice(s, 0, 1, true) + gojsrt.Slice(s, 1, gojsrt.StrLen(s), true)
+	}
+	sliceWhole := func(s string) string { return gojsrt.Slice(s, 0, 2, true) }
+	mod := ramune.NativeModuleFromFuncs(modName, map[string]any{
+		"sliceHalf":  sliceHalf,
+		"charAtOne":  charAtOne,
+		"fromCode":   fromCode,
+		"subTwo":     subTwo,
+		"cutAndJoin": cutAndJoin,
+		"sliceWhole": sliceWhole,
+	})
+	r := newRamune(t, ramune.NodeCompat(), ramune.WithModule(mod))
+	defer r.Close()
+
+	prelude := `
+function sliceHalf(s) { return s.slice(0, 1); }
+function charAtOne(s) { return s.charAt(1); }
+function fromCode(n) { return String.fromCharCode(n); }
+function subTwo(s) { return s.substring(0, 2); }
+function cutAndJoin(s) { return s.slice(0, 1) + s.slice(1); }
+function sliceWhole(s) { return s.slice(0, 2); }
+function units(s) { var out = []; for (var i = 0; i < s.length; i++) out.push(s.charCodeAt(i)); return out.join(","); }
+`
+	if err := r.Exec(prelude + res.ShimJS); err != nil {
+		t.Fatalf("shim exec: %v", err)
+	}
+
+	// Each case compares against the JavaScript implementation evaluated
+	// in the same runtime, code unit by code unit, so a lone surrogate
+	// never has to cross the bridge for the comparison itself.
+	cases := []struct {
+		call string
+		js   string
+	}{
+		{`units(sliceHalf("😀"))`, `units("😀".slice(0, 1))`},
+		{`units(charAtOne("😀"))`, `units("😀".charAt(1))`},
+		{`units(fromCode(0xd800))`, `units(String.fromCharCode(0xd800))`},
+		{`units(subTwo("a😀"))`, `units("a😀".substring(0, 2))`},
+		{`units(cutAndJoin("😀"))`, `units("😀".slice(0, 1) + "😀".slice(1))`},
+		{`units(sliceWhole("😀"))`, `units("😀".slice(0, 2))`},
+		{`units(sliceHalf("abc"))`, `units("abc".slice(0, 1))`},
+	}
+	for _, tc := range cases {
+		got, err := r.Eval(tc.call)
+		if err != nil {
+			t.Fatalf("eval %s: %v", tc.call, err)
+		}
+		want, err := r.Eval(tc.js)
+		if err != nil {
+			t.Fatalf("eval reference %s: %v", tc.js, err)
+		}
+		if got.String() != want.String() {
+			t.Errorf("%s = %s, JavaScript gives %s", tc.call, got.String(), want.String())
+		}
 	}
 }
 
@@ -1430,7 +2143,7 @@ export function countCalls(cb: (n: number) => void): number { cb(1); cb(2); cb(3
 		t.Fatalf("expected jsrt.Throw wrapper in emitted Go:\n%s", res.GoSource)
 	}
 	dir := t.TempDir()
-	goMod := "module jsfuncsmoke\n\ngo 1.21\n\nrequire github.com/i2y/ramune v0.0.0\n\nreplace github.com/i2y/ramune => " + repoRoot + "\n"
+	goMod := "module jsfuncsmoke\n\ngo 1.27.1\n\nrequire github.com/i2y/ramune v0.0.0\n\nreplace github.com/i2y/ramune => " + repoRoot + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
 		t.Fatalf("go.mod: %v", err)
 	}
@@ -1561,7 +2274,7 @@ export function allTrue(cb: (n: number) => boolean, xs: number[]): boolean { ret
 		}
 	}
 	dir := t.TempDir()
-	goMod := "module jsfuncarrsmoke\n\ngo 1.21\n\nrequire github.com/i2y/ramune v0.0.0\n\nreplace github.com/i2y/ramune => " + repoRoot + "\n"
+	goMod := "module jsfuncarrsmoke\n\ngo 1.27.1\n\nrequire github.com/i2y/ramune v0.0.0\n\nreplace github.com/i2y/ramune => " + repoRoot + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
 		t.Fatalf("go.mod: %v", err)
 	}

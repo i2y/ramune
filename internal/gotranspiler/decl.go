@@ -942,8 +942,11 @@ func (t *Transpiler) emitClassDeclaration(node *ast.Node) {
 	t.w.closeBlock()
 	t.w.newline()
 
-	// Emit constructor
+	// Emit constructor; field initializers are emitted inside it, before
+	// the constructor body statements.
+	t.pendingFieldInits = fields
 	t.emitConstructor(constructor, className, baseClassName, node)
+	t.pendingFieldInits = nil
 
 	// Build type parameter suffix for receiver type (e.g., "[T]" for Box[T])
 	typeParamSuffix := ""
@@ -1058,7 +1061,21 @@ func (t *Transpiler) emitClassField(node *ast.Node) {
 	t.w.writelnf("%s %s", goFieldName, goType)
 }
 
+// pendingFieldInits carries the current class's instance fields with
+// initializers from emitClassDeclaration to emitConstructor.
 // emitConstructor emits a NewClassName factory function.
+// isSuperCallStatement reports whether stmt is a top-level super(...) call.
+func isSuperCallStatement(stmt *ast.Node) bool {
+	if stmt == nil || stmt.Kind != ast.KindExpressionStatement {
+		return false
+	}
+	expr := stmt.AsExpressionStatement().Expression
+	if expr == nil || expr.Kind != ast.KindCallExpression {
+		return false
+	}
+	return expr.AsCallExpression().Expression.Kind == ast.KindSuperKeyword
+}
+
 func (t *Transpiler) emitConstructor(node *ast.Node, className string, baseClassName string, classNode *ast.Node) {
 	t.w.writef("func New%s", className)
 	// Include type parameters from the class declaration
@@ -1102,6 +1119,34 @@ func (t *Transpiler) emitConstructor(node *ast.Node, className string, baseClass
 
 	savedReceiver := t.thisReceiver
 	t.thisReceiver = "s"
+	// Instance field initializers run in declaration order. For a base
+	// class they run before the constructor body; for a derived class
+	// they run right after super() returns, as JavaScript's
+	// [[DefineField]] semantics specify.
+	emitFieldInits := func() {
+		for _, field := range t.pendingFieldInits {
+			pd := field.AsPropertyDeclaration()
+			if pd.Initializer == nil {
+				continue
+			}
+			if pd.Initializer.Kind == ast.KindArrowFunction || pd.Initializer.Kind == ast.KindFunctionExpression {
+				continue
+			}
+			goFieldName := goExportedName(nodeText(field.Name()))
+			if ast.IsPrivateIdentifier(field.Name()) {
+				goFieldName = goVarName(toCamelCase(strings.TrimPrefix(field.Name().AsPrivateIdentifier().Text, "#")))
+			} else if isPrivateOrProtected(field) {
+				goFieldName = goVarName(toCamelCase(nodeText(field.Name())))
+			}
+			t.w.writef("s.%s = ", goFieldName)
+			t.emitExpr(pd.Initializer)
+			t.w.newline()
+		}
+	}
+	if baseClassName == "" {
+		emitFieldInits()
+	}
+	initsDone := baseClassName == ""
 	if node != nil {
 		body := node.Body()
 		if body != nil {
@@ -1109,9 +1154,23 @@ func (t *Transpiler) emitConstructor(node *ast.Node, className string, baseClass
 			if block.Statements != nil {
 				for _, stmt := range block.Statements.Nodes {
 					t.emitConstructorStatement(stmt, "s", baseClassName)
+					// After the super() call of a derived constructor the
+					// instance fields are defined, before the rest of the
+					// body runs.
+					if !initsDone && isSuperCallStatement(stmt) {
+						emitFieldInits()
+						initsDone = true
+					}
 				}
 			}
 		}
+	}
+	if !initsDone {
+		// A derived constructor without a visible top-level super() call
+		// (nested in a block, or absent): fall back to defining the
+		// fields before the body would end. JavaScript throws when such a
+		// constructor is wrong; the ordering question barely matters.
+		emitFieldInits()
 	}
 
 	t.thisReceiver = savedReceiver

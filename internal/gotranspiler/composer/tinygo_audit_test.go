@@ -9,14 +9,17 @@ package composer_test
 // async (Promise), and a mix of class / closure / generics shapes
 // that the picker actually accepts today.
 //
-// Skipped automatically when `tinygo` isn't on PATH so the rest of
-// the suite stays portable.
+// Skipped automatically when `tinygo` isn't on PATH, or cannot build
+// at all with the installed Go (requireTinyGo), so the rest of the
+// suite stays portable.
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/i2y/ramune/internal/gotranspiler"
@@ -24,9 +27,7 @@ import (
 )
 
 func TestTinyGoAudit_PrimitiveOnly(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 export function add(a: number, b: number): number { return a + b; }
 export function fib(n: number): number {
@@ -49,9 +50,7 @@ export function rectArea(r: Rect): number { return r.width * r.height; }
 }
 
 func TestTinyGoAudit_Async(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 export async function delayedAdd(a: number, b: number): Promise<number> {
   return a + b;
@@ -65,9 +64,7 @@ export async function chainedAdd(a: number, b: number): Promise<number> {
 }
 
 func TestTinyGoAudit_StringMethods(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 export function greet(name: string, age: number): string {
   return "hello " + name + ", age=" + age.toString();
@@ -83,9 +80,7 @@ export function split(s: string): string[] {
 }
 
 func TestTinyGoAudit_AsyncThenChain(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 export async function root(a: number): Promise<number> { return a * 2; }
 export function chained(a: number): Promise<number> {
@@ -96,9 +91,7 @@ export function chained(a: number): Promise<number> {
 }
 
 func TestTinyGoAudit_NullableInterface(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 interface Point { x: number; y: number; }
 export function distFromOrigin(p: Point | null): number {
@@ -114,9 +107,7 @@ export function distFromOrigin(p: Point | null): number {
 // types use. Catches a regression in either the picker's parameter
 // guard or the body walker's nullable-safe operator handling.
 func TestTinyGoAudit_OptionalParam(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 export function withDefault(a: number, b?: number): number {
   return a + (b ?? 10);
@@ -133,9 +124,7 @@ export function checkOpt(s?: string): boolean {
 // the same expr-gate as a non-spread element, so untyped/dynamic
 // spreads still reject — only statically-typed array spreads survive.
 func TestTinyGoAudit_ArraySpread(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 export function pad(xs: number[]): number[] {
   return [0, ...xs, 99];
@@ -153,9 +142,7 @@ export function joinTwo(a: number[], b: number[]): number[] {
 // code has no type-alias decl emitted, so the alias would otherwise
 // dangle as an undefined Go type.
 func TestTinyGoAudit_LiteralUnion(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 type Direction = "up" | "down" | "left" | "right";
 export function rotate(d: Direction): Direction {
@@ -180,9 +167,7 @@ export function inlineUnion(d: "yes" | "no"): boolean {
 // idiomatic Go map ops; `m.get(k)` returns `*T` so a `?? default`
 // caller routes through the existing nullable path.
 func TestTinyGoAudit_MapStringPrimitive(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 export function tally(words: string[]): number {
   const m = new Map<string, number>();
@@ -207,9 +192,7 @@ export function knownIds(ids: string[]): number {
 // `var`, body refs go through the same gate as locals — used by TUI
 // view() functions that pre-define ANSI escape strings at module level.
 func TestTinyGoAudit_TopLevelConsts(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 const RED = "\x1b[31m";
 const RESET = "\x1b[0m";
@@ -230,9 +213,7 @@ export function bonusOf(x: number): number {
 // accumulator on the Go stack. Both the receiver and callback signatures
 // stay primitive so the round-trip through *JSFunc.Call stays sound.
 func TestTinyGoAudit_ArrayReduce(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 export function totalize(xs: number[], cb: (acc: number, el: number) => number): number {
   return xs.reduce(cb, 0);
@@ -249,9 +230,7 @@ export function joinedLen(xs: number[], cb: (acc: number, el: number) => number,
 // `s.add(v)` returns the receiver (chainable JS shape) and `s.delete(v)`
 // returns the deletion-occurred bool.
 func TestTinyGoAudit_SetPrimitive(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 export function distinctCount(xs: number[]): number {
   const s = new Set<number>();
@@ -278,9 +257,7 @@ export function evictLast(xs: number[]): number {
 // rewrites `C.foo(args)` call sites to match. Instance members on the
 // same class still emit as Go struct methods.
 func TestTinyGoAudit_StaticMethods(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 export class Util {
   static double(x: number): number { return x * 2; }
@@ -306,9 +283,7 @@ export function callClamp(v: number): number {
 // access path is plain Go field chaining and round-trips through the
 // JSON bridge identically to flat struct fields.
 func TestTinyGoAudit_NestedStruct(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 interface Pos { x: number; y: number; }
 interface Body { center: Pos; mass: number; }
@@ -330,9 +305,7 @@ export function distSq(a: Body, b: Body): number {
 // `find` lowers to `*T` (TS `T | undefined`) and `findIndex` widens Go
 // `int` to TS `number` / `float64` on the return path.
 func TestTinyGoAudit_FindCallbacks(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 export function firstMatch(xs: number[], pred: (n: number) => boolean): number | undefined {
   return xs.find(pred);
@@ -351,9 +324,7 @@ export function indexOf(xs: number[], pred: (n: number) => boolean): number {
 // picker's nullable-acceptance lift — the audit catches a regression
 // in either the type lowering or the body walker.
 func TestTinyGoAudit_NullablePrimitive(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 export function nullish(s: string | null): string {
   return s ?? "default";
@@ -370,9 +341,7 @@ export function nullishBool(b: boolean | undefined): boolean {
 }
 
 func TestTinyGoAudit_Class(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	src := `
 export class Counter {
   private value: number;
@@ -385,9 +354,7 @@ export class Counter {
 }
 
 func TestTinyGoAudit_ArrayHeavy(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	// This fixture surfaces a pre-existing Ramune emitter quirk
 	// (orthogonal to TinyGo): for-loop counters stay typed as Go
 	// `int` while accumulators are `float64`, so `total + i * j` and
@@ -399,9 +366,7 @@ func TestTinyGoAudit_ArrayHeavy(t *testing.T) {
 }
 
 func TestTinyGoAudit_JSFuncCallback(t *testing.T) {
-	if _, err := exec.LookPath("tinygo"); err != nil {
-		t.Skip("tinygo not on PATH")
-	}
+	requireTinyGo(t)
 	// Under the default `go` backend the emitter would lower the
 	// callback param to `*ramune.JSFunc`, which drags the ramune host
 	// package (sqlite, esbuild, webview) into the artifact and breaks
@@ -415,6 +380,49 @@ export function applyCb(cb: (n: number) => number, n: number): number {
 }
 `
 	runTinyGoAudit(t, "jsfunc_callback", src)
+}
+
+// requireTinyGo skips the test when tinygo cannot build for the audit at
+// all: when it is not on PATH, or when it fails on an empty program. Each
+// TinyGo release supports a range of Go versions and refuses every build
+// with another ("requires go version 1.19 through 1.26, got go1.27"); the
+// audit asks whether the emitter's output builds, which such a tinygo
+// cannot answer.
+func requireTinyGo(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("tinygo"); err != nil {
+		t.Skip("tinygo not on PATH")
+	}
+	tinyGo.once.Do(func() { tinyGo.unusable = probeTinyGo() })
+	if tinyGo.unusable != "" {
+		t.Skip(tinyGo.unusable)
+	}
+}
+
+var tinyGo struct {
+	once     sync.Once
+	unusable string
+}
+
+// probeTinyGo builds an empty program for the audit's target and answers
+// why tinygo cannot, or "" when it can.
+func probeTinyGo() string {
+	dir, err := os.MkdirTemp("", "tinygo-probe")
+	if err != nil {
+		return "tinygo probe: " + err.Error()
+	}
+	defer os.RemoveAll(dir)
+	for name, data := range map[string]string{"go.mod": "module probe\n", "main.go": "package main\n\nfunc main() {}\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644); err != nil {
+			return "tinygo probe: " + err.Error()
+		}
+	}
+	cmd := exec.Command("tinygo", "build", "-target=wasi", "-o", filepath.Join(dir, "probe.wasm"), ".")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return "tinygo cannot build an empty program here (" + err.Error() + "): " + string(bytes.TrimSpace(out))
+	}
+	return ""
 }
 
 // runTinyGoAudit composes src into Go, drops it into a fresh module
@@ -433,23 +441,28 @@ func runTinyGoAudit(t *testing.T, name, src string) {
 		t.Fatalf("compose: %v", err)
 	}
 
-	dir := filepath.Join("/tmp", "tinygo_audit", name)
-	if err := os.RemoveAll(dir); err != nil {
-		t.Fatalf("clean dir: %v", err)
-	}
+	// Use the test's own temp dir: a fixed /tmp path breaks in
+	// sandboxed environments and when runs race each other.
+	dir := filepath.Join(t.TempDir(), name)
 	if err := os.MkdirAll(filepath.Join(dir, "nativeapp"), 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 
 	// Module shape: pin to local ramune so emitted code that imports
 	// ramune.JSFunc / promise.Promise resolves against this checkout.
+	// The repository root is three levels up from this package's dir.
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	repoRoot := filepath.Join(wd, "..", "..", "..")
 	gomod := `module nativeapp_audit
 
 go 1.22
 
 require github.com/i2y/ramune v0.0.0
 
-replace github.com/i2y/ramune => /Users/i2y/ramune
+replace github.com/i2y/ramune => ` + repoRoot + `
 `
 	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(gomod), 0o644); err != nil {
 		t.Fatalf("go.mod: %v", err)

@@ -2,6 +2,7 @@ package gotranspiler
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/i2y/ramune/internal/tsgo/ast"
@@ -228,11 +229,15 @@ func (t *Transpiler) emitIdentifier(node *ast.Node) {
 		t.w.addImport("net/url", "")
 		t.w.write("url.QueryEscape")
 	case "parseInt":
-		t.w.addImport("strconv", "")
-		t.w.write("strconv.Atoi")
+		// JavaScript parseInt: optional radix, 0x prefix detection,
+		// leading whitespace, prefix parsing, NaN on failure — none of
+		// which strconv.Atoi does (its two-value return would not even
+		// compile in expression position).
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.write("func(s string, radix ...float64) float64 { r := 0; if len(radix) > 0 { r = int(radix[0]) }; return jsrt.ParseInt(s, r) }")
 	case "parseFloat":
-		t.w.addImport("strconv", "")
-		t.w.write("func(s string) float64 { f, _ := strconv.ParseFloat(s, 64); return f }")
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.write("jsrt.ParseFloat")
 	case "isNaN":
 		t.w.addImport("math", "")
 		t.w.write("math.IsNaN")
@@ -248,8 +253,8 @@ func (t *Transpiler) emitIdentifier(node *ast.Node) {
 	case "crypto":
 		t.w.write("true")
 	case "String":
-		t.w.addImport("fmt", "")
-		t.w.write("func(v any) string { if v == nil { return \"\" }; return fmt.Sprint(v) }")
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.write("jsrt.ToString")
 	case "Boolean":
 		t.w.addImport("github.com/i2y/ramune/jsrt", "")
 		t.w.write("func(v any, _ int) bool { return jsrt.ToBool(v) }")
@@ -397,10 +402,11 @@ func (t *Transpiler) emitBinaryExpr(node *ast.Node) {
 		return
 	}
 
-	// Exponentiation: a ** b → math.Pow(a, b)
+	// Exponentiation: a ** b → jsrt.Pow(a, b) (ECMAScript special cases)
 	if op == ast.KindAsteriskAsteriskToken {
 		t.w.addImport("math", "")
-		t.w.write("math.Pow(")
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.write("jsrt.Pow(")
 		t.emitExpr(bin.Left)
 		t.w.write(", ")
 		t.emitExpr(bin.Right)
@@ -454,7 +460,8 @@ func (t *Transpiler) emitBinaryExpr(node *ast.Node) {
 	if op == ast.KindAsteriskAsteriskEqualsToken {
 		t.w.addImport("math", "")
 		t.emitExpr(bin.Left)
-		t.w.write(" = math.Pow(")
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.write(" = jsrt.Pow(")
 		t.emitExpr(bin.Left)
 		t.w.write(", ")
 		t.emitExpr(bin.Right)
@@ -462,24 +469,42 @@ func (t *Transpiler) emitBinaryExpr(node *ast.Node) {
 		return
 	}
 
-	// Unsigned right shift: a >>> b → int(uint(a) >> b)
+	// Unsigned right shift: a >>> b is a uint32 operation in JavaScript.
 	if op == ast.KindGreaterThanGreaterThanGreaterThanToken {
-		t.w.write("int(uint(")
-		t.emitExpr(bin.Left)
-		t.w.write(") >> uint(")
-		t.emitExpr(bin.Right)
-		t.w.write("))")
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.write("jsrt.Ushr(")
+		t.emitFloat64Operand(bin.Left)
+		t.w.write(", ")
+		t.emitFloat64Operand(bin.Right)
+		t.w.write(")")
 		return
 	}
 
-	// Unsigned right shift assignment: a >>>= b → a = int(uint(a) >> b)
+	// Unsigned right shift assignment: a >>>= b, uint32 semantics.
 	if op == ast.KindGreaterThanGreaterThanGreaterThanEqualsToken {
-		t.emitExpr(bin.Left)
-		t.w.write(" = int(uint(")
-		t.emitExpr(bin.Left)
-		t.w.write(") >> uint(")
-		t.emitExpr(bin.Right)
-		t.w.write("))")
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		left := t.captureExpr(bin.Left)
+		t.w.writef("%s = jsrt.Ushr(%s, ", left, left)
+		t.emitFloat64Operand(bin.Right)
+		t.w.write(")")
+		return
+	}
+
+	// Compound bitwise/shift assignments x op= y lower to
+	// x = jsrt.<op>(x, y), matching the 32-bit operator semantics.
+	compoundBitwise := map[ast.Kind]string{
+		ast.KindBarEqualsToken:                    "jsrt.BitwiseOr",
+		ast.KindAmpersandEqualsToken:              "jsrt.BitwiseAnd",
+		ast.KindCaretEqualsToken:                  "jsrt.BitwiseXor",
+		ast.KindLessThanLessThanEqualsToken:       "jsrt.Shl",
+		ast.KindGreaterThanGreaterThanEqualsToken: "jsrt.Shr",
+	}
+	if fn, ok := compoundBitwise[op]; ok {
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		left := t.captureExpr(bin.Left)
+		t.w.writef("%s = %s(%s, ", left, fn, left)
+		t.emitFloat64Operand(bin.Right)
+		t.w.write(")")
 		return
 	}
 
@@ -788,12 +813,38 @@ func (t *Transpiler) emitBinaryExpr(node *ast.Node) {
 		return
 	}
 
-	// Bitwise operators (|, &, ^) require int operands in Go.
-	// JS idiom: x | 0 floors to int. Wrap float/any operands with int().
+	// Bitwise operators (|, &, ^) are 32-bit ToInt32 operations in
+	// JavaScript; the jsrt helpers implement the exact semantics and
+	// return float64 so the result composes with number arithmetic.
 	if op == ast.KindBarToken || op == ast.KindAmpersandToken || op == ast.KindCaretToken {
-		t.emitBitwiseOperand(bin.Left)
-		t.w.writef(" %s ", goOp)
-		t.emitBitwiseOperand(bin.Right)
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		fn := "jsrt.BitwiseOr"
+		if op == ast.KindAmpersandToken {
+			fn = "jsrt.BitwiseAnd"
+		} else if op == ast.KindCaretToken {
+			fn = "jsrt.BitwiseXor"
+		}
+		t.w.write(fn + "(")
+		t.emitFloat64Operand(bin.Left)
+		t.w.write(", ")
+		t.emitFloat64Operand(bin.Right)
+		t.w.write(")")
+		return
+	}
+
+	// Shifts: <<, >> and >>> are 32-bit operations with the count
+	// reduced modulo 32 in JavaScript.
+	if op == ast.KindLessThanLessThanToken || op == ast.KindGreaterThanGreaterThanToken {
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		fn := "jsrt.Shl"
+		if op == ast.KindGreaterThanGreaterThanToken {
+			fn = "jsrt.Shr"
+		}
+		t.w.write(fn + "(")
+		t.emitFloat64Operand(bin.Left)
+		t.w.write(", ")
+		t.emitFloat64Operand(bin.Right)
+		t.w.write(")")
 		return
 	}
 
@@ -846,11 +897,11 @@ func (t *Transpiler) emitBinaryExpr(node *ast.Node) {
 		t.emitFloatOperand(bin.Left, false)
 		t.w.writef(" %s ", goOp)
 		t.emitFloatOperand(bin.Right, true)
-	} else if (leftIsInt && rightIsFloat || leftIsFloat && rightIsInt) && op == ast.KindPercentToken {
+	} else if op == ast.KindPercentToken && (leftIsInt || leftIsFloat) && (rightIsInt || rightIsFloat) && (leftIsFloat || rightIsFloat) {
 		// JS `%` is IEEE 754 remainder on floats (5.5 % 2 = 1.5); Go's `%`
-		// is int-only, so use math.Mod for float-correct semantics.
-		t.w.addImport("math", "")
-		t.w.write("math.Mod(")
+		// is int-only, so use jsrt.Mod for float-correct semantics.
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.write("jsrt.Mod(")
 		t.emitFloatOperand(bin.Left, leftIsInt)
 		t.w.write(", ")
 		t.emitFloatOperand(bin.Right, rightIsInt)
@@ -871,6 +922,18 @@ func (t *Transpiler) emitBinaryExpr(node *ast.Node) {
 		t.w.writef(" %s float64(", goOp)
 		t.emitExprDeref(bin.Right)
 		t.w.write(")")
+	} else if isComparison && op != ast.KindEqualsEqualsEqualsToken && op != ast.KindExclamationEqualsEqualsToken &&
+		op != ast.KindEqualsEqualsToken && op != ast.KindExclamationEqualsToken &&
+		t.ck != nil && isStringTypedNode(t.ck, bin.Left) && isStringTypedNode(t.ck, bin.Right) {
+		// JavaScript string relational comparison is by UTF-16 code unit,
+		// which differs from Go's UTF-8 byte order for supplementary
+		// characters against U+E000-U+FFFF.
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.write("jsrt.StrCompare(")
+		t.emitExprDeref(bin.Left)
+		t.w.write(", ")
+		t.emitExprDeref(bin.Right)
+		t.w.writef(") %s 0", goOp)
 	} else if op == ast.KindPlusToken && t.isStringConcatContext(bin) {
 		// String concatenation with non-string operand → wrap with fmt.Sprint
 		t.w.addImport("fmt", "")
@@ -887,10 +950,22 @@ func (t *Transpiler) emitBinaryExpr(node *ast.Node) {
 			rightCode := t.captureExpr(bin.Right)
 			leftGoAny := goCodeProducesAny(leftCode) || t.getGoType(bin.Left).IsAny() || t.rightSideProducesGoAny(bin.Left)
 			rightGoAny := goCodeProducesAny(rightCode) || t.getGoType(bin.Right).IsAny() || t.rightSideProducesGoAny(bin.Right)
-			if leftGoAny && !rightGoAny {
-				t.w.writef("%s.(float64) %s %s", leftCode, goOp, rightCode)
+			if leftGoAny {
+				leftCode += ".(float64)"
+			}
+			if rightGoAny {
+				rightCode += ".(float64)"
+			}
+			if op == ast.KindSlashToken {
+				// JavaScript division is always floating point (5 / 2 is
+				// 2.5) and may divide by zero (±Infinity, NaN) — a compile
+				// error for Go constants, so route through a helper.
+				t.w.addImport("github.com/i2y/ramune/jsrt", "")
+				t.w.writef("jsrt.Div(%s, %s)", t.floatCoerce(leftCode), t.floatCoerce(rightCode))
+			} else if leftGoAny && !rightGoAny {
+				t.w.writef("%s %s %s", leftCode, goOp, rightCode)
 			} else if rightGoAny && !leftGoAny {
-				t.w.writef("%s %s %s.(float64)", leftCode, goOp, rightCode)
+				t.w.writef("%s %s %s", leftCode, goOp, rightCode)
 			} else {
 				t.w.writef("%s %s %s", leftCode, goOp, rightCode)
 			}
@@ -904,6 +979,27 @@ func (t *Transpiler) emitBinaryExpr(node *ast.Node) {
 			t.emitExprDeref(bin.Right)
 		}
 	}
+}
+
+// emitFloat64Operand emits node as a float64 expression, converting
+// int-typed Go expressions (loop counters) as needed.
+func (t *Transpiler) emitFloat64Operand(node *ast.Node) {
+	if t.isIntExpr(node) {
+		t.w.write("float64(")
+		t.emitExprDeref(node)
+		t.w.write(")")
+		return
+	}
+	t.emitExprDeref(node)
+}
+
+// isStringTypedNode reports whether the checker types n as a string.
+func isStringTypedNode(ck *checker.Checker, n *ast.Node) bool {
+	if ck == nil || n == nil {
+		return false
+	}
+	tt := ck.GetTypeAtLocation(n)
+	return tt != nil && tt.Flags()&checker.TypeFlagsStringLike != 0
 }
 
 // isStringConcatContext checks if a + binary expression involves string operands.
@@ -922,13 +1018,26 @@ func (t *Transpiler) isStringConcatContext(bin *ast.BinaryExpression) bool {
 	return (leftIsString && rightIsNonString) || (rightIsString && leftIsNonString)
 }
 
-// emitStringConcatOperand emits an operand in string concatenation, wrapping non-string with fmt.Sprint.
+// floatCoerce wraps Go code producing a numeric value in a float64
+// conversion, valid for both int- and float64-producing expressions.
+func (t *Transpiler) floatCoerce(code string) string {
+	return "float64(" + code + ")"
+}
+
+// emitStringConcatOperand emits an operand in string concatenation. Number
+// operands go through jsrt.FormatNumber (exact Number::toString); other
+// non-string operands keep the fmt.Sprint fallback.
 func (t *Transpiler) emitStringConcatOperand(node *ast.Node) {
 	if t.ck != nil {
 		nodeType := t.ck.GetTypeAtLocation(node)
-		isNonString := (nodeType != nil && nodeType.Flags()&checker.TypeFlagsNumberLike != 0) ||
-			t.getGoType(node).IsAny() || t.rightSideProducesGoAny(node)
-		if isNonString {
+		if nodeType != nil && nodeType.Flags()&checker.TypeFlagsNumberLike != 0 {
+			t.w.addImport("github.com/i2y/ramune/jsrt", "")
+			t.w.write("jsrt.FormatNumber(")
+			t.emitExprDeref(node)
+			t.w.write(")")
+			return
+		}
+		if t.getGoType(node).IsAny() || t.rightSideProducesGoAny(node) {
 			t.w.write("fmt.Sprint(")
 			t.emitExprDeref(node)
 			t.w.write(")")
@@ -940,18 +1049,24 @@ func (t *Transpiler) emitStringConcatOperand(node *ast.Node) {
 
 // emitBitwiseOperand emits an operand for bitwise operations, wrapping float64/any with int().
 func (t *Transpiler) emitBitwiseOperand(node *ast.Node) {
+	// JavaScript bitwise operators are ToInt32: modular 32-bit
+	// truncation, not int64. Widening the sign-extended int32 to int
+	// keeps |, & and ^ exact in 64-bit arithmetic, because the high
+	// bits of every operand are copies of the same sign bit.
 	goType := t.getGoType(node)
 	if goType.IsAny() {
-		t.w.write("int(")
+		t.w.write("int(int32(")
 		t.emitExprDeref(node)
-		t.w.write(".(float64))")
+		t.w.write(".(float64)))")
 	} else if t.isIntExpr(node) {
+		t.w.write("int(int32(")
 		t.emitExprDeref(node)
+		t.w.write("))")
 	} else {
-		// float64 or unknown → int() cast
-		t.w.write("int(")
+		// float64 or unknown → int32 truncation then widen
+		t.w.write("int(int32(")
 		t.emitExprDeref(node)
-		t.w.write(")")
+		t.w.write("))")
 	}
 }
 
@@ -1364,27 +1479,32 @@ func (t *Transpiler) emitCallExpr(node *ast.Node) {
 			case "String":
 				switch method {
 				case "fromCharCode":
-					if call.Arguments != nil && len(call.Arguments.Nodes) == 1 &&
-						call.Arguments.Nodes[0].Kind == ast.KindSpreadElement {
-						// String.fromCharCode(...bytes) → string(bytes)
-						t.w.write("string(")
-						t.emitExpr(call.Arguments.Nodes[0].AsSpreadElement().Expression)
-						t.w.write(")")
-					} else {
-						// String.fromCharCode(c1, c2, ...) → string([]byte{byte(c1), ...})
-						t.w.write("string([]byte{")
-						if call.Arguments != nil {
-							for i, arg := range call.Arguments.Nodes {
-								if i > 0 {
-									t.w.write(", ")
-								}
-								t.w.write("byte(")
-								t.emitExpr(arg)
-								t.w.write(")")
+					// Exact UTF-16 code unit construction; surrogate values
+					// panic in jsrt so the shim falls back to JavaScript.
+					t.w.addImport("github.com/i2y/ramune/jsrt", "")
+					t.w.write("jsrt.FromCharCode(")
+					if call.Arguments != nil {
+						for i, arg := range call.Arguments.Nodes {
+							if i > 0 {
+								t.w.write(", ")
 							}
+							t.emitFloat64Operand(arg)
 						}
-						t.w.write("})")
 					}
+					t.w.write(")")
+					return
+				case "fromCodePoint":
+					t.w.addImport("github.com/i2y/ramune/jsrt", "")
+					t.w.write("jsrt.FromCodePoint(")
+					if call.Arguments != nil {
+						for i, arg := range call.Arguments.Nodes {
+							if i > 0 {
+								t.w.write(", ")
+							}
+							t.emitFloat64Operand(arg)
+						}
+					}
+					t.w.write(")")
 					return
 				}
 			case "JSON":
@@ -1684,7 +1804,18 @@ func (t *Transpiler) emitPropertyAccess(node *ast.Node) {
 			t.emitExpr(prop.Expression)
 			t.w.write(")")
 		} else {
-			t.w.write("len(")
+			isStr := false
+			if t.ck != nil {
+				if rt := t.ck.GetTypeAtLocation(prop.Expression); rt != nil && rt.Flags()&checker.TypeFlagsStringLike != 0 {
+					isStr = true
+				}
+			}
+			if isStr {
+				t.w.addImport("github.com/i2y/ramune/jsrt", "")
+				t.w.write("jsrt.StrLen(")
+			} else {
+				t.w.write("len(")
+			}
 			// Dereference *string params
 			if prop.Expression.Kind == ast.KindIdentifier && t.goPtrStringVars != nil {
 				vn := goVarName(prop.Expression.AsIdentifier().Text)
@@ -1835,13 +1966,15 @@ func (t *Transpiler) emitMathAccess(prop string) {
 	case "ceil":
 		t.w.write("math.Ceil")
 	case "round":
-		t.w.write("math.Round")
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.write("jsrt.Round")
 	case "abs":
 		t.w.write("math.Abs")
 	case "sqrt":
 		t.w.write("math.Sqrt")
 	case "pow":
-		t.w.write("math.Pow")
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.write("jsrt.Pow")
 	case "min":
 		t.w.write("min") // Go 1.21+ built-in — works with int and float64
 	case "max":
@@ -1898,8 +2031,8 @@ func (t *Transpiler) emitNumberAccess(prop string) {
 		t.w.addImport("math", "")
 		t.w.write("func(n float64) bool { return !math.IsInf(n, 0) && !math.IsNaN(n) && math.Trunc(n) == n && math.Abs(n) <= 9007199254740991 }")
 	case "parseFloat":
-		t.w.addImport("strconv", "")
-		t.w.write("func(s string) float64 { f, _ := strconv.ParseFloat(s, 64); return f }")
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.write("jsrt.ParseFloat")
 	default:
 		t.w.writef("/* unsupported Number.%s */", prop)
 	}
@@ -1968,7 +2101,10 @@ func (t *Transpiler) emitElementAccess(node *ast.Node) {
 		t.emitExpr(ea.Expression)
 	}
 	t.w.write("[")
-	t.emitExpr(ea.ArgumentExpression)
+	// Indexes into Go slices must be int-typed. The picker's proof gate
+	// guarantees the index is an in-range integer, so the conversion is
+	// exact.
+	t.emitIntConversion(ea.ArgumentExpression)
 	t.w.write("]")
 	if isStringIndex {
 		t.w.write(")")
@@ -1976,54 +2112,79 @@ func (t *Transpiler) emitElementAccess(node *ast.Node) {
 }
 
 // emitTemplateExpr handles template literals: `Hello, ${name}!`
+// Emitted as concatenation rather than fmt.Sprintf so that number
+// interpolation follows Number::toString exactly (jsrt.FormatNumber):
+// fmt's %v/%g exponent rules and precision differ from JavaScript's.
 func (t *Transpiler) emitTemplateExpr(node *ast.Node) {
 	tmpl := node.AsTemplateExpression()
-	t.w.addImport("fmt", "")
 
-	// Collect format parts and arguments
-	var formatParts []string
-	var args []string
+	var parts []string
 
 	// Head text
 	headText := tmpl.Head.AsTemplateHead().Text
-	formatParts = append(formatParts, escapePercent(headText))
 
 	// Template spans
+	type piece struct {
+		text     string
+		expr     *ast.Node
+		isNumber bool
+	}
+	var pieces []piece
+	pieces = append(pieces, piece{text: headText})
 	if tmpl.TemplateSpans != nil {
 		for _, span := range tmpl.TemplateSpans.Nodes {
 			ts := span.AsTemplateSpan()
-
-			// Get the type of the expression to choose format specifier
-			spec := "%v"
+			isNum := false
 			if t.ck != nil {
 				exprType := t.ck.GetTypeAtLocation(ts.Expression)
-				if exprType != nil {
-					goType := t.tm.goType(exprType)
-					spec = formatSpecifier(goType)
+				if exprType != nil && exprType.Flags()&checker.TypeFlagsNumberLike != 0 {
+					isNum = true
 				}
 			}
-
-			formatParts = append(formatParts, spec)
-
-			args = append(args, t.captureExpr(ts.Expression))
-
-			// Tail/middle text
+			pieces = append(pieces, piece{expr: ts.Expression, isNumber: isNum})
 			var literalText string
 			if ts.Literal.Kind == ast.KindTemplateMiddle {
 				literalText = ts.Literal.AsTemplateMiddle().Text
 			} else {
 				literalText = ts.Literal.AsTemplateTail().Text
 			}
-			formatParts = append(formatParts, escapePercent(literalText))
+			pieces = append(pieces, piece{text: literalText})
 		}
 	}
 
-	formatStr := strings.Join(formatParts, "")
-	if len(args) == 0 {
-		t.w.writef("%q", formatStr)
-	} else {
-		t.w.writef("fmt.Sprintf(%q, %s)", formatStr, strings.Join(args, ", "))
+	for _, p := range pieces {
+		if p.expr != nil {
+			if p.isNumber {
+				t.w.addImport("github.com/i2y/ramune/jsrt", "")
+				parts = append(parts, "jsrt.FormatNumber("+t.captureExpr(p.expr)+")")
+			} else {
+				code := t.captureExpr(p.expr)
+				// String-typed expressions concatenate directly; other
+				// types (bool, any) go through fmt.Sprint, matching
+				// JavaScript's true/false and the dynamic fallback.
+				isStr := false
+				if t.ck != nil {
+					if et := t.ck.GetTypeAtLocation(p.expr); et != nil && et.Flags()&checker.TypeFlagsStringLike != 0 {
+						isStr = true
+					}
+				}
+				if isStr {
+					parts = append(parts, code)
+				} else {
+					t.w.addImport("fmt", "")
+					parts = append(parts, "fmt.Sprint("+code+")")
+				}
+			}
+		} else if p.text != "" {
+			parts = append(parts, "")
+			parts[len(parts)-1] = strconv.Quote(p.text)
+		}
 	}
+	if len(parts) == 0 {
+		t.w.writef("%q", "")
+		return
+	}
+	t.w.write(strings.Join(parts, " + "))
 }
 
 // emitConditionalExpr handles ternary: cond ? a : b
@@ -2041,9 +2202,7 @@ func (t *Transpiler) exprProducesInt(node *ast.Node) bool {
 		if call.Expression.Kind == ast.KindPropertyAccessExpression {
 			prop := call.Expression.AsPropertyAccessExpression()
 			methodName := nodeText(prop.Name())
-			if methodName == "charCodeAt" || methodName == "indexOf" || methodName == "lastIndexOf" {
-				return true
-			}
+			_ = methodName
 			// Math.min/max with all-int args produces int in Go
 			if (methodName == "min" || methodName == "max") &&
 				prop.Expression.Kind == ast.KindIdentifier &&
@@ -3534,7 +3693,12 @@ func (t *Transpiler) emitArrayMethodCall(call *ast.CallExpression) {
 				elemType = arrType.ElemType
 			}
 		}
-		t.w.writef(", func(v %s) string { return fmt.Sprint(v) })", elemType)
+		if elemType == "float64" || elemType == "float32" {
+			t.w.addImport("github.com/i2y/ramune/jsrt", "")
+			t.w.writef(", func(v %s) string { return jsrt.FormatNumber(float64(v)) })", elemType)
+		} else {
+			t.w.writef(", func(v %s) string { return fmt.Sprint(v) })", elemType)
+		}
 
 	default:
 		// Fallback
@@ -3565,70 +3729,126 @@ func (t *Transpiler) emitStringMethodCall(call *ast.CallExpression) {
 
 	switch method {
 	case "split":
-		t.w.writef("strings.Split(%s, ", obj)
-		t.emitCallArgs(call.Arguments)
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.Split(%s, ", obj)
+		if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
+			t.emitExprDerefPtrString(call.Arguments.Nodes[0])
+		} else {
+			t.w.write(`""`)
+		}
+		if call.Arguments != nil && len(call.Arguments.Nodes) > 1 {
+			t.w.write(", int(")
+			t.emitExpr(call.Arguments.Nodes[1])
+			t.w.write(")")
+		} else {
+			t.w.write(", -1")
+		}
 		t.w.write(")")
 
 	case "includes":
-		t.w.writef("strings.Contains(%s, ", obj)
-		t.emitCallArgs(call.Arguments)
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.Includes(%s, ", obj)
+		if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
+			t.emitExprDerefPtrString(call.Arguments.Nodes[0])
+		} else {
+			t.w.write(`""`)
+		}
+		if call.Arguments != nil && len(call.Arguments.Nodes) > 1 {
+			t.w.write(", int(")
+			t.emitExpr(call.Arguments.Nodes[1])
+			t.w.write(")")
+		} else {
+			t.w.write(", 0")
+		}
 		t.w.write(")")
 
 	case "startsWith":
-		if call.Arguments != nil && len(call.Arguments.Nodes) >= 2 {
-			// str.startsWith(search, position) → strings.HasPrefix(str[position:], search)
-			t.w.write("strings.HasPrefix(")
-			t.w.writef("%s[", obj)
-			t.emitIntConversion(call.Arguments.Nodes[1])
-			t.w.write(":], ")
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.StartsWith(%s, ", obj)
+		if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
 			t.emitExprDerefPtrString(call.Arguments.Nodes[0])
+		} else {
+			t.w.write(`""`)
+		}
+		if call.Arguments != nil && len(call.Arguments.Nodes) >= 2 {
+			t.w.write(", int(")
+			t.emitExpr(call.Arguments.Nodes[1])
 			t.w.write(")")
 		} else {
-			t.w.writef("strings.HasPrefix(%s, ", obj)
-			if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
-				t.emitExprDerefPtrString(call.Arguments.Nodes[0])
-			}
-			t.w.write(")")
+			t.w.write(", 0")
 		}
+		t.w.write(")")
 
 	case "endsWith":
-		t.w.writef("strings.HasSuffix(%s, ", obj)
-		t.emitCallArgs(call.Arguments)
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.EndsWith(%s, ", obj)
+		if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
+			t.emitExprDerefPtrString(call.Arguments.Nodes[0])
+		} else {
+			t.w.write(`""`)
+		}
+		if call.Arguments != nil && len(call.Arguments.Nodes) >= 2 {
+			t.w.write(", int(")
+			t.emitExpr(call.Arguments.Nodes[1])
+			t.w.write("), true")
+		} else {
+			t.w.write(", 0, false")
+		}
 		t.w.write(")")
 
 	case "indexOf":
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.IndexOf(%s, ", obj)
+		if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
+			t.emitExprDerefPtrString(call.Arguments.Nodes[0])
+		} else {
+			t.w.write(`""`)
+		}
 		if call.Arguments != nil && len(call.Arguments.Nodes) >= 2 {
-			// str.indexOf(substr, startPos) → func(s, sub string, start int) int { i := strings.Index(s[start:], sub); if i == -1 { return -1 }; return i + start }(str, substr, startPos)
-			t.w.writef("func(s, sub string, start int) int { i := strings.Index(s[start:], sub); if i == -1 { return -1 }; return i + start }(%s, ", obj)
-			t.emitExpr(call.Arguments.Nodes[0])
-			t.w.write(", ")
-			t.emitIntConversion(call.Arguments.Nodes[1])
+			t.w.write(", int(")
+			t.emitExpr(call.Arguments.Nodes[1])
 			t.w.write(")")
 		} else {
-			t.w.writef("strings.Index(%s, ", obj)
-			t.emitCallArgsDeref(call.Arguments)
-			t.w.write(")")
+			t.w.write(", 0")
 		}
+		t.w.write(")")
 
 	case "lastIndexOf":
-		t.w.writef("strings.LastIndex(%s, ", obj)
-		t.emitCallArgsDeref(call.Arguments)
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.LastIndexOf(%s, ", obj)
+		if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
+			t.emitExprDerefPtrString(call.Arguments.Nodes[0])
+		} else {
+			t.w.write(`""`)
+		}
+		if call.Arguments != nil && len(call.Arguments.Nodes) >= 2 {
+			t.w.write(", int(")
+			t.emitExpr(call.Arguments.Nodes[1])
+			t.w.write("), true")
+		} else {
+			t.w.write(", 0, false")
+		}
 		t.w.write(")")
 
 	case "trim":
-		t.w.writef("strings.TrimSpace(%s)", obj)
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.Trim(%s)", obj)
 
 	case "trimStart":
-		t.w.writef("strings.TrimLeft(%s, \" \\t\\n\\r\")", obj)
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.TrimStart(%s)", obj)
 
 	case "trimEnd":
-		t.w.writef("strings.TrimRight(%s, \" \\t\\n\\r\")", obj)
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.TrimEnd(%s)", obj)
 
 	case "toUpperCase":
-		t.w.writef("strings.ToUpper(%s)", obj)
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.ToUpper(%s)", obj)
 
 	case "toLowerCase":
-		t.w.writef("strings.ToLower(%s)", obj)
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.ToLower(%s)", obj)
 
 	case "replace":
 		// Check if second arg is a function (callback replace)
@@ -3688,7 +3908,8 @@ func (t *Transpiler) emitStringMethodCall(call *ast.CallExpression) {
 			t.emitExpr(call.Arguments.Nodes[1])
 			t.w.write(")")
 		} else {
-			t.w.writef("strings.Replace(%s, ", obj)
+			t.w.addImport("github.com/i2y/ramune/jsrt", "")
+			t.w.writef("jsrt.ReplaceAll(%s, ", obj)
 			if call.Arguments != nil {
 				for i, arg := range call.Arguments.Nodes {
 					if i > 0 {
@@ -3701,26 +3922,33 @@ func (t *Transpiler) emitStringMethodCall(call *ast.CallExpression) {
 					}
 				}
 			}
-			t.w.write(", 1)")
+			t.w.write(", true)")
 		}
 
 	case "replaceAll":
-		t.w.writef("strings.ReplaceAll(%s, ", obj)
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.ReplaceAll(%s, ", obj)
 		t.emitCallArgs(call.Arguments)
-		t.w.write(")")
+		t.w.write(", false)")
 
 	case "repeat":
-		t.w.writef("strings.Repeat(%s, ", obj)
-		// repeat takes a count — need int conversion
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.Repeat(%s, ", obj)
 		if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
 			t.w.write("int(")
 			t.emitExpr(call.Arguments.Nodes[0])
 			t.w.write(")")
+		} else {
+			t.w.write("0")
 		}
 		t.w.write(")")
 
 	case "slice", "substring":
-		// Use a helper to handle negative indices safely
+		helper := "jsrt.Slice"
+		if method == "substring" {
+			helper = "jsrt.Substring"
+		}
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
 		nArgs := 0
 		if call.Arguments != nil {
 			nArgs = len(call.Arguments.Nodes)
@@ -3728,26 +3956,24 @@ func (t *Transpiler) emitStringMethodCall(call *ast.CallExpression) {
 		if nArgs == 0 {
 			t.w.write(obj)
 		} else if nArgs == 1 {
-			t.w.writef("func(s string, start int) string { if start < 0 { start = len(s) + start }; if start < 0 { start = 0 }; return s[start:] }(%s, ", obj)
+			t.w.writef("%s(%s, ", helper, obj)
 			t.emitIntConversion(call.Arguments.Nodes[0])
-			t.w.write(")")
+			t.w.write(", 0, false)")
 		} else {
-			t.w.writef("func(s string, start, end int) string { if start < 0 { start = len(s) + start }; if end < 0 { end = len(s) + end }; if start < 0 { start = 0 }; if end > len(s) { end = len(s) }; return s[start:end] }(%s, ", obj)
+			t.w.writef("%s(%s, ", helper, obj)
 			t.emitIntConversion(call.Arguments.Nodes[0])
 			t.w.write(", ")
 			t.emitIntConversion(call.Arguments.Nodes[1])
-			t.w.write(")")
+			t.w.write(", true)")
 		}
 
 	case "padStart", "padEnd":
-		// Emit as inline helper since fmt.Sprintf width requires a runtime format string
-		t.w.writef("func(s string, targetLen int, pad string) string { for len(s) < targetLen { ")
-		if method == "padStart" {
-			t.w.write("s = pad + s")
-		} else {
-			t.w.write("s = s + pad")
+		helper := "jsrt.PadStart"
+		if method == "padEnd" {
+			helper = "jsrt.PadEnd"
 		}
-		t.w.writef(" }; return s[:targetLen] }(%s, int(", obj)
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("%s(%s, int(", helper, obj)
 		if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
 			t.emitExpr(call.Arguments.Nodes[0])
 		} else {
@@ -3781,29 +4007,30 @@ func (t *Transpiler) emitStringMethodCall(call *ast.CallExpression) {
 		}
 
 	case "charCodeAt":
-		// str.charCodeAt(i) → int(str[i]) — returns byte value as int (for bitwise ops compatibility)
-		t.w.writef("int(%s[", obj)
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.CharCodeAt(%s, ", obj)
 		if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
 			t.emitIntConversion(call.Arguments.Nodes[0])
 		} else {
 			t.w.write("0")
 		}
-		t.w.write("])")
+		t.w.write(")")
 
 	case "charAt":
-		// str.charAt(i) → string(str[i])
-		t.w.writef("string(%s[", obj)
+		t.w.addImport("github.com/i2y/ramune/jsrt", "")
+		t.w.writef("jsrt.CharAt(%s, ", obj)
 		if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
 			t.emitIntConversion(call.Arguments.Nodes[0])
 		} else {
 			t.w.write("0")
 		}
-		t.w.write("])")
+		t.w.write(")")
 
 	case "at":
-		// str.at(i) → *string (nil for out of bounds, matches TS string|undefined)
+		// str.at(i) → *string in UTF-16 units (nil for out of bounds,
+		// matching the TS string|undefined type)
 		t.w.addImport("github.com/i2y/ramune/jsrt", "")
-		t.w.writef("func(s string, i int) *string { if i < 0 { i = len(s) + i }; if i < 0 || i >= len(s) { return nil }; return jsrt.Ptr(string(s[i])) }(%s, ", obj)
+		t.w.writef("func(s string, i int) *string { u := jsrt.StrLen(s); if i < 0 { i = u + i }; if i < 0 || i >= u { return nil }; return jsrt.Ptr(jsrt.CharAt(s, i)) }(%s, ", obj)
 		if call.Arguments != nil && len(call.Arguments.Nodes) > 0 {
 			t.emitIntConversion(call.Arguments.Nodes[0])
 		} else {

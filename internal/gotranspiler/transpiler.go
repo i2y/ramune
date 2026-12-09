@@ -65,6 +65,7 @@ type Transpiler struct {
 	// constructorArrowFields collects this.field = arrowFunc assignments in constructor
 	// so they can be emitted as methods after the constructor.
 	constructorArrowFields []constructorArrowField
+	pendingFieldInits      []*ast.Node // instance fields awaiting initializer emission inside the constructor
 	// pendingImports maps Go package alias → import path for lazy import resolution.
 	// Imports are only added to the output when the alias is actually used in code.
 	pendingImports map[string]string
@@ -692,7 +693,7 @@ func (t *Transpiler) emitSourceFile(sf *ast.SourceFile) {
 }
 
 // TranspileToDir transpiles a TypeScript file and writes the output to a directory.
-func TranspileToDir(filename string, outDir string, pkgName string) error {
+func TranspileToDir(filename string, outDir string, pkgName string, toolchainVer string) error {
 	result, err := TranspileFile(filename, pkgName)
 	if err != nil {
 		return err
@@ -720,7 +721,7 @@ func TranspileToDir(filename string, outDir string, pkgName string) error {
 	// Write go.mod if not exists
 	goModPath := filepath.Join(outDir, "go.mod")
 	if _, err := os.Stat(goModPath); os.IsNotExist(err) {
-		goMod := fmt.Sprintf("module %s\n\ngo 1.26\n\nrequire github.com/i2y/ramune v0.4.0\n", baseName)
+		goMod := RamuneModuleFile(baseName, "v0.4.0", toolchainVer)
 		if err := os.WriteFile(goModPath, []byte(goMod), 0o644); err != nil {
 			return fmt.Errorf("writing go.mod: %w", err)
 		}
@@ -928,16 +929,16 @@ func transpileProject(files []string, entryFile string, moduleName string, enabl
 }
 
 // TranspileProjectToDir transpiles multiple TS files and writes the Go project to outDir.
-func TranspileProjectToDir(files []string, entryFile string, outDir string, moduleName string) error {
-	return transpileProjectToDir(files, entryFile, outDir, moduleName, false)
+func TranspileProjectToDir(files []string, entryFile string, outDir string, moduleName string, toolchainVer string) error {
+	return transpileProjectToDir(files, entryFile, outDir, moduleName, false, toolchainVer)
 }
 
 // TranspileProjectToDirWithNpm transpiles with npm package resolution.
-func TranspileProjectToDirWithNpm(files []string, entryFile string, outDir string, moduleName string) error {
-	return transpileProjectToDir(files, entryFile, outDir, moduleName, true)
+func TranspileProjectToDirWithNpm(files []string, entryFile string, outDir string, moduleName string, toolchainVer string) error {
+	return transpileProjectToDir(files, entryFile, outDir, moduleName, true, toolchainVer)
 }
 
-func transpileProjectToDir(files []string, entryFile string, outDir string, moduleName string, enableNpm bool) error {
+func transpileProjectToDir(files []string, entryFile string, outDir string, moduleName string, enableNpm bool, toolchainVer string) error {
 	var result *ProjectResult
 	var err error
 	if enableNpm {
@@ -976,7 +977,7 @@ func transpileProjectToDir(files []string, entryFile string, outDir string, modu
 		result.GoImports = dedupeGoImports(result.GoImports)
 
 		var b strings.Builder
-		fmt.Fprintf(&b, "module %s\n\ngo 1.26\n\nrequire github.com/i2y/ramune v0.4.0\n", moduleName)
+		b.WriteString(RamuneModuleFile(moduleName, "v0.4.0", toolchainVer))
 		if len(result.GoImports) > 0 {
 			b.WriteString("\nrequire (\n")
 			for _, mod := range result.GoImports {

@@ -4,6 +4,7 @@ package ramune
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/hajimehoshi/ekuma"
 )
@@ -36,7 +37,10 @@ func (r *Runtime) registerFuncLocked(name string, fn GoFunc) error {
 		}
 		jsVal, err := r.goToJS(result)
 		if err != nil {
-			return ekuma.Undefined, nil
+			// A result that cannot cross (NaN in a slice, an unsupported
+			// type) must throw, not silently become undefined: the hybrid
+			// shim's try/catch fallback depends on the error surfacing.
+			return nil, r.goFuncError(fmt.Errorf("ramune: result conversion: %w", err))
 		}
 		return jsVal, nil
 	})

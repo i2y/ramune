@@ -324,8 +324,11 @@ function power(base: number, exp: number): number {
 		t.Fatal(err)
 	}
 	t.Logf("output:\n%s", result.GoSource)
-	if !strings.Contains(result.GoSource, "math.Pow(") {
-		t.Errorf("expected math.Pow for exponentiation")
+	// Exponentiation lowers to jsrt.Pow, which implements the ECMAScript
+	// special cases (1 ** NaN and (-1) ** ±Infinity are NaN) that
+	// math.Pow does not.
+	if !strings.Contains(result.GoSource, "jsrt.Pow(") {
+		t.Errorf("expected jsrt.Pow for exponentiation")
 	}
 }
 
@@ -484,8 +487,8 @@ function ushr(a: number, b: number): number {
 		t.Fatal(err)
 	}
 	t.Logf("output:\n%s", result.GoSource)
-	if !strings.Contains(result.GoSource, "uint(") {
-		t.Errorf("expected uint cast for >>>")
+	if !strings.Contains(result.GoSource, "jsrt.Ushr(") {
+		t.Errorf("expected jsrt.Ushr for >>> (uint32 semantics; a plain uint cast is 64-bit)")
 	}
 }
 

@@ -138,18 +138,36 @@ export class G {
 }
 
 func TestPicker_Class_Reject_FieldInitializer(t *testing.T) {
+	// An initializer whose expression is not body-extractable must still
+	// be rejected; simple extractable initializers are now accepted and
+	// lowered exactly (see TestPicker_Class_Accepts_FieldInitializer).
 	src := `
 export class F {
   v: number = 10;
+  r: string = "abc".replace(/b/, "x");
   constructor() {}
 }`
 	res := pickOne(t, src)
 	c, _ := byName(res, "F")
 	if c.Extracted {
-		t.Fatalf("expected F rejected (field initializer)")
+		t.Fatalf("expected F rejected (non-extractable field initializer)")
 	}
 	if !strings.Contains(c.Reason.Detail, "initializer") {
 		t.Fatalf("want initializer reason, got %+v", c.Reason)
+	}
+}
+
+func TestPicker_Class_Accepts_FieldInitializer(t *testing.T) {
+	src := `
+export class F {
+  v: number = 10;
+  w: number = this.v * 2;
+  constructor() {}
+}`
+	res := pickOne(t, src)
+	c, _ := byName(res, "F")
+	if !c.Extracted {
+		t.Fatalf("expected F extracted (extractable field initializers), got %+v", c.Reason)
 	}
 }
 

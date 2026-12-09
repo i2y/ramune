@@ -55,6 +55,15 @@ func IsFunctionExtractable(node *ast.Node, ck *checker.Checker, reg *Registry) (
 		return false, *reason
 	}
 
+	if reg != nil {
+		if infos := collectParamInfo(ck, node, fd.Parameters); infos != nil {
+			if reg.ParamInfos == nil {
+				reg.ParamInfos = map[string][]ParamInfo{}
+			}
+			reg.ParamInfos[fd.Name().AsIdentifier().Text] = infos
+		}
+	}
+
 	ctx := &bodyCtx{
 		ck:               ck,
 		paramNames:       paramNames,
@@ -128,7 +137,7 @@ func checkCallableSignature(ck *checker.Checker, node *ast.Node, params *ast.Par
 		}
 		paramNames[paramSym.Name] = true
 		pt := ck.GetTypeOfSymbol(paramSym)
-		if r := isExtractableType(ck, pt); r != nil {
+		if r := isBridgeableType(ck, pt); r != nil {
 			// Callable params fall back to the *ramune.JSFunc bridge; the
 			// walker enforces call-head-only use via jsFuncParamNames.
 			if jr := isJSFuncParamType(ck, pt); jr == nil {
@@ -140,6 +149,21 @@ func checkCallableSignature(ck *checker.Checker, node *ast.Node, params *ast.Par
 	}
 	if r := isExtractableReturnType(ck, ck.GetReturnTypeOfSignature(sig)); r != nil {
 		return nil, nil, &Reason{Code: r.Code, Detail: label + "return: " + r.Detail}
+	}
+	retType := ck.GetReturnTypeOfSignature(sig)
+	effRet := retType
+	if retType != nil && retType.Flags()&checker.TypeFlagsObject != 0 {
+		if inner := ck.GetPromisedTypeOfPromise(retType); inner != nil {
+			// Promise<T> returns bridge as a real Promise; the object's own
+			// shape never crosses. Bridgeability applies to the inner type.
+			effRet = inner
+		}
+	}
+	if r := isBridgeableType(ck, effRet); r != nil {
+		return nil, nil, &Reason{Code: r.Code, Detail: label + "return: " + r.Detail}
+	}
+	if r := rejectObjectReturnType(ck, effRet); r != nil {
+		return nil, nil, r
 	}
 	return paramNames, jsFuncParams, nil
 }
@@ -179,6 +203,13 @@ type bodyCtx struct {
 	// header, so JS-style "mutation visible to caller" semantics break
 	// silently when the underlying array reallocates.
 	freshArrayLocals map[string]bool
+	// provenIndexes records loop-variable → array-name pairs for the
+	// canonical `for (let i = 0; i < arr.length; i++)` shape, the one
+	// pattern in which an element read is provably in range. Registered
+	// per enclosing for statement; a write to the loop variable or the
+	// array inside the body invalidates the proof, so it is not
+	// registered at all in that case.
+	provenIndexes map[string]string
 }
 
 // checkBody walks a block/statement subtree and returns a non-nil Reason if
@@ -272,6 +303,21 @@ func checkBody(node *ast.Node, ctx *bodyCtx) *Reason {
 			if r := checkExpr(fs.Incrementor, ctx); r != nil {
 				return r
 			}
+		}
+		loopVar, arrName := canonicalIndexLoop(fs)
+		if loopVar != "" && !bodyWritesTo(fs.Statement, loopVar) && !bodyWritesTo(fs.Statement, arrName) {
+			if ctx.provenIndexes == nil {
+				ctx.provenIndexes = map[string]string{}
+			}
+			prev, had := ctx.provenIndexes[loopVar]
+			ctx.provenIndexes[loopVar] = arrName
+			r := checkBody(fs.Statement, ctx)
+			if had {
+				ctx.provenIndexes[loopVar] = prev
+			} else {
+				delete(ctx.provenIndexes, loopVar)
+			}
+			return r
 		}
 		return checkBody(fs.Statement, ctx)
 
@@ -384,8 +430,19 @@ func checkExpr(node *ast.Node, ctx *bodyCtx) *Reason {
 		return nil
 	}
 	switch node.Kind {
-	case ast.KindNumericLiteral, ast.KindStringLiteral, ast.KindNoSubstitutionTemplateLiteral,
-		ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword:
+	case ast.KindNumericLiteral, ast.KindTrueKeyword, ast.KindFalseKeyword, ast.KindNullKeyword:
+		return nil
+
+	case ast.KindStringLiteral:
+		if hasLoneSurrogateBytes(node.AsStringLiteral().Text) {
+			return &Reason{Code: reasonLoneSurrogate, Detail: "string literal contains a lone surrogate, which has no lossless Go representation"}
+		}
+		return nil
+
+	case ast.KindNoSubstitutionTemplateLiteral:
+		if hasLoneSurrogateBytes(node.AsNoSubstitutionTemplateLiteral().Text) {
+			return &Reason{Code: reasonLoneSurrogate, Detail: "template literal contains a lone surrogate, which has no lossless Go representation"}
+		}
 		return nil
 
 	case ast.KindIdentifier:
@@ -685,8 +742,13 @@ func checkPropertyAccess(node *ast.Node, ctx *bodyCtx) *Reason {
 	}, "a named-interface field receiver")
 }
 
-// checkElementAccess accepts `arrayVar[i]` where the index is number-typed
-// and the base is an array-typed identifier.
+// checkElementAccess accepts `arrayVar[i]` only when the read is provably
+// in range: the index is the loop variable of an enclosing canonical
+// `for (let i = 0; i < arrayVar.length; i++)` loop over the same array,
+// with no writes to either inside the loop body. JavaScript's
+// out-of-range read yields undefined, which has no exact representation
+// in the typed Go lowering, and a fractional index would silently
+// truncate — so anything outside the proven pattern stays JavaScript.
 func checkElementAccess(node *ast.Node, ctx *bodyCtx) *Reason {
 	ea := node.AsElementAccessExpression()
 	if ea == nil {
@@ -701,7 +763,180 @@ func checkElementAccess(node *ast.Node, ctx *bodyCtx) *Reason {
 	if ctx.ck != nil && !isNumberLikeNode(ctx.ck, ea.ArgumentExpression) {
 		return &Reason{Code: reasonUnhandledKind, Detail: "array index must be number-typed"}
 	}
-	return nil
+	if ea.ArgumentExpression.Kind == ast.KindIdentifier && ea.Expression.Kind == ast.KindIdentifier {
+		idx := ea.ArgumentExpression.AsIdentifier().Text
+		arr := ea.Expression.AsIdentifier().Text
+		if ctx.provenIndexes != nil && ctx.provenIndexes[idx] == arr {
+			return nil
+		}
+	}
+	return &Reason{Code: reasonUnhandledKind, Detail: "array element read is only exact when the index is the loop variable of an enclosing `for (let i = 0; i < arr.length; i++)` loop over the same array (out-of-range reads are undefined in JavaScript; the Go lowering would panic or truncate)"}
+}
+
+// canonicalIndexLoop recognizes `for (let i = 0; i < arr.length; i++)`
+// (also <= arr.length - 1 forms are intentionally not handled) and returns
+// the loop variable and array names, or empty strings.
+func canonicalIndexLoop(fs *ast.ForStatement) (string, string) {
+	if fs.Initializer == nil || fs.Condition == nil || fs.Incrementor == nil {
+		return "", ""
+	}
+	if fs.Initializer.Kind != ast.KindVariableDeclarationList {
+		return "", ""
+	}
+	decls := fs.Initializer.AsVariableDeclarationList()
+	if decls == nil || decls.Declarations == nil || len(decls.Declarations.Nodes) != 1 {
+		return "", ""
+	}
+	vd := decls.Declarations.Nodes[0].AsVariableDeclaration()
+	if vd == nil || vd.Name() == nil || vd.Name().Kind != ast.KindIdentifier || vd.Initializer == nil {
+		return "", ""
+	}
+	loopVar := vd.Name().AsIdentifier().Text
+	// Initializer must be the literal 0.
+	if vd.Initializer.Kind != ast.KindNumericLiteral || vd.Initializer.AsNumericLiteral().Text != "0" {
+		return "", ""
+	}
+	// Condition must be `i < arr.length`, possibly conjoined with other
+	// comparisons (`i < n && i < xs.length`): every additional && arm only
+	// shrinks the iteration range, so the proof stays valid.
+	condNode := fs.Condition
+	var cond *ast.BinaryExpression
+	for {
+		if condNode == nil || condNode.Kind != ast.KindBinaryExpression {
+			return "", ""
+		}
+		cond = condNode.AsBinaryExpression()
+		if cond.OperatorToken.Kind == ast.KindLessThanToken {
+			break
+		}
+		if cond.OperatorToken.Kind != ast.KindAmpersandAmpersandToken {
+			return "", ""
+		}
+		// Try the right arm first (`i < n && i < xs.length`), then the left.
+		if cond.Right != nil && cond.Right.Kind == ast.KindBinaryExpression &&
+			cond.Right.AsBinaryExpression().OperatorToken.Kind == ast.KindLessThanToken {
+			condNode = cond.Right
+			continue
+		}
+		if cond.Left != nil && cond.Left.Kind == ast.KindBinaryExpression {
+			condNode = cond.Left
+			continue
+		}
+		return "", ""
+	}
+	if cond.Left == nil || cond.Left.Kind != ast.KindIdentifier || cond.Left.AsIdentifier().Text != loopVar {
+		return "", ""
+	}
+	if cond.Right == nil || cond.Right.Kind != ast.KindPropertyAccessExpression {
+		return "", ""
+	}
+	pa := cond.Right.AsPropertyAccessExpression()
+	if pa.Name() == nil || pa.Name().Kind != ast.KindIdentifier || pa.Name().AsIdentifier().Text != "length" {
+		return "", ""
+	}
+	if pa.Expression == nil || pa.Expression.Kind != ast.KindIdentifier {
+		return "", ""
+	}
+	arrName := pa.Expression.AsIdentifier().Text
+	// Incrementor must be i++ or ++i.
+	kind := fs.Incrementor.Kind
+	if kind != ast.KindPostfixUnaryExpression && kind != ast.KindPrefixUnaryExpression {
+		return "", ""
+	}
+	var incOp ast.Kind
+	var incOperand *ast.Node
+	if kind == ast.KindPostfixUnaryExpression {
+		pu := fs.Incrementor.AsPostfixUnaryExpression()
+		incOp = pu.Operator
+		incOperand = pu.Operand
+	} else {
+		pu := fs.Incrementor.AsPrefixUnaryExpression()
+		incOp = pu.Operator
+		incOperand = pu.Operand
+	}
+	if incOp != ast.KindPlusPlusToken {
+		return "", ""
+	}
+	if incOperand == nil || incOperand.Kind != ast.KindIdentifier || incOperand.AsIdentifier().Text != loopVar {
+		return "", ""
+	}
+	return loopVar, arrName
+}
+
+// bodyWritesTo reports whether the subtree contains an assignment or
+// compound update to the named variable (or an element write through it).
+func bodyWritesTo(node *ast.Node, name string) bool {
+	if node == nil || name == "" {
+		return false
+	}
+	found := false
+	var walk func(n *ast.Node)
+	walk = func(n *ast.Node) {
+		if n == nil || found {
+			return
+		}
+		if n.Kind == ast.KindBinaryExpression {
+			be := n.AsBinaryExpression()
+			switch be.OperatorToken.Kind {
+			case ast.KindEqualsToken, ast.KindPlusEqualsToken, ast.KindMinusEqualsToken,
+				ast.KindAsteriskEqualsToken, ast.KindSlashEqualsToken, ast.KindPercentEqualsToken:
+				if writesToName(be.Left, name) {
+					found = true
+					return
+				}
+			}
+		}
+		if n.Kind == ast.KindPostfixUnaryExpression || n.Kind == ast.KindPrefixUnaryExpression {
+			var operand *ast.Node
+			if n.Kind == ast.KindPostfixUnaryExpression {
+				operand = n.AsPostfixUnaryExpression().Operand
+			} else {
+				operand = n.AsPrefixUnaryExpression().Operand
+			}
+			if operand != nil && operand.Kind == ast.KindIdentifier && operand.AsIdentifier().Text == name {
+				found = true
+				return
+			}
+		}
+		if n.Kind == ast.KindCallExpression {
+			// Mutating array methods on the array invalidate the proof
+			// (push shifts indexes; pop/shift/splice shorten it).
+			ce := n.AsCallExpression()
+			if ce.Expression != nil && ce.Expression.Kind == ast.KindPropertyAccessExpression {
+				pa := ce.Expression.AsPropertyAccessExpression()
+				if pa.Expression != nil && pa.Expression.Kind == ast.KindIdentifier &&
+					pa.Expression.AsIdentifier().Text == name && pa.Name() != nil {
+					switch pa.Name().AsIdentifier().Text {
+					case "push", "pop", "shift", "unshift", "splice", "reverse", "sort", "fill":
+						found = true
+						return
+					}
+				}
+			}
+		}
+		n.ForEachChild(func(child *ast.Node) bool {
+			walk(child)
+			return false
+		})
+	}
+	walk(node)
+	return found
+}
+
+func writesToName(expr *ast.Node, name string) bool {
+	if expr == nil {
+		return false
+	}
+	if expr.Kind == ast.KindIdentifier {
+		return expr.AsIdentifier().Text == name
+	}
+	if expr.Kind == ast.KindElementAccessExpression {
+		ea := expr.AsElementAccessExpression()
+		if ea.Expression != nil && ea.Expression.Kind == ast.KindIdentifier {
+			return ea.Expression.AsIdentifier().Text == name
+		}
+	}
+	return false
 }
 
 // checkExprWithType is the shared core for "walk expr, then assert its
@@ -1007,10 +1242,16 @@ func checkTemplateExpression(node *ast.Node, ctx *bodyCtx) *Reason {
 	if tmpl == nil || tmpl.TemplateSpans == nil {
 		return nil
 	}
+	if tmpl.Head != nil && hasLoneSurrogateBytes(tmpl.Head.Text()) {
+		return &Reason{Code: reasonLoneSurrogate, Detail: "template literal contains a lone surrogate, which has no lossless Go representation"}
+	}
 	for _, span := range tmpl.TemplateSpans.Nodes {
 		ts := span.AsTemplateSpan()
 		if ts == nil || ts.Expression == nil {
 			continue
+		}
+		if ts.Literal != nil && hasLoneSurrogateBytes(ts.Literal.Text()) {
+			return &Reason{Code: reasonLoneSurrogate, Detail: "template literal contains a lone surrogate, which has no lossless Go representation"}
 		}
 		if r := checkExpr(ts.Expression, ctx); r != nil {
 			return r
@@ -1359,6 +1600,9 @@ func checkBuiltinCallee(callee *ast.Node, ctx *bodyCtx) *Reason {
 	if r := checkNumberCall(pa, ctx); r == nil {
 		return nil
 	}
+	if r := checkStringStaticCall(pa, ctx); r == nil {
+		return nil
+	}
 	if r := checkStringMethodCall(pa, ctx); r == nil {
 		return nil
 	}
@@ -1429,6 +1673,18 @@ func checkMathCall(pa *ast.PropertyAccessExpression, ctx *bodyCtx) *Reason {
 
 func checkNumberCall(pa *ast.PropertyAccessExpression, ctx *bodyCtx) *Reason {
 	return checkNamespacedCall(pa, ctx, "Number", numberSafeMethods)
+}
+
+// stringStaticSafeMethods are the String statics whose lowering is exact
+// UTF-16 construction: surrogate results panic in jsrt for the shim
+// fallback.
+var stringStaticSafeMethods = map[string]bool{
+	"fromCharCode":  true,
+	"fromCodePoint": true,
+}
+
+func checkStringStaticCall(pa *ast.PropertyAccessExpression, ctx *bodyCtx) *Reason {
+	return checkNamespacedCall(pa, ctx, "String", stringStaticSafeMethods)
 }
 
 // checkStringMethodCall returns nil iff method is in the string safelist and
@@ -1619,4 +1875,36 @@ func samePrimitiveBase(a, b *checker.Type) bool {
 	af := a.Flags() & mask
 	bf := b.Flags() & mask
 	return af != 0 && af == bf
+}
+
+// rejectObjectReturnType rejects named object types in return position.
+// The bridge conversion rebuilds the value as a Go struct whose key
+// order is the type's declaration order and whose key set is exactly the
+// declared fields; JavaScript would keep the runtime object's own order
+// and any extra own properties. Since object literals are already
+// rejected in bodies, the only constructible object result is a
+// passthrough parameter, and even that reorders and truncates — no exact
+// lowering exists, so the function stays JavaScript.
+func rejectObjectReturnType(ck *checker.Checker, t *checker.Type) *Reason {
+	if ck == nil || t == nil {
+		return nil
+	}
+	if t.Flags()&checker.TypeFlagsUnion != 0 {
+		if union := t.AsUnionType(); union != nil {
+			for _, u := range union.Types() {
+				if u == nil || u.Flags()&checker.TypeFlagsNullable != 0 {
+					continue
+				}
+				return rejectObjectReturnType(ck, u)
+			}
+		}
+		return nil
+	}
+	if t.Flags()&checker.TypeFlagsObject != 0 &&
+		arrayElementType(ck, t) == nil &&
+		ck.GetPromisedTypeOfPromise(t) == nil &&
+		isExtractableObjectType(ck, t) {
+		return &Reason{Code: reasonObjectType, Detail: "return: object results cannot cross the bridge exactly (key order and extra properties are lost in the struct conversion); the function stays JavaScript"}
+	}
+	return nil
 }
