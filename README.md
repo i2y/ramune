@@ -1195,7 +1195,7 @@ Ramune implements the [WinterTC Minimum Common Web API](https://min-common-api.p
 | `CompressionStream` / `DecompressionStream` | Supported (gzip, deflate, deflate-raw, brotli) |
 | `TextEncoder` / `TextDecoder` | Supported (UTF-8 encoding; decoding in every Encoding Standard encoding) |
 | `TextEncoderStream` / `TextDecoderStream` | Supported |
-| `crypto.subtle` | Supported (digest, sign/verify, encrypt/decrypt, importKey/exportKey, deriveBits/deriveKey, wrapKey/unwrapKey), with the [Modern Algorithms](https://wicg.github.io/webcrypto-modern-algos/) draft's encapsulate/decapsulate, getPublicKey and algorithms: ML-KEM-512, ML-KEM-768 and ML-KEM-1024, ML-DSA, the hybrid KEMs, AES-OCB, ChaCha20-Poly1305, SHA-3, cSHAKE, TurboSHAKE, KangarooTwelve, KMAC and Argon2. Not Ed448 or X448, which Go does not implement, nor `SubtleCrypto.supports()` |
+| `crypto.subtle` | Supported (digest, sign/verify, encrypt/decrypt, importKey/exportKey, deriveBits/deriveKey, wrapKey/unwrapKey), with the [Modern Algorithms](https://wicg.github.io/webcrypto-modern-algos/) draft's encapsulate/decapsulate, getPublicKey, `SubtleCrypto.supports()` and algorithms: ML-KEM-512, ML-KEM-768 and ML-KEM-1024, ML-DSA, the hybrid KEMs, AES-OCB, ChaCha20-Poly1305, SHA-3 (also as the hash of HMAC, RSA, ECDSA, HKDF and PBKDF2), cSHAKE, TurboSHAKE, KangarooTwelve, KMAC and Argon2. Not Ed448 or X448, which Go does not implement |
 | `crypto.getRandomValues` / `randomUUID` | Supported |
 | `Blob` / `File` / `FormData` | Supported (stream, textStream, bytes, slice, MIME normalization) |
 | `URL.createObjectURL` / `revokeObjectURL` | Supported (`blob:` URLs, fetched with `Range` support) |
@@ -1244,11 +1244,11 @@ Ramune's Web API implementations are validated against the [Web Platform Tests](
 make test-wpt   # run WPT conformance tests
 ```
 
-The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for Ekuma, the default backend; JavaScriptCore passes 59100 of 62736 (94.2%). Ekuma fails the compression, scripting and WebAssembly tests that need a shared WebAssembly memory, more WebAssembly tests (JS string builtins, JS promise integration, exception handling's `Tag` and `Exception`, resizable buffers, and imports with an empty module name, which wazero rejects), and the one that needs an immutable global prototype, all of which JavaScriptCore passes, and passes seven subtests that JavaScriptCore fails. Three tests of WebAssembly's garbage collection proposal run no assertions on Ekuma and are not counted.
+The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. The numbers are for Ekuma, the default backend; JavaScriptCore passes 59451 of 62736 (94.8%). Ekuma fails the compression, scripting and WebAssembly tests that need a shared WebAssembly memory, more WebAssembly tests (JS string builtins, JS promise integration, exception handling's `Tag` and `Exception`, resizable buffers, and imports with an empty module name, which wazero rejects), and the one that needs an immutable global prototype, all of which JavaScriptCore passes, and passes seven subtests that JavaScriptCore fails. Three tests of WebAssembly's garbage collection proposal run no assertions on Ekuma and are not counted.
 
 Most of the remaining failures fall into a few groups:
 
-- WebCrypto algorithms that Go does not implement, Ed448 and X448 (1836 WebCryptoAPI subtests), and `SubtleCrypto.supports()` of the Modern Algorithms draft (351), which Ramune does not have yet.
+- WebCrypto algorithms that Go does not implement: Ed448 and X448 (1836 WebCryptoAPI subtests).
 - `.tentative` tests of drafts: half of the WebAssembly failures (ESM integration, type reflection, shared memory, exception handling), and WebSocketStream (66 websockets subtests).
 - Blob and File types parsed as MIME types (mimesniff), which the File API has not adopted ([w3c/FileAPI#43](https://github.com/w3c/FileAPI/issues/43)).
 - Forbidden request headers, which a server runtime does not restrict (most of fetch/api/headers), and the HTTP cache, which `fetch()` does not keep (most of fetch/api/request).
@@ -1294,9 +1294,9 @@ Most of the remaining failures fall into a few groups:
 | webidl | 302 | 311 | 97.1% |
 | wasm/jsapi | 1018 | 1172 | 86.9% |
 | wasm/webapi | 282 | 288 | 97.9% |
-| WebCryptoAPI | 33135 | 35327 | 93.8% |
+| WebCryptoAPI | 33486 | 35327 | 94.8% |
 | websockets | 233 | 308 | 75.6% |
-| **Total** | **58973** | **62694** | **94.1%** |
+| **Total** | **59324** | **62694** | **94.6%** |
 
 WPT checkout is required (`test/wpt/`). See `make test-wpt` output for setup instructions.
 

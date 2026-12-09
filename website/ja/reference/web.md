@@ -20,7 +20,7 @@ Ramune が実装する [WinterTC Minimum Common Web API](https://min-common-api.
 | `CompressionStream` / `DecompressionStream` | 対応（gzip、deflate、deflate-raw、brotli） |
 | `TextEncoder` / `TextDecoder` | 対応（エンコードは UTF-8。デコードは Encoding Standard のすべてのエンコーディング） |
 | `TextEncoderStream` / `TextDecoderStream` | 対応 |
-| `crypto.subtle` | 対応（digest、sign/verify、encrypt/decrypt、importKey/exportKey、deriveBits/deriveKey、wrapKey/unwrapKey）。[Modern Algorithms](https://wicg.github.io/webcrypto-modern-algos/) ドラフトの encapsulate/decapsulate、getPublicKey とアルゴリズム（ML-KEM-512、ML-KEM-768、ML-KEM-1024、ML-DSA、ハイブリッド KEM、AES-OCB、ChaCha20-Poly1305、SHA-3、cSHAKE、TurboSHAKE、KangarooTwelve、KMAC、Argon2）にも対応する。Go が実装していない Ed448、X448 と、`SubtleCrypto.supports()` は未対応 |
+| `crypto.subtle` | 対応（digest、sign/verify、encrypt/decrypt、importKey/exportKey、deriveBits/deriveKey、wrapKey/unwrapKey）。[Modern Algorithms](https://wicg.github.io/webcrypto-modern-algos/) ドラフトの encapsulate/decapsulate、getPublicKey、`SubtleCrypto.supports()` とアルゴリズム（ML-KEM-512、ML-KEM-768、ML-KEM-1024、ML-DSA、ハイブリッド KEM、AES-OCB、ChaCha20-Poly1305、SHA-3（HMAC、RSA、ECDSA、HKDF、PBKDF2 のハッシュとしても使える）、cSHAKE、TurboSHAKE、KangarooTwelve、KMAC、Argon2）にも対応する。Go が実装していない Ed448 と X448 は未対応 |
 | `crypto.getRandomValues` / `randomUUID` | 対応 |
 | `Blob` / `File` / `FormData` | 対応（stream、textStream、bytes、slice、MIME タイプの正規化） |
 | `URL.createObjectURL` / `revokeObjectURL` | 対応（`blob:` URL。fetch するときは `Range` も使える） |
@@ -69,7 +69,7 @@ Ramune の Web API の実装は、[Web Platform Tests](https://github.com/web-pl
 make test-wpt   # WPT の準拠テストを実行する
 ```
 
-ランナーは、下の表のカテゴリにある `.any.js` のテスト（`.https` と idlharness のテストを含む）を 1 つずつ、WinterTC と Node.js の API を備えたランタイムに読み込みます。サブテストはすべて数え、読み込めなかったテストや、最後まで終わらなかったテストは失敗として扱います。**表の数値は、既定のエンジンである Ekuma のものです。** JavaScriptCore では、62736 のサブテストのうち 59100 が通ります（94.2%）。JavaScriptCore が通り、Ekuma が落とすのは次のテストです。
+ランナーは、下の表のカテゴリにある `.any.js` のテスト（`.https` と idlharness のテストを含む）を 1 つずつ、WinterTC と Node.js の API を備えたランタイムに読み込みます。サブテストはすべて数え、読み込めなかったテストや、最後まで終わらなかったテストは失敗として扱います。**表の数値は、既定のエンジンである Ekuma のものです。** JavaScriptCore では、62736 のサブテストのうち 59451 が通ります（94.8%）。JavaScriptCore が通り、Ekuma が落とすのは次のテストです。
 
 - WebAssembly の共有メモリを必要とする compression、scripting、WebAssembly のテスト
 - そのほかの WebAssembly のテスト（JS String Builtins、JS Promise Integration、例外処理の `Tag` と `Exception`、リサイズできるバッファ、wazero が拒否する空のモジュール名からの import）
@@ -79,7 +79,7 @@ make test-wpt   # WPT の準拠テストを実行する
 
 残りの失敗の多くは、次のいくつかに分けられます。
 
-- Go が実装していない WebCrypto のアルゴリズム Ed448 と X448（WebCryptoAPI のサブテスト 1836 件）と、Modern Algorithms の草案の `SubtleCrypto.supports()`（351 件）：Ramune はまだ `supports()` を持っていません。
+- Go が実装していない WebCrypto のアルゴリズム Ed448 と X448（WebCryptoAPI のサブテスト 1836 件）。
 - 草案の `.tentative` テスト：WebAssembly の失敗の半分（ESM との統合、型のリフレクション、共有メモリ、例外処理）と、WebSocketStream（websockets のサブテスト 66 件）がこれに当たります。
 - Blob と File の type を MIME タイプとして解析すること（mimesniff）：File API はこれを採用していません（[w3c/FileAPI#43](https://github.com/w3c/FileAPI/issues/43)）。
 - 禁止リクエストヘッダー（fetch/api/headers の大半）と HTTP キャッシュ（fetch/api/request の大半）：サーバーのランタイムは禁止リクエストヘッダーを制限せず、`fetch()` は HTTP キャッシュを持ちません。
@@ -125,9 +125,9 @@ make test-wpt   # WPT の準拠テストを実行する
 | webidl | 302 | 311 | 97.1% |
 | wasm/jsapi | 1018 | 1172 | 86.9% |
 | wasm/webapi | 282 | 288 | 97.9% |
-| WebCryptoAPI | 33135 | 35327 | 93.8% |
+| WebCryptoAPI | 33486 | 35327 | 94.8% |
 | websockets | 233 | 308 | 75.6% |
-| **合計** | **58973** | **62694** | **94.1%** |
+| **合計** | **59324** | **62694** | **94.6%** |
 
 実行には WPT のチェックアウト（`test/wpt/`）が必要です。準備の手順は `make test-wpt` の出力に表示されます。
 

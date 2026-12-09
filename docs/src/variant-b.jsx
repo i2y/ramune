@@ -486,7 +486,7 @@ function DocsSection() {
   ];
   const facts = [
     { k: tr("Node.js", "Node.js"), v: tr("Node v26.14.0's own lib/*.js for buffer, fs, path, os, net, http, zlib, dns and util.inspect, over ports of Node's C++ bindings, checked against Node with differential test corpora.", "buffer、fs、path、os、net、http、zlib、dns、util.inspect は Node v26.14.0 の lib/*.js そのものを、Node の C++ バインディングの移植の上で動かし、Node との差分テストで確かめている。") },
-    { k: "WPT", v: tr("88% of more than 62,000 Web Platform Tests subtests pass on both engines; most failures are tentative drafts.", "Web Platform Tests の 62,000 を超えるサブテストのうち 88% が両エンジンで通る。落ちるものの多くは草案段階の tentative テスト。") },
+    { k: "WPT", v: tr("More than 94% of over 62,000 Web Platform Tests subtests pass on both engines; more than half of the failures are Ed448 and X448, which Go does not implement.", "Web Platform Tests の 62,000 を超えるサブテストの 94% 以上が両エンジンで通る。落ちるものの半分以上は、Go が実装していない Ed448 と X448。") },
     { k: "WinterTC", v: tr("Implements the WinterTC Minimum Common Web API (ECMA-429), the API surface non-browser runtimes share, the same on both engines.", "WinterTC の Minimum Common Web API (ECMA-429) を実装。ブラウザ以外のランタイムが共通に持つ API で、両エンジンで同じように動く。") },
   ];
   return (
