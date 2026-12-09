@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -29,11 +30,10 @@ type cdpManager struct {
 }
 
 type cdpInstance struct {
-	id   int
-	cmd  *exec.Cmd
-	conn net.Conn
-	bufw *bufio.Writer
-	bufr *bufio.Reader
+	id        int
+	cmd       *exec.Cmd
+	transport cdpTransport
+	sessionID string // flatten-mode target session for pipe transports
 
 	mu        sync.Mutex
 	closed    bool
@@ -51,11 +51,12 @@ type cdpEvent struct {
 }
 
 type cdpMessage struct {
-	ID     int              `json:"id,omitempty"`
-	Method string           `json:"method,omitempty"`
-	Params *json.RawMessage `json:"params,omitempty"`
-	Result *json.RawMessage `json:"result,omitempty"`
-	Error  *cdpMsgError     `json:"error,omitempty"`
+	ID        int              `json:"id,omitempty"`
+	SessionID string           `json:"sessionId,omitempty"`
+	Method    string           `json:"method,omitempty"`
+	Params    *json.RawMessage `json:"params,omitempty"`
+	Result    *json.RawMessage `json:"result,omitempty"`
+	Error     *cdpMsgError     `json:"error,omitempty"`
 }
 
 type cdpMsgError struct {
@@ -93,6 +94,28 @@ func findChrome() (string, error) {
 	return "", fmt.Errorf("Chrome/Chromium not found. Set CHROME_PATH or install Chrome")
 }
 
+// webViewTitleScript reports the top-level document's title when it loads
+// and whenever mutations change it. Runtime.addBinding delivers the reports
+// as Runtime.bindingCalled events. Chrome runs the script in every frame;
+// a frame's own title is not the page's.
+const webViewTitleScript = `(function() {
+	if (window !== window.top) return;
+	var last = null;
+	function report() {
+		var title = document.title || '';
+		if (title !== last) {
+			last = title;
+			try { __ramuneWebViewTitle(title); } catch (e) {}
+		}
+	}
+	report();
+	document.addEventListener('DOMContentLoaded', report, {once: true});
+	window.addEventListener('load', report, {once: true});
+	try {
+		new MutationObserver(report).observe(document, {subtree: true, childList: true, characterData: true});
+	} catch (e) {}
+})();`
+
 type cdpCreateOpts struct {
 	Width  int `json:"width"`
 	Height int `json:"height"`
@@ -109,15 +132,6 @@ func (m *cdpManager) create(opts cdpCreateOpts) (int, error) {
 		return 0, err
 	}
 
-	args := []string{
-		"--headless=new",
-		"--remote-debugging-port=0",
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--disable-gpu",
-		"--disable-extensions",
-		"--disable-background-networking",
-	}
 	w, h := opts.Width, opts.Height
 	if w <= 0 {
 		w = 1280
@@ -125,16 +139,194 @@ func (m *cdpManager) create(opts cdpCreateOpts) (int, error) {
 	if h <= 0 {
 		h = 720
 	}
-	args = append(args, fmt.Sprintf("--window-size=%d,%d", w, h))
 
-	cmd := exec.Command(chromePath, args...)
+	// Each Chrome makes its profile in a temporary directory of its own,
+	// which it removes when it shuts down: headless Chrome does when no
+	// --user-data-dir is given. Chrome shuts down when close sends it
+	// Browser.close, and when this process ends and the pipe closes.
+	var cmd *exec.Cmd
+	var transport cdpTransport
+	if runtime.GOOS == "windows" {
+		// Windows cannot pass extra file descriptors to a child. Keep the
+		// WebSocket transport there and rely on the job object of
+		// chromeProcessStarted to kill Chrome with this process.
+		cmd, transport, err = startChromeWebSocket(chromePath, w, h)
+	} else {
+		// CDP's pipe transport ties Chrome's lifetime to the pipe: when this
+		// process exits, however it exits, its end of the pipe closes and
+		// Chrome exits too. A WebSocket would outlive even SIGKILL.
+		cmd, transport, err = startChromePipe(chromePath, w, h)
+	}
+	if err != nil {
+		return 0, err
+	}
+
+	inst := &cdpInstance{
+		cmd:       cmd,
+		transport: transport,
+		nextCmdID: 1,
+	}
+
+	// The pipe transport speaks to Chrome's browser target. Attach to its
+	// page target in flatten mode; from then on every page command carries
+	// the returned session id. WebSocket connections are page sessions
+	// already and need no attachment.
+	if _, pipe := transport.(*pipeCDPTransport); pipe {
+		if err := m.attachPipePage(inst); err != nil {
+			inst.close()
+			return 0, fmt.Errorf("cdp: attach page target: %w", err)
+		}
+	}
+
+	m.mu.Lock()
+	inst.id = m.nextID
+	m.nextID++
+	m.instances[inst.id] = inst
+	m.mu.Unlock()
+
+	// Enable the CDP domains, and wait until Chrome has: it reports a
+	// domain's events only from then on, and navigate() waits for the Page
+	// events of its navigation. Chrome runs Page.navigate in the browser
+	// process at once, so a navigation sent before the renderer has enabled
+	// the Page domain can commit and load with no event at all.
+	setup := []struct {
+		method string
+		params any
+	}{
+		{"Page.enable", nil},
+		{"Runtime.enable", nil},
+		{"Runtime.addBinding", map[string]any{"name": "__ramuneWebViewTitle"}},
+		{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": webViewTitleScript}},
+		{"Emulation.setDeviceMetricsOverride", map[string]any{
+			"width": w, "height": h, "deviceScaleFactor": 1, "mobile": false,
+		}},
+	}
+	for _, call := range setup {
+		if _, err := m.setupCall(inst, call.method, call.params); err != nil {
+			m.mu.Lock()
+			delete(m.instances, inst.id)
+			m.mu.Unlock()
+			inst.close()
+			return 0, fmt.Errorf("cdp: %s: %w", call.method, err)
+		}
+	}
+
+	// Start background reader.
+	go m.readLoop(inst)
+
+	return inst.id, nil
+}
+
+func chromeArgs(width, height int, pipe bool) []string {
+	args := []string{
+		"--headless=new",
+		"--no-first-run",
+		"--no-default-browser-check",
+		"--disable-gpu",
+		"--disable-extensions",
+		"--disable-background-networking",
+	}
+	if pipe {
+		args = append(args, "--remote-debugging-pipe")
+	} else {
+		args = append(args, "--remote-debugging-port=0")
+	}
+	// The first page is about:blank, not the new tab page, which would
+	// load its resources and be the first entry of the view's history.
+	return append(args, fmt.Sprintf("--window-size=%d,%d", width, height), "about:blank")
+}
+
+// startChromePipe starts Chrome with its DevTools pipe on file descriptors
+// 3 (Chrome reads) and 4 (Chrome writes). Messages on the pipe are JSON
+// values separated by a NUL byte.
+func startChromePipe(chromePath string, width, height int) (*exec.Cmd, cdpTransport, error) {
+	chromeInR, chromeInW, err := os.Pipe()
+	if err != nil {
+		return nil, nil, fmt.Errorf("cdp: input pipe: %w", err)
+	}
+	chromeOutR, chromeOutW, err := os.Pipe()
+	if err != nil {
+		chromeInR.Close()
+		chromeInW.Close()
+		return nil, nil, fmt.Errorf("cdp: output pipe: %w", err)
+	}
+	cmd := exec.Command(chromePath, chromeArgs(width, height, true)...)
+	cmd.ExtraFiles = []*os.File{chromeInR, chromeOutW}
+	if err := cmd.Start(); err != nil {
+		chromeInR.Close()
+		chromeInW.Close()
+		chromeOutR.Close()
+		chromeOutW.Close()
+		return nil, nil, fmt.Errorf("cdp: start chrome: %w", err)
+	}
+	chromeProcessStarted(cmd)
+	// The child's copies are the duplicated descriptors 3 and 4; keeping
+	// the originals here would keep the pipe open after Chrome exits.
+	chromeInR.Close()
+	chromeOutW.Close()
+	transport := newPipeCDPTransport(chromeOutR, chromeInW)
+	return cmd, transport, nil
+}
+
+// attachPipePage finds the browser's initial page target and attaches to it
+// in flatten mode. It runs before readLoop, so setupCall can still read the
+// answers synchronously.
+func (m *cdpManager) attachPipePage(inst *cdpInstance) error {
+	result, err := m.setupCall(inst, "Target.getTargets", nil)
+	if err != nil {
+		return err
+	}
+	var targets struct {
+		TargetInfos []struct {
+			TargetID string `json:"targetId"`
+			Type     string `json:"type"`
+		} `json:"targetInfos"`
+	}
+	if err := json.Unmarshal(result, &targets); err != nil {
+		return err
+	}
+	targetID := ""
+	for _, target := range targets.TargetInfos {
+		if target.Type == "page" {
+			targetID = target.TargetID
+			break
+		}
+	}
+	if targetID == "" {
+		return errors.New("browser has no page target")
+	}
+	attached, err := m.setupCall(inst, "Target.attachToTarget", map[string]any{
+		"targetId": targetID,
+		"flatten":  true,
+	})
+	if err != nil {
+		return err
+	}
+	var session struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(attached, &session); err != nil {
+		return err
+	}
+	if session.SessionID == "" {
+		return errors.New("attach returned no sessionId")
+	}
+	inst.mu.Lock()
+	inst.sessionID = session.SessionID
+	inst.mu.Unlock()
+	return nil
+}
+
+func startChromeWebSocket(chromePath string, width, height int) (*exec.Cmd, cdpTransport, error) {
+	cmd := exec.Command(chromePath, chromeArgs(width, height, false)...)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		return 0, fmt.Errorf("cdp: stderr pipe: %w", err)
+		return nil, nil, fmt.Errorf("cdp: stderr pipe: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
-		return 0, fmt.Errorf("cdp: start chrome: %w", err)
+		return nil, nil, fmt.Errorf("cdp: start chrome: %w", err)
 	}
+	chromeProcessStarted(cmd)
 
 	// Parse WebSocket URL from stderr.
 	wsURL := ""
@@ -156,11 +348,11 @@ func (m *cdpManager) create(opts cdpCreateOpts) (int, error) {
 		wsURL = url
 	case <-deadline:
 		cmd.Process.Kill()
-		return 0, fmt.Errorf("cdp: timeout waiting for Chrome DevTools URL")
+		return nil, nil, fmt.Errorf("cdp: timeout waiting for Chrome DevTools URL")
 	}
 	if wsURL == "" {
 		cmd.Process.Kill()
-		return 0, fmt.Errorf("cdp: Chrome exited without providing DevTools URL")
+		return nil, nil, fmt.Errorf("cdp: Chrome exited without providing DevTools URL")
 	}
 
 	// Get page target WebSocket URL via HTTP.
@@ -174,49 +366,16 @@ func (m *cdpManager) create(opts cdpCreateOpts) (int, error) {
 	pageWSURL, err := getPageTarget("http://" + host)
 	if err != nil {
 		cmd.Process.Kill()
-		return 0, fmt.Errorf("cdp: get page target: %w", err)
+		return nil, nil, fmt.Errorf("cdp: get page target: %w", err)
 	}
 
 	// Connect WebSocket to page target.
 	conn, err := wsClientConnect(pageWSURL)
 	if err != nil {
 		cmd.Process.Kill()
-		return 0, fmt.Errorf("cdp: ws connect: %w", err)
+		return nil, nil, fmt.Errorf("cdp: ws connect: %w", err)
 	}
-
-	inst := &cdpInstance{
-		cmd:       cmd,
-		conn:      conn,
-		bufw:      bufio.NewWriter(conn),
-		bufr:      bufio.NewReader(conn),
-		nextCmdID: 1,
-	}
-
-	m.mu.Lock()
-	inst.id = m.nextID
-	m.nextID++
-	m.instances[inst.id] = inst
-	m.mu.Unlock()
-
-	// Enable the CDP domains, and wait until Chrome has: it reports a
-	// domain's events only from then on, and navigate() waits for the Page
-	// events of its navigation. Chrome runs Page.navigate in the browser
-	// process at once, so a navigation sent before the renderer has enabled
-	// the Page domain can commit and load with no event at all.
-	for _, method := range []string{"Page.enable", "Runtime.enable"} {
-		if err := m.setupCall(inst, method); err != nil {
-			m.mu.Lock()
-			delete(m.instances, inst.id)
-			m.mu.Unlock()
-			inst.close()
-			return 0, fmt.Errorf("cdp: %s: %w", method, err)
-		}
-	}
-
-	// Start background reader.
-	go m.readLoop(inst)
-
-	return inst.id, nil
+	return cmd, newWebSocketCDPTransport(conn), nil
 }
 
 func getPageTarget(baseURL string) (string, error) {
@@ -385,6 +544,103 @@ func readWSFrameClient(r *bufio.Reader) (opcode byte, payload []byte, err error)
 	}
 }
 
+// cdpTransport is the byte-message transport Chrome DevTools uses. The
+// WebSocket transport frames JSON; the pipe transport separates it with NUL.
+type cdpTransport interface {
+	readMessage() ([]byte, error)
+	writeMessage([]byte) error
+	close() error
+	setReadDeadline(time.Time) error
+}
+
+type webSocketCDPTransport struct {
+	conn net.Conn
+	bufw *bufio.Writer
+	bufr *bufio.Reader
+}
+
+func newWebSocketCDPTransport(conn net.Conn) *webSocketCDPTransport {
+	return &webSocketCDPTransport{conn: conn, bufw: bufio.NewWriter(conn), bufr: bufio.NewReader(conn)}
+}
+
+func (t *webSocketCDPTransport) writeMessage(payload []byte) error {
+	return writeWSFrameClient(t.bufw, 1, payload)
+}
+
+func (t *webSocketCDPTransport) readMessage() ([]byte, error) {
+	opcode, payload, err := readWSFrameClient(t.bufr)
+	if err != nil {
+		return nil, err
+	}
+	if opcode == 8 {
+		return nil, io.EOF
+	}
+	return payload, nil
+}
+
+func (t *webSocketCDPTransport) close() error { return t.conn.Close() }
+
+func (t *webSocketCDPTransport) setReadDeadline(deadline time.Time) error {
+	return t.conn.SetReadDeadline(deadline)
+}
+
+type pipeCDPTransport struct {
+	reader *os.File
+	writer *os.File
+	bufr   *bufio.Reader
+	bufw   *bufio.Writer
+}
+
+func newPipeCDPTransport(reader, writer *os.File) *pipeCDPTransport {
+	return &pipeCDPTransport{
+		reader: reader,
+		writer: writer,
+		bufr:   bufio.NewReader(reader),
+		bufw:   bufio.NewWriter(writer),
+	}
+}
+
+func (t *pipeCDPTransport) writeMessage(payload []byte) error {
+	if _, err := t.bufw.Write(payload); err != nil {
+		return err
+	}
+	if err := t.bufw.WriteByte(0); err != nil {
+		return err
+	}
+	return t.bufw.Flush()
+}
+
+func (t *pipeCDPTransport) readMessage() ([]byte, error) {
+	var payload []byte
+	for {
+		fragment, err := t.bufr.ReadSlice(0)
+		payload = append(payload, fragment...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(payload) == 0 {
+			return nil, io.EOF
+		}
+		return payload[:len(payload)-1], nil
+	}
+}
+
+func (t *pipeCDPTransport) close() error {
+	err1 := t.reader.Close()
+	err2 := t.writer.Close()
+	if err1 != nil {
+		return err1
+	}
+	return err2
+}
+
+func (t *pipeCDPTransport) setReadDeadline(deadline time.Time) error {
+	return t.reader.SetReadDeadline(deadline)
+}
+
 // --- CDP command/response ---
 
 func (inst *cdpInstance) sendCDP(method string, params any) int {
@@ -399,30 +655,31 @@ func (inst *cdpInstance) sendCDP(method string, params any) int {
 	}
 
 	msg := struct {
-		ID     int    `json:"id"`
-		Method string `json:"method"`
-		Params any    `json:"params,omitempty"`
-	}{ID: id, Method: method, Params: params}
+		ID        int    `json:"id"`
+		Method    string `json:"method"`
+		Params    any    `json:"params,omitempty"`
+		SessionID string `json:"sessionId,omitempty"`
+	}{ID: id, Method: method, Params: params, SessionID: inst.sessionID}
 
 	data, _ := json.Marshal(msg)
-	writeWSFrameClient(inst.bufw, 1, data) // opcode 1 = text
+	_ = inst.transport.writeMessage(data)
 	return id
 }
 
 // setupCall sends a command before the read loop runs, and reads Chrome's
 // messages until the command's answer. The messages that come first are
 // queued as the read loop queues them.
-func (m *cdpManager) setupCall(inst *cdpInstance, method string) error {
-	id := inst.sendCDP(method, nil)
-	inst.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	defer inst.conn.SetReadDeadline(time.Time{})
+// setupCall sends a command before the read loop runs, and reads Chrome's
+// messages until the command's answer. The messages that come first are
+// queued as the read loop queues them.
+func (m *cdpManager) setupCall(inst *cdpInstance, method string, params any) (json.RawMessage, error) {
+	id := inst.sendCDP(method, params)
+	_ = inst.transport.setReadDeadline(time.Now().Add(10 * time.Second))
+	defer inst.transport.setReadDeadline(time.Time{})
 	for {
-		opcode, payload, err := readWSFrameClient(inst.bufr)
+		payload, err := inst.transport.readMessage()
 		if err != nil {
-			return err
-		}
-		if opcode == 8 {
-			return errors.New("Chrome closed the DevTools connection")
+			return nil, err
 		}
 		var msg cdpMessage
 		if err := json.Unmarshal(payload, &msg); err != nil {
@@ -430,9 +687,12 @@ func (m *cdpManager) setupCall(inst *cdpInstance, method string) error {
 		}
 		if msg.ID == id {
 			if msg.Error != nil {
-				return errors.New(msg.Error.Message)
+				return nil, errors.New(msg.Error.Message)
 			}
-			return nil
+			if msg.Result != nil {
+				return *msg.Result, nil
+			}
+			return json.RawMessage("{}"), nil
 		}
 		m.queueMessage(inst, &msg)
 	}
@@ -440,6 +700,16 @@ func (m *cdpManager) setupCall(inst *cdpInstance, method string) error {
 
 // queueMessage queues a message from Chrome for JavaScript: the answer to a
 // command, or an event.
+// pageMessage reports whether msg is the page session's. Over the pipe
+// Chrome also sends the browser session's messages, which carry no session
+// id, and those of any other session a script attached to through cdp().
+func (inst *cdpInstance) pageMessage(msg *cdpMessage) bool {
+	inst.mu.Lock()
+	session := inst.sessionID
+	inst.mu.Unlock()
+	return session == "" || msg.SessionID == session
+}
+
 func (m *cdpManager) queueMessage(inst *cdpInstance, msg *cdpMessage) {
 	var ev cdpEvent
 	switch {
@@ -478,7 +748,7 @@ func (m *cdpManager) readLoop(inst *cdpInstance) {
 	}()
 
 	for {
-		opcode, payload, err := readWSFrameClient(inst.bufr)
+		payload, err := inst.transport.readMessage()
 		if err != nil {
 			inst.mu.Lock()
 			closed := inst.closed
@@ -494,12 +764,11 @@ func (m *cdpManager) readLoop(inst *cdpInstance) {
 			}
 			return
 		}
-		if opcode == 8 {
-			return
-		}
-
 		var msg cdpMessage
 		if err := json.Unmarshal(payload, &msg); err != nil {
+			continue
+		}
+		if !inst.pageMessage(&msg) {
 			continue
 		}
 		m.queueMessage(inst, &msg)
@@ -541,6 +810,15 @@ func (m *cdpManager) Close() {
 	m.instances = make(map[int]*cdpInstance)
 }
 
+// cdpCloseTimeout is how long Chrome has to shut down after Browser.close
+// before it is killed.
+const cdpCloseTimeout = 5 * time.Second
+
+// close ends the view's Chrome. Over the pipe the browser session takes
+// Browser.close: Chrome then shuts down, ending its helper processes and
+// removing its temporary profile, which takes about a second; killed, it
+// would leave the profile behind. The shutdown goes on after close returns,
+// and after this process exits.
 func (inst *cdpInstance) close() {
 	inst.mu.Lock()
 	defer inst.mu.Unlock()
@@ -548,13 +826,38 @@ func (inst *cdpInstance) close() {
 		return
 	}
 	inst.closed = true
-	if inst.conn != nil {
-		inst.conn.Close()
+	cmd, transport := inst.cmd, inst.transport
+	if cmd == nil || cmd.Process == nil {
+		if transport != nil {
+			transport.close()
+		}
+		return
 	}
-	if inst.cmd != nil && inst.cmd.Process != nil {
-		inst.cmd.Process.Kill()
-		inst.cmd.Wait()
+	graceful := false
+	if _, pipe := transport.(*pipeCDPTransport); pipe {
+		id := inst.nextCmdID
+		inst.nextCmdID++
+		msg, _ := json.Marshal(map[string]any{"id": id, "method": "Browser.close"})
+		graceful = transport.writeMessage(msg) == nil
 	}
+	go func() {
+		exited := make(chan struct{})
+		go func() {
+			cmd.Wait()
+			close(exited)
+		}()
+		if graceful {
+			select {
+			case <-exited:
+			case <-time.After(cdpCloseTimeout):
+			}
+		}
+		cmd.Process.Kill()
+		<-exited
+		if transport != nil {
+			transport.close()
+		}
+	}()
 }
 
 // --- Runtime integration ---
@@ -648,6 +951,12 @@ func cdpJSSource() string {
 		this._committedLoader = null;
 		this._loadedLoader = null;
 		this._loadWaiters = [];
+		this._historyWaiters = [];
+		this._navCallbackPending = false;
+		// The titles of recent documents by loader, for documents the
+		// back/forward cache restores: they load no new document, so the
+		// title script does not report them again.
+		this._titles = new Map();
 		this.onNavigated = null;
 		this.onNavigationFailed = null;
 		__cdpInstances[String(this._id)] = this;
@@ -702,7 +1011,17 @@ func cdpJSSource() string {
 			awaitPromise: true
 		}).then(function(result) {
 			if (result && result.exceptionDetails) {
-				throw new Error(result.exceptionDetails.text || 'Evaluation failed');
+				var details = result.exceptionDetails;
+				var message = details.text || 'Evaluation failed';
+				var exception = details.exception;
+				if (exception) {
+					if (typeof exception.description === 'string' && exception.description.length > 0) {
+						message = exception.description.split('\n', 1)[0];
+					} else if (exception.value !== undefined) {
+						message = String(exception.value);
+					}
+				}
+				throw new Error(message);
 			}
 			return result && result.result ? result.result.value : undefined;
 		});
@@ -761,8 +1080,34 @@ func cdpJSSource() string {
 		});
 	};
 
-	WebViewCDP.prototype.back = function() { return this._send('Page.navigateToHistoryEntry', {entryId: -1}).catch(function() { return this.evaluate('history.back()'); }.bind(this)); };
-	WebViewCDP.prototype.forward = function() { return this._send('Page.navigateToHistoryEntry', {entryId: 1}).catch(function() { return this.evaluate('history.forward()'); }.bind(this)); };
+	WebViewCDP.prototype._historyGo = function(delta) {
+		var self = this;
+		return self._send('Page.getNavigationHistory', {}).then(function(history) {
+			var entries = history && history.entries || [];
+			var current = history && typeof history.currentIndex === 'number' ? history.currentIndex : -1;
+			var index = current + delta;
+			if (index < 0 || index >= entries.length) return;
+			var target = entries[index];
+			if (!target) return;
+			return new Promise(function(resolve, reject) {
+				var waiter = {url: target.url || '', resolve: resolve, reject: reject, loaderId: null, committed: false, timer: null};
+				waiter.timer = setTimeout(function() {
+					var i = self._historyWaiters.indexOf(waiter);
+					if (i >= 0) self._historyWaiters.splice(i, 1);
+					resolve();
+				}, 30000);
+				self._historyWaiters.push(waiter);
+				self._send('Page.navigateToHistoryEntry', {entryId: target.id}).then(null, function(err) {
+					var i = self._historyWaiters.indexOf(waiter);
+					if (i >= 0) self._historyWaiters.splice(i, 1);
+					clearTimeout(waiter.timer);
+					reject(err);
+				});
+			});
+		});
+	};
+	WebViewCDP.prototype.back = function() { return this._historyGo(-1); };
+	WebViewCDP.prototype.forward = function() { return this._historyGo(1); };
 	WebViewCDP.prototype.reload = function() { return this._send('Page.reload', {}); };
 
 	WebViewCDP.prototype.cdp = function(method, params) {
@@ -789,6 +1134,35 @@ func cdpJSSource() string {
 		}
 	};
 
+	// cdpDocumentLoaded marks the committed document loaded: navigate() and
+	// back()/forward() waiting for it resolve, and onNavigated reports it.
+	function cdpDocumentLoaded(inst) {
+		inst._loading = false;
+		inst._loadedLoader = inst._committedLoader;
+		var waiters = inst._loadWaiters;
+		inst._loadWaiters = [];
+		for (var k = 0; k < waiters.length; k++) {
+			if (waiters[k].loaderId === inst._loadedLoader) {
+				clearTimeout(waiters[k].timer);
+				waiters[k].resolve();
+			} else {
+				inst._loadWaiters.push(waiters[k]);
+			}
+		}
+		for (var hw = inst._historyWaiters.length - 1; hw >= 0; hw--) {
+			var hwaiter = inst._historyWaiters[hw];
+			if (hwaiter.committed && hwaiter.loaderId === inst._loadedLoader) {
+				inst._historyWaiters.splice(hw, 1);
+				clearTimeout(hwaiter.timer);
+				hwaiter.resolve();
+			}
+		}
+		if (inst._navCallbackPending) {
+			inst._navCallbackPending = false;
+			if (inst.onNavigated) inst.onNavigated(inst._url, inst._title);
+		}
+	}
+
 	globalThis.__cdpDeliverEvents = function(events) {
 		for (var i = 0; i < events.length; i++) {
 			var ev = events[i];
@@ -803,23 +1177,45 @@ func cdpJSSource() string {
 			} else if (ev.kind === 'event' && inst) {
 				var params = ev.params ? JSON.parse(ev.params) : {};
 				if (ev.method === 'Page.loadEventFired') {
-					inst._loading = false;
-					inst._loadedLoader = inst._committedLoader;
-					var waiters = inst._loadWaiters;
-					inst._loadWaiters = [];
-					for (var k = 0; k < waiters.length; k++) {
-						if (waiters[k].loaderId === inst._loadedLoader) {
-							clearTimeout(waiters[k].timer);
-							waiters[k].resolve();
-						} else {
-							inst._loadWaiters.push(waiters[k]);
-						}
-					}
+					cdpDocumentLoaded(inst);
 				} else if (ev.method === 'Page.frameNavigated' && params.frame && !params.frame.parentId) {
 					inst._committedLoader = params.frame.loaderId || null;
 					inst._url = params.frame.url || inst._url;
-					inst._title = params.frame.name || inst._title;
+					inst._navCallbackPending = true;
+					for (var hf = 0; hf < inst._historyWaiters.length; hf++) {
+						if (!inst._historyWaiters[hf].committed && inst._historyWaiters[hf].url === inst._url) {
+							inst._historyWaiters[hf].committed = true;
+							inst._historyWaiters[hf].loaderId = inst._committedLoader;
+						}
+					}
+					if (params.type === 'BackForwardCacheRestore') {
+						// A document the back/forward cache restores is loaded
+						// already and fires no load event; its title is the one
+						// it had.
+						inst._title = inst._titles.get(inst._committedLoader) || '';
+						cdpDocumentLoaded(inst);
+					} else {
+						inst._title = '';
+					}
+				} else if (ev.method === 'Page.navigatedWithinDocument') {
+					inst._url = params.url || inst._url;
+					for (var hs = inst._historyWaiters.length - 1; hs >= 0; hs--) {
+						var swaiter = inst._historyWaiters[hs];
+						if (swaiter.url === inst._url) {
+							inst._historyWaiters.splice(hs, 1);
+							clearTimeout(swaiter.timer);
+							swaiter.resolve();
+						}
+					}
 					if (inst.onNavigated) inst.onNavigated(inst._url, inst._title);
+				} else if (ev.method === 'Runtime.bindingCalled' && params.name === '__ramuneWebViewTitle') {
+					inst._title = typeof params.payload === 'string' ? params.payload : '';
+					if (inst._committedLoader) {
+						inst._titles.delete(inst._committedLoader);
+						inst._titles.set(inst._committedLoader, inst._title);
+						// Chrome's back/forward cache keeps a few documents.
+						if (inst._titles.size > 16) inst._titles.delete(inst._titles.keys().next().value);
+					}
 				}
 			} else if (ev.kind === 'close' || ev.kind === 'error') {
 				if (inst) {

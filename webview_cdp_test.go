@@ -3,20 +3,19 @@ package ramune_test
 import (
 	"bufio"
 	"context"
-	"crypto/sha1"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -83,14 +82,13 @@ func TestCDPNavigateFakeChrome(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the fake Chrome is a shell script")
 	}
-	f := newFakeDevTools(t, 300*time.Millisecond)
+	base := setupFakeChrome(t, 300*time.Millisecond)
 	r, err := ramune.New(ramune.NodeCompat())
 	if err != nil {
 		t.Skipf("runtime: %v", err)
 	}
 	defer r.Close()
 
-	base := f.srv.URL
 	steps, navigated, err := runNavigations(t, r, [][2]string{
 		// The first navigation runs before the renderer has enabled the Page
 		// domain, unless the WebView waits for Page.enable's answer.
@@ -181,141 +179,208 @@ func TestCDPNavigateChrome(t *testing.T) {
 // /stale-load document commits and loads.
 const fakeStaleCommitDelay = 300 * time.Millisecond
 
-// fakeDevTools is a DevTools endpoint with one page target, and a CHROME_PATH
-// script that announces it. It answers the way headless Chrome does when
-// its renderer starts late: Page.navigate runs in the browser at once, while
-// Page.enable and the other commands wait for the renderer (rendererDelay)
-// and then run in order. Chrome reports Page.frameNavigated and
-// Page.loadEventFired only for documents that commit after the Page domain
-// is enabled; before, only the browser's Page.frameStoppedLoading. A
-// navigation to a fragment of the current page answers without a loaderId
-// and fires Page.navigatedWithinDocument, as Chrome does. The paths
-// /events-first and /stale-load choose other orders of the messages.
-type fakeDevTools struct {
-	t             *testing.T
-	srv           *httptest.Server
-	rendererDelay time.Duration
+// A test binary whose RAMUNE_FAKE_CDP_CHROME variable is set acts as the
+// fake Chrome. Ramune starts it through CHROME_PATH with the real pipe
+// transport: file descriptor 3 carries commands to the fake, descriptor 4
+// carries answers and events back, and every JSON message ends in NUL.
+func init() {
+	if os.Getenv("RAMUNE_CDP_EXIT_CHILD") != "" {
+		// The fake Chrome grandchildren must not see this mode variable.
+		os.Unsetenv("RAMUNE_CDP_EXIT_CHILD")
+		r, err := ramune.New(ramune.NodeCompat())
+		if err == nil {
+			_ = r.Exec(`var wv = new Bun.WebView(); process.exit(0);`)
+			_ = r.RunEventLoopFor(time.Second)
+		}
+		os.Exit(2)
+	}
+	if delay := os.Getenv("RAMUNE_FAKE_CDP_CHROME"); delay != "" {
+		fakeChromePipeMain(delay)
+		os.Exit(0)
+	}
+}
 
-	mu          sync.Mutex // guards the fields below and writes to w
-	w           *bufio.Writer
-	conns       []net.Conn
+func setupFakeChrome(t *testing.T, rendererDelay time.Duration) string {
+	t.Helper()
+	t.Setenv("CHROME_PATH", os.Args[0])
+	t.Setenv("RAMUNE_FAKE_CDP_CHROME", rendererDelay.String())
+	return "http://fake.test"
+}
+
+type fakePipeCommand struct {
+	ID        int             `json:"id"`
+	Method    string          `json:"method"`
+	Params    json.RawMessage `json:"params"`
+	SessionID string          `json:"sessionId,omitempty"`
+}
+
+type fakePipeState struct {
+	mu          sync.Mutex
+	out         *bufio.Writer
 	pageEnabled bool
 	url         string
 	loaders     int
+	entries     []string
+	current     int
 }
 
-func newFakeDevTools(t *testing.T, rendererDelay time.Duration) *fakeDevTools {
-	f := &fakeDevTools{t: t, rendererDelay: rendererDelay}
-	f.srv = httptest.NewServer(http.HandlerFunc(f.serveHTTP))
-	t.Cleanup(func() {
-		f.mu.Lock()
-		for _, c := range f.conns {
-			c.Close()
-		}
-		f.mu.Unlock()
-		f.srv.Close()
-	})
-	host := strings.TrimPrefix(f.srv.URL, "http://")
-	script := filepath.Join(t.TempDir(), "chrome")
-	body := fmt.Sprintf("#!/bin/sh\necho 'DevTools listening on ws://%s/devtools/browser/fake' >&2\nexec sleep 120\n", host)
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
+func fakeChromePipeMain(delayText string) {
+	if pidfile := os.Getenv("RAMUNE_FAKE_CDP_PIDFILE"); pidfile != "" {
+		_ = os.WriteFile(pidfile, []byte(strconv.Itoa(os.Getpid())), 0o644)
 	}
-	t.Setenv("CHROME_PATH", script)
-	return f
-}
-
-func (f *fakeDevTools) serveHTTP(w http.ResponseWriter, req *http.Request) {
-	switch req.URL.Path {
-	case "/json/list":
-		fmt.Fprintf(w, `[{"type":"page","webSocketDebuggerUrl":"ws://%s/devtools/page/1"}]`, req.Host)
-	case "/devtools/page/1":
-		conn, rw, err := w.(http.Hijacker).Hijack()
-		if err != nil {
-			f.t.Errorf("hijack: %v", err)
-			return
-		}
-		accept := sha1.Sum([]byte(req.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-		fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
-			base64.StdEncoding.EncodeToString(accept[:]))
-		rw.Flush()
-		f.mu.Lock()
-		f.w = rw.Writer
-		f.conns = append(f.conns, conn)
-		f.mu.Unlock()
-		go f.session(rw.Reader)
-	default:
-		// The pages themselves: the fake loads nothing.
-		http.NotFound(w, req)
+	delay, err := time.ParseDuration(delayText)
+	if err != nil {
+		delay = 0
 	}
-}
+	input := os.NewFile(3, "cdp-input")
+	output := os.NewFile(4, "cdp-output")
+	if input == nil || output == nil {
+		os.Exit(2)
+	}
+	state := &fakePipeState{out: bufio.NewWriter(output), current: -1}
+	reader := bufio.NewReader(input)
 
-type fakeCommand struct {
-	ID     int             `json:"id"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
-}
-
-func (f *fakeDevTools) session(r *bufio.Reader) {
-	renderer := make(chan fakeCommand, 64)
-	defer close(renderer)
+	renderer := make(chan fakePipeCommand, 64)
 	go func() {
-		time.Sleep(f.rendererDelay)
+		time.Sleep(delay)
 		for cmd := range renderer {
 			if cmd.Method == "Page.enable" {
-				f.mu.Lock()
-				f.pageEnabled = true
-				f.mu.Unlock()
+				state.mu.Lock()
+				state.pageEnabled = true
+				state.mu.Unlock()
 			}
-			f.send(map[string]any{"id": cmd.ID, "result": map[string]any{}})
+			result := map[string]any{}
+			if cmd.Method == "Page.addScriptToEvaluateOnNewDocument" {
+				result["identifier"] = "SCRIPT"
+			}
+			state.answer(cmd, result)
 		}
 	}()
+
 	for {
-		payload, err := readMaskedFrame(r)
+		payload, err := readPipeTestMessage(reader)
 		if err != nil {
 			return
 		}
-		var cmd fakeCommand
-		if err := json.Unmarshal(payload, &cmd); err != nil {
-			f.t.Errorf("command %q: %v", payload, err)
-			return
+		var cmd fakePipeCommand
+		if json.Unmarshal(payload, &cmd) != nil {
+			continue
 		}
-		if cmd.Method == "Page.navigate" {
-			f.navigate(cmd)
-		} else {
+		switch cmd.Method {
+		case "Target.getTargets":
+			state.answer(cmd, map[string]any{"targetInfos": []map[string]any{{"targetId": "PAGE", "type": "page"}}})
+		case "Target.attachToTarget":
+			state.answer(cmd, map[string]any{"sessionId": "SESSION"})
+		case "Page.navigate":
+			state.navigate(cmd)
+		case "Page.getNavigationHistory":
+			state.history(cmd)
+		case "Page.navigateToHistoryEntry":
+			state.historyNavigate(cmd)
+		case "Runtime.evaluate":
+			state.evaluate(cmd)
+		case "Browser.close":
+			// Chrome answers, then exits.
+			state.answer(cmd, map[string]any{})
+			os.Exit(0)
+		default:
 			renderer <- cmd
 		}
 	}
 }
 
-func (f *fakeDevTools) navigate(cmd fakeCommand) {
-	var p struct {
+func readPipeTestMessage(r *bufio.Reader) ([]byte, error) {
+	var payload []byte
+	for {
+		fragment, err := r.ReadSlice(0)
+		payload = append(payload, fragment...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(payload) == 0 {
+			return nil, io.EOF
+		}
+		return payload[:len(payload)-1], nil
+	}
+}
+
+func (f *fakePipeState) send(msgs ...map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, msg := range msgs {
+		data, _ := json.Marshal(msg)
+		f.out.Write(data)
+		f.out.WriteByte(0)
+	}
+	f.out.Flush()
+}
+
+func (f *fakePipeState) answer(cmd fakePipeCommand, result map[string]any) {
+	msg := map[string]any{"id": cmd.ID, "result": result}
+	if cmd.SessionID != "" {
+		msg["sessionId"] = cmd.SessionID
+	}
+	f.send(msg)
+}
+
+func (f *fakePipeState) event(cmd fakePipeCommand, method string, params map[string]any) map[string]any {
+	msg := map[string]any{"method": method, "params": params}
+	if cmd.SessionID != "" {
+		msg["sessionId"] = cmd.SessionID
+	}
+	return msg
+}
+
+func fakeSameDocument(a, b string) bool {
+	ab, _, _ := strings.Cut(a, "#")
+	bb, _, _ := strings.Cut(b, "#")
+	return ab == bb
+}
+
+// remember records a cross-document navigation or a fragment navigation as
+// a history entry, closely enough for the history navigation tests.
+func (f *fakePipeState) remember(url string) {
+	if f.current+1 < len(f.entries) {
+		f.entries = f.entries[:f.current+1]
+	}
+	f.entries = append(f.entries, url)
+	f.current = len(f.entries) - 1
+}
+
+func (f *fakePipeState) navigate(cmd fakePipeCommand) {
+	var params struct {
 		URL string `json:"url"`
 	}
-	json.Unmarshal(cmd.Params, &p)
+	json.Unmarshal(cmd.Params, &params)
 	f.mu.Lock()
 	enabled := f.pageEnabled
-	before, _, _ := strings.Cut(f.url, "#")
-	target, _, hasFragment := strings.Cut(p.URL, "#")
-	sameDocument := hasFragment && before == target
-	f.url = p.URL
+	sameDocument := f.url != "" && fakeSameDocument(f.url, params.URL)
+	f.url = params.URL
 	f.loaders++
 	loader := fmt.Sprintf("LOADER%d", f.loaders)
+	f.remember(params.URL)
 	f.mu.Unlock()
 
-	frame := map[string]any{"id": "FRAME", "loaderId": loader, "url": p.URL}
-	committed := map[string]any{"method": "Page.frameNavigated", "params": map[string]any{"frame": frame, "type": "Navigation"}}
-	loaded := map[string]any{"method": "Page.loadEventFired", "params": map[string]any{"timestamp": 1}}
+	frame := map[string]any{"id": "FRAME", "loaderId": loader, "url": params.URL}
+	committed := f.event(cmd, "Page.frameNavigated", map[string]any{"frame": frame, "type": "Navigation"})
+	loaded := f.event(cmd, "Page.loadEventFired", map[string]any{"timestamp": 1})
 	answer := map[string]any{"id": cmd.ID, "result": map[string]any{"frameId": "FRAME", "loaderId": loader}}
+	if cmd.SessionID != "" {
+		answer["sessionId"] = cmd.SessionID
+	}
+	_, targetPath, _ := strings.Cut(params.URL, "fake.test")
 	switch {
 	case sameDocument:
 		answer["result"] = map[string]any{"frameId": "FRAME"}
-		f.send(answer, map[string]any{"method": "Page.navigatedWithinDocument", "params": map[string]any{"frameId": "FRAME", "url": p.URL}})
+		f.send(answer, f.event(cmd, "Page.navigatedWithinDocument", map[string]any{"frameId": "FRAME", "url": params.URL}))
 	case !enabled:
-		f.send(answer, map[string]any{"method": "Page.frameStoppedLoading", "params": map[string]any{"frameId": "FRAME"}})
-	case strings.HasSuffix(target, "/events-first"):
+		f.send(answer, f.event(cmd, "Page.frameStoppedLoading", map[string]any{"frameId": "FRAME"}))
+	case strings.HasSuffix(targetPath, "/events-first"):
 		f.send(committed, loaded, answer)
-	case strings.HasSuffix(target, "/stale-load"):
+	case strings.HasSuffix(targetPath, "/stale-load"):
 		f.send(answer)
 		time.Sleep(100 * time.Millisecond)
 		f.send(loaded) // the previous document's
@@ -326,70 +391,269 @@ func (f *fakeDevTools) navigate(cmd fakeCommand) {
 	}
 }
 
-// send writes messages to the client in one flush.
-func (f *fakeDevTools) send(msgs ...map[string]any) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, m := range msgs {
-		data, _ := json.Marshal(m)
-		f.w.WriteByte(0x81) // FIN, text
-		switch n := len(data); {
-		case n <= 125:
-			f.w.WriteByte(byte(n))
-		case n <= 0xffff:
-			f.w.WriteByte(126)
-			binary.Write(f.w, binary.BigEndian, uint16(n))
-		default:
-			f.w.WriteByte(127)
-			binary.Write(f.w, binary.BigEndian, uint64(n))
-		}
-		f.w.Write(data)
+func (f *fakePipeState) evaluate(cmd fakePipeCommand) {
+	var params struct {
+		Expression string `json:"expression"`
 	}
-	f.w.Flush()
+	json.Unmarshal(cmd.Params, &params)
+	var result map[string]any
+	switch {
+	case strings.Contains(params.Expression, "TypeError") && strings.Contains(params.Expression, "boom"):
+		result = map[string]any{"exceptionDetails": map[string]any{
+			"text": "Uncaught",
+			"exception": map[string]any{
+				"type": "object", "subtype": "error",
+				"description": "TypeError: boom\n    at eval (<anonymous>)",
+			},
+		}}
+	case strings.Contains(params.Expression, "throw 42"):
+		result = map[string]any{"exceptionDetails": map[string]any{
+			"text":      "Uncaught",
+			"exception": map[string]any{"type": "number", "value": 42, "description": "42"},
+		}}
+	default:
+		result = map[string]any{"result": map[string]any{"type": "undefined"}}
+	}
+	f.answer(cmd, result)
 }
 
-// readMaskedFrame reads one message from a WebSocket client.
-func readMaskedFrame(r *bufio.Reader) ([]byte, error) {
-	var payload []byte
+func (f *fakePipeState) history(cmd fakePipeCommand) {
+	f.mu.Lock()
+	entries := make([]map[string]any, len(f.entries))
+	for i, url := range f.entries {
+		entries[i] = map[string]any{"id": i + 1, "url": url, "title": ""}
+	}
+	current := f.current
+	f.mu.Unlock()
+	f.answer(cmd, map[string]any{"entries": entries, "currentIndex": current})
+}
+
+func (f *fakePipeState) historyNavigate(cmd fakePipeCommand) {
+	var params struct {
+		EntryID int `json:"entryId"`
+	}
+	json.Unmarshal(cmd.Params, &params)
+	f.mu.Lock()
+	index := params.EntryID - 1
+	if index < 0 || index >= len(f.entries) {
+		f.mu.Unlock()
+		f.answer(cmd, map[string]any{})
+		return
+	}
+	url := f.entries[index]
+	sameDocument := f.current >= 0 && fakeSameDocument(f.entries[f.current], url)
+	f.current = index
+	f.url = url
+	f.loaders++
+	loader := fmt.Sprintf("LOADER%d", f.loaders)
+	f.mu.Unlock()
+
+	f.answer(cmd, map[string]any{})
+	if sameDocument {
+		f.send(f.event(cmd, "Page.navigatedWithinDocument", map[string]any{"frameId": "FRAME", "url": url}))
+		return
+	}
+	frame := map[string]any{"id": "FRAME", "loaderId": loader, "url": url}
+	f.send(
+		f.event(cmd, "Page.frameNavigated", map[string]any{"frame": frame, "type": "Navigation"}),
+		f.event(cmd, "Page.loadEventFired", map[string]any{"timestamp": 1}),
+	)
+}
+
+func runWebViewScript(t *testing.T, script string) string {
+	t.Helper()
+	r, err := ramune.New(ramune.NodeCompat())
+	if err != nil {
+		t.Skipf("runtime: %v", err)
+	}
+	defer r.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	v, err := r.EvalAsyncWithContext(ctx, script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	return v.String()
+}
+
+func TestCDPEvaluateErrorMessagesFakeChrome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake Chrome uses the pipe transport")
+	}
+	setupFakeChrome(t, 0)
+	out := runWebViewScript(t, `(async () => {
+		const wv = new Bun.WebView();
+		const errors = [];
+		for (const source of ['throw new TypeError("boom")', 'throw 42']) {
+			try { await wv.evaluate(source); errors.push('missing'); }
+			catch (e) { errors.push(e.message); }
+		}
+		wv.close();
+		return JSON.stringify(errors);
+	})()`)
+	if !strings.Contains(out, "TypeError: boom") {
+		t.Errorf("Error object exception must use its first description line: %s", out)
+	}
+	if !strings.Contains(out, `,"42"`) && !strings.Contains(out, `["42"`) {
+		t.Errorf("primitive exception must use its value: %s", out)
+	}
+	if strings.Contains(out, "Uncaught") {
+		t.Errorf("generic exceptionDetails.text leaked into rejection: %s", out)
+	}
+}
+
+func TestCDPHistoryBackForwardFakeChrome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake Chrome uses the pipe transport")
+	}
+	base := setupFakeChrome(t, 0)
+	out := runWebViewScript(t, fmt.Sprintf(`(async () => {
+		const wv = new Bun.WebView();
+		const seen = [];
+		await wv.navigate('%s/one');
+		await wv.navigate('%s/two');
+		await wv.back();
+		seen.push('back:' + wv.url);
+		await wv.forward();
+		seen.push('forward:' + wv.url);
+		await wv.forward();
+		seen.push('end:' + wv.url);
+		wv.close();
+
+		const sameDoc = new Bun.WebView();
+		await sameDoc.navigate('%s/one');
+		await sameDoc.navigate('%s/one#part');
+		await sameDoc.back();
+		seen.push('same-doc:' + sameDoc.url);
+		sameDoc.close();
+		return JSON.stringify(seen);
+	})()`, base, base, base, base))
+	for _, want := range []string{"back:http://fake.test/one", "forward:http://fake.test/two", "end:http://fake.test/two", "same-doc:http://fake.test/one"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s in %s", want, out)
+		}
+	}
+}
+
+func TestCDPProcessExitClosesPipeChrome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no pipe transport")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	pidfile := filepath.Join(t.TempDir(), "fake-chrome.pid")
+	cmd.Env = append(os.Environ(),
+		"RAMUNE_CDP_EXIT_CHILD=1",
+		"RAMUNE_FAKE_CDP_CHROME=0s",
+		"RAMUNE_FAKE_CDP_PIDFILE="+pidfile,
+		"CHROME_PATH="+os.Args[0],
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child failed: %v\n%s", err, out)
+	}
+	pidBytes, err := os.ReadFile(pidfile)
+	if err != nil {
+		t.Fatalf("fake Chrome did not write its pid: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil {
+		t.Fatalf("fake Chrome pid %q: %v", pidBytes, err)
+	}
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatalf("find fake Chrome process %d: %v", pid, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
 	for {
-		var h [2]byte
-		if _, err := io.ReadFull(r, h[:]); err != nil {
-			return nil, err
+		if err := process.Signal(syscall.Signal(0)); err != nil {
+			return
 		}
-		n := uint64(h[1] & 0x7f)
-		switch n {
-		case 126:
-			var b [2]byte
-			if _, err := io.ReadFull(r, b[:]); err != nil {
-				return nil, err
-			}
-			n = uint64(binary.BigEndian.Uint16(b[:]))
-		case 127:
-			var b [8]byte
-			if _, err := io.ReadFull(r, b[:]); err != nil {
-				return nil, err
-			}
-			n = binary.BigEndian.Uint64(b[:])
+		if time.Now().After(deadline) {
+			t.Fatalf("pipe Chrome process %d is still alive", pid)
 		}
-		var mask [4]byte
-		if h[1]&0x80 != 0 {
-			if _, err := io.ReadFull(r, mask[:]); err != nil {
-				return nil, err
-			}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestCDPRealChromeViewportTitleEvaluateAndHistory(t *testing.T) {
+	if os.Getenv("RAMUNE_TEST_CHROME") == "" {
+		t.Skip("set RAMUNE_TEST_CHROME=1 to run in headless Chrome")
+	}
+	pages := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch req.URL.Path {
+		case "/one":
+			fmt.Fprint(w, "<!doctype html><title>Hello</title><p>one</p>")
+		case "/two":
+			fmt.Fprint(w, "<!doctype html><title>Second</title><p>two</p>")
+		case "/notitle":
+			fmt.Fprint(w, "<!doctype html><p>untitled</p>")
+		case "/settitle":
+			fmt.Fprint(w, "<!doctype html><script>document.title='Later'</script><p>x</p>")
 		}
-		chunk := make([]byte, n)
-		if _, err := io.ReadFull(r, chunk); err != nil {
-			return nil, err
+	}))
+	defer pages.Close()
+	out := runWebViewScript(t, fmt.Sprintf(`(async () => {
+		const wv = new Bun.WebView({width: 800, height: 600});
+		const seen = [];
+		const navs = [];
+		wv.onNavigated = (url, title) => navs.push(url + '|' + title);
+		await wv.navigate('%s/one');
+		seen.push('inner:' + await wv.evaluate('window.innerWidth + "x" + window.innerHeight'));
+		seen.push('title:' + wv.title);
+		const png = await wv.screenshot();
+		const dv = new DataView(png.buffer, png.byteOffset);
+		seen.push('png:' + dv.getUint32(16) + 'x' + dv.getUint32(20));
+		try { await wv.evaluate('throw new TypeError("boom")'); seen.push('eval:missing'); }
+		catch (e) { seen.push('eval:' + e.message); }
+		try { await wv.evaluate('throw 42'); seen.push('prim:missing'); }
+		catch (e) { seen.push('prim:' + e.message); }
+		await wv.navigate('%s/two');
+		await wv.back();
+		seen.push('back:' + wv.url);
+		await wv.forward();
+		seen.push('forward:' + wv.url);
+		await wv.navigate('%s/settitle');
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		seen.push('mutated:' + wv.title);
+		await wv.navigate('%s/notitle');
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		seen.push('empty:' + wv.title);
+		seen.push('navs:' + navs.join(','));
+		wv.close();
+		return JSON.stringify(seen);
+	})()`, pages.URL, pages.URL, pages.URL, pages.URL))
+	checks := []string{
+		"inner:800x600", "png:800x600", "title:Hello", "eval:TypeError: boom", "prim:42",
+		"back:" + pages.URL + "/one", "forward:" + pages.URL + "/two",
+		"mutated:Later", "empty:",
+	}
+	for _, want := range checks {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s in %s", want, out)
 		}
-		for i := range chunk {
-			chunk[i] ^= mask[i%4]
+	}
+	var entries []string
+	if err := json.Unmarshal([]byte(out), &entries); err != nil {
+		t.Fatalf("decode entries: %v (%s)", err, out)
+	}
+	emptySeen := false
+	navTitleSeen := false
+	for _, entry := range entries {
+		if entry == "empty:" {
+			emptySeen = true
 		}
-		if h[0]&0x0f == 8 { // close
-			return nil, io.EOF
+		if strings.Contains(entry, "/one|Hello") {
+			navTitleSeen = true
 		}
-		payload = append(payload, chunk...)
-		if h[0]&0x80 != 0 {
-			return payload, nil
-		}
+	}
+	if !emptySeen {
+		t.Errorf("untitled page must produce an empty title: %v", entries)
+	}
+	if !navTitleSeen {
+		t.Errorf("onNavigated must receive document.title: %v", entries)
+	}
+	if strings.Contains(out, "eval:Uncaught") || strings.Contains(out, "prim:Uncaught") {
+		t.Errorf("generic exception text leaked: %s", out)
 	}
 }

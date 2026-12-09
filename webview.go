@@ -29,8 +29,10 @@ func InitWebViewMain() {
 
 // DrainWebViewMain processes WebView operations on the main thread.
 // Blocks until done is closed or all work is complete.
-// Must be called from the main goroutine (pinned to thread 0 via
-// runtime.LockOSThread in init).
+// Must be called from the main goroutine. The library does not pin that
+// goroutine to thread 0 itself: the Ramune CLI does, and embedders must
+// call runtime.LockOSThread before using WebView, as the README example
+// does.
 func DrainWebViewMain(done <-chan struct{}) {
 	for {
 		select {
