@@ -12,6 +12,7 @@ Ramune exposes its own JavaScript API namespace, `Ramune.*`, for servers, files,
 | `Ramune.password.hash` / `Ramune.password.verify` | Hashes and verifies passwords with bcrypt. |
 | `Ramune.sleep(ms)` | Returns a Promise that resolves after the given number of milliseconds. |
 | `Ramune.hash(data)` | Hashes data with FNV. |
+| `Ramune.randomUUIDv7(encoding?, timestamp?)` | Returns a version 7 UUID for the timestamp (`Date.now()`, a number of milliseconds or a `Date`), as Bun makes them: the UUIDs of one millisecond count up, so they sort in the order they were made. The encoding is `"hex"` (the dashed form, the default), `"base64"`, `"base64url"`, `"buffer"`, or another encoding that gives a `Buffer`'s string. |
 | `Ramune.plugin({setup})` | Registers build plugins with `onLoad` filters and virtual modules. |
 | `Request` / `Response` | Web API polyfills with a `ReadableStream` body; these enable Hono and similar frameworks. |
 | `Ramune.build({entrypoints, outdir, ...})` | Bundles with the esbuild backend, including minify, splitting and sourcemap support. |

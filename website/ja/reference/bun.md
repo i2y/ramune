@@ -12,6 +12,7 @@ Ramune には独自の JavaScript API があります。名前空間は `Ramune.
 | `Ramune.password.hash` / `Ramune.password.verify` | bcrypt でパスワードをハッシュ化し、照合する |
 | `Ramune.sleep(ms)` | 指定したミリ秒が経つと解決する Promise を返す |
 | `Ramune.hash(data)` | FNV でデータのハッシュを計算する |
+| `Ramune.randomUUIDv7(encoding?, timestamp?)` | タイムスタンプ（`Date.now()`、ミリ秒の数値、`Date`）に対するバージョン 7 の UUID を、Bun と同じ方法で作って返す。同じミリ秒の UUID はカウンタで順に増えるので、作った順に並ぶ。エンコーディングは `"hex"`（ハイフン区切りの形。既定値）、`"base64"`、`"base64url"`、`"buffer"` のほか、`Buffer` の文字列にするエンコーディングも指定できる |
 | `Ramune.plugin({setup})` | `onLoad` のフィルタと仮想モジュールを使うビルドプラグインを登録する |
 | `Request` / `Response` | 本文が `ReadableStream` の、Web API のポリフィル。Hono などのフレームワークはこれで動く |
 | `Ramune.build({entrypoints, outdir, ...})` | esbuild でバンドルする。minify、分割（splitting）、ソースマップに対応 |

@@ -851,6 +851,7 @@ Ramune provides its own API namespace. `Bun.*` is available as an alias for back
 | `Ramune.write(path, data)` | Supported |
 | `Ramune.password.hash/verify` | Supported (bcrypt) |
 | `Ramune.sleep(ms)` | Supported |
+| `Ramune.randomUUIDv7(encoding?, timestamp?)` | Supported (Bun's counter, encodings and errors) |
 | `Ramune.plugin({setup})` | Supported (onLoad filters, virtual modules) |
 | `Request` / `Response` | Polyfilled with ReadableStream body |
 | `Ramune.build({entrypoints, outdir, ...})` | Supported (esbuild backend, minify, splitting, sourcemap) |
