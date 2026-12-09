@@ -6,7 +6,7 @@ Ramune exposes its own JavaScript API namespace, `Ramune.*`, for servers, files,
 
 | API | What it does |
 |-----|--------------|
-| `Ramune.serve({port, fetch, websocket})` | Starts an HTTP/WebSocket server on Go's `net/http` backend. Async `fetch` handlers and `setTimeout` are supported. |
+| `Ramune.serve({port, hostname, fetch, websocket})` | Starts an HTTP/WebSocket server on Go's `net/http` backend, listening on `hostname`, or on every interface without one. `server.hostname` and `server.url` report the address as Bun's do (`localhost` without a `hostname`). Async `fetch` handlers and `setTimeout` are supported; a handler that throws or rejects answers 500 and the server keeps serving. |
 | `Ramune.file(path)` | Represents a file, with `text()`, `json()`, `exists()`, `size` and `name`. |
 | `Ramune.write(path, data)` | Writes data to a file. |
 | `Ramune.password.hash` / `Ramune.password.verify` | Hashes and verifies passwords with bcrypt. |

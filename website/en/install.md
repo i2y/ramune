@@ -32,7 +32,7 @@ Each [release](https://github.com/i2y/ramune/releases) has an archive for macOS 
     sudo mv ramune ramune-toolchain /usr/local/bin/
     ```
 
-    The Linux binaries link the C library (glibc) dynamically, so they need a glibc-based system.
+    The Linux binaries link the C library (glibc) dynamically, so they need a glibc-based system. The programs they build with `ramune compile` do not: those are static.
 
 === "Windows"
 
@@ -165,7 +165,7 @@ It writes the same `SKILL.md` to two places: `.agents/skills/ramune/` in your ho
 |---|---|---|
 | Go (for `go install`, embedding and `ramune compile`) | 1.27.1+ | 1.27.1+ |
 | Platforms | macOS, Linux, Windows | macOS, Linux |
-| System dependencies | None (on Linux, glibc) | macOS: none. Linux: `apt install libjavascriptcoregtk-4.1-dev` |
+| System dependencies | None (the `ramune` CLI on Linux: glibc) | macOS: none. Linux: `apt install libjavascriptcoregtk-4.1-dev` |
 
 All tools are built in: `check`, `fmt`, `lint` and TypeScript transpilation need nothing else. npm packages come straight from the npm registry, so you need no npm or bun CLI.
 

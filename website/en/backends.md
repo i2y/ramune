@@ -11,7 +11,7 @@ Ramune runs your code on one of two JavaScript engines, chosen when you build: E
 | JIT | No | Yes |
 | Platforms | macOS, Linux, Windows (every Go target) | macOS, Linux |
 | cgo or a C toolchain to build | Not needed | Not needed |
-| Libraries on the machine that runs it | None (on Linux, the system's glibc) | macOS: none. Linux: `libjavascriptcoregtk-4.1` |
+| Libraries on the machine that runs it | None (the `ramune` CLI on Linux: the system's glibc) | macOS: none. Linux: `libjavascriptcoregtk-4.1` |
 | Language | Nearly all of ES2026; no `Intl` | ES2023, with `Intl` |
 | WebAssembly | [wazero](https://github.com/tetratelabs/wazero)'s interpreter, without shared memories | JavaScriptCore's, with its JIT |
 | Execution time limits | `ResourceLimits.MaxExecutionTime` stops a running script | `ResourceLimits` is ignored |

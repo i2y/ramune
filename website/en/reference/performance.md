@@ -71,7 +71,7 @@ Ramune is Node-equivalent on HTTP and faster on CPU-fib. Bun is faster on most a
 | Fibonacci(35) | 388 ms | ~13x slower |
 | JSON 10K objects | 2.05 ms | ~2.8x slower |
 
-Ekuma is a bytecode interpreter, so CPU-bound JS is materially slower than JSC's JIT; JSON-heavy work narrows the gap. Best for deployments that should need no JavaScript library on the machine (Windows included; on Linux, only the system's glibc) and for multi-worker servers, where it scales better than JSC.
+Ekuma is a bytecode interpreter, so CPU-bound JS is materially slower than JSC's JIT; JSON-heavy work narrows the gap. Best for deployments that should need no JavaScript library on the machine (Windows included; `ramune compile` output needs nothing on Linux either) and for multi-worker servers, where it scales better than JSC.
 
 ## Use the JIT
 

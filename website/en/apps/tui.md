@@ -218,7 +218,7 @@ $ ssh -p 2222 anyone@localhost
 
 Every connection runs its own program with its own model; `init`, `update` and `view` are shared. `hostKeyPath` keeps the server's host key in a file (created on first start), so clients see the same key after a restart; without it the server makes a new key each time it starts.
 
-!!! warning "Known issue in 0.24.2"
+!!! warning "Known issue in 0.24.3"
     Without `hostKeyPath`, the server keeps its key in the files `id_ed25519` and `id_ed25519.pub` in the working directory (created on first start). Set `hostKeyPath` to choose where the key goes. `addr` defaults to `":2222"`. To stop the server from code, take its id from the `onStart(id)` option and call `Ramune.tui.stopSSH(id)`.
 
 !!! warning "No authentication"

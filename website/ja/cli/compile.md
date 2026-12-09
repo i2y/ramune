@@ -49,8 +49,7 @@ Hello from /hello
 
 `myserver` をサーバーにコピーし（`scp ./myserver prod:`）、そこで起動します。
 
-!!! warning "Workers 形式のモジュールは、コンパイルしてもサーバーにならない"
-    バイナリは、コードをスクリプトとして実行します。`export default { fetch }` だけのモジュールは、ハンドラを定義してすぐに終了します。サーバーを起動するものが何もないからです。Workers 形式のモジュールは [`ramune serve`](serve.md) で動かすか、`workers` パッケージを使って自分の Go のプログラムから提供してください。その Go のプログラムなら、1 つのバイナリにビルドできます。「[HTTP サーバーと Workers](../go/http.md)」を参照してください。
+Workers 形式のモジュール（`export default { fetch }`）は、[`ramune serve`](serve.md) と同じように提供するサーバーになります。待ち受けるポートは `PORT`（既定は 3000）です。`env.KV` と `env.DB` は作業ディレクトリの `.ramune/data.db` に置かれ、`env.SECRETS` は `RAMUNE_SECRET_*` の変数から作られます。モジュールの `cron` のスケジュールも動き、作業ディレクトリに `ramune.toml` があれば読みます。モジュールとその import 先は、バイナリに入っています。++ctrl+c++ か `SIGTERM` で止まります。
 
 ## 制限と注意点 {#know-the-limits}
 
@@ -68,8 +67,8 @@ compiled: hello-linux-arm64
 
 C のツールチェーンは要りません。既定のエンジンの Ekuma は、純粋な Go で書かれているからです。
 
-!!! note "Linux のバイナリには glibc が必要"
-    Linux のバイナリは、システムの C ライブラリ（glibc）を動的にリンクします。Debian や Ubuntu のような、glibc を使うディストリビューションやコンテナイメージで動きます。`FROM scratch` や Alpine（musl）のイメージには glibc がないので、起動しません。
+!!! note "Linux のバイナリは静的"
+    Linux のバイナリは C ライブラリをリンクしないので、Alpine（musl）や `FROM scratch` のイメージを含め、どの Linux でも動きます。`ramune compile` は、Go の DNS リゾルバとユーザーデータベース（`netgo` と `osusergo` のタグ）でビルドします。ホスト名は、glibc の `files` と `dns` のソースと同じように、`/etc/nsswitch.conf` の順に解決します（`mdns4_minimal`、`myhostname`、systemd の `resolve` のようなほかのソースは飛ばします）。ユーザーとグループは `/etc/passwd` と `/etc/group` から読みます。`--tags webview` か `--tags jsc` を付けると、システムの C ライブラリをリンクするので、glibc が必要になります。
 
 ## JavaScriptCore で動かす {#run-on-javascriptcore}
 

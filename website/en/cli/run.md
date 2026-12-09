@@ -206,18 +206,13 @@ shell 8080
 ```console
 $ ramune run --watch hello.ts
 version 1
-[watch] watching /Users/you/project/hello.ts
-
-[watch] hello.ts changed, restarting...
-
+Completed running 'run hello.ts'. Waiting for file changes before restarting...
+Restarting 'run hello.ts'
 version 2
-[watch] watching /Users/you/project/hello.ts
+Completed running 'run hello.ts'. Waiting for file changes before restarting...
 ```
 
-`-w` is the short form. Once the program finishes, Ramune waits for a `.js`, `.ts`, `.tsx`, `.mjs` or `.json` file in the entry's directory to change, then runs it again. Press ++ctrl+c++ to stop.
-
-!!! warning "Watch mode does not restart servers"
-    Ramune starts watching only after the program finishes, and a server never finishes. Stop it with ++ctrl+c++ and start it again after you edit it. Files in subdirectories of the entry's directory are not watched.
+`-w` is the short form. As with Node's `--watch`, the program runs in a child process, and Ramune starts it again when a `.js`, `.ts`, `.tsx`, `.mjs` or `.json` file changes in the entry's directory or a directory under it (except `node_modules` and directories whose names start with `.`). A program that is still running, such as a server, is stopped first. In a terminal, the screen is cleared before each restart. Press ++ctrl+c++ to stop.
 
 ## Type-check before running with --check
 
@@ -242,15 +237,12 @@ Ramune.serve({
 
 ```console
 $ ramune run --workers 4 server.ts
-Ramune multi-worker server (4 workers) on :3000
+Ramune multi-worker server (4 workers) on 0.0.0.0:3000
 ```
 
 Each runtime runs your whole script, so keep per-process state (counters, caches) out of it or in a shared store. `Bun.serve()` works the same way.
 
-!!! warning "Return the Response directly"
-    In multi-worker mode, `fetch` must return its `Response` synchronously, and only text bodies come through. An `async fetch` (or one that returns a Promise) answers `{}`. For async handlers on several cores, write a Workers-style module and use [`ramune serve --workers N`](serve.md).
-
-Without `--workers`, `Ramune.serve()` runs on one runtime and async handlers work as usual.
+Handlers can be `async`, and bodies can be text or binary, as on one runtime. The server listens on the `hostname` you give, or on every interface.
 
 ## Set a location with --location
 

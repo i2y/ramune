@@ -58,7 +58,7 @@ $ ./hello
 Hello, Ramune!
 ```
 
-`hello` には、バンドルしたコードとランタイム全体が入っています。OS とアーキテクチャが同じ別のマシン（Linux なら glibc のあるもの）にコピーすれば、そのまま実行できます。Ramune も Node.js も `node_modules` も要りません。
+`hello` には、バンドルしたコードとランタイム全体が入っています。OS とアーキテクチャが同じ別のマシンにコピーすれば、そのまま実行できます。Ramune も Node.js も `node_modules` も要りません。
 
 !!! note "`compile` に必要なもの"
     `ramune compile` は `ramune-toolchain`（どのリリースのアーカイブにも入っています）の中で動き、Go のプログラムをビルドします。そのため、`PATH` の通った場所に Go 1.27.1 以降が必要です。初回のコンパイルでは、Ramune の Go モジュールを Go のモジュールキャッシュにダウンロードします。「[1 つのバイナリにコンパイルする](cli/compile.md)」を参照してください。

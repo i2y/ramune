@@ -170,9 +170,6 @@ Each `Bun.WebView` starts its own headless Chrome (the default size is 1280 × 7
 | `back()`, `forward()`, `reload()` | Moves through history; reloads |
 | `cdp(method, params)` | Sends any DevTools Protocol command and resolves with its result |
 
-!!! warning "The first navigate can wait 30 seconds"
-    In this release, the first `navigate()` of a new view sometimes misses the page's load event. It then resolves only when the 30 seconds are up, and `wv.loading` stays `true`. Awaiting an `evaluate()` call before the first `navigate()`, such as `await wv.evaluate("1")`, avoids it.
-
 `close()` stops Chrome. With `using wv = new Bun.WebView()`, it closes at the end of the block (on Ekuma; JSC has no `using` declarations, so call `wv[Symbol.dispose]()` or `close()` there), and `Bun.WebView.closeAll()` closes every one. `wv.url` and `wv.loading` tell where the view is; for the page title, evaluate `document.title`. Set `wv.onNavigated = (url) => ...` and `wv.onNavigationFailed = (err) => ...` to follow navigations.
 
 Ramune looks for Chrome or Chromium in the usual places: the `Google Chrome` and `Chromium` apps on macOS, and `google-chrome`, `google-chrome-stable`, `chromium-browser` or `chromium` on your `PATH`. Set `CHROME_PATH` to the browser's executable to choose another one; on Windows, set it to the path of `chrome.exe`.

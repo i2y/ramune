@@ -6,7 +6,7 @@ Ramune には独自の JavaScript API があります。名前空間は `Ramune.
 
 | API | 機能 |
 |-----|------|
-| `Ramune.serve({port, fetch, websocket})` | Go の `net/http` の上で HTTP/WebSocket サーバーを起動する。非同期の `fetch` ハンドラと `setTimeout` も使える |
+| `Ramune.serve({port, hostname, fetch, websocket})` | Go の `net/http` の上で HTTP/WebSocket サーバーを起動する。`hostname` を指定すればそのアドレスで、指定しなければすべてのインターフェースで待ち受ける。`server.hostname` と `server.url` は Bun と同じようにアドレスを示す（`hostname` がなければ `localhost`）。非同期の `fetch` ハンドラと `setTimeout` も使える。ハンドラが例外を投げたり reject したりしても 500 を返し、サーバーは動き続ける |
 | `Ramune.file(path)` | ファイルを表す。`text()`、`json()`、`exists()`、`size`、`name` を持つ |
 | `Ramune.write(path, data)` | データをファイルに書き込む |
 | `Ramune.password.hash` / `Ramune.password.verify` | bcrypt でパスワードをハッシュ化し、照合する |

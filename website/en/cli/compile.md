@@ -49,8 +49,7 @@ Hello from /hello
 
 Copy `myserver` to the server (`scp ./myserver prod:`) and start it there.
 
-!!! warning "A Workers-style module does not serve when compiled"
-    The binary runs your code as a script. A module that only does `export default { fetch }` defines a handler and exits at once, because nothing starts a server. Run Workers-style modules with [`ramune serve`](serve.md), or serve them from your own Go program with the `workers` package, which you can then build as one binary: see [HTTP servers and Workers](../go/http.md).
+A Workers-style module (`export default { fetch }`) compiles to a server that serves it as [`ramune serve`](serve.md) does: on the port in `PORT` (default 3000), with `env.KV` and `env.DB` in `.ramune/data.db` of the working directory, `env.SECRETS` from the `RAMUNE_SECRET_*` variables, the module's `cron` schedules, and the `ramune.toml` of the working directory when there is one. The module and what it imports are in the binary. ++ctrl+c++ or `SIGTERM` stops it.
 
 ## Know the limits
 
@@ -68,8 +67,8 @@ compiled: hello-linux-arm64
 
 No C toolchain is needed: the default engine, Ekuma, is pure Go.
 
-!!! note "Linux binaries need glibc"
-    A Linux binary links the system's C library (glibc) dynamically. It runs on glibc-based distributions and container images, such as Debian's and Ubuntu's. In a `FROM scratch` or Alpine (musl) image it does not start, because those have no glibc.
+!!! note "Linux binaries are static"
+    A Linux binary links no C library, so it runs on any Linux, including Alpine (musl) and `FROM scratch` images. `ramune compile` builds it with Go's DNS resolver and user database (the `netgo` and `osusergo` tags): host names resolve as glibc's `files` and `dns` sources resolve them, in the order `/etc/nsswitch.conf` gives (other sources, such as `mdns4_minimal`, `myhostname` or systemd's `resolve`, are skipped), and users and groups come from `/etc/passwd` and `/etc/group`. With `--tags webview` or `--tags jsc`, the binary links the system's C library and needs glibc.
 
 ## Run on JavaScriptCore
 

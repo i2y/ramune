@@ -11,7 +11,7 @@ Ramune は、2 つの JavaScript エンジンのどちらかでコードを動�
 | JIT | なし | あり |
 | プラットフォーム | macOS、Linux、Windows（Go のすべてのターゲット） | macOS、Linux |
 | ビルドに要る cgo や C のツールチェーン | 不要 | 不要 |
-| 実行するマシンに要るライブラリ | なし（Linux では、システムの glibc） | macOS：なし。Linux：`libjavascriptcoregtk-4.1` |
+| 実行するマシンに要るライブラリ | なし（Linux の `ramune` CLI は、システムの glibc） | macOS：なし。Linux：`libjavascriptcoregtk-4.1` |
 | 言語 | ES2026 のほぼすべて。`Intl` はなし | ES2023。`Intl` あり |
 | WebAssembly | [wazero](https://github.com/tetratelabs/wazero) のインタプリタ。共有メモリはなし | JavaScriptCore 自身のもの。JIT あり |
 | 実行時間の制限 | `ResourceLimits.MaxExecutionTime` で実行中のスクリプトを止める | `ResourceLimits` は無視される |

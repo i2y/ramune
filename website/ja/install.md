@@ -32,7 +32,7 @@
     sudo mv ramune ramune-toolchain /usr/local/bin/
     ```
 
-    Linux のバイナリは C ライブラリ（glibc）を動的にリンクしているので、glibc を使うシステムが必要です。
+    Linux のバイナリは C ライブラリ（glibc）を動的にリンクしているので、glibc を使うシステムが必要です。`ramune compile` で作ったプログラムは静的なので、glibc は要りません。
 
 === "Windows"
 
@@ -165,7 +165,7 @@ $ ramune skills install
 |---|---|---|
 | Go（`go install`、組み込み、`ramune compile` に必要） | 1.27.1+ | 1.27.1+ |
 | プラットフォーム | macOS、Linux、Windows | macOS、Linux |
-| システムへの依存 | なし（Linux では glibc） | macOS：なし。Linux：`apt install libjavascriptcoregtk-4.1-dev` |
+| システムへの依存 | なし（Linux の `ramune` CLI は glibc） | macOS：なし。Linux：`apt install libjavascriptcoregtk-4.1-dev` |
 
 ツールはすべて組み込みです。`check`、`fmt`、`lint`、TypeScript のトランスパイルに、ほかのものは要りません。npm パッケージは npm レジストリから直接取得するので、npm や bun の CLI も要りません。
 

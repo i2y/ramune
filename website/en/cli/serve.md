@@ -226,8 +226,7 @@ export default {
 
 `cron` takes the five standard fields (minute, hour, day of month, month, day of week, in local time) as numbers, with `*`, lists (`1,15`), ranges (`1-5`) and steps (`*/15`). `event` holds `cron` and `scheduledTime` (milliseconds since the epoch). Errors thrown by `scheduled` are logged.
 
-!!! warning "Known issue in 0.24.2: schedules need traffic"
-    `ramune serve` checks schedules only while it handles a request that waits for a timer or I/O. On an idle server, a `scheduled` handler does not run on time: it runs during the next such request, or not at all.
+Schedules run at their times, also on a server that gets no requests, and never at the same time as a request on the same runtime. With `--workers N`, each due time runs `scheduled` once, on one of the runtimes.
 
 ## Configure with ramune.toml
 

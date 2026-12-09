@@ -87,8 +87,9 @@ $ ramune remove lodash
 
 Commit it, so every machine and CI run installs the same versions.
 
-!!! warning "Known issue in 0.24.2: resolve again after adding a package"
-    Once `ramune.lock` exists, `ramune install` installs only what it lists, and `ramune add` does not add the new package to it, so the new package is not installed. After you add a package (with `ramune add` or by editing `package.json`), delete `ramune.lock` and run `ramune install`: it resolves every package again and writes a new lock file.
+When `package.json` asks for a package the lock file does not have, or for a version range its pinned version does not satisfy, `ramune install` resolves what is missing, keeps the other pins, and writes the lock file again.
+
+Packages come from the npm registry, or from the registry the `npm_config_registry` environment variable names, as with npm and Bun.
 
 ## Use a package without installing it
 

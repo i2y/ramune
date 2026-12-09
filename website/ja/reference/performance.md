@@ -71,7 +71,7 @@ Ramune は、HTTP では Node と同等で、CPU を使う fib では Node よ�
 | Fibonacci(35) | 388 ms | 約 13 倍遅い |
 | JSON 10K オブジェクト | 2.05 ms | 約 2.8 倍遅い |
 
-Ekuma はバイトコードインタプリタなので、CPU 負荷の高い JS は JSC の JIT よりはっきり遅くなります。JSON の処理が中心の仕事では、差が縮まります。向いているのは、実行するマシンに JavaScript のライブラリを置きたくないデプロイ（Windows を含みます。Linux で要るのはシステムの glibc だけです）と、JSC よりよくスケールする複数ワーカーのサーバーです。
+Ekuma はバイトコードインタプリタなので、CPU 負荷の高い JS は JSC の JIT よりはっきり遅くなります。JSON の処理が中心の仕事では、差が縮まります。向いているのは、実行するマシンに JavaScript のライブラリを置きたくないデプロイ（Windows を含みます。`ramune compile` で作ったものは、Linux でも何も要りません）と、JSC よりよくスケールする複数ワーカーのサーバーです。
 
 ## JIT を使う {#use-the-jit}
 

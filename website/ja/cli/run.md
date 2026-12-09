@@ -206,18 +206,13 @@ shell 8080
 ```console
 $ ramune run --watch hello.ts
 version 1
-[watch] watching /Users/you/project/hello.ts
-
-[watch] hello.ts changed, restarting...
-
+Completed running 'run hello.ts'. Waiting for file changes before restarting...
+Restarting 'run hello.ts'
 version 2
-[watch] watching /Users/you/project/hello.ts
+Completed running 'run hello.ts'. Waiting for file changes before restarting...
 ```
 
-短縮形は `-w` です。プログラムが終わると、Ramune はエントリと同じディレクトリにある `.js`、`.ts`、`.tsx`、`.mjs`、`.json` のファイルが変わるのを待ち、変わったらもう一度実行します。止めるには ++ctrl+c++ を押します。
-
-!!! warning "監視モードはサーバーを再起動しない"
-    Ramune が監視を始めるのはプログラムが終わってからで、サーバーは終わりません。サーバーのコードを編集したら、++ctrl+c++ で止めてから起動し直してください。また、エントリのディレクトリのサブディレクトリにあるファイルは監視しません。
+短縮形は `-w` です。Node の `--watch` と同じく、プログラムは子プロセスで動きます。エントリのディレクトリとその下のディレクトリ（`node_modules` と、名前が `.` で始まるディレクトリを除きます）で `.js`、`.ts`、`.tsx`、`.mjs`、`.json` のファイルが変わると、Ramune はプログラムを起動し直します。サーバーのようにまだ動いているプログラムは、先に止めます。端末では、起動し直すたびに画面を消去します。止めるには ++ctrl+c++ を押します。
 
 ## `--check` で実行の前に型検査する {#type-check-before-running-with---check}
 
@@ -242,15 +237,12 @@ Ramune.serve({
 
 ```console
 $ ramune run --workers 4 server.ts
-Ramune multi-worker server (4 workers) on :3000
+Ramune multi-worker server (4 workers) on 0.0.0.0:3000
 ```
 
 各ランタイムが、スクリプト全体を実行します。そのため、カウンターやキャッシュのようにプロセス全体で 1 つにしたい状態は、スクリプトの中に持たないか、共有のストアに置いてください。`Bun.serve()` も同じように動きます。
 
-!!! warning "`Response` は Promise で包まずに返す"
-    複数ワーカーのモードでは、`fetch` は `Response` を同期的に返さなければなりません。本文も、テキストしか届きません。`async fetch`（または Promise を返す `fetch`）の応答は `{}` になります。非同期のハンドラを複数のコアで動かすには、Workers 形式のモジュールを書いて [`ramune serve --workers N`](serve.md) を使ってください。
-
-`--workers` を付けなければ、`Ramune.serve()` は 1 つのランタイムで動き、非同期のハンドラもいつもどおり使えます。
+ハンドラは `async` でもかまいません。本文はテキストでもバイナリでも届きます。どちらも 1 つのランタイムで動かすときと同じです。サーバーは、`hostname` を指定すればそのアドレスで、指定しなければすべてのインターフェースで待ち受けます。
 
 ## `--location` で `location` を設定する {#set-a-location-with---location}
 

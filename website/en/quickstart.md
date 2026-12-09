@@ -58,7 +58,7 @@ $ ./hello
 Hello, Ramune!
 ```
 
-`hello` holds your bundled code and the whole runtime. Copy it to another machine with the same OS and architecture (on Linux, one with glibc) and run it there: it needs no Ramune, no Node.js and no `node_modules`.
+`hello` holds your bundled code and the whole runtime. Copy it to another machine with the same OS and architecture and run it there: it needs no Ramune, no Node.js and no `node_modules`.
 
 !!! note "What `compile` needs"
     `ramune compile` runs in `ramune-toolchain` (part of every release archive) and builds a Go program, so it needs Go 1.27.1 or later on your `PATH`. The first compile downloads Ramune's Go module into Go's module cache. See [Compile to a single binary](cli/compile.md).
