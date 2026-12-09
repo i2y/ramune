@@ -912,6 +912,92 @@ func TestFetchBlobURL(t *testing.T) {
 	`)
 }
 
+// TestWebTextStream covers Body's and Blob's textStream(): the bytes piped
+// through a UTF-8 TextDecoderStream, whatever the Content-Type or the Blob
+// type says, a closed stream for a null body, a TypeError for a body in
+// use, and a stream that errors on a chunk that is not a BufferSource. It
+// does not depend on the globals user code can replace.
+func TestWebTextStream(t *testing.T) {
+	r := newWebFetchRuntime(t)
+	defer r.Close()
+	runWebFetchScript(t, r, `
+		async function readAll(stream) {
+			var reader = stream.getReader(), chunks = [];
+			for (;;) {
+				var item = await reader.read();
+				if (item.done) return chunks;
+				chunks.push(item.value);
+			}
+		}
+		var saved = { TransformStream: TransformStream, TextDecoder: TextDecoder, TextDecoderStream: TextDecoderStream };
+		globalThis.TransformStream = globalThis.TextDecoder = globalThis.TextDecoderStream = function() { throw new Error('replaced'); };
+		try {
+			var bytes = [0xef, 0xbb, 0xbf, 0x68, 0xc3, 0xa9, 0x6c, 0x6c, 0x6f];
+			var res = new Response(new Uint8Array(bytes), { headers: { 'content-type': 'text/plain; charset=utf-16le' } });
+			var stream = res.textStream();
+			check(stream instanceof ReadableStream, 'Response.textStream() is a ReadableStream');
+			// Piping the body disturbs it (ReadableStreamPipeTo).
+			checkEq(res.bodyUsed, true, 'bodyUsed once textStream() pipes the body');
+			checkEq((await readAll(stream)).join(''), 'héllo', 'UTF-8 whatever the charset, BOM removed');
+			checkThrows(TypeError, function() { res.textStream(); }, 'textStream() of a used body');
+
+			var split = new ReadableStream({ start: function(c) {
+				c.enqueue(new Uint8Array([0x61, 0xe2]));
+				c.enqueue(new Uint8Array([0x82]));
+				c.enqueue(new Uint8Array([0xac, 0xf0]));
+				c.close();
+			} });
+			var chunks = await readAll(new Response(split).textStream());
+			checkEq(chunks.join(''), 'a€�', 'characters split across chunks, an incomplete one at the end');
+			check(chunks.every(function(c) { return typeof c === 'string' && c !== ''; }), 'chunks are non-empty strings');
+
+			var empty = await readAll(new Response(null).textStream());
+			checkEq(empty.length, 0, 'null body: a closed stream');
+			var request = new Request('https://example.com/', { method: 'POST', body: 'réq' });
+			checkEq((await readAll(request.textStream())).join(''), 'réq', 'Request.textStream()');
+			var locked = new Response('x');
+			locked.body.getReader();
+			checkThrows(TypeError, function() { locked.textStream(); }, 'textStream() of a locked body');
+
+			var strings = new ReadableStream({ start: function(c) { c.enqueue('not bytes'); c.close(); } });
+			try {
+				await readAll(new Response(strings).textStream());
+				check(false, 'a chunk that is not a BufferSource errors the stream');
+			} catch (e) {
+				check(e instanceof TypeError, 'the error is a TypeError: ' + e);
+			}
+
+			var blob = new Blob(['\ufeffa', new Uint8Array([0xc3]), new Uint8Array([0xa9])], { type: 'text/plain;charset=iso-8859-1' });
+			checkEq((await readAll(blob.textStream())).join(''), 'aé', 'Blob.textStream()');
+			checkEq((await readAll(blob.textStream())).join(''), 'aé', 'Blob.textStream() again');
+			checkEq((await readAll(new Blob([]).textStream())).length, 0, 'empty Blob');
+			checkThrows(TypeError, function() { Blob.prototype.textStream.call({}); }, 'Blob.textStream() brand check');
+		} finally {
+			Object.assign(globalThis, saved);
+		}
+		checkEq(Object.keys(Blob.prototype).join(), 'size,type,slice,stream,text,arrayBuffer,textStream,bytes', 'Blob members in IDL order');
+		checkEq(Response.prototype.textStream.length, 0, 'textStream.length');
+	`)
+
+	// Without NodeCompat or WinterTC there is no TextDecoderStream global,
+	// and textStream() works the same.
+	bare, err := ramune.New(ramune.WithFetch())
+	if err != nil {
+		t.Skipf("runtime not available: %v", err)
+	}
+	defer bare.Close()
+	runWebFetchScript(t, bare, `
+		checkEq(typeof TextDecoderStream, 'undefined', 'no TextDecoderStream global');
+		var reader = new Response('été').textStream().getReader(), text = '';
+		for (;;) {
+			var item = await reader.read();
+			if (item.done) break;
+			text += item.value;
+		}
+		checkEq(text, 'été', 'textStream() without TextDecoderStream');
+	`)
+}
+
 // TestWebBlobDetachedBufferParts checks that a part whose buffer is
 // detached adds no bytes, as getting a copy of the bytes held by a buffer
 // source returns none for a detached buffer.

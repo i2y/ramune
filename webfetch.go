@@ -58,6 +58,7 @@ var callFunction = Function.prototype.call.bind(Function.prototype.call);
 var jsonStringify = JSON.stringify;
 var newFormBoundary = globalThis.__go_form_boundary;
 var utf8DecodeWithoutBOM = internal.utf8DecodeWithoutBOM;
+var utf8DecodeStream = internal.utf8DecodeStream;
 // The realm's Promise, captured before user code runs.
 var PromiseConstructor = Promise;
 var promiseResolve = Promise.resolve.bind(Promise);
@@ -1003,6 +1004,15 @@ function defineBodyMethods(proto, className) {
 			try { return consumeBody(this, kind); }
 			catch (e) { return promiseReject(e); }
 		});
+	});
+	// https://fetch.spec.whatwg.org/#dom-body-textstream
+	defineMethod(proto, 'textStream', 0, function textStream() {
+		var state = bodyStateOf(this, className + ' textStream');
+		if (!state.present) return streams.createClosedStream();
+		if (state.disturbed || streamIsLockedOrDisturbed(state.stream)) {
+			throw new TypeError('Body has already been consumed or is locked');
+		}
+		return utf8DecodeStream(bodyStreamForState(state));
 	});
 }
 

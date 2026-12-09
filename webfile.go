@@ -180,6 +180,15 @@ if (!globalThis.__ramuneWebInternal) {
 }
 var streams = internal.streams;
 if (!streams) throw new Error('Web Streams must be installed before Blob');
+var utf8DecoderAlgorithms = internal.utf8DecoderAlgorithms;
+// The result of stream piped through a new TextDecoderStream set up with
+// UTF-8, which textStream() returns
+// (https://w3c.github.io/FileAPI/#text-stream-method-algo,
+// https://fetch.spec.whatwg.org/#dom-body-textstream).
+function utf8DecodeStream(stream) {
+	var algorithms = utf8DecoderAlgorithms();
+	return streams.pipeThroughNewTransform(stream, algorithms.transform, algorithms.flush);
+}
 // A BlobPart's BufferSource is neither a SharedArrayBuffer nor a view on one
 // (isSharedArrayBuffer, webmessaging.go). A SharedArrayBuffer matches none of
 // the union's buffer types and becomes a string; a view on one converts to
@@ -330,6 +339,10 @@ defineMethod(Blob.prototype, 'arrayBuffer', 0, function arrayBuffer() {
 		var state = blobStateOf(this, 'Blob arrayBuffer');
 		return promiseResolve(copyBytes(state.bytes).buffer);
 	} catch (e) { return promiseReject(e); }
+});
+defineMethod(Blob.prototype, 'textStream', 0, function textStream() {
+	// https://w3c.github.io/FileAPI/#text-stream-method-algo
+	return utf8DecodeStream(streams.createBytesStream(blobStateOf(this, 'Blob textStream').bytes));
 });
 defineMethod(Blob.prototype, 'bytes', 0, function bytes() {
 	try {
@@ -683,6 +696,7 @@ defineMethod(URL, 'revokeObjectURL', 1, revokeObjectURL);
 internal.resolveBlobURL = resolveBlobURL;
 
 internal.utf8Decode = utf8Decode;
+internal.utf8DecodeStream = utf8DecodeStream;
 internal.copyBytes = copyBytes;
 internal.concatBytes = concatBytes;
 internal.usvString = usvString;

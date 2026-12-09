@@ -4881,6 +4881,49 @@ var exports = {};
             setPromiseIsHandledToTrue(promise);
             return identity._readable;
         },
+        // A new ReadableStream, set up and closed
+        // (https://streams.spec.whatwg.org/#readablestream-set-up,
+        // https://streams.spec.whatwg.org/#readablestream-close).
+        createClosedStream: () => {
+            const stream = CreateReadableStream(() => undefined, () => promiseResolvedWith(undefined), () => promiseResolvedWith(undefined));
+            ReadableStreamDefaultControllerClose(stream._readableStreamController);
+            return stream;
+        },
+        // The result of stream piped through
+        // (https://streams.spec.whatwg.org/#readablestream-pipe-through) a
+        // new TransformStream set up with transformAlgorithm and
+        // flushAlgorithm (https://streams.spec.whatwg.org/#transformstream-set-up).
+        // They are given an enqueue function, which enqueues into the
+        // TransformStream: transformAlgorithm(chunk, enqueue),
+        // flushAlgorithm(enqueue).
+        pipeThroughNewTransform: (stream, transformAlgorithm, flushAlgorithm) => {
+            const transform = Object.create(TransformStream.prototype);
+            InitializeTransformStream(transform, promiseResolvedWith(undefined), 1, () => 1, 0, () => 1);
+            const controller = Object.create(TransformStreamDefaultController.prototype);
+            const enqueue = (chunk) => TransformStreamDefaultControllerEnqueue(controller, chunk);
+            const transformAlgorithmWrapper = (chunk) => {
+                try {
+                    transformAlgorithm(chunk, enqueue);
+                }
+                catch (e) {
+                    return promiseRejectedWith(e);
+                }
+                return promiseResolvedWith(undefined);
+            };
+            const flushAlgorithmWrapper = () => {
+                try {
+                    flushAlgorithm(enqueue);
+                }
+                catch (e) {
+                    return promiseRejectedWith(e);
+                }
+                return promiseResolvedWith(undefined);
+            };
+            SetUpTransformStreamDefaultController(transform, controller, transformAlgorithmWrapper, flushAlgorithmWrapper, () => promiseResolvedWith(undefined));
+            const promise = ReadableStreamPipeTo(stream, transform._writable, false, false, false, undefined);
+            setPromiseIsHandledToTrue(promise);
+            return transform._readable;
+        },
         // https://streams.spec.whatwg.org/#writable-stream-abort
         abort: (stream, reason) => WritableStreamAbort(stream, reason),
         // https://streams.spec.whatwg.org/#writable-stream-close

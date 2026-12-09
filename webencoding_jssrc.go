@@ -517,6 +517,37 @@ func webEncodingJSSource(utf8InJS bool) string {
 	setLength(TextEncoder.prototype.encodeInto, 2);
 	installClass('TextDecoder', TextDecoder, 0, ['encoding', 'fatal', 'ignoreBOM', 'decode']);
 	installClass('TextEncoder', TextEncoder, 0, ['encoding', 'encode', 'encodeInto']);
+
+	// The algorithms of a TextDecoderStream set up with UTF-8
+	// (https://encoding.spec.whatwg.org/#set-up-a-text-decoder-stream), for
+	// the objects whose textStream() pipes their bytes through one (Blob,
+	// Body), which the Web Streams installed later run:
+	// transform(chunk, enqueue) decodes and enqueues a chunk, which must be
+	// an AllowSharedBufferSource
+	// (https://encoding.spec.whatwg.org/#decode-and-enqueue-a-chunk), and
+	// flush(enqueue) flushes and enqueues.
+	var decodeMethod = TextDecoder.prototype.decode;
+	var streamOptions = { __proto__: null, stream: true };
+	var webInternal = g.__ramuneWebInternal;
+	if (!webInternal) {
+		webInternal = {};
+		Object.defineProperty(g, '__ramuneWebInternal', {
+			value: webInternal, writable: false, enumerable: false, configurable: true
+		});
+	}
+	webInternal.utf8DecoderAlgorithms = function utf8DecoderAlgorithms() {
+		var decoder = new TextDecoder();
+		return {
+			transform: function(chunk, enqueue) {
+				var text = call(decodeMethod, decoder, requireBufferSource(chunk), streamOptions);
+				if (text !== '') enqueue(text);
+			},
+			flush: function(enqueue) {
+				var text = call(decodeMethod, decoder);
+				if (text !== '') enqueue(text);
+			}
+		};
+	};
 })();
 `
 }

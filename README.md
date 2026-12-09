@@ -1197,7 +1197,7 @@ Ramune implements the [WinterTC Minimum Common Web API](https://min-common-api.p
 | `TextEncoderStream` / `TextDecoderStream` | Supported |
 | `crypto.subtle` | Supported (digest, sign/verify, encrypt/decrypt, importKey/exportKey, deriveBits/deriveKey, wrapKey/unwrapKey), with the [Modern Algorithms](https://wicg.github.io/webcrypto-modern-algos/) draft's encapsulate/decapsulate, getPublicKey and algorithms: ML-KEM-768 and ML-KEM-1024, ML-DSA, the hybrid KEMs, AES-OCB, ChaCha20-Poly1305, SHA-3, cSHAKE, TurboSHAKE, KangarooTwelve, KMAC and Argon2. Not ML-KEM-512, Ed448 or X448, which Go does not implement, nor `SubtleCrypto.supports()` |
 | `crypto.getRandomValues` / `randomUUID` | Supported |
-| `Blob` / `File` / `FormData` | Supported (stream, bytes, slice, MIME normalization) |
+| `Blob` / `File` / `FormData` | Supported (stream, textStream, bytes, slice, MIME normalization) |
 | `URL.createObjectURL` / `revokeObjectURL` | Supported (`blob:` URLs, fetched with `Range` support) |
 | `FileReader` / `ProgressEvent` | Supported |
 | `AbortController` / `AbortSignal` | Supported (timeout, abort, any) |
