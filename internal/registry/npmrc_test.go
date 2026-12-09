@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -120,11 +121,26 @@ func TestNPMConfigAsNpm(t *testing.T) {
 				t.Fatal(err)
 			}
 			sub := func(s string) string { return strings.ReplaceAll(s, "{root}", root) }
-			for f, text := range c.Files {
-				writeNpmrc(t, filepath.Join(root, filepath.FromSlash(f)), sub(text))
+			// gen.js gives npm the prefix root/prefix and its own directory
+			// root/npm, as npm finds them from node and npm-cli.js on Unix.
+			// On Windows the prefix is node.exe's directory, and npm.cmd
+			// runs the npm in node_modules beside it.
+			node := filepath.Join(root, "prefix", "bin", "node")
+			npm := filepath.Join(root, "npm", "bin", "npm-cli.js")
+			builtin := filepath.Join(root, "npm", "npmrc")
+			if runtime.GOOS == "windows" {
+				node = filepath.Join(root, "prefix", "node.exe")
+				npm = filepath.Join(root, "nodejs", "npm.cmd")
+				builtin = filepath.Join(root, "nodejs", "node_modules", "npm", "npmrc")
 			}
-			cli := filepath.Join(root, "npm", "bin", "npm-cli.js")
-			writeNpmrc(t, cli, "")
+			writeNpmrc(t, npm, "")
+			for f, text := range c.Files {
+				p := filepath.Join(root, filepath.FromSlash(f))
+				if f == "npm/npmrc" {
+					p = builtin
+				}
+				writeNpmrc(t, p, sub(text))
+			}
 			dir := filepath.Join(root, filepath.FromSlash(c.Cwd))
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				t.Fatal(err)
@@ -136,9 +152,9 @@ func TestNPMConfigAsNpm(t *testing.T) {
 			lookPath := func(name string) (string, error) {
 				switch name {
 				case "node":
-					return filepath.Join(root, "prefix", "bin", "node"), nil
+					return node, nil
 				case "npm":
-					return cli, nil
+					return npm, nil
 				}
 				return "", exec.ErrNotFound
 			}
