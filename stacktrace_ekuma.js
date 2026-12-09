@@ -51,6 +51,7 @@ var weakMapHas = WeakMap.prototype.has;
 var stringSplit = String.prototype.split;
 var stringSlice = String.prototype.slice;
 var stringIndexOf = String.prototype.indexOf;
+var stringLastIndexOf = String.prototype.lastIndexOf;
 var stringStartsWith = String.prototype.startsWith;
 var stringEndsWith = String.prototype.endsWith;
 var regExpExec = RegExp.prototype.exec;
@@ -74,14 +75,19 @@ function rawStack(error) {
 	return reflectApply(nativeStackGetter, error, []);
 }
 
-// The script name of this script's frames followed by ':', which traces
+// The beginning of the script names of the runtime's scripts that change a
+// realm's built-ins (this script's name up to its last slash,
+// node:internal/ramune/: this one and Object.assign's), whose frames traces
 // leave out as V8's leave out its built-ins. The first frame of the trace
 // is this anonymous function's, `    at <script>:<line>:<column>`.
 var ownLocation = (function () {
 	var lines = reflectApply(stringSplit, rawStack(new ErrorCtor()), ['\n']);
 	var location = lines.length > 1 ? reflectApply(stringSlice, lines[1], [7]) : '';
 	var position = reflectApply(regExpExec, /:\d+:\d+$/, [location]);
-	return position === null ? undefined : reflectApply(stringSlice, location, [0, position.index]) + ':';
+	if (position === null) return undefined;
+	var name = reflectApply(stringSlice, location, [0, position.index]);
+	var slash = reflectApply(stringLastIndexOf, name, ['/']);
+	return slash === -1 ? name + ':' : reflectApply(stringSlice, name, [0, slash + 1]);
 })();
 function isOwnFrame(text) {
 	if (ownLocation === undefined) return false;

@@ -273,37 +273,6 @@ function buildPrimordials() {
 	if (result.SymbolAsyncDispose === undefined && ctx.symbolAsyncDispose !== undefined) result.SymbolAsyncDispose = ctx.symbolAsyncDispose;
 	result.AsyncIteratorPrototype = ctx.asyncIteratorPrototype;
 
-	// Ekuma v0.5.0's Object.assign dereferences a nil prototype when an
-	// empty object whose prototype is null takes the properties of another
-	// object whose prototype is null: storage.(*RealmPart).AssignDataProperties
-	// looks each key up on the target's prototype without checking for none.
-	// lib/internal/http/client.js does that for each request made from a URL
-	// (ObjectAssign({ __proto__: null }, input, options)). On Ekuma the
-	// primordial is ECMA-262's Object.assign, step by step, until the engine
-	// is fixed.
-	if (consoleBackend === 'ekuma') {
-		var engineObjectAssign = result.ObjectAssign;
-		var objectConstructor = result.Object;
-		result.ObjectAssign = function assign(target, source) {
-			// ToObject(target), with the engine's TypeError for null and
-			// undefined.
-			var to = engineObjectAssign(target);
-			for (var i = 1; i < arguments.length; i++) {
-				var nextSource = arguments[i];
-				if (nextSource === undefined || nextSource === null) continue;
-				var from = objectConstructor(nextSource);
-				var keys = reflectOwnKeys(from);
-				for (var k = 0; k < keys.length; k++) {
-					var descriptor = reflectGetOwnPropertyDescriptor(from, keys[k]);
-					// Set(to, key, Get(from, key), true): an assignment in
-					// strict code.
-					if (descriptor !== undefined && descriptor.enumerable) to[keys[k]] = from[keys[k]];
-				}
-			}
-			return to;
-		};
-	}
-
 	function createSafeIterator(factory, next) {
 		class SafeIterator {
 			constructor(iterable) {
