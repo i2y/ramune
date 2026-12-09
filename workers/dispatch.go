@@ -201,11 +201,12 @@ type fetchDispatcher struct {
 	cfg         Config
 	waitUntilMs int64
 	executors   sync.WaitGroup
+	gate        *sync.RWMutex
 }
 
 // newFetchDispatcher returns an http.Handler that runs the cached
 // Workers module's fetch() for every incoming request.
-func newFetchDispatcher(rt *ramune.Runtime, cacheKey string, cfg Config) *fetchDispatcher {
+func newFetchDispatcher(rt *ramune.Runtime, cacheKey string, cfg Config, gate *sync.RWMutex) *fetchDispatcher {
 	waitMs := int64(0)
 	if cfg.WaitUntilTimeout > 0 {
 		waitMs = cfg.WaitUntilTimeout.Milliseconds()
@@ -215,6 +216,7 @@ func newFetchDispatcher(rt *ramune.Runtime, cacheKey string, cfg Config) *fetchD
 		cacheKey:    cacheKey,
 		cfg:         cfg,
 		waitUntilMs: waitMs,
+		gate:        gate,
 	}
 }
 
@@ -248,7 +250,11 @@ func (d *fetchDispatcher) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 		code := buildFetchCode(reqID, r, d.cacheKey, d.waitUntilMs)
+		// The read lock keeps a scheduled dispatch from running
+		// concurrently with this request on the runtime.
+		d.gate.RLock()
 		_, err := d.rt.EvalAsyncWithContext(ctx, code)
+		d.gate.RUnlock()
 		errCh <- err
 		// Ensure the HTTP handler always returns, even if the JS
 		// side forgot to detach (shouldn't happen, but be safe).

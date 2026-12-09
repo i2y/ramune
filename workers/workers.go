@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -228,15 +229,28 @@ func AttachPrepared(rt *ramune.Runtime, p *Prepared, opts ...Option) (http.Handl
 		return nil, fmt.Errorf("workers: persist default export: %w", err)
 	}
 
-	if mod.HasScheduled && mod.Cron != "" {
-		if err := registerScheduled(rt, p.cacheKey, mod.Cron); err != nil {
-			return nil, fmt.Errorf("workers: register scheduled: %w", err)
+	// The mutex serializes scheduled dispatches (write lock) with
+	// requests (read lock) on this runtime.
+	gate := &sync.RWMutex{}
+
+	// Cron schedules run on the workers scheduler: a goroutine that fires
+	// the scheduled handler at each due time while the server is idle,
+	// gated against the runtime's requests. The runtime's own Ramune.cron
+	// only turns while a request waits on I/O, so an idle server's
+	// schedules never fired through it.
+	var scheduler *workerScheduler
+	if mod.HasScheduled {
+		var exprs []string
+		if mod.Cron != "" {
+			exprs = append(exprs, mod.Cron)
 		}
-	}
-	if mod.HasScheduled && len(cfg.ExtraCrons) > 0 {
-		for i, expr := range cfg.ExtraCrons {
-			if err := registerScheduledWithID(rt, p.cacheKey, expr, fmt.Sprintf("workers:%s:extra:%d", p.cacheKey, i)); err != nil {
-				return nil, fmt.Errorf("workers: register extra cron[%d] %q: %w", i, expr, err)
+		exprs = append(exprs, cfg.ExtraCrons...)
+		if len(exprs) > 0 {
+			if err := rt.Exec(scheduledDispatchJS); err != nil {
+				return nil, fmt.Errorf("workers: install scheduled dispatch: %w", err)
+			}
+			if scheduler, err = newWorkerScheduler(rt, p.cacheKey, exprs, gate); err != nil {
+				return nil, fmt.Errorf("workers: register scheduled: %w", err)
 			}
 		}
 	}
@@ -248,9 +262,13 @@ func AttachPrepared(rt *ramune.Runtime, p *Prepared, opts ...Option) (http.Handl
 	}
 
 	if !mod.HasFetch {
-		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, "workers: module has no fetch handler", http.StatusNotImplemented)
-		}), nil
+		return &workerHandler{
+			mux:       http.NewServeMux(),
+			dispatch:  nil,
+			cfg:       cfg,
+			scheduler: scheduler,
+			noFetch:   true,
+		}, nil
 	}
 
 	route := strings.TrimSpace(mod.Route)
@@ -258,10 +276,10 @@ func AttachPrepared(rt *ramune.Runtime, p *Prepared, opts ...Option) (http.Handl
 		route = "/"
 	}
 
-	dispatch := newFetchDispatcher(rt, p.cacheKey, cfg)
+	dispatch := newFetchDispatcher(rt, p.cacheKey, cfg, gate)
 	mux := http.NewServeMux()
 	mux.Handle(route, dispatch)
-	return &workerHandler{mux: mux, dispatch: dispatch, cfg: cfg}, nil
+	return &workerHandler{mux: mux, dispatch: dispatch, cfg: cfg, scheduler: scheduler}, nil
 }
 
 // workerHandler is the http.Handler returned by AttachPrepared. It
@@ -274,10 +292,12 @@ func AttachPrepared(rt *ramune.Runtime, p *Prepared, opts ...Option) (http.Handl
 // success. It does NOT close the Ramune runtime itself — the caller
 // retains ownership of rt.Close().
 type workerHandler struct {
-	mux      *http.ServeMux
-	dispatch *fetchDispatcher
-	cfg      Config
-	closed   atomic.Bool
+	mux       *http.ServeMux
+	dispatch  *fetchDispatcher
+	cfg       Config
+	scheduler *workerScheduler
+	noFetch   bool
+	closed    atomic.Bool
 }
 
 // ServeHTTP implements http.Handler. Returns 503 once Close has been
@@ -285,6 +305,10 @@ type workerHandler struct {
 func (h *workerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.closed.Load() {
 		http.Error(w, "workers: handler draining", http.StatusServiceUnavailable)
+		return
+	}
+	if h.noFetch {
+		http.Error(w, "workers: module has no fetch handler", http.StatusNotImplemented)
 		return
 	}
 	h.mux.ServeHTTP(w, r)
@@ -298,6 +322,12 @@ func (h *workerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // around their own context and call rt.Close when it expires.
 func (h *workerHandler) Close() error {
 	if !h.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	if h.scheduler != nil {
+		h.scheduler.stop()
+	}
+	if h.dispatch == nil {
 		return nil
 	}
 	budget := h.cfg.WaitUntilTimeout
