@@ -69,63 +69,65 @@ Ramune の Web API の実装は、[Web Platform Tests](https://github.com/web-pl
 make test-wpt   # WPT の準拠テストを実行する
 ```
 
-ランナーは、下の表のカテゴリにある `.any.js` のテスト（`.https` と idlharness のテストを含む）を 1 つずつ、WinterTC と Node.js の API を備えたランタイムに読み込みます。サブテストはすべて数え、読み込めなかったテストや、最後まで終わらなかったテストは失敗として扱います。**表の数値は、既定のエンジンである Ekuma のものです。** JavaScriptCore では、62561 のサブテストのうち 55365 が通ります（88.5%）。JavaScriptCore が通り、Ekuma が落とすのは次のテストです。
+ランナーは、下の表のカテゴリにある `.any.js` のテスト（`.https` と idlharness のテストを含む）を 1 つずつ、WinterTC と Node.js の API を備えたランタイムに読み込みます。サブテストはすべて数え、読み込めなかったテストや、最後まで終わらなかったテストは失敗として扱います。**表の数値は、既定のエンジンである Ekuma のものです。** JavaScriptCore では、62736 のサブテストのうち 59099 が通ります（94.2%）。JavaScriptCore が通り、Ekuma が落とすのは次のテストです。
 
 - WebAssembly の共有メモリを必要とする compression、scripting、WebAssembly のテスト
 - そのほかの WebAssembly のテスト（JS String Builtins、JS Promise Integration、例外処理の `Tag` と `Exception`、リサイズできるバッファ、wazero が拒否する空のモジュール名からの import）
 - 変更できないグローバルプロトタイプを必要とするテスト 1 つ
 
-逆に、JavaScriptCore が落とすテストのうち 4 つは Ekuma が通ります。WebAssembly のガベージコレクションの提案を対象にしたテストのうち 3 つは、Ekuma ではアサーションを 1 つも実行しないので、数に入れていません。
+逆に、JavaScriptCore が落とすサブテストのうち 7 つは Ekuma が通ります。WebAssembly のガベージコレクションの提案を対象にしたテストのうち 3 つは、Ekuma ではアサーションを 1 つも実行しないので、数に入れていません。
 
 残りの失敗の多くは、次のいくつかに分けられます。
 
-- 草案の `.tentative` テスト：WebCryptoAPI の失敗 5978 件すべて（Modern Algorithms の草案、Ed448、X448）と、WebAssembly の失敗の半分（ESM との統合、型のリフレクション、共有メモリ、例外処理）がこれに当たります。
+- Go が実装していない WebCrypto のアルゴリズム Ed448 と X448（WebCryptoAPI のサブテスト 1836 件）と、Modern Algorithms の草案の `SubtleCrypto.supports()`（351 件）：Ramune はまだ `supports()` を持っていません。
+- 草案の `.tentative` テスト：WebAssembly の失敗の半分（ESM との統合、型のリフレクション、共有メモリ、例外処理）と、WebSocketStream（websockets のサブテスト 66 件）がこれに当たります。
 - Blob と File の type を MIME タイプとして解析すること（mimesniff）：File API はこれを採用していません（[w3c/FileAPI#43](https://github.com/w3c/FileAPI/issues/43)）。
 - 禁止リクエストヘッダー（fetch/api/headers の大半）と HTTP キャッシュ（fetch/api/request の大半）：サーバーのランタイムは禁止リクエストヘッダーを制限せず、`fetch()` は HTTP キャッシュを持ちません。
 - `XMLHttpRequest`、Web Worker、共有の `WebAssembly.Memory` から作る `SharedArrayBuffer`：ここではどちらのエンジンも対応していません。
 - 同梱の urlpattern-polyfill より新しい URLPattern の機能。
-- タイマーのハンドル：Node.js の API があると、`setTimeout` と `setInterval` は Node.js や Bun と同じく、数値ではなく Node の `Timeout` オブジェクトを返します（webidl のサブテスト 1 つ）。
+- Ramune が Node.js の API とともに保っている Node.js の振る舞い：`setTimeout` と `setInterval` は Node.js や Bun と同じく、数値ではなく Node の `Timeout` オブジェクトを返します（webidl のサブテスト 1 つ）。0 ms のタイムアウトは Node.js と同じく 1 ms 待ちます（timers のサブテスト 1 つ）。`MessagePort` は、自身か対になるポートが閉じると、worker_threads のポートと同じく `close` イベントを発火します（webmessaging のサブテスト 2 つ）。
+- Unicode 18 で割り当てられた符号位置を含むドメイン名（url のサブテスト 7 つ）：Go の IDNA の表は Unicode 17 のものです。
 
 | カテゴリ | 成功 | サブテスト | 成功率 |
 |----------|-----:|-----------:|-------:|
-| encoding | 11692 | 11790 | 99.2% |
-| url | 4818 | 4818 | 100% |
-| urlpattern | 757 | 809 | 93.6% |
+| encoding | 11899 | 12165 | 97.8% |
+| url | 5071 | 5078 | 99.9% |
+| urlpattern | 761 | 815 | 93.4% |
 | dom/abort | 35 | 35 | 100% |
 | dom/events | 41 | 41 | 100% |
-| dom (idlharness) | 219 | 219 | 100% |
+| dom (idlharness) | 220 | 220 | 100% |
 | web-locks | 114 | 119 | 95.8% |
-| compression | 320 | 336 | 95.2% |
-| streams | 1404 | 1416 | 99.2% |
-| webmessaging | 53 | 58 | 91.4% |
-| FileAPI | 523 | 555 | 94.2% |
-| hr-time | 34 | 36 | 94.4% |
-| performance-timeline | 98 | 100 | 98.0% |
-| resource-timing | 82 | 86 | 95.3% |
+| compression | 322 | 339 | 95.0% |
+| streams | 1410 | 1422 | 99.2% |
+| webmessaging | 64 | 70 | 91.4% |
+| FileAPI | 575 | 607 | 94.7% |
+| hr-time | 35 | 38 | 92.1% |
+| performance-timeline | 100 | 101 | 99.0% |
+| resource-timing | 82 | 92 | 89.1% |
 | user-timing | 117 | 117 | 100% |
 | html/webappapis/atob | 380 | 380 | 100% |
-| html/webappapis/timers | 10 | 10 | 100% |
+| html/webappapis/timers | 12 | 13 | 92.3% |
 | html/webappapis/microtask-queuing | 6 | 6 | 100% |
-| html/webappapis/structured-clone | 133 | 134 | 99.3% |
+| html/webappapis/structured-clone | 133 | 136 | 97.8% |
 | html/webappapis/scripting | 5 | 9 | 55.6% |
 | html/webappapis/system-state-and-capabilities | 7 | 12 | 58.3% |
-| html/infrastructure/safe-passing-of-structured-data | 133 | 134 | 99.3% |
-| fetch/api/headers | 178 | 286 | 62.2% |
-| fetch/api/request | 296 | 427 | 69.3% |
+| html/infrastructure/safe-passing-of-structured-data | 133 | 136 | 97.8% |
+| fetch/api/headers | 182 | 293 | 62.1% |
+| fetch/api/request | 296 | 429 | 69.0% |
 | fetch/api/response | 229 | 231 | 99.1% |
-| fetch/api/body | 23 | 23 | 100% |
-| fetch/api (idlharness) | 149 | 150 | 99.3% |
+| fetch/api/body | 37 | 37 | 100% |
+| fetch/api (idlharness) | 153 | 154 | 99.4% |
 | fetch/data-urls | 154 | 154 | 100% |
-| fetch/range | 33 | 36 | 91.7% |
-| xhr/formdata | 39 | 39 | 100% |
-| mimesniff/mime-types | 1294 | 1898 | 68.2% |
+| fetch/range | 41 | 44 | 93.2% |
+| xhr/formdata | 40 | 40 | 100% |
+| mimesniff/mime-types | 1297 | 1904 | 68.1% |
 | console | 51 | 51 | 100% |
-| webidl | 296 | 303 | 97.7% |
-| wasm/jsapi | 1018 | 1163 | 87.5% |
-| wasm/webapi | 280 | 284 | 98.6% |
-| WebCryptoAPI | 29989 | 35967 | 83.4% |
-| websockets | 227 | 294 | 77.2% |
-| **合計** | **55237** | **62526** | **88.3%** |
+| webidl | 302 | 311 | 97.1% |
+| wasm/jsapi | 1018 | 1172 | 86.9% |
+| wasm/webapi | 282 | 288 | 97.9% |
+| WebCryptoAPI | 33135 | 35327 | 93.8% |
+| websockets | 233 | 308 | 75.6% |
+| **合計** | **58972** | **62694** | **94.1%** |
 
 実行には WPT のチェックアウト（`test/wpt/`）が必要です。準備の手順は `make test-wpt` の出力に表示されます。
 

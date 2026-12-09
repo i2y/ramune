@@ -69,57 +69,59 @@ Ramune's Web API implementations are validated against the [Web Platform Tests](
 make test-wpt   # run WPT conformance tests
 ```
 
-The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. **The table's numbers are for Ekuma, the default backend.** For JavaScriptCore, the total is 55365 passed of 62561 subtests (88.5%). Ekuma fails the compression, scripting and WebAssembly tests that need a shared WebAssembly memory, more WebAssembly tests (JS string builtins, JS promise integration, exception handling's `Tag` and `Exception`, resizable buffers, and imports with an empty module name, which wazero rejects), and the one that needs an immutable global prototype, all of which JavaScriptCore passes, and passes four that JavaScriptCore fails. Three tests of WebAssembly's garbage collection proposal run no assertions on Ekuma and are not counted.
+The runner loads each `.any.js` test of the categories below (`.https` and idlharness tests included) in a runtime with WinterTC and Node.js APIs, and counts every subtest: one that fails to load, or never finishes, counts as failed. **The table's numbers are for Ekuma, the default backend.** For JavaScriptCore, the total is 59099 passed of 62736 subtests (94.2%). Ekuma fails the compression, scripting and WebAssembly tests that need a shared WebAssembly memory, more WebAssembly tests (JS string builtins, JS promise integration, exception handling's `Tag` and `Exception`, resizable buffers, and imports with an empty module name, which wazero rejects), and the one that needs an immutable global prototype, all of which JavaScriptCore passes, and passes seven subtests that JavaScriptCore fails. Three tests of WebAssembly's garbage collection proposal run no assertions on Ekuma and are not counted.
 
 Most of the remaining failures fall into a few groups:
 
-- `.tentative` tests of drafts: all 5978 WebCryptoAPI failures (the Modern Algorithms draft, Ed448 and X448), and half of the WebAssembly failures (ESM integration, type reflection, shared memory, exception handling).
+- WebCrypto algorithms that Go does not implement, Ed448 and X448 (1836 WebCryptoAPI subtests), and `SubtleCrypto.supports()` of the Modern Algorithms draft (351), which Ramune does not have yet.
+- `.tentative` tests of drafts: half of the WebAssembly failures (ESM integration, type reflection, shared memory, exception handling), and WebSocketStream (66 websockets subtests).
 - Blob and File types parsed as MIME types (mimesniff), which the File API has not adopted ([w3c/FileAPI#43](https://github.com/w3c/FileAPI/issues/43)).
 - Forbidden request headers, which a server runtime does not restrict (most of fetch/api/headers), and the HTTP cache, which `fetch()` does not keep (most of fetch/api/request).
 - `XMLHttpRequest`, workers, and `SharedArrayBuffer` made from shared `WebAssembly.Memory`, which neither engine supports here.
 - URLPattern features newer than the bundled urlpattern-polyfill.
-- Timer handles: with the Node.js APIs, `setTimeout` and `setInterval` return Node's `Timeout` objects rather than numbers, as in Node.js and Bun (one webidl subtest).
+- Node.js behavior that Ramune keeps with the Node.js APIs: `setTimeout` and `setInterval` return Node's `Timeout` objects rather than numbers, as in Node.js and Bun (one webidl subtest); a 0 ms timeout waits 1 ms, as in Node.js (one timers subtest); and a `MessagePort` fires `close` when it or its entangled port closes, as worker_threads ports do (two webmessaging subtests).
+- Domain names with code points that Unicode 18 assigned (seven url subtests): Go's IDNA tables are Unicode 17's.
 
 | Category | Passed | Subtests | Pass rate |
 |----------|-------:|---------:|----------:|
-| encoding | 11692 | 11790 | 99.2% |
-| url | 4818 | 4818 | 100% |
-| urlpattern | 757 | 809 | 93.6% |
+| encoding | 11899 | 12165 | 97.8% |
+| url | 5071 | 5078 | 99.9% |
+| urlpattern | 761 | 815 | 93.4% |
 | dom/abort | 35 | 35 | 100% |
 | dom/events | 41 | 41 | 100% |
-| dom (idlharness) | 219 | 219 | 100% |
+| dom (idlharness) | 220 | 220 | 100% |
 | web-locks | 114 | 119 | 95.8% |
-| compression | 320 | 336 | 95.2% |
-| streams | 1404 | 1416 | 99.2% |
-| webmessaging | 53 | 58 | 91.4% |
-| FileAPI | 523 | 555 | 94.2% |
-| hr-time | 34 | 36 | 94.4% |
-| performance-timeline | 98 | 100 | 98.0% |
-| resource-timing | 82 | 86 | 95.3% |
+| compression | 322 | 339 | 95.0% |
+| streams | 1410 | 1422 | 99.2% |
+| webmessaging | 64 | 70 | 91.4% |
+| FileAPI | 575 | 607 | 94.7% |
+| hr-time | 35 | 38 | 92.1% |
+| performance-timeline | 100 | 101 | 99.0% |
+| resource-timing | 82 | 92 | 89.1% |
 | user-timing | 117 | 117 | 100% |
 | html/webappapis/atob | 380 | 380 | 100% |
-| html/webappapis/timers | 10 | 10 | 100% |
+| html/webappapis/timers | 12 | 13 | 92.3% |
 | html/webappapis/microtask-queuing | 6 | 6 | 100% |
-| html/webappapis/structured-clone | 133 | 134 | 99.3% |
+| html/webappapis/structured-clone | 133 | 136 | 97.8% |
 | html/webappapis/scripting | 5 | 9 | 55.6% |
 | html/webappapis/system-state-and-capabilities | 7 | 12 | 58.3% |
-| html/infrastructure/safe-passing-of-structured-data | 133 | 134 | 99.3% |
-| fetch/api/headers | 178 | 286 | 62.2% |
-| fetch/api/request | 296 | 427 | 69.3% |
+| html/infrastructure/safe-passing-of-structured-data | 133 | 136 | 97.8% |
+| fetch/api/headers | 182 | 293 | 62.1% |
+| fetch/api/request | 296 | 429 | 69.0% |
 | fetch/api/response | 229 | 231 | 99.1% |
-| fetch/api/body | 23 | 23 | 100% |
-| fetch/api (idlharness) | 149 | 150 | 99.3% |
+| fetch/api/body | 37 | 37 | 100% |
+| fetch/api (idlharness) | 153 | 154 | 99.4% |
 | fetch/data-urls | 154 | 154 | 100% |
-| fetch/range | 33 | 36 | 91.7% |
-| xhr/formdata | 39 | 39 | 100% |
-| mimesniff/mime-types | 1294 | 1898 | 68.2% |
+| fetch/range | 41 | 44 | 93.2% |
+| xhr/formdata | 40 | 40 | 100% |
+| mimesniff/mime-types | 1297 | 1904 | 68.1% |
 | console | 51 | 51 | 100% |
-| webidl | 296 | 303 | 97.7% |
-| wasm/jsapi | 1018 | 1163 | 87.5% |
-| wasm/webapi | 280 | 284 | 98.6% |
-| WebCryptoAPI | 29989 | 35967 | 83.4% |
-| websockets | 227 | 294 | 77.2% |
-| **Total** | **55237** | **62526** | **88.3%** |
+| webidl | 302 | 311 | 97.1% |
+| wasm/jsapi | 1018 | 1172 | 86.9% |
+| wasm/webapi | 282 | 288 | 97.9% |
+| WebCryptoAPI | 33135 | 35327 | 93.8% |
+| websockets | 233 | 308 | 75.6% |
+| **Total** | **58972** | **62694** | **94.1%** |
 
 WPT checkout is required (`test/wpt/`). See `make test-wpt` output for setup instructions.
 
