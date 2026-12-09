@@ -587,6 +587,8 @@ func (b *builder) place(e *edge, dep *node) {
 		}
 		b.warn("could not place the %s %s@%s of %s: found %s, which conflicts", kind, name, e.spec, describe(e.from), found)
 	case placeKeep:
+		// What the kept node makes a needless copy below goes.
+		b.pruneDedupable(target, true, b.explicitEdge(e))
 	case placeOK:
 		// A package that would nest inside an ancestor of the same
 		// package and version is a link to that ancestor.
@@ -599,12 +601,161 @@ func (b *builder) place(e *edge, dep *node) {
 			}
 		}
 		b.t.attach(dep, target)
+		b.dedupeAfterPlace(e, dep, target)
 		b.afterPlace(e, dep, false)
 	case placeReplace:
-		b.t.replace(target.children[name], dep)
+		old := target.children[name]
+		oldDeps := b.oldDeps(old, dep)
+		b.t.replace(old, dep)
+		b.pruneForReplacement(dep, oldDeps)
+		b.dedupeAfterPlace(e, dep, target)
 		b.afterPlace(e, dep, true)
-		b.prune()
 	}
+}
+
+// oldDeps is the start of PlaceDep#replaceOldDep: the nodes old's
+// dependencies that dep does not have resolve to, with what only they
+// need.
+func (b *builder) oldDeps(old, dep *node) []*node {
+	var out []*node
+	for _, name := range old.edgeNames {
+		if _, ok := dep.edges[name]; ok || old.bundled(name) {
+			continue
+		}
+		to := resolve(old, name)
+		if to == nil {
+			continue
+		}
+		for d := range b.gatherDepSet([]*node{to}, func(e *edge, n *node) bool { return n != to }) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// pruneForReplacement is PlaceDep#pruneForReplacement: what the new node's
+// invalid dependencies and the old node's own ones resolve to goes, but
+// for what other nodes validly depend on.
+func (b *builder) pruneForReplacement(n *node, oldDeps []*node) {
+	var invalid []*node
+	for _, name := range n.edgeNames {
+		if n.bundled(name) {
+			continue
+		}
+		if to := resolve(n, name); to != nil && !valid(n.edges[name]) {
+			invalid = append(invalid, to)
+		}
+	}
+	for _, d := range oldDeps {
+		for x := range b.gatherDepSet([]*node{d}, func(e *edge, to *node) bool { return to != d && valid(e) }) {
+			invalid = append(invalid, x)
+		}
+	}
+	set := b.gatherDepSet(invalid, func(e *edge, to *node) bool { return e.from != n && to != n && valid(e) })
+	gone := make([]*node, 0, len(set))
+	for d := range set {
+		gone = append(gone, d)
+	}
+	sort.Slice(gone, func(i, j int) bool { return localeCompare(gone[i].location(), gone[j].location()) < 0 })
+	for _, d := range gone {
+		if !d.detached {
+			b.t.detach(d)
+		}
+	}
+}
+
+// dedupeAfterPlace is the end of PlaceDep's placement: the copies of the
+// package below the new node's place that it, or another one, can stand
+// in for go.
+func (b *builder) dedupeAfterPlace(e *edge, placed, target *node) {
+	explicit := b.explicitEdge(e)
+	if valid(e) {
+		if to := resolve(e.from, e.name); to != nil && to != placed {
+			b.pruneDedupable(to, false, explicit)
+		}
+	}
+	var named []*node
+	b.t.walk(target, func(n *node) {
+		if n.name == e.name && !n.isRoot {
+			named = append(named, n)
+		}
+	})
+	for _, n := range named {
+		if n.detached {
+			continue
+		}
+		b.pruneDedupable(n, false, explicit)
+		if !n.detached {
+			for _, kid := range sortedChildren(n) {
+				b.pruneDedupable(kid, false, explicit)
+			}
+		}
+	}
+}
+
+// pruneDedupable is PlaceDep#pruneDedupable: n goes, with what only it
+// needs, when canDedupe says the node its grandparent resolves can stand
+// in for it; else, when descend is set, the same for the nodes below it.
+func (b *builder) pruneDedupable(n *node, descend, explicit bool) {
+	if n.detached && !n.isRoot {
+		return
+	}
+	if b.canDedupe(n, explicit) {
+		set := b.gatherDepSet([]*node{n}, func(e *edge, to *node) bool { return to != n && valid(e) })
+		gone := make([]*node, 0, len(set))
+		for d := range set {
+			gone = append(gone, d)
+		}
+		sort.Slice(gone, func(i, j int) bool { return localeCompare(gone[i].location(), gone[j].location()) < 0 })
+		for _, d := range gone {
+			if !d.detached {
+				b.t.detach(d)
+			}
+		}
+		return
+	}
+	if descend {
+		for _, c := range sortedChildren(n) {
+			b.pruneDedupable(c, true, explicit)
+		}
+	}
+}
+
+// canDedupe is Arborist's Node#canDedupe (without a preference to dedupe):
+// a node below a top-level one can go when nothing depends on it, or when
+// the node its grandparent resolves is the same package, or can replace
+// it and has the same version or a greater one, or an explicit request
+// placed it.
+func (b *builder) canDedupe(n *node, explicit bool) bool {
+	if n.isRoot || n.parent == nil || n.parent.isRoot {
+		return false
+	}
+	if len(b.t.edgesIn(n)) == 0 {
+		return true
+	}
+	other := resolve(n.parent.parent, n.name)
+	if other == nil {
+		return false
+	}
+	if other.matches(n) {
+		return true
+	}
+	if !b.canReplace(other, n) {
+		return false
+	}
+	ov, err := parseVersion(other.version(), false)
+	if err != nil {
+		return false
+	}
+	nv, err := parseVersion(n.version(), false)
+	if err != nil {
+		return false
+	}
+	c := compareVersions(ov, nv)
+	if c == 0 || c > 0 {
+		return true
+	}
+	return explicit
 }
 
 func describe(n *node) string {

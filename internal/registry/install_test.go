@@ -533,6 +533,83 @@ func TestInstallReplacesChangedVersion(t *testing.T) {
 	}
 }
 
+// The layouts of the next two tests are npm 11.21.3's for the same steps
+// from the same fake registry.
+
+func TestInstallDedupesAfterReplacingAtTheRoot(t *testing.T) {
+	r := newFakeRegistry(t)
+	r.add("x", "1.0.0", &fakePkg{deps: map[string]string{"c": "1.0.0"}})
+	r.add("x", "2.0.0", &fakePkg{deps: map[string]string{"c": "^2.0.0"}})
+	r.add("y", "1.0.0", &fakePkg{deps: map[string]string{"c": "2.0.0"}})
+	r.add("c", "1.0.0", nil)
+	r.add("c", "2.0.0", nil)
+	dir := writeProject(t, `{"dependencies": {"x": "1.0.0", "y": "1.0.0"}}`)
+	install(t, Options{Dir: dir})
+	wantLayout(t, dir, map[string]string{
+		"node_modules/c":                "c@1.0.0",
+		"node_modules/x":                "x@1.0.0",
+		"node_modules/y":                "y@1.0.0",
+		"node_modules/y/node_modules/c": "c@2.0.0",
+	})
+	// x@2 needs c@2, which replaces c@1 at the root; the copy under y is
+	// then the same package, and goes.
+	os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"dependencies": {"x": "2.0.0", "y": "1.0.0"}}`), 0o644)
+	install(t, Options{Dir: dir})
+	wantLayout(t, dir, map[string]string{
+		"node_modules/c": "c@2.0.0",
+		"node_modules/x": "x@2.0.0",
+		"node_modules/y": "y@1.0.0",
+	})
+}
+
+// A package that replaces another takes the packages only the old one
+// needed out of the tree at once, as npm's PlaceDep does, so what the new
+// one needs can go where they were: an older version, which cannot replace
+// a newer one above the place it must nest in, would else nest.
+func TestInstallReplacementPrunesWhatOnlyTheOldVersionNeeded(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		pkgs          map[string]map[string]string
+		before, after string
+		want          map[string]string
+	}{{
+		// b@2, which a@2 needed and a@1 does not accept.
+		name:   "an invalid dependency",
+		pkgs:   map[string]map[string]string{"a@1.0.0": {"b": "1.0.0"}, "a@2.0.0": {"b": "2.0.0"}, "b@1.0.0": nil, "b@2.0.0": nil},
+		before: `{"dependencies": {"a": "2.0.0"}}`,
+		after:  `{"dependencies": {"a": "1.0.0"}}`,
+		want:   map[string]string{"node_modules/a": "a@1.0.0", "node_modules/b": "b@1.0.0"},
+	}, {
+		// c@2, which a@2 needed and a@1 does not depend on: d's c@1 takes
+		// its place.
+		name:   "a dependency of the old version only",
+		pkgs:   map[string]map[string]string{"a@1.0.0": {"d": "1.0.0"}, "a@2.0.0": {"c": "2.0.0"}, "d@1.0.0": {"c": "1.0.0"}, "c@1.0.0": nil, "c@2.0.0": nil},
+		before: `{"dependencies": {"a": "2.0.0"}}`,
+		after:  `{"dependencies": {"a": "1.0.0"}}`,
+		want:   map[string]string{"node_modules/a": "a@1.0.0", "node_modules/c": "c@1.0.0", "node_modules/d": "d@1.0.0"},
+	}, {
+		// e still needs b@2, which stays; a@1's b@1 nests.
+		name:   "a dependency another package needs",
+		pkgs:   map[string]map[string]string{"a@1.0.0": {"b": "1.0.0"}, "a@2.0.0": {"b": "2.0.0"}, "e@1.0.0": {"b": "^2.0.0"}, "b@1.0.0": nil, "b@2.0.0": nil},
+		before: `{"dependencies": {"a": "2.0.0", "e": "1.0.0"}}`,
+		after:  `{"dependencies": {"a": "1.0.0", "e": "1.0.0"}}`,
+		want:   map[string]string{"node_modules/a": "a@1.0.0", "node_modules/a/node_modules/b": "b@1.0.0", "node_modules/b": "b@2.0.0", "node_modules/e": "e@1.0.0"},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newFakeRegistry(t)
+			for id, deps := range tc.pkgs {
+				name, version, _ := strings.Cut(id, "@")
+				r.add(name, version, &fakePkg{deps: deps})
+			}
+			dir := writeProject(t, tc.before)
+			install(t, Options{Dir: dir})
+			os.WriteFile(filepath.Join(dir, "package.json"), []byte(tc.after), 0o644)
+			install(t, Options{Dir: dir})
+			wantLayout(t, dir, tc.want)
+		})
+	}
+}
+
 func TestInstallKeepsVersion1LockfilePins(t *testing.T) {
 	r := newFakeRegistry(t)
 	r.add("a", "1.0.0", nil)
