@@ -132,7 +132,7 @@ $ ramune version
 
 | | Ekuma | JavaScriptCore |
 |---|---|---|
-| `Intl` | Ekuma の `intl` パッケージ。CLDR のすべてのロケールのデータを持ち、バイナリが約 9 MB 増える | JavaScriptCore 自身のもの |
+| `Intl` | Ekuma の `intl` パッケージ。CLDR のすべてのロケールのデータを持ち、バイナリが約 9 MB 増える。`-tags nointl` で外せる（そのときは `Intl` が未定義になる） | JavaScriptCore 自身のもの |
 | WebAssembly | 数十倍遅い（インタプリタ）。共有メモリも `Memory.prototype.toResizableBuffer()` もない | JavaScriptCore 自身のもの。JIT あり |
 | `ResourceLimits` | 効くのは `MaxExecutionTime` だけ。メモリ、スタック、GC の制限は無視される | 無視される |
 | `EvalWithContext` | コンテキストが終わると、実行中のスクリプトを止める | スクリプトの開始前にだけコンテキストを確かめる |

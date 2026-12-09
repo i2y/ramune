@@ -132,7 +132,7 @@ Most code runs the same on both. These are the differences you can notice:
 
 | | Ekuma | JavaScriptCore |
 |---|---|---|
-| `Intl` | Ekuma's `intl` package, with the data of every CLDR locale; it adds about 9 MB to a binary | JavaScriptCore's own |
+| `Intl` | Ekuma's `intl` package, with the data of every CLDR locale; it adds about 9 MB to a binary, and `-tags nointl` leaves it out (`Intl` is then undefined) | JavaScriptCore's own |
 | WebAssembly | Tens of times slower (an interpreter); no shared memories and no `Memory.prototype.toResizableBuffer()` | JavaScriptCore's own, with its JIT |
 | `ResourceLimits` | Enforces `MaxExecutionTime` only; memory, stack and GC limits are ignored | Ignored |
 | `EvalWithContext` | Stops a running script when the context ends | Checks the context only before the script starts |
