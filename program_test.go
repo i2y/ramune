@@ -206,3 +206,127 @@ setTimeout(() => { globalThis.__result = String(v + 1); }, 1);
 		t.Fatalf("globalThis.__result = %q, want %q", got, "42")
 	}
 }
+
+// An ES module entry is a module of the loader: each frame names the module
+// it is in, by the module's file URL.
+func TestRunFileESMEntryStackFramesNameTheirModules(t *testing.T) {
+	got, dir := runFileImportMeta(t, "entry.mjs", map[string]string{
+		"entry.mjs": `import { helper } from "./lib.mjs";
+function main() { helper(); }
+main();
+`,
+		"lib.mjs": `export function helper() {
+	globalThis.__result = new Error("here").stack;
+}
+`,
+	})
+	helperFrame := "at helper (" + fileURL(filepath.Join(dir, "lib.mjs")) + ":"
+	mainFrame := "at main (" + fileURL(filepath.Join(dir, "entry.mjs")) + ":"
+	jscHelperFrame := "helper@" + fileURL(filepath.Join(dir, "lib.mjs")) + ":"
+	jscMainFrame := "main@" + fileURL(filepath.Join(dir, "entry.mjs")) + ":"
+	helperOK := strings.Contains(got, helperFrame) || strings.Contains(got, jscHelperFrame)
+	mainOK := strings.Contains(got, mainFrame) || strings.Contains(got, jscMainFrame)
+	if !helperOK || !mainOK {
+		t.Fatalf("stack =\n%s\nwant helper and main frames in lib.mjs and entry.mjs", got)
+	}
+}
+
+// A cycle back to an ES module entry sees its live bindings, as in Node.
+func TestRunFileESMEntryCycleLiveBindings(t *testing.T) {
+	runFileExpectGlobal(t, "entry.mjs", map[string]string{
+		"entry.mjs": `import { b, readEntry } from "./b.mjs";
+export let a = "initial";
+const before = b();
+a = "updated";
+globalThis.__result = before + " / " + readEntry();
+`,
+		"b.mjs": `import { a } from "./entry.mjs";
+export function b() { return "b sees " + a; }
+export function readEntry() { return "b later sees " + a; }
+`,
+	}, "b sees initial / b later sees updated")
+}
+
+// Importing the entry from inside its graph returns the entry's module and
+// namespace. A CommonJS module it imports has no main module.
+func TestRunFileESMEntrySelfImportAndNoCommonJSMain(t *testing.T) {
+	runFileExpectGlobal(t, "entry.mjs", map[string]string{
+		"entry.mjs": `import "./child.cjs";
+export const n = 42;
+export const meta = import.meta;
+import("./entry.mjs").then((dynamic) => {
+	import("./entry.mjs").then((again) => {
+		globalThis.__result = [again === dynamic, dynamic.n === n, dynamic.meta.main, globalThis.__main].join();
+	});
+});
+`,
+		"child.cjs": `globalThis.__main = String(require.main) + "/" + String(process.mainModule);
+`,
+	}, "true,true,true,undefined/undefined")
+}
+
+// The self-import cycle of an entry with top-level await never settles. The
+// warning is Node's: the file URL, the pending await's line and source, and
+// a caret under await.
+func TestRunFileESMEntryUnsettledTopLevelAwaitWarning(t *testing.T) {
+	source := `export const n = Math.random();
+const again = await import("./entry.mjs");
+console.log("same module:", again.n === n, "main:", import.meta.main);
+`
+	probe := newOrSkip(t)
+	if err := probe.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var stderr strings.Builder
+	rt, err := ramune.New(ramune.NodeCompat(), ramune.WithStderr(&stderr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	dir := writeRunFileFixtures(t, map[string]string{"entry.mjs": source})
+	if err := ramune.RunFile(rt, filepath.Join(dir, "entry.mjs"), ramune.RunFileOptions{}); err != nil {
+		t.Fatalf("RunFile: %v", err)
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "Warning: Detected unsettled top-level await at " + fileURL(filepath.Join(real, "entry.mjs")) + ":2\n" +
+		"const again = await import(\"./entry.mjs\");\n" +
+		"              ^\n\n\n\n"
+	if stderr.String() != want {
+		t.Fatalf("stderr = %q, want %q", stderr.String(), want)
+	}
+	if got := evalRunFileString(t, rt, "String(process.exitCode)"); got != "13" {
+		t.Fatalf("process.exitCode = %q, want 13", got)
+	}
+}
+
+// Errors of the entry graph are uncaught: a throw reports the throwing
+// module's arrow and frames, and a missing module is Node's
+// ERR_MODULE_NOT_FOUND with Node's message.
+func TestRunFileESMEntryGraphErrors(t *testing.T) {
+	t.Run("throw", func(t *testing.T) {
+		_, runErr, stderr := runProgramFile(t, "entry.mjs", map[string]string{
+			"entry.mjs": "import { boom } from './lib.mjs';\nboom();\n",
+			"lib.mjs":   "export function boom() {\n\tthrow new Error('graph boom');\n}\n",
+		}, "String(globalThis.__result)")
+		if runErr == nil || !strings.Contains(runErr.Error(), "graph boom") {
+			t.Fatalf("RunFile error = %v, want graph boom", runErr)
+		}
+		if !strings.Contains(stderr, "throw new Error('graph boom')") || !strings.Contains(stderr, "lib.mjs") {
+			t.Fatalf("stderr = %q, want the throwing module's arrow and frames", stderr)
+		}
+	})
+	t.Run("not found", func(t *testing.T) {
+		_, runErr, stderr := runProgramFile(t, "entry.mjs", map[string]string{
+			"entry.mjs": "import './does-not-exist.mjs';\n",
+		}, "String(globalThis.__result)")
+		if runErr == nil {
+			t.Fatalf("RunFile succeeded")
+		}
+		if !strings.Contains(stderr, "ERR_MODULE_NOT_FOUND") || !strings.Contains(stderr, "Cannot find module") || !strings.Contains(stderr, "imported from") {
+			t.Fatalf("stderr = %q, want Node's ERR_MODULE_NOT_FOUND", stderr)
+		}
+	})
+}

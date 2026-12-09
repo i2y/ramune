@@ -6,6 +6,7 @@ import (
 	"github.com/i2y/ramune/internal/tsgo/ast"
 	"github.com/i2y/ramune/internal/tsgo/core"
 	"github.com/i2y/ramune/internal/tsgo/parser"
+	"github.com/i2y/ramune/internal/tsgo/scanner"
 	"github.com/i2y/ramune/internal/tsgo/tspath"
 )
 
@@ -15,14 +16,36 @@ import (
 // block, or class field initializer. The source is parsed as a module even
 // when it has no import or export declarations.
 func HasTopLevelAwait(source, fileName string) bool {
+	_, _, found := TopLevelAwaitLocation(source, fileName)
+	return found
+}
+
+// TopLevelAwaitLocation returns the line (from 1) and UTF-16 column of the
+// first top-level await of source, where Node's module machinery would
+// report one that never settles. The boolean is false when source has no
+// top-level await.
+func TopLevelAwaitLocation(source, fileName string) (line, column int, found bool) {
+	node, file := findTopLevelAwait(source, fileName)
+	if node == nil {
+		return 0, 0, false
+	}
+	pos := scanner.GetTokenPosOfNode(node, file, false)
+	line0, character := scanner.GetECMALineAndUTF16CharacterOfPosition(file, pos)
+	return line0 + 1, int(character), true
+}
+
+// findTopLevelAwait returns the first top-level await node of source, or
+// nil. The source is parsed as a module even when it has no import or
+// export declarations.
+func findTopLevelAwait(source, fileName string) (*ast.Node, *ast.SourceFile) {
 	// Each form contains the keyword, which cannot be written with escapes,
 	// so a source without it needs no parse.
 	if !strings.Contains(source, "await") {
-		return false
+		return nil, nil
 	}
 	scriptKind := core.GetScriptKindFromFileName(fileName)
 	if scriptKind == core.ScriptKindJSON {
-		return false
+		return nil, nil
 	}
 	if scriptKind == core.ScriptKindUnknown {
 		// The CLI's stdin entry is named "-". It is treated as JavaScript by
@@ -43,10 +66,10 @@ func HasTopLevelAwait(source, fileName string) bool {
 		},
 	}, source, scriptKind)
 	if len(file.Diagnostics()) != 0 {
-		return false
+		return nil, nil
 	}
 
-	found := false
+	var found *ast.Node
 	var visit func(*ast.Node) bool
 	visitOuterMemberParts := func(node *ast.Node) bool {
 		if modifiers := node.Modifiers(); modifiers != nil {
@@ -63,16 +86,16 @@ func HasTopLevelAwait(source, fileName string) bool {
 	}
 
 	visit = func(node *ast.Node) bool {
-		if node == nil || found {
-			return found
+		if node == nil || found != nil {
+			return found != nil
 		}
 
 		if node.Kind == ast.KindAwaitExpression || ast.IsVarAwaitUsing(node) {
-			found = true
+			found = node
 			return true
 		}
 		if node.Kind == ast.KindForOfStatement && node.AsForInOrOfStatement().AwaitModifier != nil {
-			found = true
+			found = node.AsForInOrOfStatement().AwaitModifier
 			return true
 		}
 
@@ -98,5 +121,5 @@ func HasTopLevelAwait(source, fileName string) bool {
 	}
 
 	visit(file.AsNode())
-	return found
+	return found, file
 }

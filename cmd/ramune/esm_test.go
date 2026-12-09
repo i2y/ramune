@@ -13,15 +13,10 @@ import (
 	"github.com/i2y/ramune/internal/runmain"
 )
 
-// runModule runs code as ramune run runs an ES module entry: bundleESM's
-// code, as the program whose entry is filename, and returns
-// globalThis.__result.
+// runModule runs code as ramune run runs an ES module entry: through the
+// program's module loader, and returns globalThis.__result.
 func runModule(t *testing.T, filename string, code []byte) string {
 	t.Helper()
-	bundle, async, err := bundleESM(filename, code)
-	if err != nil {
-		t.Fatalf("bundleESM(%s): %v", filename, err)
-	}
 	rt, err := ramune.New(ramune.NodeCompat())
 	if err != nil {
 		t.Skipf("engine not available: %v", err)
@@ -31,7 +26,7 @@ func runModule(t *testing.T, filename string, code []byte) string {
 	if filename == "-" {
 		name = "[stdin]"
 	}
-	exitCode, err := runmain.Run(rt, name, string(bundle), runmain.Module, async)
+	exitCode, err := runmain.Run(rt, name, string(code), runmain.Module, false)
 	if err != nil || exitCode != 0 {
 		t.Fatalf("running %s: exit code %d, %v", filename, exitCode, err)
 	}
@@ -77,7 +72,7 @@ func fileURL(p string) string {
 }
 
 // TestRunModuleImportMeta checks import.meta in the code ramune run makes of
-// an ES module entry (bundleESM), as Node v26 gives it: the entry's is the
+// an ES module entry, as Node v26 gives it: the entry's is the
 // main module's, a module it imports has its own, and the source on
 // standard input has the URL Node gives it and is not the main module.
 func TestRunModuleImportMeta(t *testing.T) {
@@ -90,7 +85,7 @@ func TestRunModuleImportMeta(t *testing.T) {
 		"entry.mjs": `import { meta as sibling } from "./sibling.mjs";
 globalThis.__result = JSON.stringify([import.meta.url, import.meta.filename, import.meta.dirname, import.meta.main, sibling.url, sibling.main]);
 `,
-		// The bundle of an entry with top-level await is an ES module.
+		// An entry with top-level await is an asynchronous module.
 		"tla.mjs": `import { meta as sibling } from "./sibling.mjs";
 await Promise.resolve();
 globalThis.__result = JSON.stringify([import.meta.url, import.meta.main, sibling.url, sibling.main]);
@@ -130,7 +125,7 @@ globalThis.__result = JSON.stringify([import.meta.url === pathToFileURL(cwd).hre
 // "default" one, and importonly only an "import" one; not-installed is
 // missing. wrapper requires the last two in functions the entry calls.
 // mainmodule has no exports, and a "main" and a "module" field.
-// entry-tla.mjs, with top-level await, is bundled as an ES module.
+// entry-tla.mjs has top-level await.
 func packageResolutionFixtures() map[string]string {
 	entry := `import dualESM from "dual";
 import { v as syncESM } from "sync";
@@ -177,8 +172,8 @@ exports.main = require("mainmodule");
 // does not read.
 const nodePackageResolution = `["import","require","module-sync","module-sync","ERR_PACKAGE_PATH_NOT_EXPORTED","MODULE_NOT_FOUND","main","main"]`
 
-// TestRunModuleResolvesPackagesAsNodeDoes checks how bundleESM resolves
-// packages (nodePackageResolution).
+// TestRunModuleResolvesPackagesAsNodeDoes checks how an ES module entry
+// resolves packages (nodePackageResolution).
 func TestRunModuleResolvesPackagesAsNodeDoes(t *testing.T) {
 	dir := t.TempDir()
 	for name, source := range packageResolutionFixtures() {

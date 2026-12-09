@@ -54,14 +54,21 @@ func isESMSource(filename, source string) bool {
 // calls require() calls, so a caller that wants Node's import() rewrites
 // them first (internal/importcall).
 func transformSource(filename, source string, commonJS bool) (string, error) {
+	code, _, err := transformSourceResult(filename, source, commonJS)
+	return code, err
+}
+
+// transformSourceResult is transformSource and keeps tsgo's result, whose
+// parsed source file the module compiler reuses.
+func transformSourceResult(filename, source string, commonJS bool) (string, tsgotranspile.Result, error) {
 	r, err := transpileSource(filename, source, commonJS)
 	if err != nil {
-		return "", fmt.Errorf("transform %s: %w", filepath.Base(filename), err)
+		return "", r, fmt.Errorf("transform %s: %w", filepath.Base(filename), err)
 	}
 	if e := tsgotranspile.FirstError(r.Diagnostics); e != nil {
-		return "", fmt.Errorf("transform %s: %w", filepath.Base(filename), e)
+		return "", r, fmt.Errorf("transform %s: %w", filepath.Base(filename), e)
 	}
-	return r.JS, nil
+	return r.JS, r, nil
 }
 
 // transpileSource runs transformSource's tsgo emit, and returns its result
@@ -69,6 +76,10 @@ func transformSource(filename, source string, commonJS bool) (string, error) {
 func transpileSource(filename, source string, commonJS bool) (tsgotranspile.Result, error) {
 	module := core.ModuleKindPreserve
 	feedName := filepath.Base(filename)
+	if core.GetScriptKindFromFileName(feedName) == core.ScriptKindUnknown {
+		// Extensionless files, and standard input's [eval1], are JavaScript.
+		feedName += ".js"
+	}
 	if commonJS {
 		module = core.ModuleKindCommonJS
 		// .mjs, .cjs, .mts and .cts force their module kind regardless of
@@ -226,9 +237,11 @@ func (r *Runtime) goModuleCompileFunc() GoFunc {
 			isESM = esmImportRe.MatchString(source) || importcall.UsesImportMeta(source, filename)
 		}
 		outFormat := "commonjs"
+		awaitLine, awaitColumn, hasAwait := 0, 0, false
 		if isESM {
 			outFormat = "module"
-			if tsgotranspile.HasTopLevelAwait(source, filename) {
+			awaitLine, awaitColumn, hasAwait = tsgotranspile.TopLevelAwaitLocation(source, filename)
+			if hasAwait {
 				outFormat = "module-async"
 			}
 		}
@@ -238,14 +251,27 @@ func (r *Runtime) goModuleCompileFunc() GoFunc {
 		// which the module's wrapper binds (compileModuleFunction).
 		var code string
 		if isESM {
-			code = importcall.RewriteModule(source, filename, "")
+			marked := source
+			if hasAwait {
+				marked = tsgotranspile.MarkTopLevelAwaits(source, filename, "__ramuneAwaitMark")
+			}
+			code = importcall.RewriteModule(marked, filename, "")
 		} else {
 			code = importcall.Rewrite(source, filename)
 		}
 		// One tsgo pass covers both TS type-stripping and ESM->CJS conversion.
+		var transpiled tsgotranspile.Result
 		if isTS || isESM {
 			var err error
-			code, err = transformSource(filename, code, true)
+			transformInput := code
+			if isESM {
+				// A module whose only module syntax is top-level await has no
+				// import or export declaration for tsgo's external-module
+				// detection. The empty export only makes that detection
+				// explicit; it exports no name.
+				transformInput += "\nexport {};"
+			}
+			code, transpiled, err = transformSourceResult(filename, transformInput, true)
 			if err != nil {
 				// A source that does not parse is a SyntaxError, as the
 				// engine's for a CommonJS module, where it is in the source.
@@ -262,12 +288,18 @@ func (r *Runtime) goModuleCompileFunc() GoFunc {
 		if isESM {
 			// The module requests, which the loader links and evaluates
 			// before the module (linkModuleGraph in nodecompat.go).
-			requests := importcall.ModuleRequests(source, filename)
+			requests := importcall.ModuleRequestsFromSourceFile(transpiled.SourceFile)
+			if requests == nil {
+				requests = importcall.ModuleRequests(source, filename)
+			}
 			list := make([]any, len(requests))
 			for i, request := range requests {
 				list[i] = []any{request.Specifier, request.Attributes}
 			}
 			result = append(result, list)
+			if hasAwait {
+				result = append(result, []any{awaitLine, awaitColumn})
+			}
 		}
 		return result, nil
 	}

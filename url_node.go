@@ -44,6 +44,9 @@ import (
 //   - ("fileHostname", href, hostname): the file URL href once its hostname
 //     is set to hostname, as node_url.cc's PathToFileURL sets a UNC path's;
 //     null where href is not a file URL, "" where the setter fails.
+//   - ("encodePathChars", path, windows): "file://" and path as
+//     node_url.cc's EncodePathChars gives it to the URL parser in
+//     PathToFileURL (encodeFilePathChars).
 func goNodeURL(args []any) (any, error) {
 	op, _ := goFuncArg(args, 0).(string)
 	input, _ := goFuncArg(args, 1).(string)
@@ -82,8 +85,43 @@ func goNodeURL(args []any) (any, error) {
 			return "", nil
 		}
 		return u.serialize(), nil
+	case "encodePathChars":
+		windows, _ := goFuncArg(args, 2).(bool)
+		return encodeFilePathChars(input, windows), nil
 	}
 	return nil, fmt.Errorf("__go_node_url: unknown operation %q", op)
+}
+
+// filePathEscapes are the characters node_url.cc's EncodePathChars
+// percent-encodes: those RFC 1738 calls unsafe in a URL that the URL
+// parser would not encode or would take as a delimiter.
+var filePathEscapes = [256]string{
+	0: "%00", '\t': "%09", '\n': "%0A", '\r': "%0D", ' ': "%20", '"': "%22", '#': "%23", '%': "%25",
+	'?': "%3F", '[': "%5B", '\\': "%5C", ']': "%5D", '^': "%5E", '|': "%7C", '~': "%7E",
+}
+
+// encodeFilePathChars is "file://" and path with node_url.cc's
+// EncodePathChars applied, the href PathToFileURL gives the URL parser: the
+// escapes above, and on Windows each backslash a slash. Only ASCII is
+// escaped, so the bytes of other characters' UTF-8 pass as they are, and
+// the parser percent-encodes them.
+func encodeFilePathChars(path string, windows bool) string {
+	var b strings.Builder
+	b.Grow(len("file://") + len(path) + 8)
+	b.WriteString("file://")
+	for i := 0; i < len(path); i++ {
+		c := path[i]
+		if windows && c == '\\' {
+			b.WriteByte('/')
+			continue
+		}
+		if escape := filePathEscapes[c]; escape != "" {
+			b.WriteString(escape)
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 // nodeURLHostname is node_url.cc's way to take a domain: the hostname of

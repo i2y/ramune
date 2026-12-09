@@ -27,6 +27,15 @@ func ModuleRequests(source, fileName string) []ModuleRequest {
 	if file == nil {
 		return nil
 	}
+	return ModuleRequestsFromSourceFile(file)
+}
+
+// ModuleRequestsFromSourceFile is ModuleRequests for an already parsed
+// source file.
+func ModuleRequestsFromSourceFile(file *ast.SourceFile) []ModuleRequest {
+	if file == nil {
+		return nil
+	}
 	var requests []ModuleRequest
 	for _, statement := range file.Statements.Nodes {
 		var specifier, attributes *ast.Node

@@ -410,6 +410,7 @@ func (wm *workerManager) run(ctx context.Context, self *workerSelf, opts workerO
 			script, shape = entrySource(compiled, asyncEntry)
 			if esm {
 				kind = "esm"
+				script, shape = string(source), entryScript
 			}
 		}
 	}

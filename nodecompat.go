@@ -2645,24 +2645,9 @@ func nodeCompatJSSource() string {
 	objectDefineProperty(ramuneUtilBridge, 'nodeURL', {
 		__proto__: null, value: nodeURLNative, writable: false, enumerable: false, configurable: false
 	});
-	var filePathEscapes = {
-		__proto__: null,
-		'\0': '%00', '\t': '%09', '\n': '%0A', '\r': '%0D', ' ': '%20', '"': '%22', '#': '%23', '%': '%25',
-		'?': '%3F', '[': '%5B', '\\': '%5C', ']': '%5D', '^': '%5E', '|': '%7C', '~': '%7E'
-	};
 	function urlErrors() { return nodeModule('internal/errors').codes; }
 	function encodeFilePath(filePath, windows) {
-		var encoded = 'file://';
-		for (var i = 0; i < filePath.length; i++) {
-			var c = filePath[i];
-			if (windows && c === '\\') {
-				encoded += '/';
-				continue;
-			}
-			var escape = filePathEscapes[c];
-			encoded += escape === undefined ? c : escape;
-		}
-		return encoded;
+		return nodeURLNative('encodePathChars', filePath, !!windows);
 	}
 	function isURL(self) {
 		return Boolean(self != null && self.href && self.protocol && self.auth === undefined && self.path === undefined);
@@ -2733,7 +2718,10 @@ func nodeCompatJSSource() string {
 	function nodePathToFileURL(filepath, options) {
 		var windows = windowsOption(options);
 		var isUNC = windows && stringStartsWith(filepath, '\\\\');
-		var resolved = isUNC ? filepath : nodePathModule(windows).resolve(filepath);
+		// The runtime's path is Node's of the platform's flavor, in Go: the
+		// loader converts every module's path, and lib/path.js in JavaScript
+		// was most of the time of a resolution on Ekuma.
+		var resolved = isUNC ? filepath : (!!windows === (_platform === 'win32') ? path.resolve(filepath) : nodePathModule(windows).resolve(filepath));
 		if (isUNC || (windows && stringStartsWith(resolved, '\\\\'))) {
 			var isExtendedUNC = stringStartsWith(resolved, '\\\\?\\UNC\\');
 			var prefixLength = isExtendedUNC ? 8 : 2;
@@ -4553,17 +4541,19 @@ func nodeCompatJSSource() string {
 	// import function, whose referrer is the file, and an ES module's
 	// import.meta is a call of its import.meta function, whose url is url
 	// or, when it is undefined, the file's.
-	function compileModuleFunction(code, filename, async, url) {
+	function compileModuleFunction(code, filename, async, url, esm) {
 		var body = 'return ' + (async ? 'async ' : '') + 'function (exports, require, module, __filename, __dirname) {' + code + '\n};';
-		var outer = compileFunctionNative('(function (__IMPORT_BINDING__, __IMPORT_META_BINDING__) { ' + body + ' })', filename);
+		var moduleURL = url !== undefined ? url : moduleURLOf(filename);
+		var scriptName = esm === true ? moduleURL : filename;
+		var outer = compileFunctionNative('(function (__IMPORT_BINDING__, __IMPORT_META_BINDING__, __ramuneAwaitMark) { ' + body + ' })', scriptName);
 		if (typeof outer !== 'function') {
 			// It does not compile as a script: the Function constructor
 			// throws its SyntaxError.
-			outer = new functionConstructor('__IMPORT_BINDING__', '__IMPORT_META_BINDING__', body);
+			outer = new functionConstructor('__IMPORT_BINDING__', '__IMPORT_META_BINDING__', '__ramuneAwaitMark', body);
 		} else {
-			mapSet(compiledScripts, filename, outer);
+			mapSet(compiledScripts, scriptName, outer);
 		}
-		return outer(importFunction(filename), moduleImportMeta(url !== undefined ? url : moduleURLOf(filename)));
+		return outer(importFunction(filename), moduleImportMeta(moduleURL), moduleAwaitMarker(url !== undefined ? url : filename));
 	}
 	// The scripts of the modules the loader compiled, by name, whose source
 	// lines internalBinding('errors') reads as V8 reads a script's
@@ -4918,10 +4908,13 @@ func nodeCompatJSSource() string {
 	// parse. url is the URL of an ES module that is not its file's
 	// (urlModule), or undefined.
 	function compileModuleSource(content, filename, format, url) {
-		var linked = mapGet(linkedCompiles, url !== undefined ? url : filename);
+		var key = url !== undefined ? url : filename;
+		var linked = mapGet(linkedCompiles, key);
 		if (linked !== undefined && linked[0] === content && linked[1] === format) return linked[2];
 		var compiled = moduleCompileNative(content, filename, format);
 		if (compiled[1] === 'syntax-error') throw moduleSyntaxError(compiled, filename, content, url);
+		mapSet(moduleSources, key, content);
+		if (compiled[3] !== undefined) mapSet(moduleAwaitPoints, key, compiled[3]);
 		return compiled;
 	}
 	// evaluateModuleCode runs compiled, the code of module whose file is
@@ -4974,7 +4967,7 @@ func nodeCompatJSSource() string {
 				if (linkedHere !== undefined) unlinkModules(linkedHere);
 			}
 		}
-		var compiledWrapper = esm ? compileModuleFunction(code, filename, async, url) : wrapSafe(filename, code);
+		var compiledWrapper = esm ? compileModuleFunction(code, filename, async, url, true) : wrapSafe(filename, code);
 		// import() finds the export names of a CommonJS module before it
 		// evaluates the module, as Node's createCJSModuleWrap does.
 		if (!esm && loadKind === 'import' && weakMapGet(pluginModules, module) !== true) cjsPreparseModuleExports(filename, true);
@@ -4999,9 +4992,22 @@ func nodeCompatJSSource() string {
 			followModuleEvaluation(module, filename, evaluation, loadKind === 'main');
 			return undefined;
 		}
-		var result = run();
-		if (!async) return result;
-		followModuleEvaluation(module, filename, result, loadKind === 'main');
+		if (!async) return run();
+		// Register the evaluation before the module body can import its own
+		// module. The body's async function starts synchronously, so the
+		// evaluation is a Promise whose resolution the body's Promise
+		// controls; a cycle back to the module already finds it.
+		var resolveStarted, rejectStarted;
+		var started = new importPromiseConstructor(function(resolve, reject) { resolveStarted = resolve; rejectStarted = reject; });
+		followModuleEvaluation(module, filename, started, loadKind === 'main');
+		var result;
+		try {
+			result = run();
+		} catch (error) {
+			rejectStarted(error);
+			return undefined;
+		}
+		reflectApply(modulePromiseThen, result, [resolveStarted, rejectStarted]);
 		return undefined;
 	}
 
@@ -5131,6 +5137,16 @@ func nodeCompatJSSource() string {
 		for (var i = 0; i < requests.length; i++) {
 			var request = resolved[i];
 			var requested = evaluateRequestedModule(request, module);
+			if (requested !== undefined) {
+				var parentKey = moduleKeyOf(module);
+				var childKey = moduleKeyOf(requested);
+				var parents = mapGet(moduleStaticParents, childKey);
+				if (parents === undefined) {
+					parents = new Map();
+					mapSet(moduleStaticParents, childKey, parents);
+				}
+				mapSet(parents, parentKey, true);
+			}
 			var format = requested === undefined ? undefined : weakMapGet(moduleFormats, requested);
 			mapSet(modules, requests[i][0], [request, format === 'module' || format === 'module-async' ? requested : undefined]);
 			if (requested === undefined) continue;
@@ -5197,14 +5213,73 @@ func nodeCompatJSSource() string {
 	// errorArrow returns the arrow of error, or undefined.
 	function errorArrow(error) {
 		if (error === null || (typeof error !== 'object' && typeof error !== 'function')) return undefined;
-		return weakMapGet(errorArrows, error);
+		var arrow = weakMapGet(errorArrows, error);
+		if (arrow !== undefined) return arrow;
+		// A runtime error has no private arrow as one V8 parses has. Make
+		// Node's report shape from its first frame in one of the loader's
+		// scripts. Positions are the compiled module's until source maps map
+		// them back; the file and line shape are Node's.
+		var stack = error.stack;
+		if (typeof stack !== 'string') return undefined;
+		var stackLines = stringSplit(stack, '\n');
+		for (var i = 0; i < stackLines.length; i++) {
+			var frame = stringReplace(stackLines[i], /^\s+|\s+$/g, '');
+			var resourceStart = -1;
+			if (stringStartsWith(frame, 'at ')) resourceStart = 3;
+			else {
+				var atSign = stringIndexOf(frame, '@');
+				if (atSign >= 0) resourceStart = atSign + 1;
+			}
+			if (resourceStart < 0) continue;
+			var close = stringEndsWith(frame, ')') ? frame.length - 1 : frame.length;
+			var before = frame;
+			var lineText = '';
+			var columnText = '';
+			var pos = close;
+			while (pos > 0 && frame.charAt(pos - 1) >= '0' && frame.charAt(pos - 1) <= '9') { columnText = frame.charAt(pos - 1) + columnText; pos--; }
+			if (pos === 0 || frame.charAt(pos - 1) !== ':') continue;
+			pos--;
+			while (pos > 0 && frame.charAt(pos - 1) >= '0' && frame.charAt(pos - 1) <= '9') { lineText = frame.charAt(pos - 1) + lineText; pos--; }
+			if (pos === 0 || frame.charAt(pos - 1) !== ':' || lineText === '' || columnText === '') continue;
+			var resource = stringSlice(frame, resourceStart, pos - 1);
+			var paren = stringLastIndexOf(resource, '(');
+			if (paren >= 0) resource = stringSlice(resource, paren + 1);
+			if (!stringStartsWith(resource, 'file:') && !stringStartsWith(resource, 'data:')) continue;
+			var source = scriptSource(resource);
+			if (source === undefined) continue;
+			var line = parseInt(lineText, 10);
+			var column = parseInt(columnText, 10) - 1;
+			var fake = { __proto__: null };
+			setErrorArrow(fake, resource, source, line, column, column + 1);
+			return errorArrow(fake);
+		}
+		return undefined;
 	}
 	// followModuleEvaluation keeps the Promise of the evaluation of module,
 	// an ES module with top-level await, until it settles: the module is
 	// loaded then, or leaves the cache. The main module's rejection is
 	// uncaught, as Node's ESM loader reports an entry's.
+	var moduleSources = new Map();
+	var moduleAwaitPoints = new Map();
+	var moduleStaticParents = new Map();
+	var pendingAsyncModuleKeys = new Map();
+	function moduleAwaitMarker(key) {
+		return function(line, column) {
+			mapSet(moduleAwaitPoints, key, [line, column]);
+		};
+	}
+	function moduleKeyOf(module) {
+		var url = module[kURL];
+		return typeof url === 'string' ? url : module.filename;
+	}
+	function rememberAsyncModule(module, evaluation) {
+		var key = moduleKeyOf(module);
+		mapSet(pendingAsyncModuleKeys, key, true);
+		reflectApply(modulePromiseThen, evaluation, [function() { mapDelete(pendingAsyncModuleKeys, key); }, function() { mapDelete(pendingAsyncModuleKeys, key); }]);
+	}
 	function followModuleEvaluation(module, filename, evaluation, isMain) {
 		weakMapSet(moduleEvaluations, module, evaluation);
+		rememberAsyncModule(module, evaluation);
 		reflectApply(modulePromiseThen, evaluation, [function() {
 			weakMapDelete(moduleEvaluations, module);
 			module.loaded = true;
@@ -5222,7 +5297,12 @@ func nodeCompatJSSource() string {
 	// fs.readFileSync(filename, 'utf8') reads it.
 	function loadSource(mod, filename, formatFromNode) {
 		if (mod[kFormat] === undefined) mod[kFormat] = formatFromNode;
-		return { __proto__: null, source: moduleReadNative(filename), format: formatFromNode };
+		// The module of a graph being linked evaluates the source that
+		// linkModuleGraph read, as Node's loader evaluates what it loaded for
+		// the link, without reading the file again.
+		var linked = mapGet(linkedCompiles, filename);
+		var source = linked !== undefined && linked[1] === formatFromNode ? linked[0] : moduleReadNative(filename);
+		return { __proto__: null, source: source, format: formatFromNode };
 	}
 	// pluginLoad returns what the first plugin of Ramune.plugin()
 	// (buncompat.go) whose filter matches filename gives for its module:
@@ -5765,7 +5845,7 @@ func nodeCompatJSSource() string {
 	function moduleImportMeta(url) {
 		var meta;
 		return function() {
-			if (meta === undefined) meta = createImportMeta(url, false);
+			if (meta === undefined) meta = createImportMeta(url, entryKind === 'esm' && entryName !== '[stdin]' && url === entryMainURL);
 			return meta;
 		};
 	}
@@ -5773,8 +5853,17 @@ func nodeCompatJSSource() string {
 	// filename: its file's, or for the module of a data: URL, whose file is
 	// the URL (dataModule), the URL.
 	function moduleURLOf(filename) {
-		return stringStartsWith(filename, 'data:') ? filename : filePathToURL(filename).href;
+		if (stringStartsWith(filename, 'data:')) return filename;
+		var href = mapGet(moduleFileURLs, filename);
+		if (href === undefined) {
+			href = filePathToURL(filename).href;
+			// A relative name resolves against the working directory, which
+			// can change; a module's file name is absolute.
+			if (path.isAbsolute(filename)) mapSet(moduleFileURLs, filename, href);
+		}
+		return href;
 	}
+	var moduleFileURLs = new Map();
 	// programImportMeta returns the import.meta function of a program's
 	// entry function (runfile.go's entrySource). The files of the entry's
 	// bundle call it with their path and, the entry's, with true as well
@@ -5836,7 +5925,7 @@ func nodeCompatJSSource() string {
 	// loadImport resolves specifier from referrer and returns the namespace
 	// of its module, or the Promise of it: from the cache, or loaded once
 	// its attributes are valid for it.
-	function loadImport(referrer, specifier, attributes) {
+	function loadImport(referrer, specifier, attributes, kind) {
 		var request = resolveImport(referrer, specifier);
 		// As Node's loadCache, whose key is the URL and the type, the
 		// implicit javascript for none.
@@ -5849,7 +5938,7 @@ func nodeCompatJSSource() string {
 		validateImportAttributes(request.url, request.format, attributes);
 		var result;
 		try {
-			result = reflectApply(importPromiseResolve, importPromiseConstructor, [evaluateImport(request)]);
+			result = reflectApply(importPromiseResolve, importPromiseConstructor, [evaluateImport(request, kind)]);
 		} catch (error) {
 			result = reflectApply(importPromiseReject, importPromiseConstructor, [error]);
 		}
@@ -6011,7 +6100,7 @@ func nodeCompatJSSource() string {
 	}
 	// evaluateImport loads the module of request and returns its namespace,
 	// or the Promise of it.
-	function evaluateImport(request) {
+	function evaluateImport(request, loadKind) {
 		if (request.kind === 'builtin') return builtinNamespace(builtinModuleExports(request.id));
 		if (request.kind === 'dependency') return commonJSNamespace(request.exports);
 		if (request.kind === 'data') return dataNamespace(request);
@@ -6028,7 +6117,7 @@ func nodeCompatJSSource() string {
 			var moduleOfURL = urlModule(request);
 			if (moduleOfURL !== undefined) return esModuleResult(moduleOfURL);
 		}
-		var loaded = loadModuleForImport(filename, undefined, 'import');
+		var loaded = loadModuleForImport(filename, undefined, loadKind === undefined ? 'import' : loadKind);
 		var moduleObj = loaded[0];
 		var exports = loaded[1];
 		var loadedNow = loaded[2];
@@ -6070,6 +6159,7 @@ func nodeCompatJSSource() string {
 			}
 			loadedNow = true;
 		}
+		if (kind === 'entry') entryModuleKey = moduleKeyOf(moduleObj);
 		return [moduleObj, exports, loadedNow];
 	}
 	// esModuleResult is the namespace of moduleObj, an ES module, or the
@@ -6365,9 +6455,14 @@ func nodeCompatJSSource() string {
 	}
 	// esModuleNamespace is the namespace of an ES module, whose exports
 	// are live: those of the module's CommonJS exports object.
+	var esModuleNamespaces = new WeakMap();
 	function esModuleNamespace(moduleObj) {
+		var namespace = weakMapGet(esModuleNamespaces, moduleObj);
+		if (namespace !== undefined) return namespace;
 		var exports = moduleObj.exports;
-		return moduleNamespace(objectKeys(exports), function(name) { return exports[name]; });
+		namespace = moduleNamespace(objectKeys(exports), function(name) { return exports[name]; });
+		weakMapSet(esModuleNamespaces, moduleObj, namespace);
+		return namespace;
 	}
 	// builtinNamespace is the namespace of a builtin module, as Node's
 	// getESMFacade makes it: default is the module, and its other exports
@@ -6431,6 +6526,8 @@ func nodeCompatJSSource() string {
 	var entryKind = '';
 	var entryModule;
 	var entryPending = false;
+	var entryMainURL = '';
+	var entryModuleKey = '';
 
 	// emitProcessEvent emits beforeExit or exit with the exit code, and
 	// reports whether process had listeners for it. What a listener
@@ -6478,9 +6575,75 @@ func nodeCompatJSSource() string {
 			if (entryKind === 'main') entryModule.loaded = true;
 		}, function(reason) {
 			entryPending = false;
-			webEvents.unhandledRejection(promise, reason);
+			if (entryKind === 'esm') webEvents.reportException(reason);
+			else webEvents.unhandledRejection(promise, reason);
 		}]);
 	}
+
+	function programLoadMemoryEntry(source) {
+				var filename = path.join(tryGetCwd(), '[eval1]');
+				var url = entryMainURL;
+				var module = new Module(filename, null);
+				module.filename = filename;
+				module.path = tryGetCwd();
+				module.paths = Module._nodeModulePaths(module.path);
+				module[kURL] = url;
+				entryModuleKey = url;
+				var compiled;
+				try {
+					compiled = compileModuleSource(source, filename, 'module', url);
+					weakMapSet(moduleLoadKinds, module, 'entry');
+					evaluateModuleCode(module, compiled, filename, url);
+				} catch (error) {
+					return reflectApply(importPromiseReject, importPromiseConstructor, [error]);
+				} finally {
+					weakMapDelete(moduleLoadKinds, module);
+				}
+				return reflectApply(importPromiseResolve, importPromiseConstructor, [esModuleResult(module)]);
+			}
+
+	function programUnsettledAwaitWarning() {
+				var key = entryModuleKey;
+				var found;
+				var pending = [];
+				pendingAsyncModuleKeys.forEach(function(_, pendingKey) { arrayPush(pending, pendingKey); });
+				for (var i = 0; i < pending.length; i++) {
+					var current = pending[i];
+					var seen = new Map();
+					var cursor = current;
+					var reaches = cursor === key;
+					while (!reaches && cursor !== undefined && mapGet(seen, cursor) === undefined) {
+						mapSet(seen, cursor, true);
+						var parents = mapGet(moduleStaticParents, cursor);
+						cursor = undefined;
+						if (parents !== undefined) {
+							parents.forEach(function(_, parentKey) { if (cursor === undefined) cursor = parentKey; });
+						}
+						reaches = cursor === key;
+					}
+					if (reaches) { found = current; break; }
+				}
+				if (found === undefined) found = key;
+				var point = mapGet(moduleAwaitPoints, found);
+				var line = point !== undefined ? point[0] : 1;
+				var url = stringStartsWith(found, 'data:') || stringStartsWith(found, 'file:') ? found : filePathToURL(found).href;
+				var header = 'Warning: Detected unsettled top-level await at ' + url + ':' + line;
+				var source = mapGet(moduleSources, found);
+				if (source === undefined && !stringStartsWith(found, 'data:') && !stringStartsWith(found, 'file:')) {
+					try { source = moduleReadNative(found); } catch (_) {}
+				}
+				if (point === undefined || source === undefined) return header + '\n\n\n';
+				var lines = stringSplit(source, /\r\n|[\n\r\u2028\u2029]/);
+				var text = lines[line - 1];
+				if (text === undefined) return header + '\n\n\n';
+				var column = point[1];
+				var caret = '';
+				for (var j = 0; j < column; j++) caret += ' ';
+				caret += '^';
+				// console.error contributes the last newline. Node's warning
+				// has three empty lines after the caret.
+				return header + '\n' + text + '\n' + caret + '\n\n\n';
+			}
 
 	objectDefineProperty(ramuneUtilBridge, 'program', {
 		__proto__: null,
@@ -6533,6 +6696,10 @@ func nodeCompatJSSource() string {
 				} else {
 					globalThis.__filename = name;
 					globalThis.__dirname = path.isAbsolute(name) ? path.dirname(name) : '.';
+					if (kind === 'esm') {
+						entryMainURL = name === '[stdin]' ? filePathToURL(tryGetCwd()).href + '/[eval1]' : filePathToURL(name).href;
+						entryModuleKey = entryMainURL;
+					}
 					return;
 				}
 				entryModule = module;
@@ -6540,6 +6707,10 @@ func nodeCompatJSSource() string {
 				globalThis.exports = module.exports;
 				globalThis.require = makeRequireFunction(module);
 			},
+			// loadMemoryEntry evaluates the ES module read from standard input.
+			// It has no file; its identity is the [eval1] URL Node gives it.
+			loadMemoryEntry: programLoadMemoryEntry,
+
 			// runEntry(entry, shape) runs the entry: a script for shape
 			// 'script'; for 'function' a function, or the source of a
 			// function expression, of the entry's import function and its
@@ -6550,6 +6721,22 @@ func nodeCompatJSSource() string {
 			// uncaught.
 			runEntry: function(entry, shape) {
 				var result = entry;
+				if (entryKind === 'esm') {
+					var evaluation;
+					var previousStatCache = statCache;
+					if (previousStatCache === null) statCache = new resolutionMapConstructor();
+					try {
+						evaluation = entryName === '[stdin]' ? programLoadMemoryEntry(entry) : loadImport(entryName, entryMainURL, { __proto__: null }, 'entry');
+					} catch (error) {
+						webEvents.reportException(error);
+						return;
+					} finally {
+						statCache = previousStatCache;
+					}
+					followEntry(evaluation);
+					if (!programEnded) eventLoop.afterCallback();
+					return;
+				}
 				// The main module runs as _compile runs a module.
 				var main = entryKind === 'main';
 				if (main) {
@@ -6597,6 +6784,12 @@ func nodeCompatJSSource() string {
 				if (!programEnded) eventLoop.afterCallback();
 				return listened;
 			},
+			// unsettledAwaitWarning finds the pending top-level await of the
+			// entry's graph and formats the warning Node's module loader
+			// prints. moduleAwaitPoints holds the original source position
+			// that __go_module_compile parses out of each async module.
+			unsettledAwaitWarning: programUnsettledAwaitWarning,
+
 			// exit() emits exit, unless the program is exiting already, and
 			// returns the exit code. An entry with top-level await that has
 			// not settled makes it 13, unless process.exitCode is set, as in
@@ -6606,8 +6799,9 @@ func nodeCompatJSSource() string {
 					if (entryPending && currentExitCode(undefined) === undefined) {
 						entryPending = false;
 						try {
+							var warning = programUnsettledAwaitWarning();
 							if (typeof console !== 'undefined' && console.error) {
-								console.error('Warning: Detected unsettled top-level await at ' + entryName);
+								console.error('%s', warning);
 							}
 						} catch (_) {}
 						p.exitCode = 13;

@@ -46,6 +46,9 @@ type Options struct {
 type Result struct {
 	JS          string
 	Diagnostics []*ast.Diagnostic
+	// SourceFile is the parsed input. Callers that need module syntax facts
+	// can read them from this parse instead of parsing the source again.
+	SourceFile *ast.SourceFile
 }
 
 // Transpile is a convenience wrapper that calls the package-level default
@@ -85,8 +88,9 @@ func New() *Transpiler {
 
 // Transpile runs tsgo's full emit pipeline (TypeEraser, ImportElision,
 // RuntimeSyntax, Decorators, JSX, ESTransform, ModuleTransform, printer)
-// over source. The source is overlaid onto a synthetic absolute path so
-// bundled lib.d.ts lookups continue to resolve through the shared host.
+// over source. The source is overlaid onto a synthetic absolute path, and
+// the program is TypeScript's transpileModule's: the one file, without the
+// lib files or resolving what it imports or references.
 func (t *Transpiler) Transpile(source string, opts Options) (Result, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -120,7 +124,11 @@ func (t *Transpiler) Transpile(source string, opts Options) (Result, error) {
 		JsxFragmentFactory: opts.JsxFragmentFactory,
 		OutDir:             outDir,
 		SkipLibCheck:       core.TSTrue,
-		AllowJs:            core.TSTrue,
+		// As transpileModule: emit needs only the file, and the checker
+		// otherwise merged every lib file's globals on each call.
+		NoLib:     core.TSTrue,
+		NoResolve: core.TSTrue,
+		AllowJs:   core.TSTrue,
 		// Per-file emit: each Transpile call sees only one source file, so
 		// const enums must be materialized as regular enums for cross-file
 		// access to work. Without this, `export const enum X { Y = 1 }`
@@ -197,7 +205,7 @@ func (t *Transpiler) Transpile(source string, opts Options) (Result, error) {
 		}
 	}
 
-	return Result{JS: js, Diagnostics: diags}, nil
+	return Result{JS: js, Diagnostics: diags, SourceFile: target}, nil
 }
 
 // defaultTranspiler is the singleton used by the package-level Transpile
@@ -283,9 +291,9 @@ var syntheticDir = sync.OnceValue(func() string {
 	return tspath.NormalizeSlashes(filepath.Join(os.TempDir(), "ramune-tsgotranspile"))
 })
 
-// singleFileFS overlays one in-memory source over a base FS. All reads
-// for the overlaid path come from memory; everything else (notably
-// bundled lib.d.ts) falls through to base.
+// singleFileFS overlays one in-memory source over a base FS. Reads of the
+// overlaid path come from memory, of the bundled lib files from base, and
+// of anything else find nothing (seesBase).
 type singleFileFS struct {
 	base vfs.FS
 	path string
@@ -295,16 +303,26 @@ type singleFileFS struct {
 
 func (f *singleFileFS) UseCaseSensitiveFileNames() bool { return f.base.UseCaseSensitiveFileNames() }
 
+// seesBase reports whether p is read from the base file system: only the
+// bundled lib files are. A transpile sees its one source in a synthetic
+// directory, whose imports name nothing it could find on disk; without
+// this, resolving each import and the package scope walked the real file
+// system up from that directory, file by file, for every Transpile.
+func (f *singleFileFS) seesBase(p string) bool { return bundled.IsBundled(p) }
+
 func (f *singleFileFS) FileExists(p string) bool {
 	if f.matchFile(p) {
 		return true
 	}
-	return f.base.FileExists(p)
+	return f.seesBase(p) && f.base.FileExists(p)
 }
 
 func (f *singleFileFS) ReadFile(p string) (string, bool) {
 	if f.matchFile(p) {
 		return f.src, true
+	}
+	if !f.seesBase(p) {
+		return "", false
 	}
 	return f.base.ReadFile(p)
 }
@@ -327,10 +345,13 @@ func (f *singleFileFS) DirectoryExists(p string) bool {
 	if tspath.NormalizeSlashes(p) == f.dir {
 		return true
 	}
-	return f.base.DirectoryExists(p)
+	return f.seesBase(p) && f.base.DirectoryExists(p)
 }
 
 func (f *singleFileFS) GetAccessibleEntries(p string) vfs.Entries {
+	if !f.seesBase(p) {
+		return vfs.Entries{}
+	}
 	return f.base.GetAccessibleEntries(p)
 }
 
@@ -338,16 +359,25 @@ func (f *singleFileFS) Stat(p string) vfs.FileInfo {
 	if f.matchFile(p) {
 		return overlayFileInfo{name: filepath.Base(f.path), size: int64(len(f.src))}
 	}
+	if !f.seesBase(p) {
+		return nil
+	}
 	return f.base.Stat(p)
 }
 
 func (f *singleFileFS) WalkDir(root string, walkFn vfs.WalkDirFunc) error {
+	if !f.seesBase(root) {
+		return nil
+	}
 	return f.base.WalkDir(root, walkFn)
 }
 
 func (f *singleFileFS) Realpath(p string) string {
 	if f.matchFile(p) {
 		return f.path
+	}
+	if !f.seesBase(p) {
+		return p
 	}
 	return f.base.Realpath(p)
 }

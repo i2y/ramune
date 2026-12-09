@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	esbuild "github.com/evanw/esbuild/pkg/api"
 	"github.com/i2y/ramune/internal/importcall"
 	"github.com/i2y/ramune/internal/tsgo/core"
 	"github.com/i2y/ramune/tsgotranspile"
@@ -31,11 +30,11 @@ type RunFileOptions struct {
 
 // RunFile executes a JS or TypeScript file in rt with the same setup the
 // `ramune run` CLI applies: __filename / __dirname / process.argv globals,
-// tsgo TS transpile (with experimental decorators), esbuild ESM bundling
-// when the source has import/export, IIFE wrap.
+// tsgo TS transpile (with experimental decorators) for CommonJS
+// TypeScript, the module loader for ES modules, IIFE wrap.
 //
 // path must be a real on-disk file (relative or absolute); RunFile reads
-// it directly so esbuild's bundler can resolve sibling imports the same
+// it directly so the module loader can resolve sibling imports the same
 // way the CLI does.
 //
 // rt is expected to have been built with NodeCompat() — RunFile relies on
@@ -87,6 +86,11 @@ func RunFile(rt *Runtime, path string, opts RunFileOptions) error {
 		kind = "esm"
 	}
 	entry, shape := entrySource(code, asyncEntry)
+	if esm {
+		// An ES module entry is the loader's: the program loads the file
+		// itself, and the source is only for an entry that has no file.
+		entry, shape = string(source), entryScript
+	}
 	_, uncaught, err := rt.runProgram(context.Background(), startProgramAs(kind, name), name, entry, shape)
 	if err != nil {
 		return err
@@ -99,35 +103,30 @@ func RunFile(rt *Runtime, path string, opts RunFileOptions) error {
 }
 
 // compileRunFile turns the source of the file at abs into the code that
-// runs it as `ramune run` does: TypeScript is transpiled, and an ES module
-// (esm) bundled into CommonJS. asyncEntry reports whether the code has
-// top-level await. Its import() calls call the entry's import function
-// (internal/importcall).
+// runs it as `ramune run` does: CommonJS TypeScript is transpiled, and an
+// ES module (esm) keeps its source for the module loader. asyncEntry
+// reports whether a CommonJS entry has top-level await. Its import() calls
+// call the entry's import function (internal/importcall).
 func compileRunFile(abs string, source []byte) (code string, asyncEntry, esm bool, err error) {
-	compiled := source
+	text := string(source)
 	if isTypeScriptFile(abs) {
+		if isTypeScriptModule(abs, text) {
+			// The loader compiles TypeScript's module formats itself.
+			return text, false, true, nil
+		}
 		// Before tsgo, whose CommonJS emit would make import() calls
-		// require() calls, and keep import.meta, which only an ES module
-		// has.
-		var rewritten string
-		if isTypeScriptModule(abs, string(compiled)) {
-			rewritten = importcall.RewriteModule(string(compiled), abs, importcall.MetaArguments(abs, true))
-		} else {
-			rewritten = importcall.Rewrite(string(compiled), abs)
-		}
-		compiled, err = transformTypeScriptForRun(abs, []byte(rewritten))
+		// require() calls.
+		rewritten := importcall.Rewrite(text, abs)
+		compiled, err := transformTypeScriptForRun(abs, []byte(rewritten))
 		if err != nil {
 			return "", false, false, err
 		}
+		return string(compiled), tsgotranspile.HasTopLevelAwait(text, abs), false, nil
 	}
-	if isESMSource(abs, string(compiled)) {
-		compiled, asyncEntry, err = bundleESMForRun(abs, compiled)
-		if err != nil {
-			return "", false, false, err
-		}
-		return string(compiled), asyncEntry, true, nil
+	if isESMSource(abs, text) {
+		return text, false, true, nil
 	}
-	return importcall.Rewrite(string(compiled), abs), tsgotranspile.HasTopLevelAwait(string(source), abs), false, nil
+	return importcall.Rewrite(text, abs), tsgotranspile.HasTopLevelAwait(text, abs), false, nil
 }
 
 // hashbangToComment turns the hashbang comment that begins code, if any,
@@ -191,7 +190,7 @@ func setRunGlobals(rt *Runtime, name, abs string, argv []string) error {
 
 func isTypeScriptFile(name string) bool {
 	ext := filepath.Ext(name)
-	return ext == ".ts" || ext == ".tsx"
+	return ext == ".ts" || ext == ".tsx" || ext == ".mts" || ext == ".cts"
 }
 
 func transformTypeScriptForRun(filename string, code []byte) ([]byte, error) {
@@ -218,76 +217,4 @@ func transformTypeScriptForRun(filename string, code []byte) ([]byte, error) {
 		return nil, fmt.Errorf("ramune: TypeScript %s: %w", filepath.Base(filename), e)
 	}
 	return []byte(r.JS), nil
-}
-
-func bundleESMForRun(filename string, code []byte) ([]byte, bool, error) {
-	external := append([]string{}, NodeBuiltins...)
-	external = append(external, "bun:sqlite", "ramune:sockets", "cloudflare:sockets", "native:*")
-
-	buildOptions := esbuild.BuildOptions{
-		EntryPoints: []string{filename},
-		Bundle:      true,
-		Format:      esbuild.FormatCommonJS,
-		Platform:    esbuild.PlatformNode,
-		Write:       false,
-		External:    external,
-		LogLevel:    esbuild.LogLevelSilent,
-		MainFields:  importcall.NodeMainFields(),
-		Conditions:  importcall.NodeConditions(),
-		// Each module of the bundle has its own import.meta, the entry's
-		// that of the program's entry.
-		Plugins: []esbuild.Plugin{importcall.MetaPlugin(filename, filename, true)},
-	}
-	// A require() of a package that esbuild cannot resolve throws when it
-	// runs, as in Node.
-	result := importcall.Build(&buildOptions)
-	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
-		// esbuild bundles the import() calls of the files it bundles, and
-		// leaves those of other modules.
-		out := importcall.Rewrite(string(result.OutputFiles[0].Contents), "bundle.js")
-		return []byte(out), false, nil
-	}
-	buildErr := fmt.Errorf("ramune: bundleESM %s: %s", filename, esbuildErrorSummary(result.Errors))
-
-	buildOptions.Format = esbuild.FormatESModule
-	buildOptions.Define = map[string]string{"import.meta": "{}"}
-	result = esbuild.Build(buildOptions)
-	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
-		out := string(result.OutputFiles[0].Contents)
-		if tsgotranspile.HasTopLevelAwait(out, "bundle.js") {
-			// Before tsgo, as for TypeScript.
-			converted, err := transpileBundledESMForRun(importcall.Rewrite(out, "bundle.js"))
-			if err != nil {
-				return nil, false, fmt.Errorf("ramune: bundleESM %s: %w", filename, err)
-			}
-			return []byte(converted), true, nil
-		}
-	}
-	return nil, false, buildErr
-}
-
-func transpileBundledESMForRun(source string) (string, error) {
-	r, err := tsgotranspile.Transpile(source, tsgotranspile.Options{
-		FileName: "bundle.js",
-		Target:   tsgoTarget(),
-		Module:   core.ModuleKindCommonJS,
-	})
-	if err != nil {
-		return "", err
-	}
-	if e := tsgotranspile.FirstError(r.Diagnostics); e != nil {
-		return "", e
-	}
-	return r.JS, nil
-}
-
-func esbuildErrorSummary(errs []esbuild.Message) string {
-	if len(errs) == 0 {
-		return "(no diagnostics)"
-	}
-	parts := make([]string, 0, len(errs))
-	for _, m := range errs {
-		parts = append(parts, m.Text)
-	}
-	return strings.Join(parts, "; ")
 }

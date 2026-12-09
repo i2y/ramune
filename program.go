@@ -46,6 +46,11 @@ func init() {
 			return 1, fmt.Errorf("ramune: runmain: %T is not a *ramune.Runtime", rt)
 		}
 		entry, shape := entrySource(code, async)
+		if kind == runmain.Module {
+			// An ES module entry is the loader's. The source is for an
+			// entry that has no file (standard input).
+			entry, shape = code, entryScript
+		}
 		var start func(*Value) error
 		switch kind {
 		case runmain.Main:

@@ -17,12 +17,14 @@ package main
 import (
 	"bufio"
 	"embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -524,34 +526,27 @@ func runCmd(args []string) {
 		execToolchain("check-single", []string{filename})
 	}
 
-	// Transpile TypeScript if needed. Its import() calls call the program's
-	// import function, and an ES module's import.meta its import.meta
-	// function (internal/importcall); they are rewritten before tsgo, whose
-	// CommonJS emit would make import() calls require() calls.
+	// An ES module entry is the module loader's. TypeScript's module
+	// formats stay TypeScript for it (the loader compiles them); only
+	// TypeScript's CommonJS files are transpiled here.
+	esm := false
+	async := false
 	if isTypeScript(filename) {
-		var rewritten string
 		if isTypeScriptModule(filename, code) {
-			rewritten = importcall.RewriteModule(string(code), filename, importcall.MetaArguments(filename, true))
+			esm = true
 		} else {
-			rewritten = importcall.Rewrite(string(code), filename)
-		}
-		code, err = transformTypeScript(filename, []byte(rewritten))
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
+			rewritten := importcall.Rewrite(string(code), filename)
+			code, err = transformTypeScript(filename, []byte(rewritten))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				os.Exit(1)
+			}
 		}
 	}
-
-	// Transpile ESM if needed.
-	esm := isESM(filename, code)
-	async := false
-	if esm {
-		code, async, err = bundleESM(filename, code)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "error: %v\n", err)
-			os.Exit(1)
-		}
-	} else {
+	if !esm {
+		esm = isESM(filename, code)
+	}
+	if !esm {
 		code = []byte(importcall.Rewrite(string(code), filename))
 		async = tsgotranspile.HasTopLevelAwait(string(originalCode), filename)
 	}
@@ -582,12 +577,22 @@ func runCmd(args []string) {
 		handler := poolServeHandlerJS
 
 		// Install interceptor, run user code, install pool handler. An ES
-		// module's bundle runs in a function of its own.
+		// module runs through each runtime's module loader. A file's URL is
+		// its own; standard input, which has no file, is a data URL.
 		script := string(code)
-		if esm && async {
-			script = "(async function(){\n" + script + "\n})()"
-		} else if esm {
-			script = "(function() {\n" + script + "\n})();\n"
+		if esm {
+			var entryURL string
+			if filename == "-" {
+				entryURL = "data:text/javascript;base64," + base64.StdEncoding.EncodeToString(code)
+			} else {
+				slash := filepath.ToSlash(filename)
+				if !strings.HasPrefix(slash, "/") {
+					slash = "/" + slash
+				}
+				entryURL = (&url.URL{Scheme: "file", Path: slash}).String()
+			}
+			quotedURL, _ := json.Marshal(entryURL)
+			script = "import(" + string(quotedURL) + ").catch(function(error) { setTimeout(function() { throw error; }, 0); });\n"
 		}
 		setup := interceptor + "\n" + script + "\n" + handler
 		if err := pool.Broadcast(setup); err != nil {
@@ -1119,183 +1124,6 @@ func isTypeScriptModule(filename string, code []byte) bool {
 		return false
 	}
 	return isESM(filename, code)
-}
-
-// esmEntryMeta returns the file whose module is the program's entry, an
-// ES module, as its import.meta function takes it, and whether it is the
-// main entry: the file absPath, or for the source on standard input
-// (filename "-"), which has no file, the empty path, for which the function
-// gives the URL Node gives it, and false (node - detects module syntax in
-// its input, which does not make the main entry).
-func esmEntryMeta(filename, absPath string) (name string, main bool) {
-	if filename != "-" {
-		return absPath, true
-	}
-	return "", false
-}
-
-// bundleESM uses esbuild Build API with bundling to resolve ESM imports.
-// Falls back to transformESM on failure (e.g., no node_modules). It returns
-// CommonJS code, and whether that has top-level await.
-func bundleESM(filename string, code []byte) ([]byte, bool, error) {
-	absPath := filename
-	if filename == "-" || !filepath.IsAbs(filename) {
-		cwd, _ := os.Getwd()
-		if filename == "-" {
-			absPath = filepath.Join(cwd, "stdin.mjs")
-		} else {
-			absPath = filepath.Join(cwd, filename)
-		}
-	}
-
-	// Write source to temp file for stdin input.
-	entryPoint := absPath
-	if filename == "-" {
-		tmpDir, err := os.MkdirTemp("", "ramune-esm-*")
-		if err != nil {
-			out, err := transformESM(filename, code)
-			return out, true, err
-		}
-		defer os.RemoveAll(tmpDir)
-		entryPoint = filepath.Join(tmpDir, "stdin.mjs")
-		os.WriteFile(entryPoint, code, 0o644)
-	}
-
-	external := append(append([]string{}, ramune.NodeBuiltins...), "bun:sqlite", "ramune:sockets", "cloudflare:sockets", "native:*")
-
-	// Each module of the bundle has its own import.meta, the entry's that
-	// of the program's entry.
-	metaName, metaMain := esmEntryMeta(filename, absPath)
-	buildOptions := api.BuildOptions{
-		EntryPoints: []string{entryPoint},
-		Bundle:      true,
-		Format:      api.FormatCommonJS,
-		Platform:    api.PlatformNode,
-		Write:       false,
-		External:    external,
-		LogLevel:    api.LogLevelSilent,
-		MainFields:  importcall.NodeMainFields(),
-		Conditions:  importcall.NodeConditions(),
-		Plugins:     []api.Plugin{importcall.MetaPlugin(entryPoint, metaName, metaMain)},
-	}
-	// A require() of a package that esbuild cannot resolve throws when it
-	// runs, as in Node.
-	result := importcall.Build(&buildOptions)
-	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
-		// esbuild bundles the import() calls of the files it bundles, and
-		// leaves those of other modules, which call the program's import
-		// function (internal/importcall).
-		out := importcall.Rewrite(string(result.OutputFiles[0].Contents), "bundle.js")
-		return []byte(out), false, nil
-	}
-
-	buildOptions.Format = api.FormatESModule
-	buildOptions.Define = map[string]string{"import.meta": "{}"}
-	result = api.Build(buildOptions)
-	if len(result.Errors) == 0 && len(result.OutputFiles) != 0 {
-		out := string(result.OutputFiles[0].Contents)
-		if tsgotranspile.HasTopLevelAwait(out, "bundle.js") {
-			// Before tsgo, whose CommonJS emit would make import() calls
-			// require() calls.
-			converted, err := transpileBundledESM(importcall.Rewrite(out, "bundle.js"))
-			if err == nil {
-				return []byte(converted), true, nil
-			}
-		}
-	}
-
-	// Fall back to regex-based transform if neither bundle shape can run.
-	out, err := transformESM(filename, code)
-	return out, true, err
-}
-
-func transpileBundledESM(source string) (string, error) {
-	r, err := tsgotranspile.Transpile(source, tsgotranspile.Options{
-		FileName: "bundle.js",
-		Target:   tsgoTarget(),
-		Module:   core.ModuleKindCommonJS,
-	})
-	if err != nil {
-		return "", err
-	}
-	if e := tsgotranspile.FirstError(r.Diagnostics); e != nil {
-		return "", e
-	}
-	return r.JS, nil
-}
-
-// transformESM transpiles ESM to IIFE using esbuild (single-file, no bundling).
-func transformESM(filename string, code []byte) ([]byte, error) {
-	absPath := filename
-	if filename == "-" {
-		absPath = "stdin.mjs"
-	}
-
-	// Use esbuild Transform API (not Build) with ESM format, then wrap.
-	transformed := api.Transform(string(code), api.TransformOptions{
-		Sourcefile: filepath.Base(absPath),
-		Loader:     api.LoaderJS,
-		Format:     api.FormatESModule,
-		Target:     esbuildTarget(),
-	})
-
-	result := struct {
-		Errors      []api.Message
-		OutputFiles []api.OutputFile
-	}{
-		Errors: transformed.Errors,
-	}
-	if len(transformed.Errors) == 0 {
-		// Wrap in async IIFE to support top-level await.
-		// Replace import statements with require() calls.
-		out := string(transformed.Code)
-		// Convert `import X from "Y"` → `const X = require("Y")`
-		// Convert `import { A, B } from "Y"` → `const { A, B } = require("Y")`
-		importRe := regexp.MustCompile(`import\s+(\{[^}]+\}|\w+)\s+from\s+("[^"]+"|'[^']+');?\n?`)
-		out = importRe.ReplaceAllStringFunc(out, func(match string) string {
-			parts := importRe.FindStringSubmatch(match)
-			if len(parts) < 3 {
-				return match
-			}
-			binding := parts[1]
-			mod := parts[2]
-			// Default import: `import X from "Y"` → `const X = require(Y).default || require(Y)`
-			if !strings.HasPrefix(binding, "{") {
-				return fmt.Sprintf("const %s = (function() { var _m = require(%s); return _m.default !== undefined ? _m.default : _m; })();\n", binding, mod)
-			}
-			return fmt.Sprintf("const %s = require(%s);\n", binding, mod)
-		})
-		// Remove export statements: `export default X` → `X`, `export const X` → `const X`
-		out = regexp.MustCompile(`export\s+default\s+`).ReplaceAllString(out, "")
-		out = regexp.MustCompile(`export\s+(const|let|var|function|class)\s+`).ReplaceAllString(out, "$1 ")
-		// Remove export blocks: `export { X, Y };`
-		out = regexp.MustCompile(`(?m)^export\s*\{[^}]*\};?\s*$`).ReplaceAllString(out, "")
-
-		// The code runs in an async function (top-level await). Its import()
-		// calls call the program's import function, and its import.meta
-		// the program's import.meta function (internal/importcall).
-		absFile := filename
-		if filename != "-" {
-			if abs, err := filepath.Abs(filename); err == nil {
-				absFile = abs
-			}
-		}
-		metaName, metaMain := esmEntryMeta(filename, absFile)
-		result.OutputFiles = []api.OutputFile{{Contents: []byte(importcall.RewriteModule(out, "bundle.js", importcall.MetaArguments(metaName, metaMain)))}}
-	}
-
-	if len(result.Errors) > 0 {
-		msgs := make([]string, len(result.Errors))
-		for i, e := range result.Errors {
-			msgs[i] = e.Text
-		}
-		return nil, fmt.Errorf("ESM transform: %s", strings.Join(msgs, "; "))
-	}
-
-	if len(result.OutputFiles) == 0 {
-		return code, nil
-	}
-	return result.OutputFiles[0].Contents, nil
 }
 
 type testResult struct {
