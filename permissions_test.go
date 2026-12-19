@@ -2,6 +2,7 @@ package ramune_test
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -9,8 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/i2y/ramune"
@@ -306,6 +309,8 @@ func TestSandboxCoversEveryFileAPI(t *testing.T) {
 		await denied('fs.watch', function() { fs.watch(secretDir); });
 		await denied('Bun.file', function() { return Bun.file(secret).text(); });
 		await denied('Bun.write', function() { return Bun.write(secretDir + '/bun.txt', 'x'); });
+		await denied('__go_stream_file', function() { return __go_stream_file(secret); });
+		await denied('__go_stream_file of a missing file', function() { return __go_stream_file(secretDir + '/missing'); });
 		await denied('child_process.spawn', function() { require('child_process').spawn('echo', ['hi']); });
 		var code = await fs.promises.readFile(secret).then(function() { return 'read'; }, function(e) { return e.code; });
 		if (code !== 'ERR_ACCESS_DENIED') results.push('error code: ' + code);
@@ -315,6 +320,9 @@ func TestSandboxCoversEveryFileAPI(t *testing.T) {
 		if (existsCode !== 'ERR_ACCESS_DENIED') results.push('existsSync of a file it may not read: ' + existsCode);
 		if (!fs.existsSync(allowedDir + '/allowed.txt')) results.push('existsSync misses an allowed file');
 		if (await fs.promises.readFile(allowedDir + '/allowed.txt', 'utf8') !== 'ok') results.push('allowed read failed');
+		var streamed = '';
+		for await (var chunk of __streamCreateReadable(__go_stream_file(allowedDir + '/allowed.txt'))) streamed += new TextDecoder().decode(chunk);
+		if (streamed !== 'ok') results.push('allowed stream: ' + streamed);
 		if (Object.keys(process.env).length !== 0) results.push('process.env lists variables');
 		return results.join('\n');
 	})()`, secretDir, secret, allowedDir))
@@ -339,6 +347,86 @@ func TestSandboxCoversEveryFileAPI(t *testing.T) {
 	data, readErr := os.ReadFile(secret)
 	if err != nil || readErr != nil || info.Size() != int64(len("secret")) || string(data) != "secret" || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
 		t.Errorf("secret changed: %v %v %v", info, err, readErr)
+	}
+}
+
+// sandboxWithLinks makes a directory that scripts may read and write, with
+// links that lead out of it to a file they may not read, and a Runtime with
+// that policy that may reach 127.0.0.1.
+func sandboxWithLinks(t *testing.T) (r *ramune.Runtime, allowedDir, secretDir string) {
+	t.Helper()
+	allowedDir, secretDir = t.TempDir(), t.TempDir()
+	secret := filepath.Join(secretDir, "secret.txt")
+	if err := os.WriteFile(secret, []byte("top secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(allowedDir, "allowed.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, site := range []string{"site", "linked"} {
+		if err := os.Mkdir(filepath.Join(allowedDir, site), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(allowedDir, "site", "index.html"), []byte("index"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"link.txt":                            secret,
+		filepath.Join("linked", "index.html"): secret,
+		"dir":                                 secretDir,
+	} {
+		if err := os.Symlink(target, filepath.Join(allowedDir, link)); err != nil {
+			t.Skipf("symbolic links: %v", err)
+		}
+	}
+	perms := ramune.SandboxPermissions()
+	perms.ReadPaths = []string{allowedDir}
+	perms.WritePaths = []string{allowedDir}
+	perms.NetHosts = []string{"127.0.0.1"}
+	r, err := ramune.New(ramune.NodeCompat(), ramune.WithPermissions(perms))
+	if err != nil {
+		t.Skipf("runtime not available: %v", err)
+	}
+	t.Cleanup(func() { r.Close() })
+	return r, allowedDir, secretDir
+}
+
+// fetch() sends a Bun.file() only when the policy lets scripts read it, and
+// a refusal does not tell whether the file exists.
+func TestFetchBodyFileHonorsReadPermission(t *testing.T) {
+	var mu sync.Mutex
+	var received []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		mu.Lock()
+		received = append(received, string(body))
+		mu.Unlock()
+		fmt.Fprint(w, "received "+string(body))
+	}))
+	defer srv.Close()
+	r, allowedDir, secretDir := sandboxWithLinks(t)
+	for _, c := range []struct{ path, want string }{
+		{filepath.Join(secretDir, "secret.txt"), "TypeError: fetch failed: PermissionDenied: read access to '%s'"},
+		{filepath.Join(secretDir, "missing.txt"), "TypeError: fetch failed: PermissionDenied: read access to '%s'"},
+		{filepath.Join(allowedDir, "link.txt"), "TypeError: fetch failed: PermissionDenied: read access to '%s'"},
+		{filepath.Join(allowedDir, "allowed.txt"), "received ok"},
+	} {
+		want := strings.Replace(c.want, "%s", c.path, 1)
+		v, err := r.EvalAsync(fmt.Sprintf(`fetch(%q, { method: 'POST', body: Bun.file(%q) }).then(function(r) { return r.text(); },
+			function(e) { return e.name + ': ' + e.message + (e.cause ? ': ' + e.cause.message : ''); })`, srv.URL, c.path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := v.GoString(); got != want {
+			t.Errorf("%s: got %q, want %q", c.path, got, want)
+		}
+		v.Close()
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(received, []string{"ok"}) {
+		t.Errorf("the server received %q, want only the allowed file", received)
 	}
 }
 
