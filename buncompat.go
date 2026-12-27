@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -564,7 +565,13 @@ func (s *bunServerState) writeResponse(w http.ResponseWriter, r *http.Request, r
 
 	// Static file response.
 	if resp.FilePath != "" {
-		http.ServeFile(w, r, resp.FilePath)
+		path, err := s.rt.servedFile(resp.FilePath)
+		if err != nil {
+			// The client does not learn which file it was.
+			http.Error(w, "PermissionDenied: read access to the file of the response", http.StatusInternalServerError)
+			return
+		}
+		http.ServeFile(w, r, path)
 		return
 	}
 
@@ -589,6 +596,27 @@ func (s *bunServerState) writeResponse(w http.ResponseWriter, r *http.Request, r
 		w.WriteHeader(resp.Status)
 	}
 	w.Write(body)
+}
+
+// servedFile is the path http.ServeFile is to answer with for path, the file
+// of a response, when the policy lets scripts read it. ServeFile drops a ".."
+// with the element before it, where the check takes it after the links before
+// it, so both get the path without one. For a directory ServeFile answers
+// with its index.html, which can be a link to a file elsewhere.
+func (r *Runtime) servedFile(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if err := r.perms.CheckRead(path); err != nil {
+		return "", err
+	}
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		if err := r.perms.CheckRead(filepath.Join(path, "index.html")); err != nil {
+			return "", err
+		}
+	}
+	return path, nil
 }
 
 func negotiateEncoding(accept string) string {

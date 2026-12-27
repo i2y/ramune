@@ -1,7 +1,11 @@
 package ramune_test
 
 import (
+	"archive/tar"
+	"bytes"
+	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -9,8 +13,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/i2y/ramune"
@@ -306,6 +312,15 @@ func TestSandboxCoversEveryFileAPI(t *testing.T) {
 		await denied('fs.watch', function() { fs.watch(secretDir); });
 		await denied('Bun.file', function() { return Bun.file(secret).text(); });
 		await denied('Bun.write', function() { return Bun.write(secretDir + '/bun.txt', 'x'); });
+		await denied('Bun.Archive.tar', function() { return Bun.Archive.tar({ files: [secret] }); });
+		await denied('Bun.Archive.tar of a missing file', function() { return Bun.Archive.tar({ files: [secretDir + '/missing'] }); });
+		await denied('Bun.Archive.tar output', function() { Bun.Archive.tar({ cwd: allowedDir, files: ['allowed.txt'], output: secretDir + '/new.tar' }); });
+		var archive = Bun.Archive.tar({ cwd: allowedDir, files: ['allowed.txt'] });
+		await denied('Bun.Archive.untar input', function() { return Bun.Archive.untar({ input: secret, output: allowedDir + '/untar' }); });
+		await denied('Bun.Archive.untar output', function() { return Bun.Archive.untar({ output: secretDir + '/untar' }, archive); });
+		await denied('Bun.Archive.untar of an empty archive', function() { return Bun.Archive.untar({ output: secretDir + '/untar' }, btoa('\0'.repeat(1024))); });
+		await denied('__go_stream_file', function() { return __go_stream_file(secret); });
+		await denied('__go_stream_file of a missing file', function() { return __go_stream_file(secretDir + '/missing'); });
 		await denied('child_process.spawn', function() { require('child_process').spawn('echo', ['hi']); });
 		var code = await fs.promises.readFile(secret).then(function() { return 'read'; }, function(e) { return e.code; });
 		if (code !== 'ERR_ACCESS_DENIED') results.push('error code: ' + code);
@@ -315,6 +330,11 @@ func TestSandboxCoversEveryFileAPI(t *testing.T) {
 		if (existsCode !== 'ERR_ACCESS_DENIED') results.push('existsSync of a file it may not read: ' + existsCode);
 		if (!fs.existsSync(allowedDir + '/allowed.txt')) results.push('existsSync misses an allowed file');
 		if (await fs.promises.readFile(allowedDir + '/allowed.txt', 'utf8') !== 'ok') results.push('allowed read failed');
+		Bun.Archive.untar({ output: allowedDir + '/untar' }, archive);
+		if (fs.readFileSync(allowedDir + '/untar/allowed.txt', 'utf8') !== 'ok') results.push('allowed archive failed');
+		var streamed = '';
+		for await (var chunk of __streamCreateReadable(__go_stream_file(allowedDir + '/allowed.txt'))) streamed += new TextDecoder().decode(chunk);
+		if (streamed !== 'ok') results.push('allowed stream: ' + streamed);
 		if (Object.keys(process.env).length !== 0) results.push('process.env lists variables');
 		return results.join('\n');
 	})()`, secretDir, secret, allowedDir))
@@ -325,7 +345,7 @@ func TestSandboxCoversEveryFileAPI(t *testing.T) {
 	if s, _ := v.GoString(); s != "" {
 		t.Errorf("not denied as expected:\n%s", s)
 	}
-	for _, p := range []string{"new.txt", "sub", "bun.txt"} {
+	for _, p := range []string{"new.txt", "sub", "bun.txt", "new.tar", "untar"} {
 		if _, err := os.Lstat(filepath.Join(secretDir, p)); err == nil {
 			t.Errorf("%s was created", p)
 		}
@@ -339,6 +359,184 @@ func TestSandboxCoversEveryFileAPI(t *testing.T) {
 	data, readErr := os.ReadFile(secret)
 	if err != nil || readErr != nil || info.Size() != int64(len("secret")) || string(data) != "secret" || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
 		t.Errorf("secret changed: %v %v %v", info, err, readErr)
+	}
+}
+
+// sandboxWithLinks makes a directory that scripts may read and write, with
+// links that lead out of it to a file they may not read, and a Runtime with
+// that policy that may reach 127.0.0.1.
+func sandboxWithLinks(t *testing.T) (r *ramune.Runtime, allowedDir, secretDir string) {
+	t.Helper()
+	allowedDir, secretDir = t.TempDir(), t.TempDir()
+	secret := filepath.Join(secretDir, "secret.txt")
+	if err := os.WriteFile(secret, []byte("top secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(allowedDir, "allowed.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, site := range []string{"site", "linked"} {
+		if err := os.Mkdir(filepath.Join(allowedDir, site), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(allowedDir, "site", "index.html"), []byte("index"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"link.txt":                            secret,
+		filepath.Join("linked", "index.html"): secret,
+		"dir":                                 secretDir,
+	} {
+		if err := os.Symlink(target, filepath.Join(allowedDir, link)); err != nil {
+			t.Skipf("symbolic links: %v", err)
+		}
+	}
+	perms := ramune.SandboxPermissions()
+	perms.ReadPaths = []string{allowedDir}
+	perms.WritePaths = []string{allowedDir}
+	perms.NetHosts = []string{"127.0.0.1"}
+	r, err := ramune.New(ramune.NodeCompat(), ramune.WithPermissions(perms))
+	if err != nil {
+		t.Skipf("runtime not available: %v", err)
+	}
+	t.Cleanup(func() { r.Close() })
+	return r, allowedDir, secretDir
+}
+
+// fetch() sends a Bun.file() only when the policy lets scripts read it, and
+// a refusal does not tell whether the file exists.
+func TestFetchBodyFileHonorsReadPermission(t *testing.T) {
+	var mu sync.Mutex
+	var received []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		body, _ := io.ReadAll(req.Body)
+		mu.Lock()
+		received = append(received, string(body))
+		mu.Unlock()
+		fmt.Fprint(w, "received "+string(body))
+	}))
+	defer srv.Close()
+	r, allowedDir, secretDir := sandboxWithLinks(t)
+	for _, c := range []struct{ path, want string }{
+		{filepath.Join(secretDir, "secret.txt"), "TypeError: fetch failed: PermissionDenied: read access to '%s'"},
+		{filepath.Join(secretDir, "missing.txt"), "TypeError: fetch failed: PermissionDenied: read access to '%s'"},
+		{filepath.Join(allowedDir, "link.txt"), "TypeError: fetch failed: PermissionDenied: read access to '%s'"},
+		{filepath.Join(allowedDir, "allowed.txt"), "received ok"},
+	} {
+		want := strings.Replace(c.want, "%s", c.path, 1)
+		v, err := r.EvalAsync(fmt.Sprintf(`fetch(%q, { method: 'POST', body: Bun.file(%q) }).then(function(r) { return r.text(); },
+			function(e) { return e.name + ': ' + e.message + (e.cause ? ': ' + e.cause.message : ''); })`, srv.URL, c.path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := v.GoString(); got != want {
+			t.Errorf("%s: got %q, want %q", c.path, got, want)
+		}
+		v.Close()
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(received, []string{"ok"}) {
+		t.Errorf("the server received %q, want only the allowed file", received)
+	}
+}
+
+// Bun.serve() answers with a file only when the policy lets scripts read
+// it, also the index.html that answers for a directory. The check does not
+// depend on the script's side: the last case writes the answer that
+// Bun.serve's JavaScript makes for a file by hand.
+func TestBunServeHonorsReadPermission(t *testing.T) {
+	r, allowedDir, secretDir := sandboxWithLinks(t)
+	secret := filepath.Join(secretDir, "secret.txt")
+	// The file system takes into/../secret.txt below the allowed directory,
+	// and a path cleaned as text below the denied one.
+	if err := os.Symlink(filepath.Join(allowedDir, "site"), filepath.Join(secretDir, "into")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(allowedDir, "secret.txt"), []byte("another"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(allowedDir, "site", "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(allowedDir, "site", "sub", "index.html")); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ name, response, want string }{
+		{"denied file", fmt.Sprintf(`new Response(Bun.file(%q))`, secret), "500 "},
+		{"missing file", fmt.Sprintf(`new Response(Bun.file(%q))`, filepath.Join(secretDir, "missing.txt")), "500 "},
+		{"link to a denied file", fmt.Sprintf(`new Response(Bun.file(%q))`, filepath.Join(allowedDir, "link.txt")), "500 "},
+		{"index.html that links to a denied file", fmt.Sprintf(`new Response(Bun.file(%q))`, filepath.Join(allowedDir, "linked")), "500 "},
+		{"denied file, after a link to an allowed directory and ..", fmt.Sprintf(`new Response(Bun.file(%q))`, secretDir+"/into/../secret.txt"), "500 "},
+		{"denied file, written by hand", fmt.Sprintf(`{ status: '__file__:' + %q, headers: {}, body: '' }`, secret), "500 "},
+		{"allowed file", fmt.Sprintf(`new Response(Bun.file(%q))`, filepath.Join(allowedDir, "allowed.txt")), "200 ok"},
+		{"allowed directory", fmt.Sprintf(`new Response(Bun.file(%q))`, filepath.Join(allowedDir, "site")), "200 index"},
+		{"allowed directory, by .. after one whose index.html is a link", fmt.Sprintf(`new Response(Bun.file(%q))`, allowedDir+"/site/sub/.."), "200 index"},
+	} {
+		v, err := r.EvalAsync(fmt.Sprintf(`(async function() {
+			var server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: function() { return %s; } });
+			try {
+				var res = await fetch('http://127.0.0.1:' + server.port + '/');
+				return res.status + ' ' + (await res.text());
+			} finally {
+				server.stop();
+			}
+		})()`, c.response))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := v.GoString()
+		v.Close()
+		// What the answer says of the refusal names no path.
+		if c.want == "500 " {
+			if !strings.HasPrefix(got, c.want) || strings.Contains(got, "secret") || strings.Contains(got, filepath.Base(allowedDir)) {
+				t.Errorf("%s: got %q, want status 500 and nothing of the file", c.name, got)
+			}
+		} else if got != c.want {
+			t.Errorf("%s: got %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// Bun.Archive resolves the links on the way to each file it packs or
+// unpacks, as the other file APIs do.
+func TestBunArchiveHonorsLinks(t *testing.T) {
+	r, allowedDir, secretDir := sandboxWithLinks(t)
+	// An archive with an entry below the link to the denied directory.
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, name := range []string{"plain.txt", "dir/planted.txt"} {
+		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v, err := r.Eval(fmt.Sprintf(`(function() {
+		var dir = %q, results = [];
+		function attempt(name, fn) {
+			try { results.push(name + ': ' + JSON.stringify(fn())); }
+			catch (e) { results.push(name + ': ' + String(e && e.message || e).split(' to ')[0]); }
+		}
+		attempt('tar of a link', function() { return Bun.Archive.tar({ cwd: dir, files: ['link.txt'] }); });
+		attempt('untar below a link', function() { return Bun.Archive.untar({ output: dir }, %q); });
+		return results.join('\n');
+	})()`, allowedDir, base64.StdEncoding.EncodeToString(buf.Bytes())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	want := "tar of a link: PermissionDenied: read access\nuntar below a link: PermissionDenied: write access"
+	if got, _ := v.GoString(); got != want {
+		t.Errorf("results:\n%s\nwant:\n%s", got, want)
+	}
+	if _, err := os.Lstat(filepath.Join(secretDir, "planted.txt")); err == nil {
+		t.Error("planted.txt was created outside the allowed directory")
 	}
 }
 

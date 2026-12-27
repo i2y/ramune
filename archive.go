@@ -26,7 +26,10 @@ type extractOpts struct {
 	Gzip   bool   `json:"gzip"`
 }
 
-func goBunArchiveTar(args []any) (any, error) {
+// goBunArchiveTar runs Bun.Archive.tar. Under a policy that restricts files,
+// it reads only files the policy lets scripts read and writes only an output
+// they may write.
+func goBunArchiveTar(perms *Permissions, args []any) (any, error) {
 	if len(args) < 1 {
 		return nil, fmt.Errorf("Archive.tar: options required")
 	}
@@ -37,6 +40,11 @@ func goBunArchiveTar(args []any) (any, error) {
 	}
 	if len(opts.Files) == 0 {
 		return nil, fmt.Errorf("Archive.tar: files required")
+	}
+	if opts.Output != "" {
+		if err := perms.CheckWrite(opts.Output); err != nil {
+			return nil, err
+		}
 	}
 
 	var buf bytes.Buffer
@@ -57,6 +65,9 @@ func goBunArchiveTar(args []any) (any, error) {
 		path := f
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(cwd, path)
+		}
+		if err := perms.CheckRead(path); err != nil {
+			return nil, err
 		}
 		info, err := os.Stat(path)
 		if err != nil {
@@ -98,7 +109,10 @@ func safePath(target, baseDir string) bool {
 	return strings.HasPrefix(cleanTarget+string(filepath.Separator), cleanBase)
 }
 
-func goBunArchiveUntar(args []any) (any, error) {
+// goBunArchiveUntar runs Bun.Archive.untar. Under a policy that restricts
+// files, it reads only an input the policy lets scripts read and writes only
+// files they may write.
+func goBunArchiveUntar(perms *Permissions, args []any) (any, error) {
 	if len(args) < 1 {
 		return nil, fmt.Errorf("Archive.untar: options required")
 	}
@@ -111,6 +125,9 @@ func goBunArchiveUntar(args []any) (any, error) {
 	var data []byte
 	var err error
 	if opts.Input != "" {
+		if err := perms.CheckRead(opts.Input); err != nil {
+			return nil, err
+		}
 		data, err = os.ReadFile(opts.Input)
 		if err != nil {
 			return nil, err
@@ -143,6 +160,9 @@ func goBunArchiveUntar(args []any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := perms.CheckWrite(absOutDir); err != nil {
+		return nil, err
+	}
 
 	tr := tar.NewReader(r)
 	var files []string
@@ -157,6 +177,11 @@ func goBunArchiveUntar(args []any) (any, error) {
 		target := filepath.Join(absOutDir, hdr.Name)
 		if !safePath(target, absOutDir) {
 			continue
+		}
+		// A link in the output directory can lead out of what scripts may
+		// write.
+		if err := perms.CheckWrite(target); err != nil {
+			return nil, err
 		}
 		if hdr.Typeflag == tar.TypeDir {
 			os.MkdirAll(target, 0755)
@@ -183,8 +208,12 @@ type nopWriteCloser struct{ io.Writer }
 func (n *nopWriteCloser) Close() error { return nil }
 
 func (r *Runtime) installArchive() error {
-	if err := r.registerFuncLocked("__go_bun_archive_tar", goBunArchiveTar); err != nil {
+	if err := r.registerFuncLocked("__go_bun_archive_tar", func(args []any) (any, error) {
+		return goBunArchiveTar(r.perms, args)
+	}); err != nil {
 		return err
 	}
-	return r.registerFuncLocked("__go_bun_archive_untar", goBunArchiveUntar)
+	return r.registerFuncLocked("__go_bun_archive_untar", func(args []any) (any, error) {
+		return goBunArchiveUntar(r.perms, args)
+	})
 }

@@ -602,7 +602,7 @@ func (r *Runtime) installStreamBridge() error {
 		return err
 	}
 
-	if err := r.registerFuncLocked("__go_stream_file", func(args []any) (any, error) {
+	if err := r.registerFuncLocked("__go_stream_file", r.withPathChecks(func(args []any) (any, error) {
 		if len(args) < 1 {
 			return nil, fmt.Errorf("stream_file: path required")
 		}
@@ -613,7 +613,7 @@ func (r *Runtime) installStreamBridge() error {
 		}
 		id := r.streamMgr.createGoToJS(f)
 		return float64(id), nil
-	}); err != nil {
+	}, pathAccess{arg: 0, read: true})); err != nil {
 		return err
 	}
 

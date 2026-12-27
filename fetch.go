@@ -628,6 +628,10 @@ func (r *Runtime) installFetch() error {
 
 			bodyReader := body
 			if opts.BodyFile != "" {
+				if err := r.perms.CheckRead(opts.BodyFile); err != nil {
+					fail(err)
+					return
+				}
 				f, err := os.Open(opts.BodyFile)
 				if err != nil {
 					fail(err)
