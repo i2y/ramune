@@ -331,6 +331,25 @@ globalThis.__poolHandle = function(req) {
 };
 `
 
+// allowFlagsError is the error for --allow-* flags of fs without a policy
+// that they would be exceptions to: the script would run with every
+// permission, where the flags read as if it had only those.
+func allowFlagsError(fs *flag.FlagSet, restricted bool) error {
+	if restricted {
+		return nil
+	}
+	var given []string
+	fs.Visit(func(f *flag.Flag) {
+		if strings.HasPrefix(f.Name, "allow-") {
+			given = append(given, "--"+f.Name)
+		}
+	})
+	if len(given) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s without --sandbox restricts nothing: add --sandbox to deny everything else", strings.Join(given, ", "))
+}
+
 func runCmd(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	var packages packageList
@@ -364,6 +383,11 @@ func runCmd(args []string) {
 	var location string
 	fs.StringVar(&location, "location", "", locationUsage)
 	fs.Parse(args)
+
+	if err := allowFlagsError(fs, sandbox); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
 
 	// Watch mode supervises a child process (Node's watch_mode.js design):
 	// it never runs the program itself. The branch is early: the watcher
@@ -404,6 +428,10 @@ func runCmd(args []string) {
 	if filename != "" && filename != "-" {
 		if _, statErr := os.Stat(filename); statErr != nil && !strings.Contains(filename, "/") && !strings.Contains(filename, "\\") {
 			if cmd, ok := lookupScript(filename); ok {
+				if sandbox || docker {
+					fmt.Fprintf(os.Stderr, "error: %q is a script of package.json, which runs in a shell outside the sandbox: name the file to run instead\n", filename)
+					os.Exit(1)
+				}
 				execScript(cmd, fs.Args()[1:])
 				return
 			}

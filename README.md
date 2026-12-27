@@ -419,7 +419,7 @@ ramune run --sandbox app.ts                    # deny all
 ramune run --sandbox --allow-read=/tmp app.ts  # selective access
 ```
 
-Flags: `--allow-read`, `--allow-write`, `--allow-net`, `--allow-env`, `--allow-run`.
+Flags: `--allow-read`, `--allow-write`, `--allow-net`, `--allow-env`, `--allow-run`. They are exceptions to `--sandbox`: without it, `ramune run` stops with an error. A script of `package.json` runs in a shell, so `--sandbox` takes a file, not the name of one.
 
 Ramune checks a path against the allowed ones and then the system call resolves it again, so a script that swaps a symbolic link in between (from a worker thread or with asynchronous fs calls) can reach a file outside them. Run code that may be hostile with `--docker`.
 
