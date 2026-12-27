@@ -179,8 +179,8 @@ func TestWebAssemblyEvalContextCancellation(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("cancellation timed out")
 	}
-	if _, err := r.Eval(`1+1`); err != nil {
-		t.Fatalf("runtime unusable after cancellation: %v", err)
+	if _, err := r.Eval(`1+1`); !errors.Is(err, ramune.ErrAlreadyClosed) {
+		t.Fatalf("Eval after the cancellation: got %v, want ErrAlreadyClosed", err)
 	}
 }
 

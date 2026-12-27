@@ -203,7 +203,7 @@ func (r *Runtime) installWebAssembly() error {
 	set("__wasmMemoryBuffer", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		ms := s.memories[uint64(args[0].Int())]
 		if ms == nil {
-			return ekuma.Undefined, nil
+			return ekuma.Undefined(), nil
 		}
 		if err := s.refreshMemory(ms, false); err != nil {
 			return r.wasmHostResult(nil, err), nil
@@ -248,7 +248,7 @@ func (r *Runtime) installWebAssembly() error {
 		return r.wasmHostResult(nil, err), nil
 	})
 	set("__wasmTableGrow", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
-		var v ekuma.Value = ekuma.Null
+		var v ekuma.Value = ekuma.Null()
 		if len(args) > 2 {
 			v = args[2]
 		}
@@ -269,7 +269,7 @@ func (r *Runtime) installWebAssembly() error {
 		case "anyfunc", "funcref":
 			typ = wasmFuncRef
 		}
-		var xv ekuma.Value = ekuma.Undefined
+		var xv ekuma.Value = ekuma.Undefined()
 		if len(args) > 3 {
 			xv = args[3]
 		}
@@ -283,7 +283,7 @@ func (r *Runtime) installWebAssembly() error {
 	set("__wasmGlobalGet", func(_ context.Context, this ekuma.Value, args []ekuma.Value) (any, error) {
 		gs := s.globals[uint64(args[0].Int())]
 		if gs == nil {
-			return ekuma.Undefined, nil
+			return ekuma.Undefined(), nil
 		}
 		return s.decodeOutput(gs.global.Get(), gs.typeOf), nil
 	})

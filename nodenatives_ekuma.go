@@ -114,7 +114,7 @@ func (r *Runtime) nodeNativeFuncs() map[string]any {
 				units[i] = uint16(b[2*i]) | uint16(b[2*i+1])<<8
 			}
 			if !wellFormedUTF16(units) {
-				return ekuma.Undefined, nil
+				return ekuma.Undefined(), nil
 			}
 			return jsString(string(utf16.Decode(units))), nil
 		},

@@ -504,11 +504,11 @@ func (r *Runtime) initBuiltins() error {
 		for _, name := range path {
 			var err error
 			if v, err = v.Get(ctx, name); err != nil {
-				return ekuma.Undefined, err
+				return ekuma.Undefined(), err
 			}
 		}
 		if v.Type() != ekuma.TypeFunction {
-			return ekuma.Undefined, fmt.Errorf("%v is not a function", path)
+			return ekuma.Undefined(), fmt.Errorf("%v is not a function", path)
 		}
 		return v, nil
 	}
@@ -553,8 +553,8 @@ func (r *Runtime) dispatch(fn func()) {
 	done := make(chan struct{})
 	select {
 	case r.callCh <- func() {
-		fn()
-		close(done)
+		defer close(done)
+		r.runOnVM(fn)
 	}:
 	case <-r.doneCh:
 		return
@@ -564,6 +564,33 @@ func (r *Runtime) dispatch(fn func()) {
 	case <-r.doneCh:
 		// The engine goroutine exited, before or after running fn.
 	}
+}
+
+// vmUnusable is what Ekuma panics with when a VM is used after a context
+// stopped a script in it.
+const vmUnusable = "ekuma: VM is unusable"
+
+// runOnVM runs fn, which uses the VM, on the engine goroutine. Once a
+// context stopped a script, Ekuma's VM is over, and using it panics: fn does
+// not run then, and an fn that goes on after its own script was stopped ends
+// there. Any other panic goes on.
+func (r *Runtime) runOnVM(fn func()) {
+	defer func() {
+		if p := recover(); p != nil && p != vmUnusable {
+			panic(p)
+		}
+	}()
+	r.vm.Global()
+	fn()
+}
+
+// overErr is the error of an operation that did not run, as the Runtime is
+// over: it was closed, or a context stopped a script in it.
+func (r *Runtime) overErr() error {
+	if errors.Is(r.jsCtx.Err(), context.DeadlineExceeded) && !r.closed.Load() {
+		return fmt.Errorf("ramune: interrupted: execution time limit exceeded: %w", context.DeadlineExceeded)
+	}
+	return ErrAlreadyClosed
 }
 
 // interruptJS stops the JavaScript running in r, for a worker that is
@@ -642,7 +669,7 @@ func (r *Runtime) Eval(code string) (*Value, error) {
 		return nil, ErrAlreadyClosed
 	}
 	var val *Value
-	err := ErrAlreadyClosed
+	err := r.overErr()
 	r.dispatch(func() {
 		val, err = r.evalUserLocked(code)
 	})
@@ -651,7 +678,9 @@ func (r *Runtime) Eval(code string) (*Value, error) {
 
 // EvalWithContext evaluates JavaScript code and returns the result. When ctx
 // is done, the evaluation stops at its next loop iteration or call, or does
-// not start, and EvalWithContext returns ctx.Err() at once.
+// not start, and EvalWithContext returns ctx.Err() at once. A Runtime whose
+// evaluation was stopped is over, as Ekuma cannot go on from there: every
+// later operation fails with ErrAlreadyClosed, and Close releases it.
 func (r *Runtime) EvalWithContext(ctx context.Context, code string) (*Value, error) {
 	if r.closed.Load() {
 		return nil, ErrAlreadyClosed
@@ -660,8 +689,9 @@ func (r *Runtime) EvalWithContext(ctx context.Context, code string) (*Value, err
 		return nil, err
 	}
 	var val *Value
-	var err error
+	err := r.overErr()
 	eval := func() {
+		err = nil
 		if e := ctx.Err(); e != nil {
 			err = e
 			return
@@ -700,8 +730,8 @@ func (r *Runtime) EvalWithContext(ctx context.Context, code string) (*Value, err
 	done := make(chan struct{})
 	select {
 	case r.callCh <- func() {
-		eval()
-		close(done)
+		defer close(done)
+		r.runOnVM(eval)
 	}:
 	case <-r.doneCh:
 		return nil, ErrAlreadyClosed
@@ -724,7 +754,7 @@ func (r *Runtime) Exec(code string) error {
 	if r.closed.Load() {
 		return ErrAlreadyClosed
 	}
-	err := ErrAlreadyClosed
+	err := r.overErr()
 	r.dispatch(func() {
 		err = r.execUserLocked(code)
 	})
@@ -784,7 +814,7 @@ func (r *Runtime) evaluateAs(name, code string) (ekuma.Value, error) {
 func (r *Runtime) evaluateIn(ctx context.Context, name, code string) (ekuma.Value, error) {
 	s, err := r.scripts.parse(ctx, r.vm, name, code)
 	if err != nil {
-		return ekuma.Undefined, err
+		return ekuma.Undefined(), err
 	}
 	return s.Evaluate(ctx)
 }
@@ -880,11 +910,11 @@ func (r *Runtime) evalNamedScriptLocked(code, name, context string) (ekuma.Value
 	defer leave()
 	s, err := r.vm.ParseScript(ctx, name, code)
 	if err != nil {
-		return ekuma.Undefined, r.jsError(context, err)
+		return ekuma.Undefined(), r.jsError(context, err)
 	}
 	result, err := s.Evaluate(ctx)
 	if err != nil {
-		return ekuma.Undefined, r.jsError(context, err)
+		return ekuma.Undefined(), r.jsError(context, err)
 	}
 	return result, nil
 }
@@ -894,7 +924,7 @@ func (r *Runtime) evalNamedScriptLocked(code, name, context string) (ekuma.Value
 func (r *Runtime) evalScriptLocked(code, context string) (ekuma.Value, error) {
 	result, err := r.evaluate(code)
 	if err != nil {
-		return ekuma.Undefined, r.jsError(context, err)
+		return ekuma.Undefined(), r.jsError(context, err)
 	}
 	return result, nil
 }
@@ -904,7 +934,7 @@ func (r *Runtime) evalScriptLocked(code, context string) (ekuma.Value, error) {
 func (r *Runtime) evalUserScriptLocked(code, context string) (ekuma.Value, error) {
 	result, err := r.evaluateAs(userScriptName, code)
 	if err != nil {
-		return ekuma.Undefined, r.jsError(context, err)
+		return ekuma.Undefined(), r.jsError(context, err)
 	}
 	return result, nil
 }
@@ -947,7 +977,7 @@ func (r *Runtime) NewObject(props map[string]any) (*Value, error) {
 		return nil, ErrAlreadyClosed
 	}
 	var val *Value
-	err := ErrAlreadyClosed
+	err := r.overErr()
 	r.dispatch(func() {
 		obj := r.vm.ValueOf(map[string]any{})
 		keys := make([]string, 0, len(props))
@@ -977,7 +1007,7 @@ func (r *Runtime) NewArray(items ...any) (*Value, error) {
 		return nil, ErrAlreadyClosed
 	}
 	var val *Value
-	err := ErrAlreadyClosed
+	err := r.overErr()
 	r.dispatch(func() {
 		elems := make([]any, len(items))
 		for i, item := range items {
@@ -1000,7 +1030,7 @@ func (r *Runtime) NewUint8Array(data []byte) (*Value, error) {
 		return nil, ErrAlreadyClosed
 	}
 	var val *Value
-	err := ErrAlreadyClosed
+	err := r.overErr()
 	r.dispatch(func() {
 		var v ekuma.Value
 		if v, err = r.newUint8Array(data); err != nil {

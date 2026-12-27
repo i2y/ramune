@@ -92,7 +92,7 @@ func (v *Value) Bytes() ([]byte, error) {
 		return nil, ErrNilValue
 	}
 	var result []byte
-	err := ErrAlreadyClosed
+	err := v.rt.overErr()
 	v.rt.dispatch(func() {
 		result, err = v.rt.bytesOf(v.val)
 	})
@@ -169,7 +169,7 @@ func (v *Value) Keys() ([]string, error) {
 		return nil, ErrNilValue
 	}
 	var result []string
-	err := ErrAlreadyClosed
+	err := v.rt.overErr()
 	v.rt.dispatch(func() {
 		result, err = v.rt.keysOf(v.val)
 	})
@@ -183,7 +183,7 @@ func (v *Value) Len() (int, error) {
 		return 0, ErrNilValue
 	}
 	var n int
-	err := ErrAlreadyClosed
+	err := v.rt.overErr()
 	v.rt.dispatch(func() {
 		err = nil
 		prop, e := v.rt.getProp(v.val, "length")
@@ -217,7 +217,7 @@ func (v *Value) Delete(name string) error {
 	if !v.live() {
 		return ErrNilValue
 	}
-	err := ErrAlreadyClosed
+	err := v.rt.overErr()
 	v.rt.dispatch(func() {
 		err = nil
 		switch v.val.Type() {
@@ -264,7 +264,7 @@ func (v *Value) ToMap() (map[string]any, error) {
 		return nil, ErrNilValue
 	}
 	var m map[string]any
-	err := ErrAlreadyClosed
+	err := v.rt.overErr()
 	v.rt.dispatch(func() {
 		err = nil
 		switch r := v.rt.jsObjectToGo(v.val).(type) {
@@ -283,7 +283,7 @@ func (v *Value) ToSlice() ([]any, error) {
 		return nil, ErrNilValue
 	}
 	var s []any
-	err := ErrAlreadyClosed
+	err := v.rt.overErr()
 	v.rt.dispatch(func() {
 		err = nil
 		switch r := v.rt.jsObjectToGo(v.val).(type) {
@@ -318,7 +318,7 @@ func (v *Value) SetAttr(name string, val any) error {
 	if !v.live() {
 		return ErrNilValue
 	}
-	err := ErrAlreadyClosed
+	err := v.rt.overErr()
 	v.rt.dispatch(func() {
 		err = nil
 		switch v.val.Type() {
@@ -366,7 +366,7 @@ func (v *Value) Call(args ...any) (*Value, error) {
 		return nil, ErrNilValue
 	}
 	var val *Value
-	err := ErrAlreadyClosed
+	err := v.rt.overErr()
 	v.rt.dispatch(func() {
 		if v.val.Type() != ekuma.TypeFunction {
 			err = &JSError{Context: "Call", Message: "value is not callable"}
@@ -401,7 +401,7 @@ var errNotObject = fmt.Errorf("value is not an object")
 func (r *Runtime) toObject(x ekuma.Value) (ekuma.Value, error) {
 	switch x.Type() {
 	case ekuma.TypeUndefined, ekuma.TypeNull:
-		return ekuma.Undefined, errNotObject
+		return ekuma.Undefined(), errNotObject
 	case ekuma.TypeObject, ekuma.TypeFunction, ekuma.TypeString:
 		return x, nil
 	}
@@ -413,7 +413,7 @@ func (r *Runtime) toObject(x ekuma.Value) (ekuma.Value, error) {
 func (r *Runtime) getProp(x ekuma.Value, name string) (ekuma.Value, error) {
 	obj, err := r.toObject(x)
 	if err != nil {
-		return ekuma.Undefined, err
+		return ekuma.Undefined(), err
 	}
 	ctx, leave := r.entry()
 	defer leave()
