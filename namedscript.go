@@ -51,7 +51,7 @@ func (r *Runtime) execInternal(name, code string) error {
 	if r.closed.Load() {
 		return ErrAlreadyClosed
 	}
-	err := ErrAlreadyClosed
+	err := r.overErr()
 	r.dispatch(func() {
 		err = r.execInternalLocked(code, name)
 	})
@@ -82,7 +82,7 @@ func (r *Runtime) execNamed(name, script string, source *namedscript.Source) err
 		}
 		r.sourceMaps.register(name, source.Text, source.Code, source.Column, transform)
 	}
-	err := ErrAlreadyClosed
+	err := r.overErr()
 	r.dispatch(func() {
 		err = r.execNamedLocked(script, name)
 	})

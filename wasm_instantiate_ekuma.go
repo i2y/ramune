@@ -286,15 +286,15 @@ func (r *Runtime) wasmInstantiate(module *wasmModuleState, token uint64) (ekuma.
 	for i, imp := range info.Imports {
 		ent, ok := entries[uint32(i)]
 		if !ok {
-			return ekuma.Undefined, &wasmTypeError{msg: "import object is missing an entry"}
+			return ekuma.Undefined(), &wasmTypeError{msg: "import object is missing an entry"}
 		}
 		if err := s.validateImport(info, imp, ent); err != nil {
-			return ekuma.Undefined, err
+			return ekuma.Undefined(), err
 		}
 	}
 	hostName, _, err := s.prepareHostFunctions(entries, info)
 	if err != nil {
-		return ekuma.Undefined, err
+		return ekuma.Undefined(), err
 	}
 
 	byNamespace := map[string][]wasmGlueItem{}
@@ -309,13 +309,13 @@ func (r *Runtime) wasmInstantiate(module *wasmModuleState, token uint64) (ekuma.
 	for _, ns := range namespaces {
 		glue, err := s.instantiateGlue(module, ns, byNamespace[ns], hostName)
 		if err != nil {
-			return ekuma.Undefined, err
+			return ekuma.Undefined(), err
 		}
 		glues[ns] = glue
 	}
 	wz, err := s.ensureRuntime()
 	if err != nil {
-		return ekuma.Undefined, err
+		return ekuma.Undefined(), err
 	}
 	ctx, leave := wasmInvokeContext(r)
 	ctx = experimental.WithImportResolver(ctx, func(name string) api.Module { return glues[name] })
@@ -327,19 +327,19 @@ func (r *Runtime) wasmInstantiate(module *wasmModuleState, token uint64) (ekuma.
 	s.refreshMemories()
 	if s.havePendingException {
 		v := s.pendingException
-		s.pendingException = ekuma.Undefined
+		s.pendingException = ekuma.Undefined()
 		s.havePendingException = false
-		return ekuma.Undefined, &ekuma.ScriptError{Value: v}
+		return ekuma.Undefined(), &ekuma.ScriptError{Value: v}
 	}
 	if instErr != nil {
 		if wasmInterrupted(instErr) {
-			return ekuma.Undefined, instErr
+			return ekuma.Undefined(), instErr
 		}
 		msg := instErr.Error()
 		if strings.Contains(msg, "signature mismatch") || strings.Contains(msg, "not exported") || strings.Contains(msg, "mismatch") || strings.Contains(msg, "is not exported") {
-			return ekuma.Undefined, &wasmLinkError{msg: msg}
+			return ekuma.Undefined(), &wasmLinkError{msg: msg}
 		}
-		return ekuma.Undefined, &wasmRuntimeError{msg: msg}
+		return ekuma.Undefined(), &wasmRuntimeError{msg: msg}
 	}
 	iid := s.alloc()
 	inst := &wasmInstanceState{id: iid, module: module, mod: mod, name: name,
@@ -387,7 +387,7 @@ func (r *Runtime) wasmInstantiate(module *wasmModuleState, token uint64) (ekuma.
 				} else {
 					typ, ok := wasmTypeOfFunction(info, x.Index)
 					if !ok {
-						return ekuma.Undefined, &wasmRuntimeError{msg: "exported function type missing"}
+						return ekuma.Undefined(), &wasmRuntimeError{msg: "exported function type missing"}
 					}
 					id := s.alloc()
 					fs = &wasmFuncState{id: id, params: append([]byte(nil), typ.Params...), results: append([]byte(nil), typ.Results...),
@@ -404,7 +404,7 @@ func (r *Runtime) wasmInstantiate(module *wasmModuleState, token uint64) (ekuma.
 			} else {
 				mem := mod.ExportedMemory(x.Name)
 				if mem == nil {
-					return ekuma.Undefined, &wasmRuntimeError{msg: "exported memory missing"}
+					return ekuma.Undefined(), &wasmRuntimeError{msg: "exported memory missing"}
 				}
 				id := s.alloc()
 				ms = &wasmMemoryState{id: id, mem: mem, owner: name, exportName: x.Name}
@@ -415,7 +415,7 @@ func (r *Runtime) wasmInstantiate(module *wasmModuleState, token uint64) (ekuma.
 					ms.min, ms.max, ms.hasMax = info.Memories[di].Min, info.Memories[di].Max, info.Memories[di].HasMax
 				}
 				if err := s.refreshMemory(ms, true); err != nil {
-					return ekuma.Undefined, err
+					return ekuma.Undefined(), err
 				}
 				s.memories[id] = ms
 			}
@@ -443,7 +443,7 @@ func (r *Runtime) wasmInstantiate(module *wasmModuleState, token uint64) (ekuma.
 			} else {
 				g := mod.ExportedGlobal(x.Name)
 				if g == nil {
-					return ekuma.Undefined, &wasmRuntimeError{msg: "exported global missing"}
+					return ekuma.Undefined(), &wasmRuntimeError{msg: "exported global missing"}
 				}
 				id := s.alloc()
 				gs = &wasmGlobalState{id: id, global: g, typeOf: g.Type(), mutable: false, owner: name, exportName: x.Name}
@@ -458,7 +458,7 @@ func (r *Runtime) wasmInstantiate(module *wasmModuleState, token uint64) (ekuma.
 			}
 			exports = append(exports, []any{x.Name, "global", gs.id})
 		case wasmKindTag:
-			return ekuma.Undefined, &wasmLinkError{msg: "tag exports are not exposed by wazero's public API"}
+			return ekuma.Undefined(), &wasmLinkError{msg: "tag exports are not exposed by wazero's public API"}
 		}
 	}
 	v := r.vm.ValueOf([]any{int(iid), exports})

@@ -62,7 +62,7 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 	s.ensureHandlerCached(r)
 
 	// The body is a Uint8Array, or undefined when there is none.
-	body := ekuma.Undefined
+	body := ekuma.Undefined()
 	if req.Body != "" {
 		b, err := r.newUint8Array([]byte(req.Body))
 		if err != nil {
@@ -73,7 +73,7 @@ func (s *bunServerState) handleSingleRequest(r *Runtime, req pendingHTTPReq) {
 	}
 	headers, err := r.builtins.jsonParse.Invoke(context.Background(), req.HeadersJSON)
 	if err != nil {
-		headers = ekuma.Null
+		headers = ekuma.Null()
 	}
 	var result ekuma.Value
 	switch {

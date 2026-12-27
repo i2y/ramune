@@ -87,15 +87,17 @@ rt, _ := ramune.New(ramune.WithResourceLimits(ramune.ResourceLimits{
 - After that, the runtime is spent. Every later call fails at once, because the start time is fixed. Create a fresh runtime for each untrusted invocation when you want a timeout per run.
 - Check for it with `errors.Is(err, context.DeadlineExceeded)`.
 
-For a deadline on a single call, use `EvalWithContext`. It stops the script when its context ends and leaves the runtime usable:
+For a deadline on a single call, use `EvalWithContext`. It stops the script when its context ends:
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 defer cancel()
 
 _, err := rt.EvalWithContext(ctx, `(() => { while (true) {} })()`)
-// err is context.DeadlineExceeded; rt still works
+// err is context.DeadlineExceeded
 ```
+
+A runtime whose script was stopped is over: later calls fail with `ramune.ErrAlreadyClosed`. Close it and make a new one. A script that ends in time leaves the runtime as it was.
 
 On JavaScriptCore, `EvalWithContext` only checks the context before it starts, so it cannot stop a script that is already running.
 

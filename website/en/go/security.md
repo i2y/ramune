@@ -66,9 +66,9 @@ What each part gives you:
 
 1. **No ambient I/O.** Ekuma is a JavaScript engine written in Go with no file, network or process APIs of its own. Scripts, and the WebAssembly modules they instantiate on wazero's interpreter (which generates no machine code), reach the host only through the Go functions Ramune registers.
 2. **Permission-gated Go bridges.** Each of those functions (`fs.readFile`, `fetch`, `child_process.spawn` and so on) checks `CheckRead`, `CheckWrite`, `CheckNet`, `CheckRun` or `CheckEnv` on the Go side before doing anything. Both backends share this gate.
-3. **Execution-time caps.** `MaxExecutionTime` stops the running script, WebAssembly included, at its next loop iteration or call once the runtime's time is up. The call returns an error wrapping `context.DeadlineExceeded`. For per-call deadlines, `EvalWithContext` stops the script when its context ends and leaves the runtime usable. Deep recursion throws a catchable `RangeError` instead of crashing the process.
+3. **Execution-time caps.** `MaxExecutionTime` stops the running script, WebAssembly included, at its next loop iteration or call once the runtime's time is up. The call returns an error wrapping `context.DeadlineExceeded`. For per-call deadlines, `EvalWithContext` stops the script when its context ends. A runtime whose script was stopped is over: close it and make a new one. Deep recursion throws a catchable `RangeError` instead of crashing the process.
 
-`MaxExecutionTime` is counted from `New`, so the runtime is spent once it fires: every later call fails at once. Create a fresh runtime for each untrusted invocation, or use `EvalWithContext` for per-call deadlines.
+`MaxExecutionTime` is counted from `New`, so the runtime is spent once it fires: every later call fails at once. Create a fresh runtime for each untrusted invocation. With `EvalWithContext`, a runtime can go on until a script passes its deadline.
 
 ### Example: run a tenant's script
 

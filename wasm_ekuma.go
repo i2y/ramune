@@ -416,12 +416,12 @@ func (s *wasmState) externHandle(v ekuma.Value) uint64 {
 
 func (s *wasmState) externValue(h uint64) ekuma.Value {
 	if h == 0 {
-		return ekuma.Null
+		return ekuma.Null()
 	}
 	if v, ok := s.externs[h]; ok {
 		return v
 	}
-	return ekuma.Null
+	return ekuma.Null()
 }
 
 func (s *wasmState) encodeInput(v ekuma.Value, typ byte) (uint64, error) {
@@ -475,7 +475,7 @@ func (s *wasmState) decodeOutput(x uint64, typ byte) ekuma.Value {
 		return s.externValue(x)
 	case wasmFuncRef:
 		if x == 0 {
-			return ekuma.Null
+			return ekuma.Null()
 		}
 		if id, ok := s.rawFuncs[x]; ok {
 			if fs := s.funcs[id]; fs != nil {
@@ -488,9 +488,9 @@ func (s *wasmState) decodeOutput(x uint64, typ byte) ekuma.Value {
 		// api.Function. Keep the identity opaque and let the JavaScript layer
 		// produce the best object it can for a known table lookup; unknown raw
 		// references are exposed as null rather than fabricated.
-		return ekuma.Null
+		return ekuma.Null()
 	}
-	return ekuma.Undefined
+	return ekuma.Undefined()
 }
 
 func (s *wasmState) ensureFuncRaw(fs *wasmFuncState) error {

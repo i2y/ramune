@@ -44,10 +44,9 @@ func (r *Runtime) Tick() (bool, error) {
 		return false, ErrAlreadyClosed
 	}
 	var pending bool
-	var err error
+	err := r.overErr()
 	r.dispatch(func() {
-		if e := r.runTurnLocked(r.tickManagers); e != nil {
-			err = e
+		if err = r.runTurnLocked(r.tickManagers); err != nil {
 			return
 		}
 		r.drainMicrotasks()
@@ -239,11 +238,10 @@ func (r *Runtime) runEventLoop(ctx context.Context, deadline time.Time) error {
 
 		var pending bool
 		var delay time.Duration
-		var err error
+		err := r.overErr()
 
 		r.dispatch(func() {
-			if e := r.runTurnLocked(r.tickManagers); e != nil {
-				err = e
+			if err = r.runTurnLocked(r.tickManagers); err != nil {
 				return
 			}
 			pending = r.hasPendingLocked()
@@ -368,11 +366,12 @@ func (r *Runtime) evalAsync(ctx context.Context, code, where string, run func(st
 		var result *Value
 		var reason string
 		var outcome string
-		var evalErr error
+		evalErr := r.overErr()
 		var pending bool
 		var delay time.Duration
 
 		r.dispatch(func() {
+			evalErr = nil
 			outcome = r.evalStringLocked(state)
 			if outcome == "pending" {
 				if e := r.runTurnLocked(r.tickManagers); e != nil {

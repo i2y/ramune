@@ -204,26 +204,26 @@ func (s *wasmState) tableSize(ts *wasmTableState) (uint64, error) {
 func (s *wasmState) tableGet(ts *wasmTableState, index uint64) (ekuma.Value, error) {
 	size, err := s.tableSize(ts)
 	if err != nil {
-		return ekuma.Undefined, err
+		return ekuma.Undefined(), err
 	}
 	if index >= size {
-		return ekuma.Undefined, &wasmRangeError{msg: "table index out of bounds"}
+		return ekuma.Undefined(), &wasmRangeError{msg: "table index out of bounds"}
 	}
 	access, err := s.tableAccessors(ts)
 	if err != nil {
-		return ekuma.Undefined, err
+		return ekuma.Undefined(), err
 	}
 	ctx, leave := wasmInvokeContext(s.r)
 	res, err := access.ExportedFunction("get").Call(ctx, index)
 	leave()
 	if err != nil {
-		return ekuma.Undefined, &wasmRuntimeError{msg: err.Error()}
+		return ekuma.Undefined(), &wasmRuntimeError{msg: err.Error()}
 	}
 	if ts.elem == wasmExternRef {
 		return s.externValue(res[0]), nil
 	}
 	if res[0] == 0 {
-		return ekuma.Null, nil
+		return ekuma.Null(), nil
 	}
 	if id, ok := s.rawFuncs[res[0]]; ok && s.funcs[id] != nil {
 		return s.r.wasmFactoryValue("function", id)
@@ -234,7 +234,7 @@ func (s *wasmState) tableGet(ts *wasmTableState, index uint64) (ekuma.Value, err
 	if fs := s.lookupTableFunction(ts, index, res[0]); fs != nil {
 		return s.r.wasmFactoryValue("function", fs.id)
 	}
-	return ekuma.Null, nil
+	return ekuma.Null(), nil
 }
 
 func (s *wasmState) lookupTableFunction(ts *wasmTableState, index, raw uint64) (fs *wasmFuncState) {
@@ -424,7 +424,7 @@ func (s *wasmState) invokeFunction(fs *wasmFuncState, args []ekuma.Value) (ret [
 	s.refreshMemories()
 	if s.havePendingException {
 		v := s.pendingException
-		s.pendingException = ekuma.Undefined
+		s.pendingException = ekuma.Undefined()
 		s.havePendingException = false
 		return nil, &ekuma.ScriptError{Value: v}
 	}

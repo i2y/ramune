@@ -14,7 +14,7 @@ func (r *Runtime) RegisterFunc(name string, fn GoFunc) error {
 	if r.closed.Load() {
 		return ErrAlreadyClosed
 	}
-	err := ErrAlreadyClosed
+	err := r.overErr()
 	r.dispatch(func() {
 		err = r.registerFuncLocked(name, fn)
 	})

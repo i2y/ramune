@@ -19,10 +19,10 @@ func (r *Runtime) goToJS(v any) (ekuma.Value, error) {
 	switch val := v.(type) {
 	case *Value:
 		if !val.live() {
-			return ekuma.Null, nil
+			return ekuma.Null(), nil
 		}
 		if val.rt != r {
-			return ekuma.Undefined, errors.New("ramune: the Value belongs to another Runtime")
+			return ekuma.Undefined(), errors.New("ramune: the Value belongs to another Runtime")
 		}
 		return val.val, nil
 	case ownedValue:
@@ -31,10 +31,10 @@ func (r *Runtime) goToJS(v any) (ekuma.Value, error) {
 		return converted, err
 	case *JSFunc:
 		if val == nil || val.closed.Load() {
-			return ekuma.Null, nil
+			return ekuma.Null(), nil
 		}
 		if val.rt != r {
-			return ekuma.Undefined, errors.New("ramune: the JSFunc belongs to another Runtime")
+			return ekuma.Undefined(), errors.New("ramune: the JSFunc belongs to another Runtime")
 		}
 		return val.fn, nil
 	case ekuma.Value:
@@ -42,7 +42,7 @@ func (r *Runtime) goToJS(v any) (ekuma.Value, error) {
 	case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, float32, float64, string:
 		return r.vm.ValueOf(val), nil
 	case nil:
-		return ekuma.Null, nil
+		return ekuma.Null(), nil
 	case []byte:
 		return r.newUint8Array(val)
 	case map[string]any:
@@ -54,7 +54,7 @@ func (r *Runtime) goToJS(v any) (ekuma.Value, error) {
 		for i, item := range val {
 			jv, err := r.goToJS(item)
 			if err != nil {
-				return ekuma.Undefined, fmt.Errorf("ramune: array item %d: %w", i, err)
+				return ekuma.Undefined(), fmt.Errorf("ramune: array item %d: %w", i, err)
 			}
 			elems[i] = jv
 		}
@@ -80,7 +80,7 @@ func (r *Runtime) goToJS(v any) (ekuma.Value, error) {
 		if rv.Kind() == reflect.Struct {
 			return r.structToJSObject(origVal, rv)
 		}
-		return ekuma.Undefined, fmt.Errorf("ramune: unsupported Go type %T", v)
+		return ekuma.Undefined(), fmt.Errorf("ramune: unsupported Go type %T", v)
 	}
 }
 
@@ -88,7 +88,7 @@ func (r *Runtime) goToJS(v any) (ekuma.Value, error) {
 func (r *Runtime) newUint8Array(data []byte) (ekuma.Value, error) {
 	u8, err := r.builtins.uint8Array.New(context.Background(), len(data))
 	if err != nil {
-		return ekuma.Undefined, r.jsError("NewUint8Array", err)
+		return ekuma.Undefined(), r.jsError("NewUint8Array", err)
 	}
 	ekuma.CopyBytesToJS(u8, data)
 	return u8, nil
@@ -99,11 +99,11 @@ func (r *Runtime) newUint8Array(data []byte) (ekuma.Value, error) {
 func (r *Runtime) jsonParseToJS(v any) (ekuma.Value, error) {
 	data, err := json.Marshal(v)
 	if err != nil {
-		return ekuma.Undefined, fmt.Errorf("ramune: json.Marshal: %w", err)
+		return ekuma.Undefined(), fmt.Errorf("ramune: json.Marshal: %w", err)
 	}
 	result, err := r.builtins.jsonParse.Invoke(context.Background(), string(data))
 	if err != nil {
-		return ekuma.Undefined, fmt.Errorf("ramune: JSON.parse: %w", r.jsError("JSON.parse", err))
+		return ekuma.Undefined(), fmt.Errorf("ramune: JSON.parse: %w", r.jsError("JSON.parse", err))
 	}
 	return result, nil
 }
@@ -156,7 +156,7 @@ func (r *Runtime) structToJSObject(origVal, rv reflect.Value) (ekuma.Value, erro
 	jsObj, err := r.evalScriptLocked(info.generateJSObject(instanceID), "native-struct")
 	if err != nil {
 		r.nativeReg.releaseInstance(instanceID)
-		return ekuma.Undefined, fmt.Errorf("structToJSObject: %w", err)
+		return ekuma.Undefined(), fmt.Errorf("structToJSObject: %w", err)
 	}
 	return jsObj, nil
 }

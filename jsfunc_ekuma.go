@@ -32,7 +32,7 @@ func (f *JSFunc) Call(args ...any) (any, error) {
 		return nil, ErrNilValue
 	}
 	var result any
-	err := ErrAlreadyClosed
+	err := f.rt.overErr()
 	f.rt.dispatch(func() {
 		result, err = f.callLocked(args...)
 	})

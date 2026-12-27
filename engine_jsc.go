@@ -875,6 +875,10 @@ func (r *Runtime) Eval(code string) (*Value, error) {
 	return val, err
 }
 
+// overErr is the error of an operation that did not run, as the Runtime is
+// closed.
+func (r *Runtime) overErr() error { return ErrAlreadyClosed }
+
 // EvalWithContext evaluates JavaScript code and returns the result,
 // respecting the provided context for cancellation and deadlines.
 // Since JSC cannot be interrupted mid-execution, the context is checked

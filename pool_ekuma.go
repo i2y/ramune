@@ -52,7 +52,7 @@ func (p *RuntimePool) handleRequest(r *Runtime, req poolHTTPReq) httpResponse {
 	}
 	headers, err := r.builtins.jsonParse.Invoke(context.Background(), req.headersJSON)
 	if err != nil {
-		headers = ekuma.Null
+		headers = ekuma.Null()
 	}
 	result, err := r.call(fn, req.method, req.url, req.body, headers, req.href)
 	if err != nil {

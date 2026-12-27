@@ -87,15 +87,17 @@ rt, _ := ramune.New(ramune.WithResourceLimits(ramune.ResourceLimits{
 - それ以降、そのランタイムは使えません。開始時刻が固定されているので、以後の呼び出しはどれもすぐに失敗します。実行ごとにタイムアウトを設けたいなら、信頼できないコードを実行するたびに新しいランタイムを作ってください。
 - 判定には `errors.Is(err, context.DeadlineExceeded)` を使います。
 
-1 回の呼び出しに期限を付けるには、`EvalWithContext` を使います。コンテキストが終わるとスクリプトを止め、ランタイムはその後も使えます。
+1 回の呼び出しに期限を付けるには、`EvalWithContext` を使います。コンテキストが終わると、スクリプトを止めます。
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 defer cancel()
 
 _, err := rt.EvalWithContext(ctx, `(() => { while (true) {} })()`)
-// err は context.DeadlineExceeded。rt はそのまま使える
+// err は context.DeadlineExceeded
 ```
+
+スクリプトを止めたランタイムは、もう使えません。以後の呼び出しは `ramune.ErrAlreadyClosed` で失敗します。閉じて、新しいランタイムを作ってください。スクリプトが期限内に終われば、ランタイムはそのまま使えます。
 
 JavaScriptCore の `EvalWithContext` は、開始前にコンテキストを確かめるだけです。すでに動いているスクリプトは止められません。
 
