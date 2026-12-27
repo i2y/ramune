@@ -1395,6 +1395,6 @@ Ramune includes code from the following projects:
 
 License texts for source-copied projects are in `internal/tsgo/LICENSE`, `internal/rslint/LICENSE`, and `internal/rslint/tsgo_pinned/LICENSE` (a separate tsgo copy pinned to rslint's version for its shim bindings).
 
-Binaries built on Ekuma, the default backend (without `-tags jsc`), embed Unicode data and must ship its license notice; Windows builds also need the CLDR time zone notice, and builds with `Intl` (all but `-tags nointl`) the notices of its locale, collation, calendar and word break data. `scripts/ekuma-notices.sh <goos> [tags]` prints them from the Ekuma module in use, and the release archives carry them as `THIRD_PARTY_NOTICES`.
+Binaries built on Ekuma, the default backend (without `-tags jsc`), embed Unicode data and must ship its license notice; Windows builds also need the CLDR time zone notice, and builds with `Intl` (all but `-tags nointl`) the notices of its locale, collation, calendar and word break data. Binaries that link purego need its notice too. `scripts/ekuma-notices.sh <goos> [tags]` prints them from the Ekuma module in use, and the release archives carry them as `THIRD_PARTY_NOTICES`.
 
 The Ramune logo includes the Go Gopher, originally designed by [Renée French](https://reneefrench.blogspot.com/), licensed under [Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/).

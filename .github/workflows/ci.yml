@@ -56,6 +56,13 @@ jobs:
       - name: Vet
         run: make vet
 
+      # The release's archives carry these: a new Ekuma may change them.
+      - name: License notices
+        run: |
+          for os in darwin linux windows; do
+            ./scripts/ekuma-notices.sh "$os" > /dev/null
+          done
+
       # Ekuma, the default backend, built as the release builds it.
       - name: Test
         run: make test
