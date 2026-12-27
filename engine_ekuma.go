@@ -176,6 +176,10 @@ const internalScriptName = namedscript.Internal
 type scriptCache struct {
 	seen    map[scriptKey]struct{}
 	scripts map[scriptKey]*ekuma.Script
+
+	// ownBytes counts the long sources of the runtime's own that were parsed
+	// for this Runtime alone (see startScripts).
+	ownBytes int
 }
 
 // scriptKey is a source under a script name.
@@ -189,7 +193,7 @@ const (
 
 func (c *scriptCache) parse(ctx context.Context, vm *ekuma.VM, name, code string) (*ekuma.Script, error) {
 	if len(code) > scriptCacheMaxLen {
-		return vm.ParseScript(ctx, name, code)
+		return c.parseLong(ctx, vm, name, code)
 	}
 	key := scriptKey{name, code}
 	if s, ok := c.scripts[key]; ok {
@@ -273,6 +277,7 @@ func newRuntime(opts []Option) (*Runtime, error) {
 		r.stderr = os.Stderr
 	}
 
+	parseStartScriptsAhead(&cfg)
 	initErr := make(chan error, 1)
 	go r.ekumaLoop(cfg, initErr)
 
