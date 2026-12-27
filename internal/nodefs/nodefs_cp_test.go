@@ -75,7 +75,44 @@ func TestCopyDirRecursiveFresh(t *testing.T) {
 	}
 	// cpSync skips it.
 	dest3 := filepath.Join(dir, "dest3")
-	if err := CpSyncCopyDir(src, dest3, false, false, false, false, false); err != nil {
+	if err := CpSyncCopyDir(src, dest3, CpDirOptions{}); err != nil {
 		t.Fatalf("cpSync with a fifo = %+v", err)
+	}
+}
+
+// Check is asked about what a copy reads through a link and writes, and its
+// error ends the copy; an entry copied as a link is not asked about.
+func TestCopyDirRecursiveCheck(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "src")
+	if err := os.Mkdir(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "outside"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "outside"), filepath.Join(src, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		fresh, dereference, refused bool
+	}{{true, true, true}, {false, true, true}, {true, false, false}, {false, false, false}} {
+		dest := filepath.Join(dir, "dest")
+		opts := CpDirOptions{Dereference: c.dereference, FreshDestination: c.fresh, Check: func(from, to string) *Error {
+			if from != filepath.Join(src, "link") || to != filepath.Join(dest, "link") {
+				t.Errorf("Check(%q, %q)", from, to)
+			}
+			return AccessDenied("no", "FileSystemRead", from)
+		}}
+		err := CopyDirRecursive(src, dest, dest, opts)
+		if refused := err != nil && err.Kind == "denied"; refused != c.refused || !refused && err != nil {
+			t.Errorf("%+v: %v", c, err)
+		}
+		if _, statErr := os.Lstat(filepath.Join(dest, "link")); (statErr != nil) != c.refused {
+			t.Errorf("%+v: the entry: %v", c, statErr)
+		}
+		if err := os.RemoveAll(dest); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

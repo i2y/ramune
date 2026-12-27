@@ -111,6 +111,10 @@ func serveCmd(args []string) {
 	}
 
 	// --- permissions ----------------------------------------------------
+	if err := allowFlagsError(fs, sandbox || tomlDerived.Permissions != nil); err != nil {
+		fmt.Fprintf(os.Stderr, "serve: %v\n", err)
+		os.Exit(1)
+	}
 	perms := resolvePermissions(tomlDerived.Permissions, sandbox, allowRead, allowWrite, allowNet, allowEnv, allowRun)
 
 	// --- read source file ----------------------------------------------

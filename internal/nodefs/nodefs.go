@@ -68,6 +68,11 @@ type CpDirOptions struct {
 	FreshDestination bool
 	// CopyfileFlags are fs.copyFile()'s mode flags for FreshDestination.
 	CopyfileFlags int
+	// Check, when set, is asked before an entry is copied through src, whose
+	// links the copy follows, or written through dest, where a link may be
+	// already; its error ends the copy. An entry copied as a link is not
+	// asked about, as neither end is followed.
+	Check func(src, dest string) *Error
 }
 
 // A StatFs is libuv's uv_statfs_t, in node_file.h's FsStatFsOffset order.
@@ -103,7 +108,7 @@ func appendPathComponent(p, name string) string {
 // Error describes a failure the way node_file.cc reports it. A nil Error is
 // success.
 type Error struct {
-	Kind     string // "uv" (UVException), "errno" (ErrnoException) or "node" (THROW_ERR_*)
+	Kind     string // "uv" (UVException), "errno" (ErrnoException), "node" (THROW_ERR_*) or "denied" (AccessDenied)
 	Code     int    // uv: the libuv code; errno: the positive errno
 	Syscall  string
 	Path     string // the path, when HasPath
@@ -113,6 +118,12 @@ type Error struct {
 	Message  string // errno: the message argument; node: the whole message
 	NodeCode string // node: for example ERR_FS_EISDIR or ERR_FS_CP_EINVAL
 	Type     string // node: "Error", "TypeError" or "RangeError"
+}
+
+// AccessDenied is the error of an access to path that the runtime's
+// permissions refuse, with the permission's name in NodeCode.
+func AccessDenied(message, permission, path string) *Error {
+	return &Error{Kind: "denied", Message: message, NodeCode: permission, Path: path, HasPath: true}
 }
 
 // uvError is a UVException with a path, and a destination unless dest is

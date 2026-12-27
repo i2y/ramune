@@ -146,7 +146,7 @@ func (r *Runtime) installFsPolyfillLocked() error {
 		pathAccess{arg: 0, read: true, write: true}, pathAccess{arg: 1, write: true})); err != nil {
 		return err
 	}
-	if err := r.registerFuncLocked("__go_cp_sync", r.withNodeFSPathChecks(goCpSync,
+	if err := r.registerFuncLocked("__go_cp_sync", r.withNodeFSPathChecks(r.goCpSync,
 		pathAccess{arg: 0, read: true}, pathAccess{arg: 1, write: true})); err != nil {
 		return err
 	}
@@ -483,14 +483,18 @@ func goRename(args []any) (any, error) {
 	return nil, os.Rename(oldPath, newPath)
 }
 
-func goCpSync(args []any) (any, error) {
+// goCpSync copies a file or a tree. A link in either tree can lead out of
+// what the policy allows, and the copy follows links to files in src and any
+// link in dest, so each entry is checked.
+func (r *Runtime) goCpSync(args []any) (any, error) {
 	if len(args) < 2 {
 		return nil, fmt.Errorf("cpSync: src and dest required")
 	}
 	src, _ := args[0].(string)
 	dest, _ := args[1].(string)
 
-	return nil, filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+	var denied []any
+	err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -499,6 +503,13 @@ func goCpSync(args []any) (any, error) {
 			return err
 		}
 		target := filepath.Join(dest, rel)
+		denied = r.checkNodeFSPathArg([]any{p, target}, pathAccess{arg: 0, read: true})
+		if denied == nil {
+			denied = r.checkNodeFSPathArg([]any{p, target}, pathAccess{arg: 1, write: true})
+		}
+		if denied != nil {
+			return filepath.SkipAll
+		}
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
@@ -519,4 +530,8 @@ func goCpSync(args []any) (any, error) {
 		_, err = io.Copy(df, sf)
 		return err
 	})
+	if denied != nil {
+		return denied, nil
+	}
+	return nil, err
 }

@@ -522,10 +522,7 @@ func (m *nodeFsManager) call(op string, a fsArgs) (any, error) {
 		}
 		return nil, nil
 	case "permissions":
-		p := m.r.perms
-		readRestricted := p != nil && !(p.Read == PermGranted && len(p.ReadPaths) == 0)
-		writeRestricted := p != nil && !(p.Write == PermGranted && len(p.WritePaths) == 0)
-		return jsArray{readRestricted, writeRestricted}, nil
+		return jsArray{m.r.perms.restrictsRead(), m.r.perms.restrictsWrite()}, nil
 	case "checkPermission":
 		path := a.path(1)
 		// With a third argument, path is the target of the symbolic link
@@ -548,6 +545,8 @@ func (m *nodeFsManager) call(op string, a fsArgs) (any, error) {
 	switch op {
 	case "opendir", "dirRead", "dirClose":
 		return m.request(a.int(0), m.dirRequest(op, a[1:])), nil
+	case "readdirRecursive":
+		return m.request(a.int(0), m.readdirRecursive(a[1:])), nil
 	case "onWatch":
 		fn, _ := goFuncArg(a, 0).(*JSFunc)
 		m.watches.mu.Lock()
@@ -567,14 +566,22 @@ func (m *nodeFsManager) call(op string, a fsArgs) (any, error) {
 		m.watchRef(a.int(0), a.bool(1))
 		return nil, nil
 	}
-	if fn := fsJobs[op]; fn != nil {
-		w := fn(a[1:])
+	fsJob := fsJobs[op]
+	if op == "cpDirJob" {
+		fsJob = m.cpDirJob
+	}
+	if fsJob != nil {
+		w := fsJob(a[1:])
 		w.id = a.int(0)
 		m.submit(w)
 		return nil, nil
 	}
-	if fn := fsHelpers[op]; fn != nil {
-		result, record := fn(a)
+	helper := fsHelpers[op]
+	if op == "cpSyncCopyDir" {
+		helper = m.cpSyncCopyDir
+	}
+	if helper != nil {
+		result, record := helper(a)
 		if r, ok := record.(jsArray); ok {
 			m.lastError = r
 		}
@@ -870,43 +877,6 @@ var fsRequests = map[string]func(a fsArgs) func() (any, any){
 			return fsNames(entries, withTypes), nil
 		}
 	},
-	// readdirRecursive(path, withTypes): MarshalRecursiveReadDir's result,
-	// the paths below path, or [names, types, counts, dirs]: each entry's
-	// name and type, and each directory's path below path and its number of
-	// entries. The types are bytes; an error names the directory it reads.
-	"readdirRecursive": func(a fsArgs) func() (any, any) {
-		path, withTypes := a.path(0), a.bool(1)
-		return func() (any, any) {
-			walk, err := nodefs.ReadDirRecursive(path)
-			if err != nil {
-				return float64(fsErrorRecord), fsRecord(err)
-			}
-			names := jsArray{}
-			if !withTypes {
-				for _, dir := range walk {
-					for _, e := range dir.Entries {
-						names = append(names, fsName(nodefs.AppendPathComponent(dir.Relative, e.Name)))
-					}
-				}
-				return names, nil
-			}
-			var types []byte
-			counts := make(jsArray, len(walk))
-			dirs := make(jsArray, len(walk))
-			for i, dir := range walk {
-				for _, e := range dir.Entries {
-					names = append(names, fsName(e.Name))
-					types = append(types, byte(e.Type))
-				}
-				counts[i] = float64(len(dir.Entries))
-				dirs[i] = fsName(dir.Relative)
-			}
-			if types == nil {
-				types = []byte{}
-			}
-			return jsArray{names, types, counts, dirs}, nil
-		}
-	},
 	"copyfile": func(a fsArgs) func() (any, any) {
 		src, dest, flags := a.path(0), a.path(1), a.int(2)
 		return func() (any, any) { return fsCode(nodefs.CopyFile(src, dest, flags)), nil }
@@ -1032,18 +1002,10 @@ var fsHelpers = map[string]func(a fsArgs) (any, any){
 		}
 		return nil, nil
 	},
-	// cpSyncCopyDir(src, dest, force, dereference, errorOnExist,
-	// verbatimSymlinks, preserveTimestamps).
-	"cpSyncCopyDir": func(a fsArgs) (any, any) {
-		if err := nodefs.CpSyncCopyDir(a.path(0), a.path(1), a.bool(2), a.bool(3), a.bool(4), a.bool(5), a.bool(6)); err != nil {
-			return float64(fsErrorRecord), fsRecord(err)
-		}
-		return nil, nil
-	},
 }
 
-// fsJobs are the work of ReadFileJob, WriteFileJob and CpDirJob, which run
-// on the pool.
+// fsJobs are the work of ReadFileJob and WriteFileJob, which run on the
+// pool, as cpDirJob does.
 var fsJobs = map[string]func(a fsArgs) *fsWork{
 	// readFileJob(path, flags, limit): the file's bytes and close's error
 	// code, or [fd, size] for a file larger than limit or not regular, or
@@ -1081,20 +1043,98 @@ var fsJobs = map[string]func(a fsArgs) *fsWork{
 			return fsCode(code), syscall
 		}}
 	},
-	// cpDirJob(src, dest, force, dereference, errorOnExist,
-	// verbatimSymlinks, preserveTimestamps, mode).
-	"cpDirJob": func(a fsArgs) *fsWork {
-		src, dest := a.path(0), a.path(1)
-		opts := nodefs.CpDirOptions{
-			Force: a.bool(2), Dereference: a.bool(3), ErrorOnExist: a.bool(4),
-			VerbatimSymlinks: a.bool(5), PreserveTimestamps: a.bool(6),
-			FreshDestination: true, CopyfileFlags: a.int(7),
+}
+
+// The operations below walk a tree in Go. The binding has asked the
+// runtime's permissions about the paths a script gave, but a symbolic link
+// in the tree can lead out of what they allow, so the walks ask about what
+// they find.
+
+// readdirRecursive(path, withTypes): MarshalRecursiveReadDir's result, the
+// paths below path, or [names, types, counts, dirs]: each entry's name and
+// type, and each directory's path below path and its number of entries. The
+// types are bytes; an error names the directory it reads. A link to where
+// scripts may not read is listed, and not followed.
+func (m *nodeFsManager) readdirRecursive(a fsArgs) func() (any, any) {
+	path, withTypes := a.path(0), a.bool(1)
+	var mayFollow func(link string) bool
+	if perms := m.r.perms; perms.restrictsRead() {
+		mayFollow = func(link string) bool { return perms.CheckRead(link) == nil }
+	}
+	return func() (any, any) {
+		walk, err := nodefs.ReadDirRecursive(path, mayFollow)
+		if err != nil {
+			return float64(fsErrorRecord), fsRecord(err)
 		}
-		return &fsWork{run: func() (any, any) {
-			if err := nodefs.CopyDirRecursive(src, dest, dest, opts); err != nil {
-				return float64(fsErrorRecord), fsRecord(err)
+		names := jsArray{}
+		if !withTypes {
+			for _, dir := range walk {
+				for _, e := range dir.Entries {
+					names = append(names, fsName(nodefs.AppendPathComponent(dir.Relative, e.Name)))
+				}
 			}
-			return fsCode(0), nil
-		}}
-	},
+			return names, nil
+		}
+		var types []byte
+		counts := make(jsArray, len(walk))
+		dirs := make(jsArray, len(walk))
+		for i, dir := range walk {
+			for _, e := range dir.Entries {
+				names = append(names, fsName(e.Name))
+				types = append(types, byte(e.Type))
+			}
+			counts[i] = float64(len(dir.Entries))
+			dirs[i] = fsName(dir.Relative)
+		}
+		if types == nil {
+			types = []byte{}
+		}
+		return jsArray{names, types, counts, dirs}, nil
+	}
+}
+
+// cpSyncCopyDir(src, dest, force, dereference, errorOnExist,
+// verbatimSymlinks, preserveTimestamps).
+func (m *nodeFsManager) cpSyncCopyDir(a fsArgs) (any, any) {
+	if err := nodefs.CpSyncCopyDir(a.path(0), a.path(1), m.cpDirOptions(a)); err != nil {
+		return float64(fsErrorRecord), fsRecord(err)
+	}
+	return nil, nil
+}
+
+// cpDirJob(src, dest, force, dereference, errorOnExist, verbatimSymlinks,
+// preserveTimestamps, mode).
+func (m *nodeFsManager) cpDirJob(a fsArgs) *fsWork {
+	src, dest := a.path(0), a.path(1)
+	opts := m.cpDirOptions(a)
+	opts.FreshDestination, opts.CopyfileFlags = true, a.int(7)
+	return &fsWork{run: func() (any, any) {
+		if err := nodefs.CopyDirRecursive(src, dest, dest, opts); err != nil {
+			return float64(fsErrorRecord), fsRecord(err)
+		}
+		return fsCode(0), nil
+	}}
+}
+
+// cpDirOptions are the options that cpSyncCopyDir and cpDirJob both take,
+// with the runtime's permissions as their Check.
+func (m *nodeFsManager) cpDirOptions(a fsArgs) nodefs.CpDirOptions {
+	opts := nodefs.CpDirOptions{
+		Force: a.bool(2), Dereference: a.bool(3), ErrorOnExist: a.bool(4),
+		VerbatimSymlinks: a.bool(5), PreserveTimestamps: a.bool(6),
+	}
+	perms := m.r.perms
+	if !perms.restrictsRead() && !perms.restrictsWrite() {
+		return opts
+	}
+	opts.Check = func(src, dest string) *nodefs.Error {
+		if err := perms.CheckRead(src); err != nil {
+			return nodefs.AccessDenied(err.Error(), "FileSystemRead", src)
+		}
+		if err := perms.CheckWrite(dest); err != nil {
+			return nodefs.AccessDenied(err.Error(), "FileSystemWrite", dest)
+		}
+		return nil
+	}
+	return opts
 }
