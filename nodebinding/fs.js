@@ -568,8 +568,8 @@ function readdir(path, encoding, withTypes, req) {
 // ReadDirRecursive and MarshalRecursiveReadDir: the paths under path,
 // relative to it; an error names the directory that failed. Ramune:
 // node_file.cc CHECKs that the permission model is off, as lib walks the
-// tree in JavaScript when it is on; the runtime checks the root, which the
-// walk does not leave (it follows no link).
+// tree in JavaScript when it is on; the runtime checks the root here, and the
+// walk checks each link that it would follow.
 function readdirRecursive(path, encoding, withTypes, req) {
   const argc = arguments.length;
   assert(argc >= 3);
@@ -1094,7 +1094,8 @@ function cpSyncOverrideFile(src, dest, mode, preserveTimestamps) {
   if (result === kErrorRecord) throw lastError();
 }
 
-// CpSyncCopyDir: lib checks src and dest with cpSyncCheckPaths first.
+// CpSyncCopyDir: lib checks src and dest with cpSyncCheckPaths first, and the
+// copy checks each entry that it reads or writes through a link.
 function cpSyncCopyDir(src, dest, force, dereference, errorOnExist, verbatimSymlinks, preserveTimestamps) {
   assert(arguments.length === 7);
   const result = fs('cpSyncCopyDir', bufferValue(src), bufferValue(dest), force === true, dereference === true,
@@ -1226,7 +1227,7 @@ class CpDirJob {
   // Ramune: node_file.cc's CpDirJob has no permission check, as fs.cp takes
   // this path only without the permission model. The runtime refuses a copy
   // whose source it may not read or whose destination it may not write,
-  // through ondone as the copy's own errors.
+  // through ondone as the copy's own errors; the copy checks its entries.
   run() {
     const state = jobState(this);
     assert(!state.scheduled);

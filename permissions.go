@@ -50,6 +50,16 @@ func SandboxPermissions() *Permissions {
 	}
 }
 
+// restrictsRead reports whether there is a path that scripts may not read.
+func (p *Permissions) restrictsRead() bool {
+	return p != nil && !(p.Read == PermGranted && len(p.ReadPaths) == 0)
+}
+
+// restrictsWrite reports whether there is a path that scripts may not write.
+func (p *Permissions) restrictsWrite() bool {
+	return p != nil && !(p.Write == PermGranted && len(p.WritePaths) == 0)
+}
+
 // CheckRead checks if reading the given path is allowed. When ReadPaths
 // lists paths, only they and what is inside them are, compared as the file
 // system resolves them: see pathAllowed.

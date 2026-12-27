@@ -412,7 +412,7 @@ func MkdirpAsync(input string, mode int) (first string, code int, path string) {
 	}
 }
 
-func scanRecursiveDir(fullpath string, dir *scannedDirectory) ([]string, int) {
+func scanRecursiveDir(fullpath string, dir *scannedDirectory, mayFollow func(link string) bool) ([]string, int) {
 	ents, code := Scandir(fullpath)
 	if code != 0 {
 		return nil, code
@@ -429,7 +429,7 @@ func scanRecursiveDir(fullpath string, dir *scannedDirectory) ([]string, int) {
 					ent.Type = direntTypeFromMode(st.Mode)
 				}
 			}
-			if ent.Type == UV_DIRENT_LINK {
+			if ent.Type == UV_DIRENT_LINK && (mayFollow == nil || mayFollow(child)) {
 				if st, c := StatPath(child); c == 0 {
 					isDir = st.Mode&unix.S_IFMT == unix.S_IFDIR
 				}
@@ -450,13 +450,15 @@ func scanRecursiveDir(fullpath string, dir *scannedDirectory) ([]string, int) {
 // uv_fs_scandir order. The walk descends into directories and symbolic
 // links to directories; the type of an entry the file system does not
 // report is lstat's, and an error resolving a type is ignored. The error of
-// a directory that cannot be read names it.
-func ReadDirRecursive(root string) ([]RecursiveDir, *Error) {
+// a directory that cannot be read names it. A link that mayFollow, when it
+// is not nil, refuses is an entry like a link to a file: the walk neither
+// descends into it nor looks at what it points to.
+func ReadDirRecursive(root string, mayFollow func(link string) bool) ([]RecursiveDir, *Error) {
 	dirs := []*scannedDirectory{{relative: ""}}
 	for next := 0; next < len(dirs); next++ {
 		dir := dirs[next]
 		full := appendPathComponent(root, dir.relative)
-		subs, code := scanRecursiveDir(full, dir)
+		subs, code := scanRecursiveDir(full, dir, mayFollow)
 		if code != 0 {
 			return nil, uvError(code, "scandir", full, "")
 		}

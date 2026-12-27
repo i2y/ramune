@@ -210,11 +210,9 @@ func CpSyncOverrideFile(src, dest string, mode int, preserveTimestamps bool) *Er
 
 // CpSyncCopyDir follows node_file.cc's CpSyncCopyDir: CopyDirRecursive
 // without FreshDestination.
-func CpSyncCopyDir(src, dest string, force, dereference, errorOnExist, verbatimSymlinks, preserveTimestamps bool) *Error {
-	return CopyDirRecursive(src, dest, dest, CpDirOptions{
-		Force: force, Dereference: dereference, ErrorOnExist: errorOnExist,
-		VerbatimSymlinks: verbatimSymlinks, PreserveTimestamps: preserveTimestamps,
-	})
+func CpSyncCopyDir(src, dest string, opts CpDirOptions) *Error {
+	opts.FreshDestination = false
+	return CopyDirRecursive(src, dest, dest, opts)
 }
 
 // CopyDirRecursive follows node_file.cc's CopyDirRecursive, which CpDirJob
@@ -293,6 +291,11 @@ func cpDirContents(src, dest string, opts *CpDirOptions) *Error {
 			return stdError(srcErrno, "cp", src)
 		}
 		isSymlink := srcType == fileTypeSymlink
+		if opts.Check != nil && (!isSymlink || opts.Dereference) {
+			if err := opts.Check(entry, destFile); err != nil {
+				return err
+			}
+		}
 		followType, followMode, _ := statusPath(entry, true)
 		if isSymlink && opts.Dereference {
 			if _, code := StatPath(entry); code != 0 {

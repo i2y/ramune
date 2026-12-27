@@ -63,7 +63,7 @@ func Mkdirp(path string, mode int) (string, *Error) { return "", unsupportedErro
 func MkdirpAsync(path string, mode int) (string, int, string) {
 	return "", enosys(), path
 }
-func ReadDirRecursive(path string) ([]RecursiveDir, *Error) {
+func ReadDirRecursive(path string, mayFollow func(link string) bool) ([]RecursiveDir, *Error) {
 	return nil, unsupportedError()
 }
 func ReadFile(path string, flags int) ([]byte, *Error) { return nil, unsupportedError() }
@@ -85,7 +85,7 @@ func CpSyncOverrideFile(src, dest string, mode int, preserveTimestamps bool) *Er
 func CopyDirRecursive(src, dest, destDisplay string, opts CpDirOptions) *Error {
 	return unsupportedError()
 }
-func CpSyncCopyDir(src, dest string, force, dereference, errorOnExist, verbatimSymlinks, preserveTimestamps bool) *Error {
+func CpSyncCopyDir(src, dest string, opts CpDirOptions) *Error {
 	return unsupportedError()
 }
 

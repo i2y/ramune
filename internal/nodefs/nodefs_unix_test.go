@@ -486,7 +486,7 @@ func TestReadDirRecursive(t *testing.T) {
 	if err := os.Symlink("b", filepath.Join(dir, "link")); err != nil {
 		t.Fatal(err)
 	}
-	walk, err := ReadDirRecursive(dir)
+	walk, err := ReadDirRecursive(dir, nil)
 	if err != nil {
 		t.Fatalf("ReadDirRecursive %+v", err)
 	}
@@ -510,7 +510,7 @@ func TestReadDirRecursive(t *testing.T) {
 	if want := []string{"", "a", "b", "link"}; !reflect.DeepEqual(dirs, want) || !reflect.DeepEqual(counts, []int{4, 1, 1, 1}) {
 		t.Fatalf("dirs %v counts %v", dirs, counts)
 	}
-	if _, err := ReadDirRecursive(filepath.Join(dir, "missing")); err == nil || err.Code != neg(syscall.ENOENT) || err.Syscall != "scandir" {
+	if _, err := ReadDirRecursive(filepath.Join(dir, "missing"), nil); err == nil || err.Code != neg(syscall.ENOENT) || err.Syscall != "scandir" {
 		t.Fatalf("missing recursive error %+v", err)
 	}
 }
@@ -602,7 +602,7 @@ func TestCpSyncCopyDir(t *testing.T) {
 	}
 	writeTestFile(t, filepath.Join(src, "sub", "g"), "nested", 0600)
 	dst := filepath.Join(dir, "dst")
-	if err := CpSyncCopyDir(src, dst, true, false, false, false, false); err != nil {
+	if err := CpSyncCopyDir(src, dst, CpDirOptions{Force: true}); err != nil {
 		t.Fatalf("copy dir %+v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(dst, "sub", "g"))
@@ -617,7 +617,7 @@ func TestCpSyncCopyDir(t *testing.T) {
 	// skip_existing leaves the destination file unchanged.
 	writeTestFile(t, filepath.Join(dst, "f"), "old", 0644)
 	writeTestFile(t, filepath.Join(src, "f"), "new", 0640)
-	if err := CpSyncCopyDir(src, dst, false, false, false, false, false); err != nil {
+	if err := CpSyncCopyDir(src, dst, CpDirOptions{}); err != nil {
 		t.Fatalf("copy skip %+v", err)
 	}
 	data, _ = os.ReadFile(filepath.Join(dst, "f"))
@@ -625,11 +625,11 @@ func TestCpSyncCopyDir(t *testing.T) {
 		t.Fatalf("skip copied %q", data)
 	}
 	// errorOnExist reports Node's special ERR_FS_CP_EEXIST object.
-	if err := CpSyncCopyDir(src, dst, false, false, true, false, false); err == nil || err.NodeCode != "ERR_FS_CP_EEXIST" || !strings.Contains(err.Message, "already exists") {
+	if err := CpSyncCopyDir(src, dst, CpDirOptions{ErrorOnExist: true}); err == nil || err.NodeCode != "ERR_FS_CP_EEXIST" || !strings.Contains(err.Message, "already exists") {
 		t.Fatalf("errorOnExist %+v", err)
 	}
 	// force overwrites.
-	if err := CpSyncCopyDir(src, dst, true, false, false, false, false); err != nil {
+	if err := CpSyncCopyDir(src, dst, CpDirOptions{Force: true}); err != nil {
 		t.Fatalf("copy force %+v", err)
 	}
 	data, _ = os.ReadFile(filepath.Join(dst, "f"))

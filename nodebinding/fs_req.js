@@ -180,7 +180,8 @@ const errorConstructors = { __proto__: null, Error, TypeError, RangeError };
 
 // The error an error record describes. A record is an array: kind ('uv'
 // for a UVException, 'errno' for an ErrnoException, 'node' for an error of
-// node_errors.h), code, syscall, message, path, dest, Node's error code and
+// node_errors.h, 'denied' for a refusal of the runtime's permissions, whose
+// permission stands for Node's error code), code, syscall, message, path, dest, Node's error code and
 // the error's constructor. path and dest are null when the error names none,
 // else a string or, when it is not UTF-8, the bytes.
 function recordError(record) {
@@ -192,6 +193,8 @@ function recordError(record) {
       return errnoException(code, syscall, message, path);
     case 'node':
       return cxxError(errorConstructors[type] || Error, nodeCode, message);
+    case 'denied':
+      return accessDenied(message, nodeCode, path);
   }
   assert(false, `unknown error record ${kind}`);
 }

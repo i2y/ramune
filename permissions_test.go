@@ -540,6 +540,97 @@ func TestBunArchiveHonorsLinks(t *testing.T) {
 	}
 }
 
+// Copying a tree and listing one recursively meet links that no path of the
+// script names. A copy that would read or write through one that leads out of
+// the allowed directory is refused, and a listing shows the link and nothing
+// below it. Links that stay inside work as they do without a policy.
+func TestSandboxTreeWalksHonorLinks(t *testing.T) {
+	r, allowedDir, secretDir := sandboxWithLinks(t)
+	mkdir := func(names ...string) {
+		for _, name := range names {
+			if err := os.MkdirAll(filepath.Join(allowedDir, name), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	write := func(name string) {
+		if err := os.WriteFile(filepath.Join(allowedDir, name), []byte("from "+filepath.Base(name)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(target, name string) {
+		if err := os.Symlink(target, filepath.Join(allowedDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secret := filepath.Join(secretDir, "secret.txt")
+	mkdir("inside/sub", "filelink", "dirlink", "new/below", "overfile", "overdir")
+	write("inside/sub/a.txt")
+	link(filepath.Join(allowedDir, "inside", "sub"), "inside/again")
+	link(secret, "filelink/f.txt")
+	link(secretDir, "dirlink/below")
+	write("new/f.txt")
+	write("new/below/planted.txt")
+	link(secret, "overfile/f.txt")
+	link(secretDir, "overdir/below")
+
+	v, err := r.EvalAsync(fmt.Sprintf(`(async function() {
+		var fs = require('fs'), path = require('path'), dir = %q, results = [];
+		var at = function(name) { return path.join(dir, name); };
+		async function attempt(name, fn) {
+			var result;
+			try { result = await fn(); } catch (e) { result = (e && e.code) + ' ' + String(e && e.message).split(' to ')[0]; }
+			results.push(name + ': ' + result);
+		}
+		var follow = { recursive: true, dereference: true };
+		var read = function(name) { return fs.readFileSync(at(name), 'utf8'); };
+		var tree = function(list) { return list.map(function(p) { return p.split(path.sep).join('/'); }).sort().join(' '); };
+		await attempt('copy inside', function() { fs.cpSync(at('inside'), at('out1'), follow); return read('out1/again/a.txt'); });
+		await attempt('copy a link to a file', function() { fs.cpSync(at('filelink'), at('out2'), follow); return read('out2/f.txt'); });
+		await attempt('copy a link to a directory', function() { fs.cpSync(at('dirlink'), at('out3'), follow); return read('out3/below/secret.txt'); });
+		await attempt('async copy of a link', async function() { await fs.promises.cp(at('filelink'), at('out4'), follow); return read('out4/f.txt'); });
+		await attempt('copy over a link to a file', function() { fs.cpSync(at('new'), at('overfile'), { recursive: true }); return 'copied'; });
+		await attempt('copy over a link to a directory', function() { fs.cpSync(at('new'), at('overdir'), { recursive: true }); return 'copied'; });
+		await attempt('list inside', function() { return tree(fs.readdirSync(at('inside'), { recursive: true })); });
+		await attempt('list', function() { return tree(fs.readdirSync(at('dirlink'), { recursive: true })); });
+		await attempt('list with types', function() {
+			return fs.readdirSync(at('dirlink'), { recursive: true, withFileTypes: true }).map(function(e) { return e.name + ' ' + e.isSymbolicLink(); }).join();
+		});
+		await attempt('async list', async function() { return tree(await fs.promises.readdir(at('dirlink'), { recursive: true })); });
+		return results.join('\n');
+	})()`, allowedDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	out, _ := v.GoString()
+	if data, err := os.ReadFile(secret); err != nil || string(data) != "top secret" {
+		t.Errorf("the file outside the allowed directory is now %q, %v", data, err)
+	}
+	if _, err := os.Lstat(filepath.Join(secretDir, "planted.txt")); err == nil {
+		t.Error("planted.txt was created outside the allowed directory")
+	}
+	if strings.Contains(out, "top secret") || strings.Contains(out, "secret.txt") {
+		t.Errorf("a script read outside the allowed directory:\n%s", out)
+	}
+	if runtime.GOOS == "windows" {
+		return // its fs copies and lists in other ways
+	}
+	want := `copy inside: from a.txt
+copy a link to a file: ERR_ACCESS_DENIED PermissionDenied: read access
+copy a link to a directory: ERR_ACCESS_DENIED PermissionDenied: read access
+async copy of a link: ERR_ACCESS_DENIED PermissionDenied: read access
+copy over a link to a file: ERR_ACCESS_DENIED PermissionDenied: write access
+copy over a link to a directory: ERR_ACCESS_DENIED PermissionDenied: write access
+list inside: again again/a.txt sub sub/a.txt
+list: below
+list with types: below true
+async list: below`
+	if out != want {
+		t.Errorf("results:\n%s\nwant:\n%s", out, want)
+	}
+}
+
 // Listing names in EnvVars or RunCmds allows only those names, also when
 // the permission is granted, as the CLI's --allow-env=NAME and
 // --allow-run=NAME grant it.
