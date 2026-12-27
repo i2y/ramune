@@ -40,7 +40,10 @@ type startScriptGroup struct {
 func newStartScriptGroup(sources ...string) *startScriptGroup {
 	g := &startScriptGroup{}
 	for _, source := range sources {
-		g.scripts = append(g.scripts, &startScript{source: source})
+		// Empty where a build tag leaves the feature out.
+		if source != "" {
+			g.scripts = append(g.scripts, &startScript{source: source})
+		}
 	}
 	return g
 }

@@ -30,3 +30,6 @@ func (m *webviewManager) hasActive() bool        { return false }
 func (m *webviewManager) closeAll()              {}
 
 func (r *Runtime) installWebView() error { return nil }
+
+// webviewJSSource is empty: New runs no script for WebView.
+func webviewJSSource() string { return "" }
